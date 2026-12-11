@@ -145,6 +145,38 @@ fn build_globals(builder: &mut GlobalsBuilder) {
         record(eval, "genrule", name, kwargs)
     }
 
+    fn command_test<'v>(
+        #[starlark(require = named)] name: String,
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<NoneType> {
+        record(eval, "command_test", name, kwargs)
+    }
+
+    fn http_file<'v>(
+        #[starlark(require = named)] name: String,
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<NoneType> {
+        record(eval, "http_file", name, kwargs)
+    }
+
+    fn http_archive<'v>(
+        #[starlark(require = named)] name: String,
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<NoneType> {
+        record(eval, "http_archive", name, kwargs)
+    }
+
+    fn tar_pkg<'v>(
+        #[starlark(require = named)] name: String,
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<NoneType> {
+        record(eval, "tar_pkg", name, kwargs)
+    }
+
     fn filegroup<'v>(
         #[starlark(require = named)] name: String,
         #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,

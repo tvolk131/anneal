@@ -112,10 +112,13 @@ dependencies = [
  "anneal-query",
  "anneal-rules",
  "anneal-store",
+ "anneal-test",
  "clap",
  "libc",
  "serde_json",
  "tempfile",
+ "toml",
+ "ureq",
 ]
 
 [[package]]

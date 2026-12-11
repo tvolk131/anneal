@@ -76,7 +76,7 @@ pub fn gc(
     Ok(0)
 }
 
-fn parse_byte_size(input: &str) -> Result<u64, String> {
+pub fn parse_byte_size(input: &str) -> Result<u64, String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err("empty byte size".to_owned());
@@ -101,7 +101,7 @@ fn parse_byte_size(input: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("byte size overflow: {input:?}"))
 }
 
-fn format_bytes(bytes: u64) -> String {
+pub fn format_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = KIB * 1024.0;
     const GIB: f64 = MIB * 1024.0;

@@ -66,6 +66,9 @@ pub struct ConfigArgs {
     /// `Local` cache tier and rejected under `--require-enforced`.
     #[arg(long, global = true)]
     pub host_toolchains: bool,
+    /// Verbose output: show every cached fetch action and full test failure logs.
+    #[arg(short, long, global = true)]
+    pub verbose: bool,
 }
 
 /// Execution-level runtime options (scheduling, trust floor, toolchains, remote cache).
@@ -75,6 +78,7 @@ pub struct ExecOptions {
     pub require_enforced: bool,
     pub auto_cone: bool,
     pub host_toolchains: bool,
+    pub verbose: bool,
     pub remote_cache: Option<RemoteCacheConfig>,
 }
 
@@ -102,6 +106,7 @@ pub fn build_exec_options(args: &ConfigArgs) -> ExecOptions {
         require_enforced: args.require_enforced,
         auto_cone: args.exec_mode.is_none(),
         host_toolchains: args.host_toolchains,
+        verbose: args.verbose,
         remote_cache,
     }
 }

@@ -5,9 +5,14 @@
 
 mod cache;
 mod config;
+mod init;
 mod materialize;
 mod pipeline;
 mod query;
+mod serve;
+mod toolchain_cmd;
+
+use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
@@ -98,10 +103,47 @@ enum Command {
         #[arg(long, conflicts_with = "since")]
         all: bool,
     },
-    /// Inspect or garbage-collect the local `.anneal/` cache store.
+    /// Inspect, garbage-collect, or serve the Anneal cache store.
     Cache {
         #[command(subcommand)]
         command: CacheCommand,
+    },
+    /// Non-destructively scaffold starter `BUILD` file(s) and `anneal.toml`.
+    Init {
+        /// Preview files that would be created without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Manage pinned toolchains in `anneal.toml`.
+    Toolchain {
+        #[command(subcommand)]
+        command: ToolchainCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum ToolchainCommand {
+    /// Download a toolchain archive/binary, compute its SHA-256, and pin it in `anneal.toml`.
+    Pin {
+        /// Logical toolchain name (e.g. `mytool`, `rust`, `node`, `nickel`).
+        name: String,
+        /// Download URL for the toolchain archive or binary.
+        url: String,
+        /// Optional expected SHA-256 hex digest to verify before writing.
+        #[arg(long, value_name = "HEX")]
+        sha256: Option<String>,
+        /// Optional platform key (e.g. `macos-aarch64`, `linux-x86_64`) to write under `platforms.<KEY>`.
+        #[arg(long, value_name = "OS-ARCH")]
+        platform: Option<String>,
+        /// Archive format: `tar` (default) or `binary`.
+        #[arg(long, value_name = "FMT")]
+        format: Option<String>,
+        /// Optional top-level directory prefix to strip when unpacking a tar archive.
+        #[arg(long, value_name = "DIR")]
+        strip_prefix: Option<String>,
+        /// Logical tool mapping `NAME=RELATIVE_PATH` (repeatable, e.g. `--tool mytool=bin/mytool`).
+        #[arg(long = "tool", value_name = "NAME=PATH")]
+        tools: Vec<String>,
     },
 }
 
@@ -124,6 +166,24 @@ enum CacheCommand {
         /// Also prune local warm working trees (`local/warm/`).
         #[arg(long)]
         prune_warm: bool,
+    },
+    /// Run a self-hosted, disk-backed HTTP remote cache server (`--remote-cache`).
+    Serve {
+        /// Listen address (`host:port`).
+        #[arg(long, default_value = "127.0.0.1:8080", value_name = "ADDR")]
+        bind: String,
+        /// Storage directory (defaults to `<workspace>/.anneal/cache-server`).
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+        /// Require `Authorization: Bearer <TOKEN>` (or set `ANNEAL_CACHE_SERVER_TOKEN`).
+        #[arg(long, value_name = "TOKEN")]
+        bearer_token: Option<String>,
+        /// Reject `PUT` requests with `403 Forbidden`.
+        #[arg(long)]
+        read_only: bool,
+        /// Evict oldest stored objects when disk usage exceeds this budget (e.g. `500M`, `10G`).
+        #[arg(long, value_name = "SIZE")]
+        max_bytes: Option<String>,
     },
 }
 
@@ -213,6 +273,42 @@ fn run(cli: Cli) -> Result<i32, String> {
                 max_bytes.as_deref(),
                 max_age_days,
                 prune_warm,
+            ),
+            CacheCommand::Serve {
+                bind,
+                dir,
+                bearer_token,
+                read_only,
+                max_bytes,
+            } => serve::serve(serve::ServeOptions {
+                bind,
+                dir: dir.unwrap_or_else(|| root.join(".anneal/cache-server")),
+                bearer_token,
+                read_only,
+                max_bytes,
+            }),
+        },
+        Command::Init { dry_run } => init::run(&root, dry_run),
+        Command::Toolchain { command } => match command {
+            ToolchainCommand::Pin {
+                name,
+                url,
+                sha256,
+                platform,
+                format,
+                strip_prefix,
+                tools,
+            } => toolchain_cmd::pin(
+                &root,
+                toolchain_cmd::PinOptions {
+                    name,
+                    url,
+                    sha256,
+                    platform,
+                    format,
+                    strip_prefix,
+                    tools,
+                },
             ),
         },
     }

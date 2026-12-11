@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 
 use anneal_action::Action;
 use anneal_analysis::{ActionGraph, Analyzer};
@@ -11,6 +13,7 @@ use anneal_exec::{ActionResult, LocalExecutor};
 use anneal_loader::{load_closure, load_workspace};
 use anneal_rules::{builtin_rules, ArtifactSource};
 use anneal_store::Store;
+use anneal_test::{parse_libtest, TestOutcome};
 
 use crate::config::ExecOptions;
 use crate::query::{change_set, incremental_cone};
@@ -142,27 +145,30 @@ pub fn build(
     root: &Path,
     opts: &ExecOptions,
 ) -> Result<i32, String> {
+    let started = Instant::now();
     let pipeline = analyze_target(target, config, root, opts)?;
     let (actions, pruned) = demanded_for(&pipeline, /*include_tests*/ false);
+    let observer = ProgressObserver::new(opts.verbose);
     let results = pipeline
         .exec
-        .execute_graph_observed(&actions, &|action, result| {
-            print_action_status(action, result)
-        })
+        .execute_graph_observed(&actions, &|action, result| observer.observe(action, result))
         .map_err(|e| e.to_string())?;
+    observer.flush();
 
     let (failed, skipped) = failure_counts(&results);
     let cached = results.iter().filter(|r| r.cache_hit).count();
+    let executed = results.len().saturating_sub(cached + skipped);
     let total = pipeline.actions.len();
+    let elapsed = started.elapsed().as_secs_f64();
     if failed > 0 || skipped > 0 {
         eprintln!(
-            "build FAILED — {failed}/{} action(s) failed ({skipped} skipped)",
+            "build FAILED — {failed}/{} action(s) failed ({skipped} skipped) in {elapsed:.2}s",
             actions.len()
         );
         Ok(1)
     } else {
         println!(
-            "build ok — {}/{} action(s) demanded ({cached} cached, {pruned} pruned)",
+            "build ok — {}/{} action(s) demanded ({executed} executed, {cached} cached, {pruned} pruned) in {elapsed:.2}s",
             actions.len(),
             total
         );
@@ -182,12 +188,12 @@ pub fn run_target(
 ) -> Result<i32, String> {
     let pipeline = analyze_target(target, config, root, opts)?;
     let (actions, _pruned) = demanded_for(&pipeline, /*include_tests*/ false);
+    let observer = ProgressObserver::new(opts.verbose);
     let results = pipeline
         .exec
-        .execute_graph_observed(&actions, &|action, result| {
-            print_action_status(action, result)
-        })
+        .execute_graph_observed(&actions, &|action, result| observer.observe(action, result))
         .map_err(|e| e.to_string())?;
+    observer.flush();
 
     let (failed, skipped) = failure_counts(&results);
     if failed > 0 || skipped > 0 {
@@ -308,37 +314,40 @@ pub fn test(
     root: &Path,
     opts: &ExecOptions,
 ) -> Result<i32, String> {
+    let started = Instant::now();
     let pipeline = analyze_target(target, config, root, opts)?;
     let (actions, pruned) = demanded_for(&pipeline, /*include_tests*/ true);
+    let observer = ProgressObserver::new(opts.verbose);
     let results = pipeline
         .exec
-        .execute_graph_observed(&actions, &|action, result| {
-            print_action_status(action, result)
-        })
+        .execute_graph_observed(&actions, &|action, result| observer.observe(action, result))
         .map_err(|e| e.to_string())?;
+    observer.flush();
 
     let mut passed = 0usize;
     let mut failed = 0usize;
     let mut saw_test = false;
     for (action, result) in actions.iter().zip(&results) {
-        if let Some(ok) = test_outcome(&pipeline.exec, result) {
+        if let Some((ok, text)) = read_test_result(&pipeline.exec, result) {
             saw_test = true;
             if ok {
                 passed += 1;
             } else {
                 failed += 1;
-                println!("  FAIL  {}", action.name());
+                print_test_failure(action.name(), &text, opts.verbose);
             }
         }
     }
 
     let action_failures = results.iter().filter(|r| !r.success()).count();
+    let cached = results.iter().filter(|r| r.cache_hit).count();
+    let elapsed = started.elapsed().as_secs_f64();
     if !saw_test && action_failures == 0 {
         println!("no test targets found for {target}");
         return Ok(0);
     }
     println!(
-        "tests: {passed} passed, {failed} failed ({}/{} action(s) demanded, {pruned} pruned)",
+        "tests: {passed} passed, {failed} failed ({}/{} action(s) demanded, {cached} cached, {pruned} pruned) in {elapsed:.2}s",
         actions.len(),
         pipeline.actions.len()
     );
@@ -412,36 +421,38 @@ pub fn test_affected(
         affected.len()
     );
 
+    let started = Instant::now();
+    let observer = ProgressObserver::new(opts.verbose);
     let results = exec
-        .execute_graph_observed(&actions, &|action, result| {
-            print_action_status(action, result)
-        })
+        .execute_graph_observed(&actions, &|action, result| observer.observe(action, result))
         .map_err(|e| e.to_string())?;
+    observer.flush();
     let (failed_actions, skipped) = failure_counts(&results);
     let cached = results.iter().filter(|r| r.cache_hit).count();
     let mut passed = 0usize;
     let mut failed = 0usize;
     let mut saw_test = false;
     for (i, result) in results.iter().enumerate() {
-        if let Some(ok) = test_outcome(&exec, result) {
+        if let Some((ok, text)) = read_test_result(&exec, result) {
             saw_test = true;
             if ok {
                 passed += 1;
             } else {
                 failed += 1;
-                println!("  FAIL  {}", actions[i].name());
+                print_test_failure(actions[i].name(), &text, opts.verbose);
             }
         }
     }
+    let elapsed = started.elapsed().as_secs_f64();
     if !saw_test && failed_actions == 0 && skipped == 0 {
         println!(
-            "tests: no test actions among the affected targets — {} action(s) executed as compile validation ({cached} cached)",
+            "tests: no test actions among the affected targets — {} action(s) executed as compile validation ({cached} cached) in {elapsed:.2}s",
             actions.len()
         );
         return Ok(0);
     }
     println!(
-        "tests: {passed} passed, {failed} failed — {} affected target(s), {} action(s) ({cached} cached)",
+        "tests: {passed} passed, {failed} failed — {} affected target(s), {} action(s) ({cached} cached) in {elapsed:.2}s",
         affected.len(),
         actions.len()
     );
@@ -449,6 +460,37 @@ pub fn test_affected(
         Ok(1)
     } else {
         Ok(0)
+    }
+}
+
+/// Observes action completion events, collapsing repetitive cached fixed-output
+/// fetches into a single compact summary line unless `verbose` is enabled.
+pub struct ProgressObserver {
+    verbose: bool,
+    cached_fetches: AtomicUsize,
+}
+
+impl ProgressObserver {
+    pub fn new(verbose: bool) -> Self {
+        ProgressObserver {
+            verbose,
+            cached_fetches: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn observe(&self, action: &Action, result: &ActionResult) {
+        if !self.verbose && result.cache_hit && result.success() && action.fetch_url().is_some() {
+            self.cached_fetches.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        print_action_status(action, result);
+    }
+
+    pub fn flush(&self) {
+        let n = self.cached_fetches.swap(0, Ordering::Relaxed);
+        if n > 0 {
+            println!("  CACHED  {n} fixed-output fetch action(s)");
+        }
     }
 }
 
@@ -481,14 +523,66 @@ pub fn failure_counts(results: &[ActionResult]) -> (usize, usize) {
     (failed, skipped)
 }
 
-fn test_outcome(exec: &LocalExecutor, result: &ActionResult) -> Option<bool> {
+fn read_test_result(exec: &LocalExecutor, result: &ActionResult) -> Option<(bool, String)> {
     let digest = result.outputs.get("results.txt")?;
     let bytes = exec.cas().get(digest).ok().flatten()?;
-    let text = String::from_utf8_lossy(&bytes);
+    let text = String::from_utf8_lossy(&bytes).into_owned();
     for line in text.lines() {
         if let Some(code) = line.strip_prefix("ANNEAL_TEST_EXIT=") {
-            return Some(code.trim() == "0");
+            return Some((code.trim() == "0", text));
         }
     }
     None
+}
+
+fn print_test_failure(action_name: &str, text: &str, verbose: bool) {
+    println!("  FAIL  {action_name}");
+    let report = parse_libtest(text);
+    let failed_cases: Vec<_> = report
+        .cases
+        .iter()
+        .filter(|c| c.outcome == TestOutcome::Failed)
+        .collect();
+
+    if !failed_cases.is_empty() {
+        let max_cases = if verbose { failed_cases.len() } else { 10 };
+        let max_lines = if verbose { usize::MAX } else { 12 };
+        for case in failed_cases.iter().take(max_cases) {
+            println!("        x {}", case.name);
+            if let Some(msg) = &case.failure_message {
+                let lines: Vec<&str> = msg.lines().collect();
+                for line in lines.iter().take(max_lines) {
+                    println!("          | {line}");
+                }
+                if lines.len() > max_lines {
+                    println!(
+                        "          | ... ({} more line(s); pass -v for full output)",
+                        lines.len() - max_lines
+                    );
+                }
+            }
+        }
+        if failed_cases.len() > max_cases {
+            println!(
+                "        ... and {} more failing test case(s) (pass -v to show all)",
+                failed_cases.len() - max_cases
+            );
+        }
+        return;
+    }
+
+    // Non-libtest runner (e.g. `command_test`, `pnpm_workspace`, or runner crash):
+    // print a bounded tail of the captured output excluding the synthetic exit marker.
+    let body_lines: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.starts_with("ANNEAL_TEST_EXIT="))
+        .collect();
+    let limit = if verbose { body_lines.len() } else { 25 };
+    let start = body_lines.len().saturating_sub(limit);
+    if start > 0 {
+        println!("          | ... ({start} earlier line(s) omitted; pass -v for full output)");
+    }
+    for line in &body_lines[start..] {
+        println!("          | {line}");
+    }
 }

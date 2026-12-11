@@ -12,6 +12,13 @@ use crate::schema::{AttrSchema, AttrType};
 use crate::toolchain::{resolve_base_runtime, resolve_named_toolchain};
 
 const FILEGROUP_SCHEMA: &[AttrSchema] = &[AttrSchema::required("srcs", AttrType::StringList)];
+const COMMAND_TEST_SCHEMA: &[AttrSchema] = &[
+    AttrSchema::optional("srcs", AttrType::StringList),
+    AttrSchema::optional("deps", AttrType::LabelList),
+    AttrSchema::optional("toolchains", AttrType::StringList),
+    AttrSchema::required("cmd", AttrType::String),
+    AttrSchema::optional("deterministic", AttrType::Bool),
+];
 const ALIAS_SCHEMA: &[AttrSchema] = &[AttrSchema::required("actual", AttrType::Label)];
 const GENRULE_SCHEMA: &[AttrSchema] = &[
     AttrSchema::optional("srcs", AttrType::StringList),
@@ -215,6 +222,98 @@ impl Rule for GenRule {
     }
 }
 
+/// `command_test(name, cmd, srcs?, deps?, toolchains?, deterministic?)` — first-class
+/// sealed test primitive for `.bzl` macros, linters, and smoke tests.
+///
+/// Registers a `results.txt` test terminal (`ANNEAL_TEST_EXIT=<code>`) with an empty
+/// `ProviderSet`, so `anneal build` prunes it while `anneal test` and `anneal test --base`
+/// demand, execute, and summarize it. Non-cacheable by default unless `deterministic = True`.
+pub struct CommandTest;
+
+impl Rule for CommandTest {
+    fn kind(&self) -> &'static str {
+        "command_test"
+    }
+
+    fn schema(&self) -> &'static [AttrSchema] {
+        COMMAND_TEST_SCHEMA
+    }
+
+    fn analyze(&self, ctx: &RuleContext) -> Result<Analysis, RuleError> {
+        let direct_srcs = ctx.attrs().string_list_opt("srcs")?;
+        let cmd = ctx.attrs().string("cmd")?;
+
+        let mut inputs: Vec<Artifact> = Vec::new();
+        for src in direct_srcs {
+            inputs.push(ctx.source_artifact(Path::new(src))?);
+        }
+        for dep in ctx.deps() {
+            if let Some(file_set) = &dep.providers.files {
+                inputs.extend(file_set.files.iter().cloned());
+            }
+        }
+
+        let srcs_joined = inputs
+            .iter()
+            .map(|a| a.path.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let expanded = cmd.replace("$(SRCS)", &srcs_joined);
+
+        let runtime = resolve_base_runtime(ctx)?;
+        let extra_toolchain_names = ctx.attrs().string_list_opt("toolchains")?;
+
+        let results_path = PathBuf::from(".anneal/command-tests/results.txt");
+        let script = format!(
+            "mkdir -p .anneal/command-tests\n\
+             code=0\n\
+             ( {expanded} ) > {} 2>&1 || code=$?\n\
+             printf 'ANNEAL_TEST_EXIT=%s\\n' \"$code\" >> {}\n",
+            results_path.display(),
+            results_path.display()
+        );
+
+        let action_id = format!("command_test {}", ctx.label());
+        let command = vec!["sh".to_owned(), "-c".to_owned(), script];
+        let mut builder = Action::builder(action_id, command).toolchain(runtime);
+        let mut merged_env: BTreeMap<String, String> = BTreeMap::new();
+        for tc_name in extra_toolchain_names {
+            let (tc, tc_env) = resolve_named_toolchain(ctx, tc_name)?;
+            builder = builder.toolchain(tc);
+            for (k, v) in tc_env {
+                if let Some(prev) = merged_env.get(&k) {
+                    if prev != &v {
+                        return Err(RuleError::Message(format!(
+                            "command_test: toolchain `{tc_name}` sets env `{k}` to {v:?}, \
+                             conflicting with {prev:?} from an earlier toolchain"
+                        )));
+                    }
+                } else {
+                    merged_env.insert(k, v);
+                }
+            }
+        }
+        for (k, v) in merged_env {
+            builder = builder.env(k, v);
+        }
+        builder = route_data_inputs(builder, &inputs)
+            .output("results.txt", results_path)
+            .configured(ctx.config().clone(), Vec::new());
+
+        let deterministic = ctx.attrs().bool_opt("deterministic")?.unwrap_or(false);
+        let builder = if deterministic {
+            builder.cache_policy(anneal_action::CachePolicy::Deterministic)
+        } else {
+            builder.cache_policy(anneal_action::CachePolicy::NonCacheable)
+        };
+
+        Ok(Analysis {
+            actions: vec![builder.try_build()?],
+            providers: ProviderSet::default(),
+        })
+    }
+}
+
 /// A registry of rule kinds → implementations, looked up by the loader/analysis.
 pub struct RuleRegistry {
     rules: BTreeMap<&'static str, Box<dyn Rule>>,
@@ -236,8 +335,12 @@ impl RuleRegistry {
 pub fn builtin_rules() -> RuleRegistry {
     let mut rules: BTreeMap<&'static str, Box<dyn Rule>> = BTreeMap::new();
     rules.insert("genrule", Box::new(GenRule));
+    rules.insert("command_test", Box::new(CommandTest));
     rules.insert("filegroup", Box::new(FileGroup));
     rules.insert("alias", Box::new(Alias));
+    rules.insert("http_file", Box::new(crate::http::HttpFile));
+    rules.insert("http_archive", Box::new(crate::http::HttpArchive));
+    rules.insert("tar_pkg", Box::new(crate::pkg::TarPkg));
     rules.insert(
         "cargo_workspace",
         Box::new(crate::cargo_workspace::CargoWorkspace),
