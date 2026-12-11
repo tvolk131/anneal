@@ -87,9 +87,16 @@ fn resolve_toolchain_inner(
     name: &str,
     tools: &[&str],
 ) -> Result<Toolchain, RuleError> {
+    let mut nix_missing_err = None;
     if let Some(manifest_path) = nix_manifest_env_path() {
         let manifest = load_nix_manifest_cached(&manifest_path)?;
-        return manifest_toolchain_from_manifest(&manifest, name, tools);
+        if manifest.toolchains.contains_key(name) {
+            return manifest_toolchain_from_manifest(&manifest, name, tools);
+        }
+        nix_missing_err = Some(
+            manifest_toolchain_from_manifest(&manifest, name, tools)
+                .expect_err("missing toolchain yields error"),
+        );
     }
 
     let config_path = ws_root.join("anneal.toml");
@@ -101,12 +108,19 @@ fn resolve_toolchain_inner(
             let (tc, _) = materialize_toml_toolchain(ws_root, name, &entry, Some(tools))?;
             return Ok(tc);
         }
+        if let Some(err) = nix_missing_err {
+            return Err(err);
+        }
         if !toml_host_fallback && !host_flag && !env_host_toolchains_enabled() {
             return Err(RuleError::Message(format!(
                 "`anneal.toml` does not declare toolchain `{name}`; add `[toolchains.{name}]` \
                  or set `provider = \"host\"` / pass `--host-toolchains`"
             )));
         }
+    }
+
+    if let Some(err) = nix_missing_err {
+        return Err(err);
     }
 
     if host_flag || toml_host_fallback || env_host_toolchains_enabled() {
@@ -121,17 +135,19 @@ fn resolve_named_toolchain_inner(
     host_flag: bool,
     name: &str,
 ) -> Result<(Toolchain, BTreeMap<String, String>), RuleError> {
+    let mut nix_missing_err = None;
     if let Some(manifest_path) = nix_manifest_env_path() {
         let manifest = load_nix_manifest_cached(&manifest_path)?;
-        let declared = manifest.toolchains.get(name).ok_or_else(|| {
-            RuleError::Message(format!(
-                "toolchain {name:?} is not declared in `{TOOLCHAIN_MANIFEST_ENV}`; \
-                 add it to your flake's manifest (e.g. via `mkNativeLibToolchain`)"
-            ))
-        })?;
-        let tools: Vec<&str> = declared.tools.keys().map(String::as_str).collect();
-        let tc = manifest_toolchain_from_manifest(&manifest, name, &tools)?;
-        return Ok((tc, declared.env.clone()));
+        if let Some(declared) = manifest.toolchains.get(name) {
+            let tools: Vec<&str> = declared.tools.keys().map(String::as_str).collect();
+            let tc = manifest_toolchain_from_manifest(&manifest, name, &tools)?;
+            return Ok((tc, declared.env.clone()));
+        }
+        nix_missing_err = Some(RuleError::Message(format!(
+            "toolchain {name:?} is not declared in `{TOOLCHAIN_MANIFEST_ENV}`; \
+             add it to your flake's manifest (e.g. via `mkNativeLibToolchain`) \
+             or declare `[toolchains.{name}]` in `anneal.toml`"
+        )));
     }
 
     let config_path = ws_root.join("anneal.toml");
@@ -142,12 +158,19 @@ fn resolve_named_toolchain_inner(
         if let Some(entry) = parse_toml_toolchain_entry(&cfg, name)? {
             return materialize_toml_toolchain(ws_root, name, &entry, None);
         }
+        if let Some(err) = nix_missing_err {
+            return Err(err);
+        }
         if !toml_host_fallback && !host_flag && !env_host_toolchains_enabled() {
             return Err(RuleError::Message(format!(
                 "`anneal.toml` does not declare toolchain `{name}`; add `[toolchains.{name}]` \
                  or set `provider = \"host\"` / pass `--host-toolchains`"
             )));
         }
+    }
+
+    if let Some(err) = nix_missing_err {
+        return Err(err);
     }
 
     if host_flag || toml_host_fallback || env_host_toolchains_enabled() {
@@ -164,11 +187,9 @@ fn resolve_toolchain_env_inner(
 ) -> Result<BTreeMap<String, String>, RuleError> {
     if let Some(manifest_path) = nix_manifest_env_path() {
         let manifest = load_nix_manifest_cached(&manifest_path)?;
-        return Ok(manifest
-            .toolchains
-            .get(name)
-            .map(|t| t.env.clone())
-            .unwrap_or_default());
+        if let Some(declared) = manifest.toolchains.get(name) {
+            return Ok(declared.env.clone());
+        }
     }
 
     let config_path = ws_root.join("anneal.toml");

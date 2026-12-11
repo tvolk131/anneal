@@ -81,6 +81,27 @@ pub(crate) fn probe_host_toolchain(
         }
     }
 
+    // On Linux, host-probed binaries dynamically link against the system dynamic
+    // loader and shared libraries (`/lib`, `/lib64`, `/usr/lib`, ...). Without
+    // mounting these read-only inside `bubblewrap`, `execvp` fails with ENOENT.
+    // Host-probed toolchains remain structurally capped at `CacheTier::Local` and
+    // rejected under `--require-enforced`.
+    #[cfg(target_os = "linux")]
+    for sys_root in [
+        "/bin",
+        "/lib",
+        "/lib64",
+        "/usr/lib",
+        "/usr/lib64",
+        "/usr/libexec",
+        "/etc/ld.so.cache",
+    ] {
+        let p = PathBuf::from(sys_root);
+        if p.exists() {
+            push_unique(&mut roots, p);
+        }
+    }
+
     roots.sort();
     // Prefix with `host:` so `Toolchain::is_host_probed()` structurally caps at `CacheTier::Local`.
     let identity = format!("host:{}", identity_parts.join(";"));
