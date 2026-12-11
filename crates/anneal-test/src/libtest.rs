@@ -37,10 +37,10 @@ pub fn parse_libtest(output: &str) -> LibtestReport {
 
         if let Some(rest) = line.strip_prefix("test result:") {
             let summary = parse_summary(rest);
-            passed = summary.0;
-            failed = summary.1;
-            ignored = summary.2;
-            duration_ms = summary.3;
+            passed += summary.0;
+            failed += summary.1;
+            ignored += summary.2;
+            duration_ms += summary.3;
         } else if let Some(code) = line.strip_prefix("ANNEAL_TEST_EXIT=") {
             runner_exit = code.trim().parse().ok();
         } else if let Some((name, outcome)) = parse_case_line(line) {
@@ -219,5 +219,16 @@ mod tests {
         let r = parse_libtest(RUNNER_ERROR);
         assert_eq!(r.runner_exit, Some(126));
         assert!(r.cases.is_empty());
+    }
+
+    #[test]
+    fn accumulates_multiple_test_result_summaries() {
+        let multi = format!("{ALL_PASS}\n{ONE_FAIL}\n{WITH_IGNORED}\nANNEAL_TEST_EXIT=101\n");
+        let r = parse_libtest(&multi);
+        assert_eq!(r.passed, 4);
+        assert_eq!(r.failed, 1);
+        assert_eq!(r.ignored, 1);
+        assert_eq!(r.cases.len(), 6);
+        assert_eq!(r.runner_exit, Some(101));
     }
 }

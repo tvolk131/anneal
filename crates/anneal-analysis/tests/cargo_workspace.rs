@@ -570,20 +570,17 @@ fn doc_and_integration_tests_are_demanded_and_capture_results() {
     let names: Vec<&str> = test_set.iter().map(|a| a.name()).collect();
     assert!(names.iter().any(|n| n.ends_with(" doc")), "got {names:?}");
     assert!(
-        names
-            .iter()
-            .any(|n| n.contains("test-compile") && n.ends_with(" test:integ")),
-        "expected per-integration-binary compile action; got {names:?}"
+        names.iter().any(|n| n.ends_with(" integration")),
+        "expected coarse workspace integration test action; got {names:?}"
     );
-    assert!(
-        names
-            .iter()
-            .any(|n| n.contains("test-run") && n.ends_with(" test:integ")),
-        "expected per-integration-binary run action; got {names:?}"
+    assert_eq!(
+        names.iter().filter(|n| n.contains("test-compile")).count(),
+        1,
+        "expected a single coarse unit test-compile action; got {names:?}"
     );
 
     let results = exec.execute_graph(&test_set).unwrap();
-    for suffix in [" unit", " doc", " test:integ"] {
+    for suffix in [" unit", " doc", " integration"] {
         let idx = test_set
             .iter()
             .position(|a| a.name().ends_with(suffix) && !a.name().contains("test-compile"))
@@ -615,7 +612,7 @@ fn doc_and_integration_tests_are_demanded_and_capture_results() {
     let results2 = exec.execute_graph(&test_set2).unwrap();
     let integ_idx = test_set2
         .iter()
-        .position(|a| a.name().contains("test-run") && a.name().ends_with(" test:integ"))
+        .position(|a| a.name().ends_with(" integration"))
         .unwrap();
     assert!(
         results2[integ_idx].success(),
@@ -758,4 +755,307 @@ fn cargo_metadata_query_hits_cache_across_rs_edits_and_reruns_on_new_targets() {
             .any(|k| k == "target/debug/mylib"),
         "new src/main.rs must be discovered after query re-run"
     );
+}
+
+#[test]
+fn integration_test_can_exec_cargo_bin_exe_and_read_manifest_dir_fixtures() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(ws.join("cli/src")).unwrap();
+    std::fs::create_dir_all(ws.join("cli/tests/fixtures")).unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"cli\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("cli/Cargo.toml"),
+        "[package]\nname = \"demo-cli\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("cli/src/main.rs"),
+        "fn main() { println!(\"hello-from-bin\"); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("cli/tests/fixtures/expected.txt"),
+        "hello-from-bin\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("cli/tests/e2e.rs"),
+        r#"
+use std::path::Path;
+use std::process::Command;
+
+#[test]
+fn bin_matches_fixture() {
+    let out = Command::new(env!("CARGO_BIN_EXE_demo-cli"))
+        .output()
+        .expect("exec demo-cli");
+    assert!(out.status.success());
+    let fixture = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/expected.txt"),
+    )
+    .expect("read fixture");
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), fixture);
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(ws.join("BUILD"), "cargo_workspace(name = \"ws\")\n").unwrap();
+    gen_lockfile(&ws);
+
+    let root = tmp.path();
+    let registry = builtin_rules();
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    let cfg = config(OptLevel::Debug);
+    let label = anneal_core::Label::parse("//ws:ws").unwrap();
+    let graph = load_package(root, "ws", &registry).unwrap();
+    let g = Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+        .with_executor(&exec)
+        .analyze(&label)
+        .unwrap();
+
+    let test_set = anneal_analysis::demanded_actions(&g, &label, true);
+    let results = exec.execute_graph(&test_set).unwrap();
+    let integ_idx = test_set
+        .iter()
+        .position(|a| a.name().ends_with(" integration"))
+        .expect("integration test action");
+    assert!(results[integ_idx].success());
+    let digest = results[integ_idx].outputs.get("results.txt").unwrap();
+    let text = String::from_utf8(exec.cas().get(digest).unwrap().unwrap()).unwrap();
+    assert!(
+        text.contains("ANNEAL_TEST_EXIT=0") && text.contains("bin_matches_fixture ... ok"),
+        "expected CARGO_BIN_EXE + CARGO_MANIFEST_DIR integration test to pass; got:\n{text}"
+    );
+}
+
+#[test]
+fn multi_crate_workspace_uses_one_coarse_unit_compile_and_parallel_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(ws.join("alpha/src")).unwrap();
+    std::fs::create_dir_all(ws.join("beta/src")).unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"alpha\", \"beta\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("alpha/Cargo.toml"),
+        "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("alpha/src/lib.rs"),
+        "pub fn one() -> i32 { 1 }\n\
+         #[cfg(test)] #[test] fn test_one() { assert_eq!(one(), 1); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("beta/Cargo.toml"),
+        "[package]\nname = \"beta\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [dependencies]\nalpha = { path = \"../alpha\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("beta/src/lib.rs"),
+        "pub fn two() -> i32 { alpha::one() + 1 }\n\
+         #[cfg(test)] #[test] fn test_two() { assert_eq!(two(), 2); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("beta/src/main.rs"),
+        "fn main() { println!(\"{}\", beta::two()); }\n\
+         #[cfg(test)] #[test] fn test_bin() { assert_eq!(beta::two(), 2); }\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("BUILD"), "cargo_workspace(name = \"ws\")\n").unwrap();
+    gen_lockfile(&ws);
+
+    let root = tmp.path();
+    let registry = builtin_rules();
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    let cfg = config(OptLevel::Debug);
+    let label = anneal_core::Label::parse("//ws:ws").unwrap();
+    let graph = load_package(root, "ws", &registry).unwrap();
+    let g = Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+        .with_executor(&exec)
+        .analyze(&label)
+        .unwrap();
+
+    let test_set = anneal_analysis::demanded_actions(&g, &label, true);
+    let compiles: Vec<_> = test_set
+        .iter()
+        .filter(|a| a.name().contains("test-compile"))
+        .collect();
+    let runs: Vec<_> = test_set
+        .iter()
+        .filter(|a| a.name().contains("test-run"))
+        .collect();
+    assert_eq!(
+        compiles.len(),
+        1,
+        "must emit a single coarse unit test-compile across all crates"
+    );
+    assert_eq!(
+        runs.len(),
+        3,
+        "expected 3 parallel test-run actions (alpha unit, beta unit, beta bin); got {:?}",
+        runs.iter().map(|a| a.name()).collect::<Vec<_>>()
+    );
+
+    let results = exec.execute_graph(&test_set).unwrap();
+    for (action, res) in test_set.iter().zip(&results) {
+        assert!(res.success(), "{} failed", action.name());
+        if action.name().contains("test-run") {
+            let digest = res.outputs.get("results.txt").unwrap();
+            let text = String::from_utf8(exec.cas().get(digest).unwrap().unwrap()).unwrap();
+            assert!(
+                text.contains("ANNEAL_TEST_EXIT=0"),
+                "{} did not pass:\n{text}",
+                action.name()
+            );
+        }
+    }
+}
+
+#[test]
+fn release_with_debug_info_enables_cargo_profile_release_debug() {
+    let tmp = cargo_fixture();
+    let root = tmp.path();
+    let registry = builtin_rules();
+    let graph = load_package(root, "ws", &registry).unwrap();
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    let label = anneal_core::Label::parse("//ws:ws").unwrap();
+
+    let rel = config(OptLevel::Release);
+    let rel_dbg = config(OptLevel::ReleaseWithDebugInfo);
+    let g_rel = Analyzer::new(&graph, &registry, &rel, root, exec.cas())
+        .analyze(&label)
+        .unwrap();
+    let g_rel_dbg = Analyzer::new(&graph, &registry, &rel_dbg, root, exec.cas())
+        .analyze(&label)
+        .unwrap();
+
+    let b_rel = build_action(&g_rel);
+    let b_rel_dbg = build_action(&g_rel_dbg);
+    assert_eq!(b_rel.env().get("CARGO_PROFILE_RELEASE_DEBUG"), None);
+    assert_eq!(
+        b_rel_dbg
+            .env()
+            .get("CARGO_PROFILE_RELEASE_DEBUG")
+            .map(String::as_str),
+        Some("2")
+    );
+    assert_ne!(
+        anneal_action::action_digest(&b_rel),
+        anneal_action::action_digest(&b_rel_dbg),
+        "Release and ReleaseWithDebugInfo must have distinct action keys"
+    );
+}
+
+#[test]
+fn cdylib_staticlib_and_proc_macro_only_workspaces_export_valid_build_outputs() {
+    // 1. cdylib + staticlib crate exposes platform dylib + .a as outputs/providers.
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(ws.join("clib/src")).unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"clib\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("clib/Cargo.toml"),
+        "[package]\nname = \"clib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [lib]\ncrate-type = [\"cdylib\", \"staticlib\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("clib/src/lib.rs"),
+        "#[no_mangle] pub extern \"C\" fn answer() -> i32 { 42 }\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("BUILD"), "cargo_workspace(name = \"ws\")\n").unwrap();
+    gen_lockfile(&ws);
+
+    let root = tmp.path();
+    let registry = builtin_rules();
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    let cfg = config(OptLevel::Debug);
+    let label = anneal_core::Label::parse("//ws:ws").unwrap();
+    let graph = load_package(root, "ws", &registry).unwrap();
+    let g = Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+        .with_executor(&exec)
+        .analyze(&label)
+        .unwrap();
+
+    let demanded = anneal_analysis::demanded_actions(&g, &label, false);
+    assert_eq!(demanded.len(), 1);
+    let results = exec.execute_graph(&demanded).unwrap();
+    assert!(results[0].success());
+    let expected_dylib = if cfg!(target_os = "macos") {
+        "target/debug/libclib.dylib"
+    } else {
+        "target/debug/libclib.so"
+    };
+    assert!(
+        results[0].outputs.contains_key(expected_dylib),
+        "expected {expected_dylib}; got {:?}",
+        results[0].outputs.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        results[0].outputs.contains_key("target/debug/libclib.a"),
+        "expected staticlib libclib.a; got {:?}",
+        results[0].outputs.keys().collect::<Vec<_>>()
+    );
+
+    // 2. proc-macro-only workspace must still demand and execute `build` via stamp.
+    let tmp_pm = tempfile::tempdir().unwrap();
+    let ws_pm = tmp_pm.path().join("ws");
+    std::fs::create_dir_all(ws_pm.join("pm/src")).unwrap();
+    std::fs::write(
+        ws_pm.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"pm\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws_pm.join("pm/Cargo.toml"),
+        "[package]\nname = \"pm\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [lib]\nproc-macro = true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws_pm.join("pm/src/lib.rs"),
+        "extern crate proc_macro;\n\
+         use proc_macro::TokenStream;\n\
+         #[proc_macro]\n\
+         pub fn id(input: TokenStream) -> TokenStream { input }\n",
+    )
+    .unwrap();
+    std::fs::write(ws_pm.join("BUILD"), "cargo_workspace(name = \"ws\")\n").unwrap();
+    gen_lockfile(&ws_pm);
+
+    let root_pm = tmp_pm.path();
+    let exec_pm = LocalExecutor::new(root_pm.join(".anneal")).unwrap();
+    let graph_pm = load_package(root_pm, "ws", &registry).unwrap();
+    let g_pm = Analyzer::new(&graph_pm, &registry, &cfg, root_pm, exec_pm.cas())
+        .with_executor(&exec_pm)
+        .analyze(&label)
+        .unwrap();
+    let demanded_pm = anneal_analysis::demanded_actions(&g_pm, &label, false);
+    assert_eq!(
+        demanded_pm.len(),
+        1,
+        "proc-macro-only workspace must not prune its build action"
+    );
+    let results_pm = exec_pm.execute_graph(&demanded_pm).unwrap();
+    assert!(results_pm[0].success());
+    assert!(results_pm[0]
+        .outputs
+        .contains_key("target/.anneal-build.ok"));
 }

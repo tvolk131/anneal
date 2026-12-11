@@ -16,6 +16,9 @@ use crate::rule::RuleError;
 /// One binary target in a workspace member package.
 pub(super) struct BinTarget {
     pub(super) name: String,
+    /// Workspace-relative source path (forward-slash normalized), used to
+    /// disambiguate targets in `cargo test --message-format=json`.
+    pub(super) src_rel: String,
     pub(super) testable: bool,
 }
 
@@ -24,8 +27,18 @@ pub(super) struct BinTarget {
 pub(super) struct CrateInfo {
     pub(super) name: String,
     /// The library's rustc output stem (`-` → `_`, producing `lib<stem>.rlib`),
-    /// or `None` for bin-only and proc-macro crates.
+    /// or `None` when the crate has no `lib`/`rlib` target (e.g. bin-only,
+    /// `cdylib`-only, or `proc-macro`).
     pub(super) rlib_name: Option<String>,
+    /// Additional library artifact filenames Cargo writes directly into
+    /// `target/<profile>/` (`cdylib`, `dylib`, `staticlib`), sorted & deduped.
+    pub(super) extra_lib_files: Vec<String>,
+    /// Exact Cargo target name for the testable library target (used for
+    /// matching `"target":{"name":...}` in `--message-format=json`).
+    pub(super) lib_target_name: Option<String>,
+    /// Workspace-relative source path of the library target (forward-slash
+    /// normalized), e.g. `crates/foo/src/lib.rs`.
+    pub(super) lib_src_rel: Option<String>,
     pub(super) has_lib_unit_tests: bool,
     pub(super) has_lib_doctests: bool,
     pub(super) bins: Vec<BinTarget>,
@@ -39,15 +52,17 @@ pub(super) fn workspace_crates(
     toolchain: &Toolchain,
     sources: &[Artifact],
 ) -> Result<Vec<CrateInfo>, RuleError> {
+    let target_triple = ctx.config().platform().target_triple();
     if ctx.has_executor() {
-        workspace_crates_from_metadata(ctx, toolchain, sources)
+        workspace_crates_from_metadata(ctx, toolchain, sources, target_triple)
     } else {
-        workspace_crates_from_manifests(ctx)
+        workspace_crates_from_manifests(ctx, target_triple)
     }
 }
 
 #[derive(Deserialize)]
 struct CargoMetadata {
+    workspace_root: String,
     workspace_members: Vec<String>,
     packages: Vec<MetadataPackage>,
 }
@@ -63,6 +78,8 @@ struct MetadataPackage {
 struct MetadataTarget {
     name: String,
     kind: Vec<String>,
+    #[serde(default)]
+    src_path: String,
     #[serde(default = "default_true")]
     test: bool,
     #[serde(default)]
@@ -73,12 +90,56 @@ fn default_true() -> bool {
     true
 }
 
+/// Shared library artifact filename for `cdylib` / `dylib` on `target_triple`.
+fn dylib_filename(stem: &str, target_triple: &str) -> String {
+    if target_triple.contains("apple")
+        || target_triple.contains("darwin")
+        || (target_triple == "host" && cfg!(target_os = "macos"))
+    {
+        format!("lib{stem}.dylib")
+    } else if target_triple.contains("windows")
+        || (target_triple == "host" && cfg!(target_os = "windows"))
+    {
+        format!("{stem}.dll")
+    } else {
+        format!("lib{stem}.so")
+    }
+}
+
+/// Static library artifact filename for `staticlib` on `target_triple`.
+fn staticlib_filename(stem: &str, target_triple: &str) -> String {
+    if target_triple.contains("windows-msvc")
+        || (target_triple == "host" && cfg!(all(target_os = "windows", target_env = "msvc")))
+    {
+        format!("{stem}.lib")
+    } else {
+        format!("lib{stem}.a")
+    }
+}
+
+fn normalize_rel_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_owned()
+}
+
+fn strip_workspace_root(workspace_root: &str, src_path: &str) -> String {
+    let root = Path::new(workspace_root);
+    let src = Path::new(src_path);
+    match src.strip_prefix(root) {
+        Ok(rel) => normalize_rel_path(rel),
+        Err(_) => normalize_rel_path(src),
+    }
+}
+
 /// Ask `cargo metadata --no-deps --format-version 1 --offline` for the exact
 /// workspace structure inside a sealed, cached [`QuerySpec`].
 fn workspace_crates_from_metadata(
     ctx: &RuleContext,
     toolchain: &Toolchain,
     sources: &[Artifact],
+    target_triple: &str,
 ) -> Result<Vec<CrateInfo>, RuleError> {
     let mut builder = QuerySpec::builder(
         format!("cargo_workspace metadata {}", ctx.label()),
@@ -129,10 +190,10 @@ fn workspace_crates_from_metadata(
 
     let spec = builder.build()?;
     let stdout = ctx.query(&spec)?;
-    parse_cargo_metadata(&stdout)
+    parse_cargo_metadata(&stdout, target_triple)
 }
 
-fn parse_cargo_metadata(stdout: &[u8]) -> Result<Vec<CrateInfo>, RuleError> {
+fn parse_cargo_metadata(stdout: &[u8], target_triple: &str) -> Result<Vec<CrateInfo>, RuleError> {
     let metadata: CargoMetadata = serde_json::from_slice(stdout)
         .map_err(|e| RuleError::Message(format!("parsing cargo metadata JSON: {e}")))?;
     let members: BTreeSet<&str> = metadata
@@ -147,20 +208,46 @@ fn parse_cargo_metadata(stdout: &[u8]) -> Result<Vec<CrateInfo>, RuleError> {
             continue;
         }
         let mut rlib_name = None;
+        let mut extra_libs = BTreeSet::new();
+        let mut lib_target_name = None;
+        let mut lib_src_rel = None;
         let mut has_lib_unit_tests = false;
         let mut has_lib_doctests = false;
         let mut bins = Vec::new();
         let mut integration_tests = Vec::new();
 
         for target in pkg.targets {
-            if target.kind.iter().any(|k| k == "lib" || k == "rlib") {
-                rlib_name = Some(target.name.replace('-', "_"));
+            let is_rlib = target.kind.iter().any(|k| k == "lib" || k == "rlib");
+            let is_cdylib_or_dylib = target.kind.iter().any(|k| k == "cdylib" || k == "dylib");
+            let is_staticlib = target.kind.iter().any(|k| k == "staticlib");
+            let is_proc_macro = target.kind.iter().any(|k| k == "proc-macro");
+            let is_any_lib = is_rlib || is_cdylib_or_dylib || is_staticlib || is_proc_macro;
+
+            if is_any_lib {
+                let stem = target.name.replace('-', "_");
+                if is_rlib {
+                    rlib_name = Some(stem.clone());
+                }
+                if is_cdylib_or_dylib {
+                    extra_libs.insert(dylib_filename(&stem, target_triple));
+                }
+                if is_staticlib {
+                    extra_libs.insert(staticlib_filename(&stem, target_triple));
+                }
+                // Non-proc-macro libraries (including cdylib/staticlib) can have unit tests;
+                // proc-macro crates can also have unit tests under `--lib`.
+                lib_target_name = Some(target.name.clone());
+                lib_src_rel = Some(strip_workspace_root(
+                    &metadata.workspace_root,
+                    &target.src_path,
+                ));
                 has_lib_unit_tests = target.test;
-                has_lib_doctests = target.doctest;
+                has_lib_doctests = target.doctest && !is_proc_macro && is_rlib;
             }
             if target.kind.iter().any(|k| k == "bin") {
                 bins.push(BinTarget {
                     name: target.name.clone(),
+                    src_rel: strip_workspace_root(&metadata.workspace_root, &target.src_path),
                     testable: target.test,
                 });
             }
@@ -174,6 +261,9 @@ fn parse_cargo_metadata(stdout: &[u8]) -> Result<Vec<CrateInfo>, RuleError> {
         crates.push(CrateInfo {
             name: pkg.name,
             rlib_name,
+            extra_lib_files: extra_libs.into_iter().collect(),
+            lib_target_name,
+            lib_src_rel,
             has_lib_unit_tests,
             has_lib_doctests,
             bins,
@@ -185,7 +275,10 @@ fn parse_cargo_metadata(stdout: &[u8]) -> Result<Vec<CrateInfo>, RuleError> {
 }
 
 /// Query-free fallback: enumerate workspace member crates by hand-parsing `Cargo.toml`s.
-fn workspace_crates_from_manifests(ctx: &RuleContext) -> Result<Vec<CrateInfo>, RuleError> {
+fn workspace_crates_from_manifests(
+    ctx: &RuleContext,
+    target_triple: &str,
+) -> Result<Vec<CrateInfo>, RuleError> {
     let root: toml::Value = ctx
         .read_package_file(Path::new("Cargo.toml"))?
         .parse()
@@ -254,20 +347,46 @@ fn workspace_crates_from_manifests(ctx: &RuleContext) -> Result<Vec<CrateInfo>, 
                 .and_then(toml::Value::as_str)
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("src/lib.rs"));
-            let has_normal_lib = !is_proc_macro && ctx.package_file_exists(&dir.join(&lib_path));
-            let rlib_name = has_normal_lib.then(|| {
-                lib_table
-                    .and_then(|l| l.get("name"))
-                    .and_then(toml::Value::as_str)
-                    .unwrap_or(name)
-                    .replace('-', "_")
-            });
-            let has_lib_unit_tests = has_normal_lib
+            let has_lib_file = ctx.package_file_exists(&dir.join(&lib_path));
+
+            let crate_types: Vec<&str> = lib_table
+                .and_then(|l| l.get("crate-type"))
+                .and_then(|c| c.as_array())
+                .map(|arr| arr.iter().filter_map(toml::Value::as_str).collect())
+                .unwrap_or_default();
+
+            let is_rlib = has_lib_file
+                && !is_proc_macro
+                && (crate_types.is_empty()
+                    || crate_types.iter().any(|t| *t == "lib" || *t == "rlib"));
+            let is_cdylib_or_dylib = has_lib_file
+                && !is_proc_macro
+                && crate_types.iter().any(|t| *t == "cdylib" || *t == "dylib");
+            let is_staticlib = has_lib_file && !is_proc_macro && crate_types.contains(&"staticlib");
+
+            let raw_lib_name = lib_table
+                .and_then(|l| l.get("name"))
+                .and_then(toml::Value::as_str)
+                .unwrap_or(name)
+                .replace('-', "_");
+
+            let rlib_name = is_rlib.then(|| raw_lib_name.clone());
+            let mut extra_libs = BTreeSet::new();
+            if is_cdylib_or_dylib {
+                extra_libs.insert(dylib_filename(&raw_lib_name, target_triple));
+            }
+            if is_staticlib {
+                extra_libs.insert(staticlib_filename(&raw_lib_name, target_triple));
+            }
+            let lib_target_name = has_lib_file.then_some(raw_lib_name);
+            let lib_src_rel = has_lib_file.then(|| normalize_rel_path(&dir.join(&lib_path)));
+
+            let has_lib_unit_tests = has_lib_file
                 && lib_table
                     .and_then(|l| l.get("test"))
                     .and_then(toml::Value::as_bool)
                     .unwrap_or(true);
-            let has_lib_doctests = has_normal_lib
+            let has_lib_doctests = is_rlib
                 && lib_table
                     .and_then(|l| l.get("doctest"))
                     .and_then(toml::Value::as_bool)
@@ -280,12 +399,16 @@ fn workspace_crates_from_manifests(ctx: &RuleContext) -> Result<Vec<CrateInfo>, 
                 for b in explicit_bins {
                     if let Some(bin_name) = b.get("name").and_then(toml::Value::as_str) {
                         let testable = b.get("test").and_then(toml::Value::as_bool).unwrap_or(true);
-                        if let Some(p) = b.get("path").and_then(toml::Value::as_str) {
-                            claimed_paths.insert(PathBuf::from(p));
-                        }
+                        let rel_in_crate = b
+                            .get("path")
+                            .and_then(toml::Value::as_str)
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| PathBuf::from(format!("src/bin/{bin_name}.rs")));
+                        claimed_paths.insert(rel_in_crate.clone());
                         if seen_bins.insert(bin_name.to_owned()) {
                             bins.push(BinTarget {
                                 name: bin_name.to_owned(),
+                                src_rel: normalize_rel_path(&dir.join(&rel_in_crate)),
                                 testable,
                             });
                         }
@@ -304,6 +427,7 @@ fn workspace_crates_from_manifests(ctx: &RuleContext) -> Result<Vec<CrateInfo>, 
                 {
                     bins.push(BinTarget {
                         name: name.to_owned(),
+                        src_rel: normalize_rel_path(&dir.join("src/main.rs")),
                         testable: true,
                     });
                 }
@@ -316,6 +440,7 @@ fn workspace_crates_from_manifests(ctx: &RuleContext) -> Result<Vec<CrateInfo>, 
                             if seen_bins.insert(stem.to_owned()) {
                                 bins.push(BinTarget {
                                     name: stem.to_owned(),
+                                    src_rel: normalize_rel_path(&entry),
                                     testable: true,
                                 });
                             }
@@ -363,6 +488,9 @@ fn workspace_crates_from_manifests(ctx: &RuleContext) -> Result<Vec<CrateInfo>, 
             crates.push(CrateInfo {
                 name: name.to_owned(),
                 rlib_name,
+                extra_lib_files: extra_libs.into_iter().collect(),
+                lib_target_name,
+                lib_src_rel,
                 has_lib_unit_tests,
                 has_lib_doctests,
                 bins,

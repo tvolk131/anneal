@@ -74,12 +74,12 @@ fn fetch_mode_builds_a_registry_dep_offline() {
         .unwrap();
     let actions: Vec<_> = g.actions().cloned().collect();
 
-    // A fixed-output fetch action must have been emitted for cfg-if.
+    // A target-scoped fixed-output fetch action must have been emitted for cfg-if.
     assert!(
         actions
             .iter()
-            .any(|a| a.name() == "cargo_workspace fetch cfg-if-1.0.0"),
-        "expected a fetch action for cfg-if; got {:?}",
+            .any(|a| a.name() == "cargo_workspace fetch //ws:ws cfg-if-1.0.0"),
+        "expected a target-scoped fetch action for cfg-if; got {:?}",
         actions.iter().map(|a| a.name()).collect::<Vec<_>>()
     );
 
@@ -183,4 +183,145 @@ fn fetch_mode_builds_a_transitive_dep_tree_offline() {
         .outputs
         .keys()
         .any(|k| k.contains("libmylib.rlib")));
+}
+
+const SAMPLE_CFG_IF_LOCK: &str = r#"version = 3
+
+[[package]]
+name = "cfg-if"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "baf1de4339761588bc0619e3cbc0120ee582ebb74b53b4efbf79117bd2da40fd"
+
+[[package]]
+name = "mylib"
+version = "0.1.0"
+dependencies = ["cfg-if"]
+"#;
+
+#[test]
+fn fetch_mode_preserves_repo_cargo_config_in_merged_vendor_input() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(ws.join("mylib/src")).unwrap();
+    std::fs::create_dir_all(ws.join(".cargo")).unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"mylib\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("mylib/Cargo.toml"),
+        "[package]\nname = \"mylib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [dependencies]\ncfg-if = \"1.0.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("mylib/src/lib.rs"),
+        "pub fn ok() -> bool { true }\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("Cargo.lock"), SAMPLE_CFG_IF_LOCK).unwrap();
+    std::fs::write(
+        ws.join(".cargo/config.toml"),
+        "[env]\nREPO_SETTING = \"kept\"\n\n[build]\nrustflags = [\"--cfg\", \"repo_flag\"]\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("BUILD"), "cargo_workspace(name = \"ws\")\n").unwrap();
+
+    let root = tmp.path();
+    let registry = builtin_rules();
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    let cfg = Configuration::new(Platform::new("host", "host"), AxisValues::default());
+    let graph = load_package(root, "ws", &registry).unwrap();
+    let g = Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+        .analyze(&Label::parse("//ws:ws").unwrap())
+        .unwrap();
+
+    let vendor = g
+        .actions()
+        .find(|a| a.name().starts_with("cargo_workspace vendor"))
+        .expect("vendor action");
+    let input = vendor
+        .inputs()
+        .get(".anneal-cargo/config.toml")
+        .expect("merged config input");
+    let anneal_action::InputSource::Blob(digest) = input.source else {
+        panic!("expected blob input for merged cargo config");
+    };
+    let text = String::from_utf8(exec.cas().get(&digest).unwrap().unwrap()).unwrap();
+    assert!(
+        text.contains("REPO_SETTING = \"kept\""),
+        "merged config must preserve [env]:\n{text}"
+    );
+    assert!(
+        text.contains("repo_flag"),
+        "merged config must preserve [build] rustflags:\n{text}"
+    );
+    assert!(
+        text.contains("replace-with = \"vendored-sources\"")
+            && text.contains("directory = \"vendor\""),
+        "merged config must include vendored-sources replacement:\n{text}"
+    );
+}
+
+#[test]
+fn two_cargo_workspaces_sharing_a_crate_get_distinct_fetch_names_and_same_cache_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    for pkg in ["a", "b"] {
+        let ws = tmp.path().join(pkg);
+        std::fs::create_dir_all(ws.join("mylib/src")).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"mylib\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("mylib/Cargo.toml"),
+            "[package]\nname = \"mylib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\ncfg-if = \"1.0.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("mylib/src/lib.rs"),
+            "pub fn ok() -> bool { true }\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("Cargo.lock"), SAMPLE_CFG_IF_LOCK).unwrap();
+        std::fs::write(
+            ws.join("BUILD"),
+            format!("cargo_workspace(name = \"{pkg}\")\n"),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        tmp.path().join("BUILD"),
+        "genrule(name = \"both\", deps = [\"//a:a\", \"//b:b\"], outs = [\"ok.txt\"], cmd = \"echo ok > $(OUTS)\")\n",
+    )
+    .unwrap();
+
+    let root = tmp.path();
+    let registry = builtin_rules();
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    let cfg = Configuration::new(Platform::new("host", "host"), AxisValues::default());
+    let graph =
+        anneal_loader::load_closure(root, &Label::parse("//:both").unwrap(), &registry).unwrap();
+    let g = Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+        .analyze(&Label::parse("//:both").unwrap())
+        .unwrap();
+
+    let fetch_a = g
+        .actions()
+        .find(|a| a.name() == "cargo_workspace fetch //a:a cfg-if-1.0.0")
+        .expect("fetch action for //a:a");
+    let fetch_b = g
+        .actions()
+        .find(|a| a.name() == "cargo_workspace fetch //b:b cfg-if-1.0.0")
+        .expect("fetch action for //b:b");
+    assert_ne!(fetch_a.name(), fetch_b.name());
+    assert_eq!(
+        anneal_action::action_digest(fetch_a),
+        anneal_action::action_digest(fetch_b),
+        "distinctly-named fetch actions for the same crate must share the same FOD cache key"
+    );
 }

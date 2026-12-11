@@ -1,15 +1,20 @@
-//! `Cargo.lock` dependency parsing, fixed-output crates.io fetch actions, and
-//! offline vendor-tree assembly (`cargo-vendor` phase-separated state).
+//! `Cargo.lock` dependency parsing, fixed-output crates.io fetch actions,
+//! repo `.cargo/config.toml` preservation/merging, and offline vendor-tree
+//! assembly (`cargo-vendor` phase-separated state).
 
 use std::path::{Path, PathBuf};
 
 use anneal_action::{Action, ActionBuilder, Toolchain};
-use anneal_core::Digest;
+use anneal_core::{Digest, Label};
 
 use crate::context::RuleContext;
 use crate::rule::RuleError;
 
 const CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
+
+/// Sandbox-relative input path where the merged `.cargo/config.toml` is staged
+/// for the `vendor` action.
+pub(super) const MERGED_CARGO_CONFIG_INPUT: &str = ".anneal-cargo/config.toml";
 
 /// One crates.io dependency pinned by `Cargo.lock`: its name, version, and the SHA-256
 /// of its `.crate` tarball (the lockfile `checksum`, which is also the fixed-output pin).
@@ -27,9 +32,13 @@ impl LockDep {
     }
 }
 
-/// The `cargo-vendor` phase-separated state shard: `(runtime, sorted crate pins)`.
-pub(super) fn vendor_state_shard(runtime: &Toolchain, deps: &[LockDep]) -> Vec<String> {
-    let mut shard = vec![runtime.identity().to_owned()];
+/// The `cargo-vendor` phase-separated state shard: `(runtime, merged config digest, sorted crate pins)`.
+pub(super) fn vendor_state_shard(
+    runtime: &Toolchain,
+    config_digest: &Digest,
+    deps: &[LockDep],
+) -> Vec<String> {
+    let mut shard = vec![runtime.identity().to_owned(), config_digest.to_hex()];
     let mut pins: Vec<String> = deps
         .iter()
         .map(|d| format!("{}={}={}", d.name, d.version, d.checksum))
@@ -37,6 +46,78 @@ pub(super) fn vendor_state_shard(runtime: &Toolchain, deps: &[LockDep]) -> Vec<S
     pins.sort();
     shard.extend(pins);
     shard
+}
+
+/// Read any existing repository `.cargo/config.toml` (or legacy `.cargo/config`),
+/// merge in the offline vendored-sources replacement for `crates-io`, and ingest
+/// the resulting TOML into the CAS.
+///
+/// Preserves all other user settings (`[build]`, `[target.*]`, `[env]`, `[alias]`,
+/// other `[source.*]` entries) instead of silently dropping `.cargo/config.toml`.
+pub(super) fn merged_cargo_config_digest(ctx: &RuleContext) -> Result<Digest, RuleError> {
+    let existing = if ctx.package_file_exists(Path::new(".cargo/config.toml")) {
+        Some((
+            ".cargo/config.toml",
+            ctx.read_package_file(Path::new(".cargo/config.toml"))?,
+        ))
+    } else if ctx.package_file_exists(Path::new(".cargo/config")) {
+        Some((
+            ".cargo/config",
+            ctx.read_package_file(Path::new(".cargo/config"))?,
+        ))
+    } else {
+        None
+    };
+
+    let merged = merge_vendor_config(existing.as_ref().map(|(p, s)| (*p, s.as_str())))?;
+    ctx.put_bytes(merged.as_bytes())
+}
+
+/// Pure TOML merge helper (unit-tested directly): merges `[source.crates-io]`
+/// and `[source.vendored-sources]` onto an optional existing `.cargo/config.toml`.
+fn merge_vendor_config(existing: Option<(&str, &str)>) -> Result<String, RuleError> {
+    let mut root = match existing {
+        Some((path, text)) => match text.parse::<toml::Value>() {
+            Ok(toml::Value::Table(tbl)) => tbl,
+            Ok(_) => {
+                return Err(RuleError::Message(format!(
+                    "cargo_workspace: {path} must be a TOML table"
+                )));
+            }
+            Err(e) => {
+                return Err(RuleError::Message(format!(
+                    "cargo_workspace: parsing {path}: {e}"
+                )));
+            }
+        },
+        None => toml::map::Map::new(),
+    };
+
+    let source_val = root
+        .entry("source".to_owned())
+        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+    let source_tbl = source_val.as_table_mut().ok_or_else(|| {
+        RuleError::Message(
+            "cargo_workspace: `.cargo/config.toml` `[source]` must be a TOML table".to_owned(),
+        )
+    })?;
+
+    let mut crates_io = toml::map::Map::new();
+    crates_io.insert(
+        "replace-with".to_owned(),
+        toml::Value::String("vendored-sources".to_owned()),
+    );
+    source_tbl.insert("crates-io".to_owned(), toml::Value::Table(crates_io));
+
+    let mut vendored = toml::map::Map::new();
+    vendored.insert(
+        "directory".to_owned(),
+        toml::Value::String("vendor".to_owned()),
+    );
+    source_tbl.insert("vendored-sources".to_owned(), toml::Value::Table(vendored));
+
+    toml::to_string_pretty(&toml::Value::Table(root))
+        .map_err(|e| RuleError::Message(format!("serializing merged .cargo/config.toml: {e}")))
 }
 
 /// Decide whether to fetch dependencies (§FOD), and which. `Some(deps)` only when there
@@ -91,8 +172,17 @@ pub(super) fn fetch_plan(ctx: &RuleContext) -> Result<Option<Vec<LockDep>>, Rule
     Ok((!deps.is_empty()).then_some(deps))
 }
 
+/// Action name for a target-scoped crates.io fetch action.
+///
+/// Scoped by `label` so two `cargo_workspace` targets in the same build graph
+/// never collide on action name in the scheduler; because `action.name` is
+/// excluded from `action_digest`, both still hit the exact same FOD cache entry.
+pub(super) fn fetch_action_name(label: &Label, dep: &LockDep) -> String {
+    format!("cargo_workspace fetch {label} {}", dep.base())
+}
+
 /// A fixed-output fetch (§FOD) for one crate, performed natively by the executor.
-pub(super) fn fetch_action(dep: &LockDep) -> Result<Action, RuleError> {
+pub(super) fn fetch_action(label: &Label, dep: &LockDep) -> Result<Action, RuleError> {
     let expected = Digest::from_hex(&dep.checksum).map_err(|e| {
         RuleError::Message(format!(
             "{} {}: invalid checksum hex in Cargo.lock: {e}",
@@ -102,24 +192,27 @@ pub(super) fn fetch_action(dep: &LockDep) -> Result<Action, RuleError> {
     let base = dep.base();
     let url = format!("https://static.crates.io/crates/{}/{base}.crate", dep.name);
     let output_path = PathBuf::from(format!(".anneal/fetch/{base}.crate"));
-    Ok(Action::builder(
-        format!("cargo_workspace fetch {base}"),
-        Vec::<String>::new(),
+    Ok(
+        Action::builder(fetch_action_name(label, dep), Vec::<String>::new())
+            .output("crate", output_path)
+            .platform_independent()
+            .fetch(url, expected)
+            .try_build()?,
     )
-    .output("crate", output_path)
-    .platform_independent()
-    .fetch(url, expected)
-    .try_build()?)
 }
 
 /// Add each fetched `.crate` as an input at `.anneal-crates/<base>.crate`.
-pub(super) fn with_crates(mut builder: ActionBuilder, deps: &[LockDep]) -> ActionBuilder {
+pub(super) fn with_crates(
+    mut builder: ActionBuilder,
+    label: &Label,
+    deps: &[LockDep],
+) -> ActionBuilder {
     for dep in deps {
         let base = dep.base();
         builder = builder.dependency_input(
             format!("crate:{base}"),
             format!(".anneal-crates/{base}.crate"),
-            format!("cargo_workspace fetch {base}"),
+            fetch_action_name(label, dep),
             "crate",
         );
     }
@@ -127,7 +220,7 @@ pub(super) fn with_crates(mut builder: ActionBuilder, deps: &[LockDep]) -> Actio
 }
 
 /// The fetch-mode vendor-assembly prelude: extract each fetched `.crate` into `vendor/`
-/// with `.cargo-checksum.json` and write `.cargo/config.toml` redirecting crates.io.
+/// with `.cargo-checksum.json` and install the merged `.cargo/config.toml`.
 pub(super) fn assembly_prelude(deps: &[LockDep]) -> String {
     let mut s = String::from("mkdir -p vendor .cargo\n");
     for dep in deps {
@@ -138,13 +231,64 @@ pub(super) fn assembly_prelude(deps: &[LockDep]) -> String {
             dep.checksum
         ));
     }
-    s.push_str(
-        "cat > .cargo/config.toml <<'CARGOCFG'\n\
-         [source.crates-io]\n\
-         replace-with = \"vendored-sources\"\n\
-         [source.vendored-sources]\n\
-         directory = \"vendor\"\n\
-         CARGOCFG\n",
-    );
+    s.push_str(&format!(
+        "chmod u+w .cargo/config.toml 2>/dev/null || true\n\
+         cat {MERGED_CARGO_CONFIG_INPUT} > .cargo/config.toml\n"
+    ));
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_vendor_config;
+
+    #[test]
+    fn merge_vendor_config_without_existing_writes_vendored_sources() {
+        let out = merge_vendor_config(None).unwrap();
+        let parsed: toml::Value = out.parse().unwrap();
+        assert_eq!(
+            parsed["source"]["crates-io"]["replace-with"].as_str(),
+            Some("vendored-sources")
+        );
+        assert_eq!(
+            parsed["source"]["vendored-sources"]["directory"].as_str(),
+            Some("vendor")
+        );
+    }
+
+    #[test]
+    fn merge_vendor_config_preserves_repo_settings_and_replaces_crates_io() {
+        let existing = r#"
+[build]
+rustflags = ["--cfg", "my_repo_flag"]
+
+[env]
+MY_CUSTOM_ENV = "hello"
+
+[source.crates-io]
+replace-with = "some-mirror"
+
+[source.my-other-registry]
+registry = "sparse+https://example.invalid/"
+"#;
+        let out = merge_vendor_config(Some((".cargo/config.toml", existing))).unwrap();
+        let parsed: toml::Value = out.parse().unwrap();
+        assert_eq!(parsed["env"]["MY_CUSTOM_ENV"].as_str(), Some("hello"));
+        assert_eq!(
+            parsed["build"]["rustflags"][1].as_str(),
+            Some("my_repo_flag")
+        );
+        assert_eq!(
+            parsed["source"]["my-other-registry"]["registry"].as_str(),
+            Some("sparse+https://example.invalid/")
+        );
+        assert_eq!(
+            parsed["source"]["crates-io"]["replace-with"].as_str(),
+            Some("vendored-sources")
+        );
+        assert_eq!(
+            parsed["source"]["vendored-sources"]["directory"].as_str(),
+            Some("vendor")
+        );
+    }
 }
