@@ -122,9 +122,15 @@ impl SnapshotStore {
                     let bytes = cas.get(digest)?.ok_or_else(|| {
                         io::Error::new(io::ErrorKind::NotFound, "snapshot file content missing")
                     })?;
+                    if path.exists() {
+                        let _ = fs::remove_file(&path);
+                    }
                     fs::write(&path, &bytes)?;
-                    fs::set_permissions(&path, Permissions::from_mode(entry.mode))?;
+                    // Set mtime BEFORE applying permissions: `set_mtime` opens the file
+                    // for writing, which fails with EACCES on read-only (`0444`) files;
+                    // `chmod` only moves ctime and preserves mtime.
                     set_mtime(&path, entry.secs, entry.nanos)?;
+                    fs::set_permissions(&path, Permissions::from_mode(entry.mode))?;
                 }
             }
         }
@@ -491,5 +497,37 @@ mod tests {
             .save(&cas, &Digest::of(b"k"), &tmp.path().join("does-not-exist"))
             .unwrap();
         assert!(!saved);
+    }
+
+    #[test]
+    fn save_restore_handles_read_only_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas = Cas::open(tmp.path().join("cas")).unwrap();
+        let store = SnapshotStore::open(tmp.path().join("snap")).unwrap();
+
+        let src = tmp.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let ro = src.join("readonly.toml");
+        fs::write(&ro, b"key = 'val'\n").unwrap();
+        let when = UNIX_EPOCH + Duration::new(1_700_000_000, 0);
+        OpenOptions::new()
+            .write(true)
+            .open(&ro)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        fs::set_permissions(&ro, Permissions::from_mode(0o444)).unwrap();
+
+        let key = Digest::of(b"readonly-snap");
+        assert!(store.save(&cas, &key, &src).unwrap());
+
+        let dst = tmp.path().join("dst");
+        // Restore once into fresh dir, then restore again over existing read-only file.
+        assert!(store.restore(&cas, &key, &dst).unwrap());
+        assert!(store.restore(&cas, &key, &dst).unwrap());
+
+        let meta = fs::metadata(dst.join("readonly.toml")).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o444);
+        assert_eq!(meta.modified().unwrap(), when);
     }
 }
