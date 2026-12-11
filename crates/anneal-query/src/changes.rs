@@ -20,9 +20,11 @@
 //! string, so a deleted file still maps to its package). Rename entries
 //! contribute **both** sides: the old path's owner is affected by the removal.
 //!
-//! Paths come back **repo-root-relative** (git's default), and callers here
-//! assume the workspace root *is* the git root — a workspace nested inside a
-//! larger repository would need path rebasing, which nothing supports today.
+//! Paths are returned **workspace-root-relative**: when `root` is nested inside
+//! a larger git repository, repo-root-relative paths from `git diff` and
+//! `git status` are filtered to the workspace prefix (`git rev-parse
+//! --show-prefix`) and stripped to be workspace-relative. Changes outside the
+//! workspace directory are ignored.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -62,11 +64,37 @@ fn lines(text: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Relative path of `root` from the enclosing git repository root, or `None`
+/// when `root` *is* the git repository root.
+fn workspace_prefix(root: &Path) -> Result<Option<PathBuf>, ChangesError> {
+    let raw = git(root, &["rev-parse", "--show-prefix"])?;
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(PathBuf::from(trimmed)))
+    }
+}
+
+/// Filter repo-root-relative paths to those inside `prefix` and strip `prefix`
+/// so callers always receive workspace-relative paths.
+fn rebase_to_workspace(paths: Vec<PathBuf>, prefix: Option<&Path>) -> Vec<PathBuf> {
+    let Some(prefix) = prefix else {
+        return paths;
+    };
+    paths
+        .into_iter()
+        .filter_map(|p| p.strip_prefix(prefix).ok().map(Path::to_path_buf))
+        .collect()
+}
+
 /// Files that differ from `git_ref` (a literal ref: branch, tag, SHA). Does
 /// not include untracked files — compose with [`untracked`] when the working
 /// tree's never-committed files matter.
 pub fn changed_since(root: &Path, git_ref: &str) -> Result<Vec<PathBuf>, ChangesError> {
-    Ok(lines(&git(root, &["diff", "--name-only", git_ref])?))
+    let prefix = workspace_prefix(root)?;
+    let raw = lines(&git(root, &["diff", "--name-only", git_ref])?);
+    Ok(rebase_to_workspace(raw, prefix.as_deref()))
 }
 
 /// Where `HEAD` diverged from `git_ref`, and the files changed since.
@@ -124,8 +152,14 @@ fn is_anneal_store(path: &Path) -> bool {
 /// (`R  old -> new`) contribute both sides: the old path's owner is affected
 /// by the removal, the new path's by the addition.
 pub fn dirty(root: &Path) -> Result<Vec<PathBuf>, ChangesError> {
+    let prefix = workspace_prefix(root)?;
     let text = git(root, &["status", "--porcelain"])?;
-    Ok(parse_porcelain(&text))
+    Ok(
+        rebase_to_workspace(parse_porcelain(&text), prefix.as_deref())
+            .into_iter()
+            .filter(|p| !is_anneal_store(p))
+            .collect(),
+    )
 }
 
 /// Parse `git status --porcelain` output into paths.
@@ -337,5 +371,43 @@ mod tests {
         let r = repo();
         let err = changed_base(&r.root, "no-such-ref").unwrap_err();
         assert!(err.to_string().contains("no-such-ref"), "{err}");
+    }
+
+    #[test]
+    fn nested_workspace_rebases_paths_and_ignores_sibling_changes() {
+        let r = repo();
+        let ws = r.root.join("apps/ws");
+        fs::create_dir_all(ws.join("pkg")).unwrap();
+        fs::create_dir_all(r.root.join("sibling")).unwrap();
+        fs::write(ws.join("pkg/lib.rs"), "v1\n").unwrap();
+        fs::write(r.root.join("sibling/other.txt"), "s1\n").unwrap();
+        git_ok(&r.root, &["add", "."]);
+        git_ok(&r.root, &["commit", "-q", "-m", "initial nested"]);
+
+        // Edit both a file inside the nested workspace and a sibling outside it.
+        fs::write(ws.join("pkg/lib.rs"), "v2\n").unwrap();
+        fs::write(r.root.join("sibling/other.txt"), "s2\n").unwrap();
+        git_ok(&r.root, &["add", "."]);
+        git_ok(&r.root, &["commit", "-q", "-m", "edit both"]);
+
+        // Also add an untracked file inside the workspace and a sibling untracked file.
+        fs::write(ws.join("pkg/new.rs"), "new\n").unwrap();
+        fs::write(r.root.join("sibling/untracked.txt"), "u\n").unwrap();
+
+        assert_eq!(
+            changed_since(&ws, "HEAD~1").unwrap(),
+            vec![PathBuf::from("pkg/lib.rs")],
+            "changed_since must strip workspace prefix and drop sibling paths"
+        );
+        assert_eq!(
+            changed_base(&ws, "HEAD~1").unwrap().files,
+            vec![PathBuf::from("pkg/lib.rs")]
+        );
+        assert_eq!(untracked(&ws).unwrap(), vec![PathBuf::from("pkg/new.rs")]);
+        assert_eq!(
+            dirty(&ws).unwrap(),
+            vec![PathBuf::from("pkg/new.rs")],
+            "dirty must strip workspace prefix and ignore sibling changes"
+        );
     }
 }

@@ -5,7 +5,7 @@
 //! Milestone-1 scope: [`owner`] (the file → package map) and [`affected`] (the
 //! reverse-dependency closure of a change). `why` arrives next.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use anneal_core::Label;
@@ -168,11 +168,130 @@ pub fn shortest_path(
     None
 }
 
+/// Why one target is affected: the shortest dependency chain from `target` to a
+/// directly-changed target, plus the changed files in that target's package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AffectedExplanation {
+    pub target: Label,
+    /// Dependency chain starting at `target` and ending at the directly-changed
+    /// target (`[target]` when `target`'s own package changed). Empty when
+    /// `workspace_wide` is true.
+    pub path: Vec<Label>,
+    /// Changed files in the changed package (or the unowned files when
+    /// `workspace_wide` is true).
+    pub files: Vec<PathBuf>,
+}
+
+/// Like [`affected`], additionally returning a deterministic explanation for
+/// every affected target (shortest path to a changed seed + changed files).
+pub fn affected_explained(
+    workspace_root: &Path,
+    graph: &TargetGraph,
+    changed: &[PathBuf],
+) -> (Affected, Vec<AffectedExplanation>) {
+    let result = affected(workspace_root, graph, changed);
+    if result.workspace_wide {
+        let explanations = result
+            .targets
+            .iter()
+            .map(|target| AffectedExplanation {
+                target: target.clone(),
+                path: Vec::new(),
+                files: result.unowned.clone(),
+            })
+            .collect();
+        return (result, explanations);
+    }
+
+    let mut pkg_files: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    for path in changed {
+        if let Some(pkg) = owner(workspace_root, path) {
+            pkg_files.entry(pkg).or_default().push(path.clone());
+        }
+    }
+    for files in pkg_files.values_mut() {
+        files.sort();
+        files.dedup();
+    }
+
+    let seeds: BTreeSet<Label> = graph
+        .targets()
+        .filter(|t| pkg_files.contains_key(t.label.package()))
+        .map(|t| t.label.clone())
+        .collect();
+
+    let mut explanations = Vec::with_capacity(result.targets.len());
+    for target in &result.targets {
+        let path = shortest_path(graph, target, &seeds).unwrap_or_else(|| vec![target.clone()]);
+        let files = path
+            .last()
+            .and_then(|seed| pkg_files.get(seed.package()))
+            .cloned()
+            .unwrap_or_default();
+        explanations.push(AffectedExplanation {
+            target: target.clone(),
+            path,
+            files,
+        });
+    }
+    (result, explanations)
+}
+
 /// A shortest dependency path from `from` to `to` (`why <from> <to>`), or `None`.
 pub fn why(graph: &TargetGraph, from: &Label, to: &Label) -> Option<Vec<Label>> {
     let mut target = BTreeSet::new();
     target.insert(to.clone());
     shortest_path(graph, from, &target)
+}
+
+/// Enumerate up to `limit` simple forward-dependency paths from `from` to `to`
+/// in shortest-first, deterministic label order (`why --all <from> <to>`).
+/// Returns `(paths, truncated)` where `truncated` is `true` if more than `limit`
+/// paths exist.
+pub fn why_all(
+    graph: &TargetGraph,
+    from: &Label,
+    to: &Label,
+    limit: usize,
+) -> (Vec<Vec<Label>>, bool) {
+    if limit == 0 {
+        return (Vec::new(), why(graph, from, to).is_some());
+    }
+    if from == to {
+        return (vec![vec![from.clone()]], false);
+    }
+
+    let mut paths: Vec<Vec<Label>> = Vec::new();
+    let mut truncated = false;
+    let mut queue: VecDeque<Vec<Label>> = VecDeque::new();
+    queue.push_back(vec![from.clone()]);
+
+    while let Some(path) = queue.pop_front() {
+        let last = path.last().expect("path is non-empty");
+        let Some(decl) = graph.get(last) else {
+            continue;
+        };
+        let mut deps: Vec<&Label> = decl.deps.iter().collect();
+        deps.sort();
+        for dep in deps {
+            if path.contains(dep) {
+                continue; // keep paths simple (cycle-safe)
+            }
+            let mut next = path.clone();
+            next.push(dep.clone());
+            if dep == to {
+                if paths.len() < limit {
+                    paths.push(next);
+                } else {
+                    truncated = true;
+                    return (paths, truncated);
+                }
+            } else {
+                queue.push_back(next);
+            }
+        }
+    }
+    (paths, truncated)
 }
 
 /// Reconstruct the path `from → … → to` by following parent pointers back from `to`.
@@ -410,5 +529,74 @@ mod why_tests {
             ]),
             "sorted-label tie-break picks the `ma` route despite `mz` being declared first",
         );
+
+        let (all_paths, truncated) = why_all(
+            &graph,
+            &Label::parse("//app:app").unwrap(),
+            &Label::parse("//base:base").unwrap(),
+            10,
+        );
+        assert!(!truncated);
+        assert_eq!(all_paths.len(), 2);
+        assert_eq!(
+            all_paths[0]
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            vec!["//app:app", "//ma:m", "//base:base"]
+        );
+        assert_eq!(
+            all_paths[1]
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            vec!["//app:app", "//mz:m", "//base:base"]
+        );
+
+        let (limited, trunc) = why_all(
+            &graph,
+            &Label::parse("//app:app").unwrap(),
+            &Label::parse("//base:base").unwrap(),
+            1,
+        );
+        assert!(trunc);
+        assert_eq!(limited.len(), 1);
+    }
+
+    #[test]
+    fn affected_explained_includes_changed_files_and_chain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let write = |pkg: &str, build: &str| {
+            let dir = tmp.path().join(pkg);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("BUILD"), build).unwrap();
+        };
+        write(
+            "lib",
+            "genrule(name = \"lib\", outs = [\"l\"], cmd = \"true\")\n",
+        );
+        write(
+            "app",
+            "genrule(name = \"app\", deps = [\"//lib:lib\"], outs = [\"a\"], cmd = \"true\")\n",
+        );
+        let graph = load_workspace(tmp.path(), &builtin_rules()).unwrap();
+        let changed = vec![PathBuf::from("lib/src.rs")];
+        let (res, explanations) = affected_explained(tmp.path(), &graph, &changed);
+        assert!(!res.workspace_wide);
+        assert_eq!(explanations.len(), 2);
+
+        let app_exp = explanations
+            .iter()
+            .find(|e| e.target == Label::parse("//app:app").unwrap())
+            .unwrap();
+        assert_eq!(
+            app_exp
+                .path
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            vec!["//app:app", "//lib:lib"]
+        );
+        assert_eq!(app_exp.files, vec![PathBuf::from("lib/src.rs")]);
     }
 }

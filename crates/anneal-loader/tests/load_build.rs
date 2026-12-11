@@ -64,8 +64,8 @@ alias(name = "c", actual = "//pkg:combined")
 
 #[test]
 fn missing_required_attribute_is_located() {
-    let err = load(r#"genrule(name = "x", cmd = "true")"#).unwrap_err();
-    assert!(err.message().contains("outs"), "message: {}", err.message());
+    let err = load(r#"genrule(name = "x", outs = ["a"])"#).unwrap_err();
+    assert!(err.message().contains("cmd"), "message: {}", err.message());
     // Schema errors carry the call-site location.
     let loc = err.location().expect("located");
     assert!(loc.contains("pkg/BUILD"), "location: {loc}");
@@ -191,4 +191,91 @@ genrule(
     let second = exec.execute(action).unwrap();
     assert!(second.cache_hit);
     assert_eq!(second.outputs, first.outputs);
+}
+
+#[test]
+fn load_bzl_macros_and_transitive_helpers() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("tools")).unwrap();
+    std::fs::create_dir_all(root.join("app")).unwrap();
+
+    std::fs::write(
+        root.join("tools/constants.bzl"),
+        "DEFAULT_CMD = \"cat $(SRCS) > $(OUTS)\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tools/macros.bzl"),
+        r#"
+load(":constants.bzl", "DEFAULT_CMD")
+
+def copy_gen(name, src, out, toolchains = []):
+    genrule(
+        name = name,
+        srcs = [src],
+        outs = [out],
+        toolchains = toolchains,
+        cmd = DEFAULT_CMD,
+        deterministic = True,
+    )
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("app/BUILD"),
+        r#"
+load("//tools:macros.bzl", "copy_gen")
+
+copy_gen(
+    name = "copied",
+    src = "in.txt",
+    out = "out.txt",
+    toolchains = ["mytool"],
+)
+"#,
+    )
+    .unwrap();
+
+    let registry = builtin_rules();
+    let graph = load_package(root, "app", &registry).unwrap();
+    let decl = graph.get(&Label::parse("//app:copied").unwrap()).unwrap();
+    assert_eq!(decl.kind, "genrule");
+    assert_eq!(decl.attrs.string("cmd").unwrap(), "cat $(SRCS) > $(OUTS)");
+    assert_eq!(
+        decl.attrs.string_list_opt("toolchains").unwrap(),
+        &["mytool"]
+    );
+}
+
+#[test]
+fn load_bzl_rejects_cycles_escapes_and_top_level_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+
+    // 1. Cycle between a.bzl and b.bzl
+    std::fs::write(root.join("pkg/a.bzl"), "load(\":b.bzl\", \"Y\")\nX = Y\n").unwrap();
+    std::fs::write(root.join("pkg/b.bzl"), "load(\":a.bzl\", \"X\")\nY = X\n").unwrap();
+    std::fs::write(root.join("pkg/BUILD"), "load(\":a.bzl\", \"X\")\n").unwrap();
+    let err = load_package(root, "pkg", &builtin_rules()).unwrap_err();
+    assert!(err.to_string().contains("cyclic"), "{err}");
+
+    // 2. Workspace escape via `..`
+    std::fs::write(root.join("pkg/BUILD"), "load(\"//..:evil.bzl\", \"X\")\n").unwrap();
+    let err = load_package(root, "pkg", &builtin_rules()).unwrap_err();
+    assert!(err.to_string().contains("invalid"), "{err}");
+
+    // 3. Top-level rule call inside a `.bzl` file
+    std::fs::write(
+        root.join("pkg/bad.bzl"),
+        "genrule(name = \"oops\", outs = [\"a\"], cmd = \"true\")\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("pkg/BUILD"), "load(\":bad.bzl\", \"x\")\n").unwrap();
+    let err = load_package(root, "pkg", &builtin_rules()).unwrap_err();
+    assert!(
+        err.to_string().contains("cannot be called at top level"),
+        "{err}"
+    );
 }

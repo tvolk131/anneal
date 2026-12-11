@@ -49,7 +49,17 @@ pub fn load_package_str(
     source: &str,
     registry: &RuleRegistry,
 ) -> Result<TargetGraph, LoadError> {
-    let raw = eval::evaluate(filename, package, source)?;
+    load_package_str_in(None, package, filename, source, registry)
+}
+
+fn load_package_str_in(
+    workspace_root: Option<&Path>,
+    package: &str,
+    filename: &str,
+    source: &str,
+    registry: &RuleRegistry,
+) -> Result<TargetGraph, LoadError> {
+    let raw = eval::evaluate(workspace_root, filename, package, source)?;
     let mut graph = TargetGraph::default();
     for raw_target in raw {
         graph.insert(validate::build_target(package, raw_target, registry)?);
@@ -67,7 +77,7 @@ pub fn load_package(
     let source = std::fs::read_to_string(&path)
         .map_err(|e| LoadError::io(format!("reading {}: {e}", path.display())))?;
     let filename = format!("{package}/BUILD");
-    load_package_str(package, &filename, &source, registry)
+    load_package_str_in(Some(workspace_root), package, &filename, &source, registry)
 }
 
 /// Load the transitive **package closure** needed to analyze `target`.
