@@ -9,6 +9,7 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use anneal_cas::Cas;
 use anneal_core::Digest;
@@ -27,6 +28,15 @@ pub struct StoredResult {
     pub exit_code: i32,
     pub outputs: BTreeMap<String, Digest>,
     pub provenance: Option<Provenance>,
+}
+
+/// Metadata for one committed entry in [`ActionCache`], returned by [`ActionCache::list_entries`].
+#[derive(Debug, Clone)]
+pub struct ActionEntryMeta {
+    pub key: Digest,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+    pub result: StoredResult,
 }
 
 /// A persistent map from action digest to [`StoredResult`], stored as small
@@ -118,6 +128,76 @@ impl ActionCache {
         }
     }
 
+    /// Enumerate all valid committed action cache entries. Skips temp files
+    /// (`.tmp.*`) and unreadable/corrupt entries.
+    pub fn list_entries(&self) -> io::Result<Vec<ActionEntryMeta>> {
+        let mut out = Vec::new();
+        let shards = match fs::read_dir(&self.dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e),
+        };
+        for shard_entry in shards {
+            let shard_entry = shard_entry?;
+            let shard_name = shard_entry.file_name();
+            let Some(prefix) = shard_name.to_str() else {
+                continue;
+            };
+            if prefix.len() != 2 || !shard_entry.file_type()?.is_dir() {
+                continue;
+            }
+            for file_entry in fs::read_dir(shard_entry.path())? {
+                let file_entry = file_entry?;
+                let file_name = file_entry.file_name();
+                let Some(rest) = file_name.to_str() else {
+                    continue;
+                };
+                if rest.starts_with('.') || rest.len() != 62 {
+                    continue;
+                }
+                let mut hex = String::with_capacity(64);
+                hex.push_str(prefix);
+                hex.push_str(rest);
+                let Ok(key) = Digest::from_hex(&hex) else {
+                    continue;
+                };
+                let path = file_entry.path();
+                let meta = match file_entry.metadata() {
+                    Ok(m) if m.is_file() => m,
+                    _ => continue,
+                };
+                let Ok(text) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Ok(result) = parse_entry(&text) else {
+                    continue;
+                };
+                out.push(ActionEntryMeta {
+                    key,
+                    size: meta.len(),
+                    modified: meta.modified().ok(),
+                    result,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Remove an action cache entry by key. Returns `true` if removed, `false` if absent.
+    pub fn remove_entry(&self, key: &Digest) -> io::Result<bool> {
+        let path = self.entry_path(key);
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                if let Some(shard) = path.parent() {
+                    let _ = fs::remove_dir(shard);
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     fn entry_path(&self, key: &Digest) -> PathBuf {
         let hex = key.to_hex();
         let (shard, rest) = hex.split_at(2);
@@ -128,7 +208,7 @@ impl ActionCache {
 /// Serialize as one `exit <code>` line, an optional `prov <platform> <grade>
 /// <tier>` line, then `out <name> <hex>` lines. Output names are logical
 /// identifiers (no whitespace), so the format is unambiguous.
-fn serialize_entry(result: &StoredResult) -> String {
+pub fn serialize_entry(result: &StoredResult) -> String {
     let mut s = format!("exit {}\n", result.exit_code);
     if let Some(prov) = &result.provenance {
         s.push_str(&format!(
@@ -144,7 +224,8 @@ fn serialize_entry(result: &StoredResult) -> String {
     s
 }
 
-fn parse_entry(text: &str) -> io::Result<StoredResult> {
+/// Parse the canonical text wire format produced by [`serialize_entry`].
+pub fn parse_entry(text: &str) -> io::Result<StoredResult> {
     let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidData, msg.to_owned());
 
     let mut lines = text.lines();

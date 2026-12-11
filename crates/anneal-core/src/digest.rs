@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use sha2::{Digest as _, Sha256};
+use sha2::{Digest as _, Sha256, Sha512};
 
 /// A content address: the SHA-256 of some bytes.
 ///
@@ -58,6 +58,31 @@ impl Digest {
     }
 }
 
+/// Incremental SHA-256 hasher that produces a [`Digest`] without buffering an
+/// entire stream in memory.
+#[derive(Default)]
+pub struct DigestHasher(Sha256);
+
+impl DigestHasher {
+    /// Start a fresh SHA-256 hash stream.
+    pub fn new() -> Self {
+        DigestHasher(Sha256::new())
+    }
+
+    /// Feed a chunk of bytes into the hasher.
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    /// Consume the hasher and return the resulting [`Digest`].
+    pub fn finalize(self) -> Digest {
+        let out = self.0.finalize();
+        let mut buf = [0u8; 32];
+        buf.copy_from_slice(&out);
+        Digest(buf)
+    }
+}
+
 fn hex_nibble(c: u8) -> Result<u8, DigestParseError> {
     match c {
         b'0'..=b'9' => Ok(c - b'0'),
@@ -87,6 +112,101 @@ pub enum DigestParseError {
     BadLength(usize),
     /// Encountered a non-hex character.
     BadChar(char),
+}
+
+/// A SHA-512 digest, used for Subresource Integrity (`sha512-<base64>`) fixed-output
+/// pins such as npm / `pnpm-lock.yaml` package tarballs.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Sha512Digest([u8; 64]);
+
+impl Sha512Digest {
+    /// Compute the SHA-512 digest of `bytes`.
+    pub fn of(bytes: &[u8]) -> Self {
+        let mut hasher = Sha512::new();
+        hasher.update(bytes);
+        let out = hasher.finalize();
+        let mut buf = [0u8; 64];
+        buf.copy_from_slice(&out);
+        Sha512Digest(buf)
+    }
+
+    /// Parse an SRI string of the form `sha512-<standard-base64>`.
+    pub fn from_sri(s: &str) -> Result<Self, String> {
+        let b64 = s
+            .strip_prefix("sha512-")
+            .ok_or_else(|| format!("expected `sha512-...` SRI integrity, got {s:?}"))?;
+        let decoded = decode_base64(b64)?;
+        if decoded.len() != 64 {
+            return Err(format!(
+                "sha512 SRI decoded to {} bytes, expected 64",
+                decoded.len()
+            ));
+        }
+        let mut buf = [0u8; 64];
+        buf.copy_from_slice(&decoded);
+        Ok(Sha512Digest(buf))
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 64] {
+        &self.0
+    }
+
+    pub fn to_hex(&self) -> String {
+        let mut s = String::with_capacity(128);
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for b in &self.0 {
+            s.push(HEX[(b >> 4) as usize] as char);
+            s.push(HEX[(b & 0xf) as usize] as char);
+        }
+        s
+    }
+}
+
+impl fmt::Display for Sha512Digest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+impl fmt::Debug for Sha512Digest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Sha512Digest({}…)", &self.to_hex()[..12])
+    }
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !bytes.len().is_multiple_of(4) {
+        return Err(format!("invalid base64 length {}", bytes.len()));
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for chunk in bytes.as_chunks::<4>().0 {
+        let v0 = b64_val(chunk[0])?;
+        let v1 = b64_val(chunk[1])?;
+        out.push((v0 << 2) | (v1 >> 4));
+        if chunk[2] != b'=' {
+            let v2 = b64_val(chunk[2])?;
+            out.push((v1 << 4) | (v2 >> 2));
+            if chunk[3] != b'=' {
+                let v3 = b64_val(chunk[3])?;
+                out.push((v2 << 6) | v3);
+            }
+        } else if chunk[3] != b'=' {
+            return Err("invalid base64 padding".to_owned());
+        }
+    }
+    Ok(out)
+}
+
+fn b64_val(b: u8) -> Result<u8, String> {
+    match b {
+        b'A'..=b'Z' => Ok(b - b'A'),
+        b'a'..=b'z' => Ok(b - b'a' + 26),
+        b'0'..=b'9' => Ok(b - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        other => Err(format!("invalid base64 byte {other:#x}")),
+    }
 }
 
 impl fmt::Display for DigestParseError {
@@ -133,5 +253,15 @@ mod tests {
         let mut bad = "a".repeat(64);
         bad.replace_range(0..1, "z");
         assert_eq!(Digest::from_hex(&bad), Err(DigestParseError::BadChar('z')));
+    }
+
+    #[test]
+    fn sha512_sri_round_trips_and_matches_of() {
+        let expected = Sha512Digest::of(b"hello");
+        let sri = "sha512-m3HSJL1i83hdltRq0+o9czGb+8KJDKra4t/3JRlnPKcjI8PZm6XBHXx6zG4UuMXaDEZjR1wuXDre9G9zvN7AQw==";
+        let parsed = Sha512Digest::from_sri(sri).unwrap();
+        assert_eq!(parsed, expected);
+        assert!(Sha512Digest::from_sri("sha256-abc").is_err());
+        assert!(Sha512Digest::from_sri("sha512-notvalid").is_err());
     }
 }

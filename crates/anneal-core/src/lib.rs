@@ -28,5 +28,5 @@ pub use config::{
     Sanitizer, ALL_AXES,
 };
 pub use crash::crash_point;
-pub use digest::{Digest, DigestParseError};
+pub use digest::{Digest, DigestHasher, DigestParseError, Sha512Digest};
 pub use label::{Label, LabelParseError};

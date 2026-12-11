@@ -34,13 +34,13 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use anneal_core::Digest;
+use anneal_core::{Digest, DigestHasher};
 
 /// `EXDEV` ("cross-device link") errno — 18 on Linux. A hardlink across filesystems
 /// fails with this; we fall back to a copy (Spike B finding §4).
@@ -60,6 +60,14 @@ pub enum LinkKind {
     Cloned,
     /// Copied — destination was on a different filesystem / non-CoW volume.
     Copied,
+}
+
+/// Metadata for one blob stored in the CAS, returned by [`Cas::list_blobs`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlobMeta {
+    pub digest: Digest,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
 }
 
 /// One `(file-identity → digest)` record. The identity is
@@ -167,6 +175,92 @@ impl Cas {
                     Err(e)
                 }
             }
+        }
+    }
+
+    /// Stream bytes from `reader` directly into a temporary blob file while
+    /// computing their SHA-256 digest, enforcing a hard `max_bytes` ceiling,
+    /// and verifying the result equals `expected` **before** committing the
+    /// blob into the store.
+    ///
+    /// Never buffers the entire payload in memory, and removes the staging
+    /// file on any I/O error, size overflow, or digest mismatch.
+    pub fn put_verified_reader<R: io::Read>(
+        &self,
+        expected: &Digest,
+        mut reader: R,
+        max_bytes: u64,
+    ) -> io::Result<()> {
+        let path = self.blob_path(expected);
+        if path.exists() {
+            return Ok(());
+        }
+        let shard = path.parent().expect("blob path always has a shard parent");
+        fs::create_dir_all(shard)?;
+
+        let nonce = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = shard.join(format!(".tmp.{}.{}", std::process::id(), nonce));
+
+        let write_result = (|| -> io::Result<Digest> {
+            let mut file = fs::File::create(&tmp)?;
+            let mut hasher = DigestHasher::new();
+            let mut buf = [0u8; 64 * 1024];
+            let mut total: u64 = 0;
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                total = total.saturating_add(n as u64);
+                if total > max_bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("blob exceeds max size limit ({max_bytes} bytes)"),
+                    ));
+                }
+                hasher.update(&buf[..n]);
+                file.write_all(&buf[..n])?;
+            }
+            file.flush()?;
+            Ok(hasher.finalize())
+        })();
+
+        let actual = match write_result {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
+
+        if actual != *expected {
+            let _ = fs::remove_file(&tmp);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("blob digest mismatch: expected {expected}, got {actual}"),
+            ));
+        }
+
+        anneal_core::crash_point("blob-put");
+        match fs::rename(&tmp, &path) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                if path.exists() {
+                    Ok(())
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    /// Open a stored blob for streaming reads, or return `Ok(None)` if absent.
+    pub fn open_blob(&self, digest: &Digest) -> io::Result<Option<fs::File>> {
+        match fs::File::open(self.blob_path(digest)) {
+            Ok(file) => Ok(Some(file)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
@@ -288,6 +382,70 @@ impl Cas {
             fs::create_dir_all(parent)?;
         }
         place_blob(&src, dest)
+    }
+
+    /// Enumerate all committed blobs currently in the CAS. Ignores temp files
+    /// (`.tmp.*`) and non-hex entries. Used by store stats and mark-and-sweep GC.
+    pub fn list_blobs(&self) -> io::Result<Vec<BlobMeta>> {
+        let mut out = Vec::new();
+        let shards = match fs::read_dir(&self.objects) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e),
+        };
+        for shard_entry in shards {
+            let shard_entry = shard_entry?;
+            let shard_name = shard_entry.file_name();
+            let Some(prefix) = shard_name.to_str() else {
+                continue;
+            };
+            if prefix.len() != 2 || !shard_entry.file_type()?.is_dir() {
+                continue;
+            }
+            for blob_entry in fs::read_dir(shard_entry.path())? {
+                let blob_entry = blob_entry?;
+                let file_name = blob_entry.file_name();
+                let Some(rest) = file_name.to_str() else {
+                    continue;
+                };
+                if rest.starts_with('.') || rest.len() != 62 {
+                    continue;
+                }
+                let mut hex = String::with_capacity(64);
+                hex.push_str(prefix);
+                hex.push_str(rest);
+                let Ok(digest) = Digest::from_hex(&hex) else {
+                    continue;
+                };
+                let meta = match blob_entry.metadata() {
+                    Ok(m) if m.is_file() => m,
+                    _ => continue,
+                };
+                out.push(BlobMeta {
+                    digest,
+                    size: meta.len(),
+                    modified: meta.modified().ok(),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Remove a blob from the CAS. Returns `true` if the blob existed and was
+    /// removed, `false` if it was already absent. Only call under exclusive store
+    /// ownership (e.g. `WorkspaceGuard::gc`) after verifying the blob is unreferenced.
+    pub fn remove_blob(&self, digest: &Digest) -> io::Result<bool> {
+        let path = self.blob_path(digest);
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                if let Some(shard) = path.parent() {
+                    let _ = fs::remove_dir(shard);
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// The on-disk path of a blob: `objects/<first 2 hex>/<remaining 62 hex>`.
@@ -702,5 +860,41 @@ mod tests {
         assert_eq!(cas.reads(), 2, "the swap must miss the memo and re-hash");
         assert_ne!(d1, d2);
         assert_eq!(d2, Digest::of(b"b"), "the fresh digest reflects v2");
+    }
+
+    #[test]
+    fn put_verified_reader_streams_verifies_and_rejects_bad_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = Cas::open(dir.path()).unwrap();
+
+        // Valid multi-chunk payload streams and opens back cleanly.
+        let payload: Vec<u8> = (0..150_000).map(|i| (i % 251) as u8).collect();
+        let expected = Digest::of(&payload);
+        cas.put_verified_reader(&expected, io::Cursor::new(&payload), 1024 * 1024)
+            .unwrap();
+        assert!(cas.has(&expected));
+        let mut streamed_back = Vec::new();
+        io::Read::read_to_end(
+            &mut cas.open_blob(&expected).unwrap().unwrap(),
+            &mut streamed_back,
+        )
+        .unwrap();
+        assert_eq!(streamed_back, payload);
+
+        // Digest mismatch is rejected and not admitted to the CAS.
+        let other = Digest::of(b"expected-something-else");
+        let err = cas
+            .put_verified_reader(&other, io::Cursor::new(b"poisoned"), 1024)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(!cas.has(&other));
+
+        // Payload exceeding max_bytes is rejected and not admitted.
+        let too_big = Digest::of(b"0123456789");
+        let err = cas
+            .put_verified_reader(&too_big, io::Cursor::new(b"0123456789"), 5)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(!cas.has(&too_big));
     }
 }

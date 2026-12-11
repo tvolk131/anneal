@@ -47,6 +47,7 @@
 //! The `ANNEAL_CRASH_AFTER` hook in `anneal-core` pins all of it by test.
 
 mod action_cache;
+mod gc;
 mod trust;
 mod warm;
 
@@ -62,7 +63,8 @@ use anneal_cas::Cas;
 use anneal_core::Digest;
 use anneal_snapshot::SnapshotStore;
 
-pub use action_cache::{ActionCache, StoredResult};
+pub use action_cache::{parse_entry, serialize_entry, ActionCache, ActionEntryMeta, StoredResult};
+pub use gc::{GcPolicy, GcReport, StoreStats};
 pub use trust::{CacheTier, EnforcementGrade, Provenance};
 pub use warm::{WarmEntry, WarmManifest};
 

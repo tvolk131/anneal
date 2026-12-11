@@ -26,14 +26,24 @@
 //! Conservative whole-directory snapshots. One manifest per key (latest wins); no
 //! deep tool-internal pruning. Regular files, directories, and symlinks are handled.
 
+pub mod tree;
+
 use std::fs::{self, OpenOptions, Permissions};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anneal_cas::Cas;
 use anneal_core::Digest;
+
+/// Metadata for one entry in the snapshot index, returned by [`SnapshotStore::list_slots`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotSlot {
+    pub key: Digest,
+    pub manifest: Digest,
+    pub modified: Option<SystemTime>,
+}
 
 /// A content-addressed store of directory snapshots.
 pub struct SnapshotStore {
@@ -119,6 +129,76 @@ impl SnapshotStore {
             }
         }
         Ok(true)
+    }
+
+    /// Whether a snapshot index entry exists for `key`.
+    pub fn has(&self, key: &Digest) -> bool {
+        self.index_path(key).is_file()
+    }
+
+    /// List all committed snapshot index slots. Ignores temp files (`.tmp.*`)
+    /// and unreadable/corrupt index files.
+    pub fn list_slots(&self) -> io::Result<Vec<SnapshotSlot>> {
+        let mut out = Vec::new();
+        let entries = match fs::read_dir(&self.index) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(hex) = name.to_str() else {
+                continue;
+            };
+            if hex.starts_with('.') || hex.len() != 64 {
+                continue;
+            }
+            let Ok(key) = Digest::from_hex(hex) else {
+                continue;
+            };
+            let path = entry.path();
+            let Some(manifest) = read_index(&path)? else {
+                continue;
+            };
+            let modified = entry.metadata().ok().and_then(|m| m.modified().ok());
+            out.push(SnapshotSlot {
+                key,
+                manifest,
+                modified,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Remove a snapshot index slot. Returns `true` if removed, `false` if already absent.
+    pub fn remove_slot(&self, key: &Digest) -> io::Result<bool> {
+        match fs::remove_file(self.index_path(key)) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Return all CAS file blob digests referenced by a snapshot manifest blob.
+    /// Returns an empty vector if the manifest blob is missing or corrupt.
+    pub fn manifest_referenced_blobs(
+        cas: &Cas,
+        manifest_digest: &Digest,
+    ) -> io::Result<Vec<Digest>> {
+        let Some(bytes) = cas.get(manifest_digest)? else {
+            return Ok(Vec::new());
+        };
+        let Ok(entries) = decode(&bytes) else {
+            return Ok(Vec::new());
+        };
+        let mut digests = Vec::new();
+        for entry in entries {
+            if let EntryKind::File(d) = entry.kind {
+                digests.push(d);
+            }
+        }
+        Ok(digests)
     }
 
     fn index_path(&self, key: &Digest) -> PathBuf {
