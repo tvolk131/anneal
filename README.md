@@ -21,25 +21,25 @@ Status labels:
 
 | Area | Status | Current behavior and remaining work |
 |---|---|---|
-| Loading and analysis | **Available** | Loads the requested target's transitive package closure; whole-workspace loading supports reverse-dependency queries. Generated-path collisions and generated-output/source shadowing fail during analysis. Enforcing one sweeping workspace owner per package remains planned. |
+| Loading and analysis | **Available** | Loads the requested target's transitive package closure with Starlark `load("//pkg:file.bzl", ...)` macro support (cycle-checked and workspace-scoped); whole-workspace loading supports reverse-dependency queries. Generated-path collisions and generated-output/source shadowing fail during analysis. Enforcing one sweeping workspace owner per package remains planned. |
 | Local execution and caching | **Partial** | Executes independent actions concurrently, caches content-addressed results, reuses warm tool state, streams completion, preserves independent work after failures, skips failed dependents, and reports bounded failure output. `build` and `test` execute the demanded action subgraph (backward reachability from the operation's terminals), so a build never runs a dependency's test actions; the summary reports demanded/pruned counts. `test --base` executes every affected target's demanded actions (merge-base scoped, deduplicated across closures) — the CI execute mode. The store lives behind the `anneal-store` crate with a crash-safe layout, capability-guarded writes, and interruption tests. |
 | Linux sandbox | **Available** | Bubblewrap provides namespace-based filesystem and network isolation. Linux sandbox tests run through the Docker CI path. |
 | macOS sandbox | **Partial** | Seatbelt denies undeclared file access and network access according to action policy, with scrubbed environments and declared toolchain roots. It is graded `LoudBestEffort`, not Linux-equivalent `Enforced`; a Linux VM is a proposal, not a committed execution path. |
 | Focus-cone execution | **Experimental** | `build` and `test` derive dirty targets and their dependents from `git status`, run that cone as `Incremental`, and color the rest `Hermetic`. The monotonicity invariant is enforced. There is no hysteresis or pinning yet; committing makes the tree clean and can trigger a Hermetic rebuild because Incremental and Hermetic action contracts have different keys. |
-| Trust, tiers, and provenance | **Partial** | Enforcement grades, local/promotable cache tiers, cache-entry provenance, and `--require-enforced` are implemented. There is no remote/shared cache or `--explain-trust` CLI yet, so `Promotable` currently records eligibility rather than uploading anything. |
-| Persistent state model | **Partial** | Typed phase-separated and attested interleaved state lower to the working snapshot engine; Hermetic actions cannot mutate interleaved state. The action model currently supports one state tree per action, does not enforce a single phase-separated producer structurally, and conservatively caps every snapshot owner at the local tier. |
-| Analysis-time tool queries | **Experimental** | `QuerySpec` provides sealed, network-denied queries with stable roots, captured stdout, and CAS-backed caching; `RuleContext` and the CLI pipeline are wired for it. No production rule uses it yet: `cargo_workspace` still hand-parses workspace structure. Queries cannot yet read phase-separated state or consume generated artifacts. |
-| `cargo_workspace` | **Partial** | Builds coarse Cargo workspaces, maintains warm `target/` state, splits library unit-test compilation from execution, supports doc/integration tests, fixed-output crates.io acquisition from a committed lockfile, declared native libraries, and Rust flag axes. It exposes the compiled `lib*.rlib` outputs as providers for dependents and demand selection. It preserves Cargo fingerprint/`target/` reuse but currently sets `CARGO_INCREMENTAL=0`, disabling rustc incremental code generation. Missing pieces include authoritative `cargo metadata` staging, binary/bin-unit targets, per-integration-binary targets, separately addressable tests, generated lockfiles, and non-crates.io acquisition. |
-| `pnpm_workspace` | **Partial** | Performs frozen offline installs into phase-separated state and runs explicitly declared test/build scripts. External package acquisition, lifecycle/native-build actions, script cache promotion, structured JS test results, and a portable content-addressed pnpm store remain planned. |
-| `nickel_eval` | **Partial** | Exports one self-contained Nickel source to a selected supported format and exposes it to downstream rules. Multi-file Nickel imports are not yet declared or supported. |
-| Generic and routing rules | **Partial** | `filegroup`, `alias`, and `genrule` work across package boundaries. Generated data consumed by actions can be routed into their sandbox paths. Alias targets forward providers but intentionally do not re-home materialization routes. Arbitrary `genrule` commands are `NonCacheable` by default; caching requires the explicit `deterministic = True` claim. |
+| Trust, tiers, and provenance | **Available** | Enforcement grades, local/promotable cache tiers, cache-entry provenance, and `--require-enforced` are implemented and enforced at the remote-cache boundary: only `Promotable` entries upload, downloaded blobs are SHA-256 verified before local CAS admission, and `--require-enforced` rejects weakly-enforced remote provenance. `--explain-trust` CLI remains planned. |
+| Persistent state model | **Partial** | Typed phase-separated (`Produce`/`Read`) and attested interleaved (`Mutate`) state lower to decoupled `StateAttachment`s on `Action`, independent of `CachePolicy`; actions can attach multiple `Read` states alongside one owned state (`Produce` or `Mutate`), with per-path snapshot slots and Hermetic enforcement forbidding `Mutate`. `Read` state keys enter action identity; `Produce`/`Mutate` owners currently cap at the local tier. Single-producer structural enforcement remains planned. |
+| Analysis-time tool queries | **Partial** | `QuerySpec` provides sealed, network-denied queries with stable roots, captured stdout, and CAS-backed caching. `cargo_workspace` uses it for authoritative `cargo metadata --no-deps` discovery when an executor is wired (with a query-free manifest fallback). Queries cannot yet read phase-separated state or consume generated artifacts. |
+| `cargo_workspace` | **Partial** | Builds coarse Cargo workspaces (including Anneal itself via root `BUILD`), maintains warm `target/` state, discovers workspace targets via `cargo metadata --no-deps`, splits library unit-test, binary unit-test, and per-integration-binary (`tests/*.rs` / `[[test]]`) compilation from execution, captures `results.txt` for doc tests, supports fixed-output crates.io acquisition assembled once into phase-separated `cargo-vendor` state, declared native libraries, and Rust flag axes. Exposes compiled `lib*.rlib` libraries and binary executables as providers for dependents, demand selection, and `anneal run`. Preserves Cargo fingerprint/`target/` reuse but currently sets `CARGO_INCREMENTAL=0`, disabling rustc incremental code generation. Missing pieces include separately addressable tests, generated lockfiles, and non-crates.io acquisition. |
+| `pnpm_workspace` | **Partial** | Fetches external npm tarballs pinned to `pnpm-lock.yaml` SHA-512 SRI integrity hashes via native fixed-output downloads, performs frozen offline installs into phase-separated `node_modules`/`.pnpm-store` state, runs declared `test`/`build` scripts (with optional `deterministic = True` caching and `output_dirs` tree outputs), and routes generated data. Lifecycle/native-build actions, structured JS test results, and a cross-machine portable pnpm store remain planned. |
+| `nickel_eval` | **Available** | Exports a Nickel source (plus optional multi-file imported `srcs`) to a selected supported format and exposes it to downstream rules with configuration-invariant caching. |
+| Generic and routing rules | **Available** | `filegroup`, `alias`, and `genrule` (with file `outs`, directory `out_dirs` tree outputs, declared `toolchains = [...]`, and opt-in `deterministic = True`) work across package boundaries and compose cleanly through `.bzl` macros. Generated files and directory trees consumed by actions can be routed into their sandbox paths and materialized into the worktree. Alias targets forward providers but intentionally do not re-home materialization routes. |
 | Worktree materialization | **Available** | `anneal materialize` mirrors generated inputs consumed by a target into tree-shaped paths, tracks ownership/digests, avoids mtime churn, refuses destructive overwrites by default, and supports `--check`, `--list`, `--clean`, and `--force`. It materializes the actual consuming target, not an alias to it. |
-| Dependency queries | **Partial** | `affected --base` (merge-base scoped) and `--since`, with `--format json` and untracked files included; `why <from> <to>` and `why <target> --since` are available. `why --all`, `affected --explain`, and general `query`/`aquery` commands are planned. |
-| Toolchains | **Partial** | First-party rules resolve closure-complete Nix toolchains from `ANNEAL_TOOLCHAIN_MANIFEST`; toolchain identity, roots, action environment, and derived `PATH` enter the action contract. Anneal-managed provisioning and user-facing `WORKSPACE` toolchain registration are planned, so the current adopter path requires Nix. |
+| Dependency queries | **Partial** | `affected --base` (merge-base scoped), `--since`, `--explain`, and `--format json` (with untracked files included); `why <from> <to>`, `why --all <from> <to>`, and `why <target> --since` are available. Git paths automatically rebase to the workspace root when nested inside a larger repository. General `query`/`aquery` commands remain planned. |
+| Toolchains | **Available** | Three-tier resolution: (1) Nix manifest (`ANNEAL_TOOLCHAIN_MANIFEST`) for closure-complete `/nix/store/...` roots; (2) workspace `anneal.toml` with SHA-256 hash-pinned archive/binary downloads (unpacked into `.anneal/local/toolchains/<sha256>/`) or static local tool roots; (3) explicit opt-in `--host-toolchains` / `ANNEAL_HOST_TOOLCHAINS=1` / `provider = "host"` (structurally capped at `CacheTier::Local` and rejected under `--require-enforced`). |
 | Fixed-output downloads | **Available** | The executor downloads hash-pinned blobs over a Rust TLS stack, retries transient failures, verifies the expected digest before CAS admission, and skips the network when the pinned blob is already present. |
-| Remote cache and execution | **Planned** | No remote cache backend, GitHub Actions cache transport, or remote executor exists yet. All current reuse is from the local `.anneal` store. |
-| Store lifecycle | **Planned** | CAS, action-cache, snapshot, and warm-state garbage collection/eviction are not implemented; `.anneal` can grow without bound. Cache inspection and cleanup commands are also planned. |
-| Diagnostics and input sensing | **Planned** | Structured load/analysis/execution errors exist, but stable error codes, `anneal explain`, curated undeclared-input diagnostics, and `anneal sense`/audit tracing are design work, not current commands. |
+| Remote cache and execution | **Partial** | Content-addressed HTTP remote cache (`--remote-cache` / `ANNEAL_REMOTE_CACHE`, optional `--remote-cache-namespace`, `--remote-cache-read-only`, `ANNEAL_REMOTE_CACHE_TOKEN`) transports `store/` blobs (including tree artifacts) and `Promotable` action results with verify-before-admit SHA-256 checks, `--require-enforced` provenance gating, and fail-open local fallback. GitHub Actions native cache transport and remote execution remain planned. |
+| Store lifecycle | **Available** | `anneal cache stats` reports CAS blob, action entry, snapshot, and warm-tree counts/sizes. `anneal cache gc` performs crash-safe pointer-first mark-and-sweep GC (preserving `anneal-tree-v1` and snapshot child blobs) with `--dry-run`, `--max-bytes`, `--max-age-days`, and `--prune-warm`. |
+| Diagnostics and input sensing | **Partial** | Structured load/analysis/execution errors and actionable sandbox-denial hints on failed `Sealed` actions exist; stable error codes, `anneal explain`, and `anneal sense`/audit tracing remain planned. |
 | Platforms | **Partial** | Linux and macOS are supported at different enforcement grades. Windows is not supported. Cross/exec-platform transitions remain planned. |
 
 ### Pre-1.0 trust hardening
@@ -62,20 +62,25 @@ The current binary exposes:
 
 ```text
 anneal build <target>
+anneal run <target> [--bin <name>] [-- <args>...]
 anneal test <target>
 anneal test --base <git-ref>
-anneal affected [--since <git-ref> | --base <git-ref>] [--format <labels|json>]
-anneal why <from> <to>
+anneal affected [--since <git-ref> | --base <git-ref>] [--format <labels|json>] [--explain]
+anneal why [--all] <from> <to>
 anneal why <target> --since <git-ref>
 anneal materialize [<target>] [--check|--list|--clean] [--force]
+anneal cache stats
+anneal cache gc [--dry-run] [--max-bytes <SIZE>] [--max-age-days <DAYS>] [--prune-warm]
 ```
 
 Configuration flags include platform, optimization, LTO, debug-info, sanitizer,
-coverage, execution mode, job count, and the minimum enforcement floor. Run
-`anneal --help` for the exact grammar.
+coverage, execution mode, job count, minimum enforcement floor, explicit host-toolchain
+opt-in (`--host-toolchains`), and HTTP remote cache options (`--remote-cache`,
+`--remote-cache-namespace`, `--remote-cache-read-only`). Run `anneal --help` for the
+exact grammar.
 
-Commands described elsewhere but absent from this list—including `init`, `run`,
-`check`, `exec`, `query`, `aquery`, `cache`, `status`, `sense`, `sync`, and `explain`—are
+Commands described elsewhere but absent from this list—including `init`,
+`check`, `exec`, `query`, `aquery`, `status`, `sense`, `sync`, and `explain`—are
 planned rather than implemented.
 
 ## Building and testing

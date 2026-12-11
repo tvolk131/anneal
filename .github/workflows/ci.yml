@@ -50,6 +50,14 @@ jobs:
           ANNEAL_NETWORK_TESTS: "1"
         run: nix develop --command cargo test
 
+      - name: Dogfood Anneal self-build (macOS host)
+        if: matrix.os == 'macos-15'
+        run: |
+          nix develop --command cargo build -p anneal-cli
+          nix develop --command ./target/debug/anneal build //:anneal
+          nix develop --command ./target/debug/anneal cache stats
+          nix develop --command ./target/debug/anneal cache gc --dry-run
+
       - name: Resolve toolchain manifest
         if: matrix.os == 'ubuntu-24.04'
         id: toolchain_manifest

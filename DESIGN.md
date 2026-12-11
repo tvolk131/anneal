@@ -41,14 +41,16 @@ Anneal evaluates a restricted Starlark BUILD surface in three conceptual stages:
 3. **Execution** schedules the resulting action graph, materializes inputs, runs commands,
    captures outputs, and records reusable results.
 
-The phases are structurally separate today. Analysis-time `QuerySpec` infrastructure can run
-sealed, cached native-tool queries, but no production rule uses it yet. Generated content can
-be consumed by execution actions; content that must reshape the target graph requires an
+The phases are structurally separate today. Analysis-time `QuerySpec` infrastructure runs
+sealed, cached native-tool queries (`cargo_workspace` queries `cargo metadata --no-deps`
+when an executor is wired, with a query-free manifest fallback). Generated content can be
+consumed by execution actions; content that must reshape the target graph requires an
 explicit materialization/re-analysis workflow or future staged analysis.
 
-Ordinary `build` and `test` currently execute the analyzed action set. Demand-driven output
-pruning is not implemented. `materialize` is narrower: it selects the producer subgraph for
-the routed files needed by the requested consumer.
+Ordinary `build` and `test` execute only the demanded action subgraph (backward reachability
+from the target's exposed providers, plus `results.txt` test terminals for `test`).
+`materialize` is narrower: it selects the producer subgraph for the routed files needed by
+the requested consumer.
 
 ## 3. Targets, actions, and artifacts
 
@@ -59,8 +61,10 @@ Artifacts have symbolic identity before execution and content identity after cap
 generated artifact can therefore move from one native-tool boundary into another without
 being checked into source control or discovered through an ambient worktree path.
 
-The current routing model supports file-shaped outputs whose paths are known during analysis.
-Dynamic tree artifacts and output sets discovered only after a tool runs remain future work.
+The current routing model supports both regular files and directory tree artifacts
+(`ArtifactKind::File` / `ArtifactKind::Tree`, captured as mtime-free canonical manifests
+in the CAS) whose paths are declared during analysis. Output sets whose top-level paths are
+discovered only after a tool runs remain future work.
 
 ## 4. Generated-file routing and materialization
 
@@ -95,12 +99,15 @@ warm directories and snapshot handling, live in
 
 The local `.anneal` store is owned by the `anneal-store` crate: a transportable,
 content-addressed half (`store/`) and a machine-bound half (`local/`), with a single
-capability-guarded workspace lock, lock-free readers over immutable files, and a
-crash-safety model pinned by crash-injection tests (see the
+capability-guarded workspace lock, lock-free readers over immutable files, crash-safe
+pointer-first mark-and-sweep garbage collection (`anneal cache stats` / `anneal cache gc`),
+and a crash-safety model pinned by crash-injection tests (see the
 [anneal-store proposal](docs/proposals/anneal-store.md)). Cache entries record provenance
-and a computed trust tier. `--require-enforced` can impose a minimum enforcement floor.
-`Promotable` currently records eligibility only; no remote backend uploads or downloads
-entries.
+and a computed trust tier. `--require-enforced` imposes a minimum enforcement floor locally
+and on downloaded remote entries. When an HTTP remote cache is configured (`--remote-cache` /
+`ANNEAL_REMOTE_CACHE`), only `Promotable` entries are uploaded (blobs first, entry last),
+every downloaded blob is SHA-256 verified before local CAS admission, and transport or
+verification failures fail open to local execution.
 
 An action-cache hit must be observationally interchangeable with executing the same action.
 Persistent native-tool state follows the same correctness-neutral invariant: warm and cold
@@ -142,13 +149,17 @@ target between action contracts and cause a rebuild.
 
 ## 9. Current first-party rule boundary
 
-- `cargo_workspace` wraps a Cargo workspace as a coarse unit, uses pinned Nix toolchains,
-  manages warm `target/` state, and splits test compilation from execution.
-- `pnpm_workspace` performs frozen offline installation into managed state and runs declared
-  scripts.
-- `nickel_eval` evaluates a self-contained Nickel source and exposes a selected serialized
-  output.
-- `filegroup`, `alias`, and `genrule` provide generic graph and routing primitives.
+- `cargo_workspace` wraps a Cargo workspace as a coarse unit, uses pinned Nix, `anneal.toml`,
+  or explicit host toolchains, manages warm `target/` state, and splits library unit-test,
+  binary unit-test, and per-integration-binary compilation from execution.
+- `pnpm_workspace` fetches SHA-512 SRI-pinned npm tarballs, performs frozen offline
+  installation into managed state, and runs declared scripts (with optional `output_dirs` and
+  `deterministic = True`).
+- `nickel_eval` evaluates a Nickel source (with optional multi-file `srcs` imports) and
+  exposes a selected serialized output.
+- `filegroup`, `alias`, and `genrule` (supporting `out_dirs`, `toolchains`, and
+  `deterministic = True`, composable via Starlark `load("//pkg:file.bzl", ...)` macros)
+  provide generic graph and routing primitives.
 
 The [README status matrix](README.md#current-implementation-status) is the authoritative list
 of limitations for each rule.

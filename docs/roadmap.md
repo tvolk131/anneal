@@ -10,22 +10,30 @@ written down.
 
 ## Now — the current product
 
-Anneal currently provides a local build-system vertical slice:
+Anneal currently provides a usable pre-1.0 polyglot build system:
 
-- an explicit target and action graph across Cargo, pnpm, Nickel, and generic rules;
-- generated-file routing between native-tool boundaries;
-- explicit worktree materialization for generated inputs needed by IDEs or unwrapped tools;
-- sandboxed actions with Linux `Enforced` and macOS `LoudBestEffort` grades;
-- a local content-addressed store and exact action-result cache;
-- managed warm state for selected native tools;
+- an explicit target and action graph across Cargo, pnpm, Nickel, and generic rules, composable
+  through Starlark `.bzl` macros (`load()`);
+- generated file and directory-tree (`out_dirs` / `output_dirs`) routing between native-tool
+  boundaries;
+- explicit worktree materialization (`anneal materialize`) for generated inputs needed by IDEs
+  or unwrapped tools;
+- sandboxed actions with Linux `Enforced` (`bwrap`) and macOS `LoudBestEffort` (Seatbelt)
+  grades, plus process-group signal cancellation and actionable sandbox-denial hints;
+- a crash-safe local store (`anneal-store`) with `anneal cache stats` and pointer-first
+  mark-and-sweep `anneal cache gc`;
+- a trust-enforced HTTP remote cache (`--remote-cache`, `Promotable`-only upload, SHA-256
+  verify-before-admit, `--require-enforced` provenance floor, fail-open);
+- managed warm state and phase-separated state (`cargo-vendor`, `node_modules`) for native tools;
 - focus-cone execution based on local Git status;
-- the CI oracle form of `affected` (`--base` merge-base scoping, `--format json`)
-  plus dependency-impact and shortest-path queries through `affected` and `why`;
-- Nix-manifest-backed first-party toolchains and pinned fixed-output downloads.
+- `anneal run`, `anneal test --base`, `anneal affected --base --explain --format json`, and
+  `anneal why [--all]`;
+- three-tier toolchains: Nix manifest, workspace `anneal.toml` SHA-256 pinned archives/local
+  roots, and explicit local-only `--host-toolchains`, plus native SHA-256/SHA-512 fixed-output
+  downloads.
 
-The current product is pre-1.0. It requires Nix for the supported adopter path, has no remote
-cache or store garbage collection, and has correctness-hardening work listed in
-[`TODO.md`](../TODO.md). Ordinary builds execute the demanded action subgraph.
+The current product is pre-1.0. Remaining hardening, benchmark, and ecosystem-completeness work
+is tracked in [`TODO.md`](../TODO.md). Ordinary builds execute the demanded action subgraph.
 
 ## Next — production confidence
 
@@ -71,10 +79,10 @@ These capabilities are plausible extensions, but are not required to validate th
 
 ### Shared cache
 
-A remote/shared cache follows only after action identity, local cache correctness, provenance,
-admission rules, retention, and poisoning tests are production-ready. The initial goal is
-shared exact outputs and portable ecosystem stores, not transportation of native working
-directories.
+The baseline content-addressed HTTP remote cache (`--remote-cache`, `Promotable`-only upload,
+SHA-256 verification before local CAS admission, enforcement-floor gating, and fail-open
+resilience) is implemented. Additional transports (S3-compatible / GitHub Actions cache) and
+portable ecosystem stores remain future extensions.
 
 See [`proposals/remote-cache.md`](proposals/remote-cache.md).
 

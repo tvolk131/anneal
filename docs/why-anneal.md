@@ -196,7 +196,9 @@ Dependency-impact and path queries are available separately:
 
 ```console
 anneal why //app:binary //lib:generated_config
+anneal why --all //app:binary //lib:generated_config
 anneal why //app:binary --since origin/main
+anneal affected --base origin/main --explain
 ```
 
 Both `affected` forms (`--base`, and the literal-ref `--since`) include untracked-but-
@@ -219,8 +221,8 @@ It chooses a middle tradeoff:
 | Hidden inputs | Denied by the declared sandbox boundary, subject to platform grade |
 | Reuse | Exact local action results plus selected warm native state |
 | Generated files | Build artifacts with optional explicit worktree materialization |
-| Distribution | Local only; no shared cache or remote executor |
-| Toolchains | Closure-complete Nix manifest for the supported path |
+| Distribution | Content-addressed HTTP remote cache (verify-before-admit, `Promotable`-only upload, fail-open); no remote execution |
+| Toolchains | Nix manifest (closure-complete), workspace `anneal.toml` SHA-256 pinned archives/local roots, or explicit local-only `--host-toolchains` |
 
 The bet is that teams can accept conservative over-rebuilding during adoption more readily than
 silent stale reuse or a wholesale ecosystem conversion.
@@ -232,14 +234,13 @@ organization-wide build platform.
 
 Important current boundaries include:
 
-- no remote/shared cache or remote execution;
-- no store garbage collection or retention policy;
-- no automatic onboarding or Anneal-managed tool provisioning;
-- no general input-sensing or trust-explanation command;
+- no remote execution (HTTP remote cache is available; S3/GHA transports remain planned);
+- no automatic `anneal init` onboarding wizard;
+- no general input-sensing (`anneal sense`) or trust-explanation (`--explain-trust`) command;
 - no Linux VM execution path on macOS;
-- coarse first-party rule granularity and incomplete ecosystem coverage;
-- known cache-identity and persistent-state hardening tasks listed in
-  [`TODO.md`](../TODO.md).
+- coarse first-party rule granularity and incomplete ecosystem coverage (e.g. non-crates.io git
+  dependencies in Cargo fetch mode, JS lifecycle/native scripts in pnpm);
+- remaining correctness-neutrality and diagnostics work tracked in [`TODO.md`](../TODO.md).
 
 Those limits do not erase the implemented vertical slice. They define the boundary within
 which Anneal's current claims can be evaluated honestly.
