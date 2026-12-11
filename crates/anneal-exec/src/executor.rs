@@ -2,35 +2,38 @@
 //!
 //! [`Executor::execute`] is the kernel's entire public surface. The orchestration
 //! is: **check the cache → (miss) materialize inputs → run in the sandbox → capture
-//! outputs → record the cache entry.** A caller never touches the materializer,
+//! outputs → record the cache entry.** A caller never touches staging,
 //! sandbox, or cache directly.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
-use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::process::{Child, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anneal_action::{
-    action_digest, Action, ActionError, CachePolicy, ExecutionMode, InputSource, QueryError,
-    QueryResult, QueryRunner, QuerySpec,
+    action_digest, Action, ArtifactKind, CachePolicy, ExecutionMode, ExpectedHash, InputSource,
+    QueryError, QueryResult, QueryRunner, QuerySpec, StateAccess,
 };
 use anneal_cas::Cas;
-use anneal_core::Digest;
+use anneal_core::{Digest, Sha512Digest};
 use anneal_store::{
     Provenance, Recovered, Store, StoredResult, Verify, WarmManifest, WorkspaceGuard,
 };
 
+use crate::error::ExecError;
 use crate::fetch;
-use crate::materializer;
+use crate::process::{
+    drain, is_cancelled, isolate_process_group, run_command, tail, wait_with_timeout,
+};
 use crate::query::{query_identity, query_key, QUERY_STDOUT};
+use crate::remote::{RemoteCache, RemoteCacheConfig};
 use crate::sandbox::{self, SandboxSpec};
+use crate::scheduler::{self, default_parallelism};
+use crate::staging;
 use crate::trust::{self, EnforcementGrade};
 use crate::warm;
 
@@ -71,7 +74,7 @@ impl ActionResult {
 
     /// A synthesized "never ran" result for an action whose dependency chain
     /// failed at `root`.
-    fn skipped(root: String) -> Self {
+    pub(crate) fn skipped(root: String) -> Self {
         ActionResult {
             exit_code: -1,
             outputs: BTreeMap::new(),
@@ -146,6 +149,11 @@ pub struct LocalExecutor {
     /// mandatory CI posture, since a weakly-enforced run quietly populating even
     /// the local cache undermines what its entries can later be promoted as.
     require_enforced: bool,
+    /// Optional content-addressed HTTP remote cache (`docs/proposals/remote-cache.md`).
+    /// Only `CacheTier::Promotable` entries are uploaded; every downloaded blob
+    /// is SHA-256 verified before entering the local CAS; remote failures always
+    /// fail open to local execution.
+    remote: Option<RemoteCache>,
 }
 
 impl LocalExecutor {
@@ -174,7 +182,14 @@ impl LocalExecutor {
             timings: None,
             warm_reuse: true,
             require_enforced: false,
+            remote: None,
         }
+    }
+
+    /// Attach a content-addressed HTTP remote cache.
+    pub fn with_remote_cache(mut self, config: RemoteCacheConfig) -> Self {
+        self.remote = Some(RemoteCache::new(config));
+        self
     }
 
     /// Enable the §2.8 enforcement floor: sealed execution fails on any platform
@@ -198,7 +213,8 @@ impl LocalExecutor {
         }
     }
 
-    /// Fail sealed execution when the platform grade is below the configured floor.
+    /// Fail sealed execution when the platform grade is below the configured floor
+    /// or when a host-probed (unpinned) toolchain is attached under `--require-enforced`.
     fn check_enforcement_floor(&self, action: &Action) -> Result<(), ExecError> {
         if !self.require_enforced || !matches!(action.execution_mode(), ExecutionMode::Sealed) {
             return Ok(());
@@ -206,6 +222,11 @@ impl LocalExecutor {
         let grade = sandbox::sealed_enforcement_grade();
         if grade < EnforcementGrade::Enforced {
             return Err(ExecError::EnforcementBelowFloor { grade });
+        }
+        if let Some(tc) = action.toolchains().values().find(|t| t.is_host_probed()) {
+            return Err(ExecError::HostToolchainUnderEnforcementFloor {
+                toolchain: tc.name().to_owned(),
+            });
         }
         Ok(())
     }
@@ -271,7 +292,7 @@ impl LocalExecutor {
     /// merely non-zero exit, which is a normal result) the scheduler stops dispatching
     /// new work, lets in-flight actions drain, and returns that error.
     pub fn execute_graph(&self, actions: &[Action]) -> Result<Vec<ActionResult>, ExecError> {
-        self.run_graph(actions, None)
+        scheduler::run_graph(self, self.parallelism, actions, None)
     }
 
     /// Like [`execute_graph`](Self::execute_graph), but `observe` is called once
@@ -287,323 +308,41 @@ impl LocalExecutor {
         actions: &[Action],
         observe: &ProgressFn<'_>,
     ) -> Result<Vec<ActionResult>, ExecError> {
-        self.run_graph(actions, Some(observe))
-    }
-
-    fn run_graph(
-        &self,
-        actions: &[Action],
-        observer: Option<&ProgressFn<'_>>,
-    ) -> Result<Vec<ActionResult>, ExecError> {
-        if actions.is_empty() {
-            return Ok(Vec::new());
-        }
-        for action in actions {
-            guard_valid(action)?;
-        }
-        let edges = build_edges(actions)?;
-        let workers = self.parallelism.min(actions.len()).max(1);
-
-        let state = Mutex::new(SchedState::new(actions.len(), &edges));
-        let progress = Condvar::new();
-
-        thread::scope(|scope| {
-            for _ in 0..workers {
-                scope.spawn(|| {
-                    while let Some((idx, resolved)) = next_task(&state, &progress, actions) {
-                        let outcome = self.execute(&resolved);
-                        let finished = complete(&state, &progress, &edges, actions, idx, outcome);
-                        // Report off-lock: snapshot the just-finalized results
-                        // (the executed action plus any skips it cascaded) under
-                        // a brief lock, then invoke the observer without holding
-                        // it. Cloning is gated behind an actual observer, so the
-                        // unobserved path (tests, bench) pays nothing.
-                        if let Some(observe) = observer {
-                            let snapshots: Vec<(usize, ActionResult)> = {
-                                let st = state.lock().unwrap();
-                                finished
-                                    .iter()
-                                    .map(|&i| (i, st.results[i].clone().expect("finalized")))
-                                    .collect()
-                            };
-                            for (i, result) in snapshots {
-                                observe(&actions[i], &result);
-                            }
-                        }
-                    }
-                });
-            }
-        });
-
-        let mut state = state.into_inner().unwrap();
-        if let Some(err) = state.failed.take() {
-            return Err(err);
-        }
-        // Every action finished — ran, failed, or was skipped → every slot is
-        // filled. Failure is per-action data, not an `Err`.
-        Ok(state.results.into_iter().map(Option::unwrap).collect())
+        scheduler::run_graph(self, self.parallelism, actions, Some(observe))
     }
 }
 
-/// The dependency DAG of an action graph, as forward and reverse adjacency by index.
-struct Edges {
-    /// `deps[i]` = indices `i` depends on (its dependencies must finish before it runs).
-    deps: Vec<Vec<usize>>,
-    /// `dependents[i]` = indices that depend on `i` (unblocked when `i` finishes).
-    dependents: Vec<Vec<usize>>,
+/// Derive the snapshot-store slot key for one `path` within a state `key`.
+/// Multi-path states (e.g., `["node_modules", ".pnpm-store"]` or `["vendor", ".cargo"]`)
+/// must never overwrite one another's snapshot index entry.
+fn snapshot_slot_key(state_key: &Digest, path: &std::path::Path) -> Digest {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"anneal-snap-slot-v1\n");
+    buf.extend_from_slice(state_key.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(path.to_string_lossy().as_bytes());
+    Digest::of(&buf)
 }
 
-/// Derive the dependency edges of an action graph from two sources (§ parallel-execution
-/// design): **data edges** — an [`InputSource::Output`] makes the consumer depend on the
-/// producer — and **snapshot-owner edges** — a [`CachePolicy::SnapshotConsuming`] action
-/// depends on the [`CachePolicy::SnapshotBased`] action that *owns* (saves) the snapshot
-/// for its `snapshot_key`, since it cannot restore a snapshot that has not been saved.
-/// This is the one place snapshot ordering is reconstructed; promoting it to a declared
-/// edge in the action model is deferred (see TODO).
-fn build_edges(actions: &[Action]) -> Result<Edges, ExecError> {
-    // action name -> index, for resolving data edges.
-    let mut by_name: HashMap<&str, usize> = HashMap::with_capacity(actions.len());
-    for (i, a) in actions.iter().enumerate() {
-        by_name.insert(a.name(), i);
+/// Derive the warm-directory key for an action with a state owner (`Produce` or `Mutate`).
+/// Includes any `Read` phase-separated state keys so a change to a read state (e.g.,
+/// `cargo-vendor`) cold-populates a fresh warm dir with the new read state.
+fn warm_dir_key(action: &Action) -> Digest {
+    let owner = action
+        .state_owner()
+        .expect("warm_dir_key requires a state owner (Produce or Mutate)");
+    let mut read_keys: Vec<Digest> = action.read_states().map(|s| s.key).collect();
+    if read_keys.is_empty() {
+        return owner.key;
     }
-    // snapshot key -> the index of its owning SnapshotBased action.
-    let mut owner_of: HashMap<Digest, usize> = HashMap::new();
-    for (i, a) in actions.iter().enumerate() {
-        if a.cache_policy() == CachePolicy::SnapshotBased {
-            if let Some(key) = a.snapshot_key() {
-                owner_of.insert(key, i);
-            }
-        }
+    read_keys.sort();
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"anneal-warm-key-v1\n");
+    buf.extend_from_slice(owner.key.as_bytes());
+    for rk in read_keys {
+        buf.extend_from_slice(rk.as_bytes());
     }
-
-    let mut deps: Vec<Vec<usize>> = vec![Vec::new(); actions.len()];
-    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); actions.len()];
-    let add_edge =
-        |from: usize, to: usize, deps: &mut Vec<Vec<usize>>, dependents: &mut Vec<Vec<usize>>| {
-            // `from` depends on `to`; dedup so a multi-output producer is listed once.
-            if from != to && !deps[from].contains(&to) {
-                deps[from].push(to);
-                dependents[to].push(from);
-            }
-        };
-
-    for (i, a) in actions.iter().enumerate() {
-        // Data edges.
-        for input in a.inputs().values() {
-            if let InputSource::Output {
-                action: producer,
-                name,
-            } = &input.source
-            {
-                let &p =
-                    by_name
-                        .get(producer.as_str())
-                        .ok_or_else(|| ExecError::UnresolvedInput {
-                            action: producer.clone(),
-                            output: name.clone(),
-                        })?;
-                add_edge(i, p, &mut deps, &mut dependents);
-            }
-        }
-        // Snapshot-owner edge.
-        if a.cache_policy() == CachePolicy::SnapshotConsuming {
-            if let Some(key) = a.snapshot_key() {
-                if let Some(&owner) = owner_of.get(&key) {
-                    add_edge(i, owner, &mut deps, &mut dependents);
-                }
-                // No owner in this graph → a cold-start restore, which the snapshot
-                // store handles gracefully; nothing to order against.
-            }
-        }
-    }
-
-    Ok(Edges { deps, dependents })
-}
-
-/// Mutable scheduler state, guarded by one mutex; workers coordinate via a condvar.
-struct SchedState {
-    /// Remaining unfinished dependencies per action; an action is ready at 0.
-    pending: Vec<usize>,
-    /// Indices ready to dispatch (all dependencies finished).
-    ready: Vec<usize>,
-    /// Producer output → content digest, accumulated as actions complete.
-    produced: HashMap<(String, String), Digest>,
-    /// Per-index results, filled on completion; `None` until then.
-    results: Vec<Option<ActionResult>>,
-    /// Actions still to complete (success path). Reaches 0 iff the whole graph ran.
-    remaining: usize,
-    /// Actions currently executing.
-    running: usize,
-    /// First execution error; once set, no new work is dispatched.
-    failed: Option<ExecError>,
-    /// Per-action doom marker: the *root* failed action whose failure makes
-    /// this action unrunnable (its inputs can never resolve). Set on the
-    /// dependents of every failed or skipped action; when a doomed action's
-    /// last dependency finishes it is completed as skipped instead of run.
-    doomed: Vec<Option<String>>,
-}
-
-impl SchedState {
-    fn new(n: usize, edges: &Edges) -> Self {
-        let pending: Vec<usize> = edges.deps.iter().map(Vec::len).collect();
-        // Seed the ready set with every action that has no dependencies.
-        let ready: Vec<usize> = (0..n).filter(|&i| pending[i] == 0).collect();
-        SchedState {
-            pending,
-            ready,
-            produced: HashMap::new(),
-            results: (0..n).map(|_| None).collect(),
-            remaining: n,
-            running: 0,
-            failed: None,
-            doomed: vec![None; n],
-        }
-    }
-}
-
-/// Claim the next ready action under the lock, resolving its [`InputSource::Output`]
-/// inputs against outputs produced so far. Blocks until work is available, and returns
-/// `None` when the worker should exit: the graph is done, an error was recorded, or no
-/// progress is possible (a cycle — defensive; analysis emits a DAG).
-fn next_task(
-    state: &Mutex<SchedState>,
-    progress: &Condvar,
-    actions: &[Action],
-) -> Option<(usize, Action)> {
-    let mut st = state.lock().unwrap();
-    loop {
-        if st.failed.is_some() || st.remaining == 0 {
-            return None;
-        }
-        if let Some(idx) = st.ready.pop() {
-            match resolve_action(&actions[idx], &st.produced) {
-                Ok(resolved) => {
-                    st.running += 1;
-                    return Some((idx, resolved));
-                }
-                Err(e) => {
-                    // A *successful* dependency lacks the referenced output name —
-                    // a malformed graph (failed dependencies never get here; their
-                    // dependents are completed as skipped). Abort the run.
-                    st.failed.get_or_insert(e);
-                    progress.notify_all();
-                    return None;
-                }
-            }
-        }
-        if st.running == 0 {
-            // Nothing ready and nothing running, yet work remains: the only way that
-            // happens is an unsatisfiable dependency cycle.
-            st.failed.get_or_insert(ExecError::DependencyCycle);
-            progress.notify_all();
-            return None;
-        }
-        st = progress.wait(st).unwrap();
-    }
-}
-
-/// Record an action's outcome under the lock and settle its dependents. A non-zero
-/// exit is a normal result: the action's transitive dependents are completed as
-/// **skipped** (their inputs can never resolve), independent subgraphs keep
-/// running, and the whole run still returns `Ok` — failure is data, reported
-/// per action. Only an `Err` (an infrastructure error: spawn, I/O, a malformed
-/// graph) aborts the run. Returns the indices finalized by this call — the
-/// executed action plus any it cascaded into skips — for streamed reporting.
-fn complete(
-    state: &Mutex<SchedState>,
-    progress: &Condvar,
-    edges: &Edges,
-    actions: &[Action],
-    idx: usize,
-    outcome: Result<ActionResult, ExecError>,
-) -> Vec<usize> {
-    let mut st = state.lock().unwrap();
-    st.running -= 1;
-    let finished = match outcome {
-        Err(e) => {
-            st.failed.get_or_insert(e);
-            Vec::new()
-        }
-        Ok(result) => finish(&mut st, edges, actions, idx, result),
-    };
-    progress.notify_all();
-    finished
-}
-
-/// Record a finished action — a real result or a synthesized skip — and settle
-/// its dependents. Iterative, because a failure cascades: each dependent whose
-/// dependencies have now all finished either becomes ready (clean) or is itself
-/// finished as skipped (doomed), which in turn settles *its* dependents. Skips
-/// carry the **root** failed action's name, not the nearest skipped link, so
-/// every skip in a chain points at the one action worth reading.
-fn finish(
-    st: &mut SchedState,
-    edges: &Edges,
-    actions: &[Action],
-    idx: usize,
-    result: ActionResult,
-) -> Vec<usize> {
-    let mut finished = Vec::new();
-    let mut stack = vec![(idx, result)];
-    while let Some((i, result)) = stack.pop() {
-        for (output_name, digest) in &result.outputs {
-            st.produced
-                .insert((actions[i].name().to_owned(), output_name.clone()), *digest);
-        }
-        // What this action's dependents inherit: a skip propagates its root;
-        // a fresh failure starts one.
-        let doom = if result.success() {
-            None
-        } else {
-            Some(
-                result
-                    .skipped_dependency
-                    .clone()
-                    .unwrap_or_else(|| actions[i].name().to_owned()),
-            )
-        };
-        st.results[i] = Some(result);
-        st.remaining -= 1;
-        finished.push(i);
-        for &dep in &edges.dependents[i] {
-            if let Some(root) = &doom {
-                st.doomed[dep].get_or_insert_with(|| root.clone());
-            }
-            st.pending[dep] -= 1;
-            if st.pending[dep] == 0 {
-                match st.doomed[dep].clone() {
-                    Some(root) => stack.push((dep, ActionResult::skipped(root))),
-                    None => st.ready.push(dep),
-                }
-            }
-        }
-    }
-    finished
-}
-
-/// The machine's available parallelism, or 1 if it cannot be determined.
-fn default_parallelism() -> usize {
-    std::thread::available_parallelism()
-        .map(NonZeroUsize::get)
-        .unwrap_or(1)
-}
-
-/// Return a copy of `action` with every [`InputSource::Output`] resolved to
-/// the concrete blob produced earlier in the run (the model owns the
-/// mutation; this supplies the produced-output lookup).
-fn resolve_action(
-    action: &Action,
-    produced: &HashMap<(String, String), Digest>,
-) -> Result<Action, ExecError> {
-    let mut resolved = action.clone();
-    resolved
-        .resolve_outputs_with(|producer, name| {
-            produced
-                .get(&(producer.to_owned(), name.to_owned()))
-                .copied()
-        })
-        .map_err(ExecError::InvalidAction)?;
-    Ok(resolved)
+    Digest::of(&buf)
 }
 
 impl LocalExecutor {
@@ -627,7 +366,7 @@ impl LocalExecutor {
     fn run_fixed_output(
         &self,
         action: &Action,
-        expected: Digest,
+        expected: ExpectedHash,
     ) -> Result<ActionResult, ExecError> {
         // The pin is a single digest, so a FOD pins exactly one artifact.
         if action.outputs().len() != 1 {
@@ -637,59 +376,218 @@ impl LocalExecutor {
             });
         }
         let out_name = action.outputs().keys().next().unwrap().clone();
+        let key = action_digest(action);
 
-        // Cache by output content: the pinned blob is present ⇒ nothing to fetch.
-        if self.store.cas().has(&expected) {
-            return Ok(ActionResult {
-                exit_code: 0,
-                outputs: BTreeMap::from([(out_name, expected)]),
-                cache_hit: true,
-                provenance: Some(self.provenance_for(action)),
-                skipped_dependency: None,
-                failure_output: None,
-            });
+        // Cache hit check (local store first, then remote cache if configured):
+        // - SHA-256 pins directly address the CAS blob.
+        // - SHA-512 SRI pins resolve through the action cache (verified against CAS).
+        match expected {
+            ExpectedHash::Sha256(expected_digest) => {
+                if self.store.cas().has(&expected_digest) {
+                    return Ok(ActionResult {
+                        exit_code: 0,
+                        outputs: BTreeMap::from([(out_name, expected_digest)]),
+                        cache_hit: true,
+                        provenance: Some(self.provenance_for(action)),
+                        skipped_dependency: None,
+                        failure_output: None,
+                    });
+                }
+                if let Some(remote) = &self.remote {
+                    match remote.fetch_blob(self.store.cas(), &expected_digest) {
+                        Ok(true) => {
+                            return Ok(ActionResult {
+                                exit_code: 0,
+                                outputs: BTreeMap::from([(out_name, expected_digest)]),
+                                cache_hit: true,
+                                provenance: Some(self.provenance_for(action)),
+                                skipped_dependency: None,
+                                failure_output: None,
+                            });
+                        }
+                        Ok(false) => {}
+                        Err(msg) => {
+                            eprintln!(
+                                "warning: remote cache FOD fetch failed for {} ({msg}); falling back to upstream",
+                                action.name()
+                            );
+                        }
+                    }
+                }
+            }
+            ExpectedHash::Sha512(expected_512) => {
+                if let Some(stored) =
+                    self.store
+                        .actions()
+                        .lookup_verified(&key, self.store.cas(), Verify::Stats)?
+                {
+                    if stored.outputs.contains_key(&out_name) {
+                        return Ok(ActionResult {
+                            exit_code: stored.exit_code,
+                            outputs: stored.outputs,
+                            cache_hit: true,
+                            provenance: stored.provenance,
+                            skipped_dependency: None,
+                            failure_output: None,
+                        });
+                    }
+                }
+                if let Some(remote) = &self.remote {
+                    match remote.fetch_action(&key, action, self.store.cas(), false) {
+                        Ok(Some(stored)) => {
+                            if let Some(&cas_digest) = stored.outputs.get(&out_name) {
+                                let verified = self
+                                    .store
+                                    .cas()
+                                    .get(&cas_digest)?
+                                    .is_some_and(|b| Sha512Digest::of(&b) == expected_512);
+                                if verified {
+                                    self.guard.actions().insert(&key, &stored)?;
+                                    return Ok(ActionResult {
+                                        exit_code: stored.exit_code,
+                                        outputs: stored.outputs,
+                                        cache_hit: true,
+                                        provenance: stored.provenance,
+                                        skipped_dependency: None,
+                                        failure_output: None,
+                                    });
+                                }
+                                eprintln!(
+                                    "warning: remote cache SHA-512 FOD mismatch for {}; falling back to upstream",
+                                    action.name()
+                                );
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(msg) => {
+                            eprintln!(
+                                "warning: remote cache FOD fetch failed for {} ({msg}); falling back to upstream",
+                                action.name()
+                            );
+                        }
+                    }
+                }
+            }
         }
 
-        // Miss, native fetch (§FOD): the executor downloads in-process — no
-        // sandbox, no toolchain, embedded Mozilla roots — and the pin is the
-        // sole arbiter of what enters the CAS. `put` returns the actual digest;
-        // a wrong-hash blob in the CAS is harmless (it simply isn't `expected`).
+        // Miss, native fetch: download in-process (rustls + embedded Mozilla roots),
+        // verify against `expected` before admitting to the CAS.
         if let Some(url) = &action.fetch_url() {
             let bytes = fetch::download(url).map_err(|error| ExecError::Fetch {
                 action: action.name().to_owned(),
                 error,
             })?;
-            let actual = self.store.cas().put(&bytes)?;
-            if actual != expected {
-                return Err(ExecError::FixedOutputMismatch { expected, actual });
-            }
+            let provenance = self.provenance_for(action);
+            let cas_digest = match expected {
+                ExpectedHash::Sha256(exp) => {
+                    let actual = Digest::of(&bytes);
+                    if actual != exp {
+                        return Err(ExecError::FixedOutputMismatch {
+                            expected: ExpectedHash::Sha256(exp),
+                            actual: ExpectedHash::Sha256(actual),
+                        });
+                    }
+                    let d = self.store.cas().put(&bytes)?;
+                    if let Some(remote) = &self.remote {
+                        if let Err(msg) = remote.upload_blob(self.store.cas(), &d) {
+                            eprintln!(
+                                "warning: remote cache FOD upload failed for {} ({msg})",
+                                action.name()
+                            );
+                        }
+                    }
+                    d
+                }
+                ExpectedHash::Sha512(exp) => {
+                    let actual = Sha512Digest::of(&bytes);
+                    if actual != exp {
+                        return Err(ExecError::FixedOutputMismatch {
+                            expected: ExpectedHash::Sha512(exp),
+                            actual: ExpectedHash::Sha512(actual),
+                        });
+                    }
+                    let d = self.store.cas().put(&bytes)?;
+                    let stored = StoredResult {
+                        exit_code: 0,
+                        outputs: BTreeMap::from([(out_name.clone(), d)]),
+                        provenance: Some(provenance.clone()),
+                    };
+                    self.guard.actions().insert(&key, &stored)?;
+                    if let Some(remote) = &self.remote {
+                        if let Err(msg) =
+                            remote.upload_action(&key, action, &stored, self.store.cas())
+                        {
+                            eprintln!(
+                                "warning: remote cache FOD upload failed for {} ({msg})",
+                                action.name()
+                            );
+                        }
+                    }
+                    d
+                }
+            };
             return Ok(ActionResult {
                 exit_code: 0,
-                outputs: BTreeMap::from([(out_name, expected)]),
+                outputs: BTreeMap::from([(out_name, cas_digest)]),
                 cache_hit: false,
-                provenance: Some(self.provenance_for(action)),
+                provenance: Some(provenance),
                 skipped_dependency: None,
                 failure_output: None,
             });
         }
 
-        // Miss, command form: fetch in a sandbox (network permitted by the capability;
-        // no snapshot restore/save). `capture` already stored the produced bytes in the
-        // CAS under their *actual* digest — a wrong-hash blob there is harmless, it
-        // simply isn't `expected` — so we only need to check that digest against the pin.
-        let result = self.run_core(action, self.sandbox_root(&expected), false, false)?;
+        // Miss, command form: fetch in a sandbox (network permitted by capability).
+        let result = self.run_core(action, self.sandbox_root(&key), false, false)?;
         if result.exit_code != 0 {
-            // The fetch command itself failed (e.g. the artifact is unreachable). Surface
-            // it as the failed result rather than a hash mismatch.
             return Ok(result);
         }
-        let actual = result
+        let actual_cas = result
             .outputs
             .get(&out_name)
             .copied()
             .expect("a successful run captured the single declared output");
-        if actual != expected {
-            return Err(ExecError::FixedOutputMismatch { expected, actual });
+        match expected {
+            ExpectedHash::Sha256(exp) => {
+                if actual_cas != exp {
+                    return Err(ExecError::FixedOutputMismatch {
+                        expected: ExpectedHash::Sha256(exp),
+                        actual: ExpectedHash::Sha256(actual_cas),
+                    });
+                }
+                if let Some(remote) = &self.remote {
+                    if let Err(msg) = remote.upload_blob(self.store.cas(), &actual_cas) {
+                        eprintln!(
+                            "warning: remote cache FOD upload failed for {} ({msg})",
+                            action.name()
+                        );
+                    }
+                }
+            }
+            ExpectedHash::Sha512(exp) => {
+                let bytes = self.store.cas().get(&actual_cas)?.unwrap_or_default();
+                let actual = Sha512Digest::of(&bytes);
+                if actual != exp {
+                    return Err(ExecError::FixedOutputMismatch {
+                        expected: ExpectedHash::Sha512(exp),
+                        actual: ExpectedHash::Sha512(actual),
+                    });
+                }
+                let stored = StoredResult {
+                    exit_code: 0,
+                    outputs: result.outputs.clone(),
+                    provenance: result.provenance.clone(),
+                };
+                self.guard.actions().insert(&key, &stored)?;
+                if let Some(remote) = &self.remote {
+                    if let Err(msg) = remote.upload_action(&key, action, &stored, self.store.cas())
+                    {
+                        eprintln!(
+                            "warning: remote cache FOD upload failed for {} ({msg})",
+                            action.name()
+                        );
+                    }
+                }
+            }
         }
         Ok(result)
     }
@@ -698,23 +596,36 @@ impl LocalExecutor {
         &self,
         action: &Action,
         root: PathBuf,
-        restore: bool,
-        save: bool,
+        restore_owner: bool,
+        save_owner: bool,
     ) -> Result<ActionResult, ExecError> {
         let started = Instant::now();
         if root.exists() {
             let _ = fs::remove_dir_all(&root);
         }
-        let prepared = materializer::prepare_at(self.store.cas(), action, root)?;
+        let prepared = staging::prepare_at(self.store.cas(), action, root)?;
         let t_materialize = started.elapsed();
 
         let restore_start = Instant::now();
-        if restore {
-            if let Some(key) = action.snapshot_key() {
-                for path in action.snapshot_paths() {
+        // Phase-separated `Read` states are required inputs — always restore them.
+        for state in action.read_states() {
+            for path in &state.paths {
+                let slot = snapshot_slot_key(&state.key, path);
+                self.store.snapshots().restore(
+                    self.store.cas(),
+                    &slot,
+                    &prepared.cwd.join(path),
+                )?;
+            }
+        }
+        // Owned state (`Produce` or `Mutate`): restore when requested.
+        if restore_owner {
+            if let Some(owner) = action.state_owner() {
+                for path in &owner.paths {
+                    let slot = snapshot_slot_key(&owner.key, path);
                     self.store.snapshots().restore(
                         self.store.cas(),
-                        &key,
+                        &slot,
                         &prepared.cwd.join(path),
                     )?;
                 }
@@ -738,15 +649,16 @@ impl LocalExecutor {
         let mut t_save = Duration::ZERO;
         let outputs = if exit_code == 0 {
             let capture_start = Instant::now();
-            let captured = materializer::capture(self.store.cas(), action, &prepared)?;
+            let captured = staging::capture(self.store.cas(), action, &prepared)?;
             t_capture = capture_start.elapsed();
-            if save {
+            if save_owner {
                 let save_start = Instant::now();
-                if let Some(key) = action.snapshot_key() {
-                    for path in action.snapshot_paths() {
+                if let Some(owner) = action.state_owner() {
+                    for path in &owner.paths {
+                        let slot = snapshot_slot_key(&owner.key, path);
                         self.store.snapshots().save(
                             self.store.cas(),
-                            &key,
+                            &slot,
                             &prepared.cwd.join(path),
                         )?;
                     }
@@ -822,57 +734,66 @@ impl LocalExecutor {
     /// transaction handle (`anneal-store::WorkspaceGuard::warm`).
     fn run_warm(&self, action: &Action, save: bool) -> Result<ActionResult, ExecError> {
         let started = Instant::now();
-        let skey = action
-            .snapshot_key()
-            .expect("run_warm is only called for snapshot owners, which have a snapshot_key");
+        let owner = action
+            .state_owner()
+            .expect("run_warm is only called for state owners (Produce/Mutate)");
+        let wkey = warm_dir_key(action);
 
-        // Same-key owners share one warm dir; serialize on it (different keys run free).
+        // Same-warm-key owners share one warm dir; serialize on it (different keys run free).
         // The transaction handle holds the key's mutex for the whole BEGIN→COMMIT span.
-        let warm = self.guard.warm(&skey);
+        let warm = self.guard.warm(&wkey);
         let txn = warm.lock();
         let warm_dir = txn.warm_dir();
 
         // The desired declared inputs as path -> digest (the action is already resolved).
-        let desired: BTreeMap<PathBuf, Digest> = action
-            .inputs()
-            .values()
-            .filter_map(|i| match &i.source {
-                InputSource::Blob(d) => Some((i.path.clone(), *d)),
-                InputSource::Output { .. } => None,
-            })
-            .collect();
-        let writable_inputs: BTreeSet<PathBuf> = action
-            .inputs()
-            .values()
-            .filter(|i| i.writable)
-            .map(|i| i.path.clone())
-            .collect();
+        // Tree inputs expand to their regular-file entries so warm sync reconciles them
+        // with per-file mtime fidelity.
+        let mut desired: BTreeMap<PathBuf, Digest> = BTreeMap::new();
+        let mut writable_inputs: BTreeSet<PathBuf> = BTreeSet::new();
+        for input in action.inputs().values() {
+            let InputSource::Blob(d) = &input.source else {
+                continue;
+            };
+            match input.kind {
+                ArtifactKind::File => {
+                    desired.insert(input.path.clone(), *d);
+                    if input.writable {
+                        writable_inputs.insert(input.path.clone());
+                    }
+                }
+                ArtifactKind::Tree => {
+                    for (rel, file_digest) in
+                        anneal_snapshot::tree::files_under(self.store.cas(), d, &input.path)?
+                    {
+                        if input.writable {
+                            writable_inputs.insert(rel.clone());
+                        }
+                        desired.insert(rel, file_digest);
+                    }
+                }
+            }
+        }
 
         // Reuse iff a committed manifest exists AND the working tree is present.
-        // The load is tolerant: a torn manifest degrades (a note is printed,
-        // the good prefix is used) and an absent one means cold-populate —
-        // never a build error (accelerator state must not fail a build).
-        let baseline = match self.store.load_warm_manifest(&skey)? {
+        let baseline = match self.store.load_warm_manifest(&wkey)? {
             Recovered::Clean(old) if warm_dir.exists() => Some(old),
             Recovered::Degraded { value: old, note } if warm_dir.exists() => {
-                eprintln!("note: warm tree {skey} recovered degraded: {note}");
+                eprintln!("note: warm tree {wkey} recovered degraded: {note}");
                 Some(old)
             }
             _ => None,
         };
-        // BEGIN the transaction: the manifest doubles as the commit record (§5.4), so
-        // clear it before mutating — a crash then leaves no baseline and the next run
-        // cold-populates rather than trusting a half-synced tree.
+        // BEGIN the transaction: clear the commit record before mutating.
         txn.begin()?;
 
         let t_materialize;
         let mut t_restore = Duration::ZERO;
         let prepared = if let Some(old) = baseline {
-            // Reuse: keep target/ and unchanged sources in place; refresh only scratch.
+            // Reuse: keep state dirs and unchanged sources in place; refresh only scratch.
             let m = Instant::now();
             let _ = fs::remove_dir_all(warm_dir.join(".home"));
             let _ = fs::remove_dir_all(warm_dir.join(".tmp"));
-            let prepared = materializer::layout(action, warm_dir.clone())?;
+            let prepared = staging::layout(action, warm_dir.clone())?;
             warm::sync(
                 self.store.cas(),
                 &prepared.cwd,
@@ -883,18 +804,29 @@ impl LocalExecutor {
             t_materialize = m.elapsed();
             prepared
         } else {
-            // Cold-populate: wipe, materialize all inputs, restore the last good snapshot.
+            // Cold-populate: wipe, materialize all inputs, restore Read states + owner state.
             let m = Instant::now();
             if warm_dir.exists() {
                 let _ = fs::remove_dir_all(&warm_dir);
             }
-            let prepared = materializer::prepare_at(self.store.cas(), action, warm_dir.clone())?;
+            let prepared = staging::prepare_at(self.store.cas(), action, warm_dir.clone())?;
             t_materialize = m.elapsed();
             let r = Instant::now();
-            for path in action.snapshot_paths() {
+            for state in action.read_states() {
+                for path in &state.paths {
+                    let slot = snapshot_slot_key(&state.key, path);
+                    self.store.snapshots().restore(
+                        self.store.cas(),
+                        &slot,
+                        &prepared.cwd.join(path),
+                    )?;
+                }
+            }
+            for path in &owner.paths {
+                let slot = snapshot_slot_key(&owner.key, path);
                 self.store.snapshots().restore(
                     self.store.cas(),
-                    &skey,
+                    &slot,
                     &prepared.cwd.join(path),
                 )?;
             }
@@ -918,24 +850,20 @@ impl LocalExecutor {
         let mut t_save = Duration::ZERO;
         let outputs = if exit_code == 0 {
             let c = Instant::now();
-            let captured = materializer::capture(self.store.cas(), action, &prepared)?;
+            let captured = staging::capture(self.store.cas(), action, &prepared)?;
             t_capture = c.elapsed();
             let s = Instant::now();
-            // Shared snapshots are saved to the CAS for consumers; private ones aren't
-            // (the warm dir is their only live copy). The manifest commit below is
-            // unconditional, so warm reuse works regardless.
             if save {
-                for path in action.snapshot_paths() {
+                for path in &owner.paths {
+                    let slot = snapshot_slot_key(&owner.key, path);
                     self.store.snapshots().save(
                         self.store.cas(),
-                        &skey,
+                        &slot,
                         &prepared.cwd.join(path),
                     )?;
                 }
             }
             t_save = s.elapsed();
-            // COMMIT: record the new baseline (digest + stat facts, stat'd from the
-            // tree) — the atomically-written manifest's presence marks it clean.
             txn.commit(&WarmManifest::record(
                 action.name(),
                 &prepared.cwd,
@@ -1030,7 +958,7 @@ impl LocalExecutor {
         if root.exists() {
             fs::remove_dir_all(&root)?;
         }
-        let prepared = materializer::prepare_at(self.store.cas(), action, root)?;
+        let prepared = staging::prepare_at(self.store.cas(), action, root)?;
 
         let sandbox_spec = SandboxSpec {
             mode: action.execution_mode(),
@@ -1041,6 +969,7 @@ impl LocalExecutor {
             env: action.env(),
         };
         let mut cmd = sandbox::build_command(action, &sandbox_spec).map_err(ExecError::Sandbox)?;
+        isolate_process_group(&mut cmd);
         cmd.stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         let mut child = cmd.spawn().map_err(ExecError::Spawn)?;
@@ -1097,12 +1026,10 @@ impl LocalExecutor {
     ) -> Result<ActionResult, ExecError> {
         guard_valid(action)?;
         guard_resolved(action)?;
-        let skey = action
-            .snapshot_key()
-            .expect("run_warm_uncached requires a snapshot owner (a snapshot_key)");
+        let wkey = warm_dir_key(action);
         if fresh {
             // Discard the commit record so the next run cold-populates.
-            self.guard.warm(&skey).lock().discard_record();
+            self.guard.warm(&wkey).lock().discard_record();
         }
         self.run_warm(action, /*save*/ false)
     }
@@ -1119,6 +1046,9 @@ impl QueryRunner for LocalExecutor {
 
 impl Executor for LocalExecutor {
     fn execute(&self, action: &Action) -> Result<ActionResult, ExecError> {
+        if is_cancelled() {
+            return Err(ExecError::Cancelled);
+        }
         guard_valid(action)?;
         guard_resolved(action)?;
         self.check_enforcement_floor(action)?;
@@ -1130,73 +1060,101 @@ impl Executor for LocalExecutor {
         }
 
         let key = action_digest(action);
-        // Two orthogonal properties (§5 of docs/rules.md):
-        //   restore  — bring a snapshot into the sandbox before running
-        //   save     — write the snapshot back afterward (only the owner does)
-        // SnapshotBased owns the snapshot (restore + save); SnapshotConsuming only
-        // consumes one (restore, no save).
-        let restore = matches!(
-            action.cache_policy(),
-            CachePolicy::SnapshotBased | CachePolicy::SnapshotConsuming
-        );
-        // A snapshot *owner* reuses its persistent warm working tree when that's enabled
-        // (§5); everything else gets a fresh unique sandbox with the snapshot restored.
-        let warm_eligible = self.warm_reuse
-            && matches!(action.cache_policy(), CachePolicy::SnapshotBased)
-            && action.snapshot_key().is_some();
-        // Save the snapshot to the CAS for owners — **unless** it is *private* and warm
-        // reuse is active (§5.8.1): then the warm dir is the live copy, so the per-build
-        // save would be pure O(target/) overhead. In the non-warm path we still save even
-        // a private snapshot — there's no warm dir, so it remains the only mechanism for
-        // cold-start and downstream output reproducibility (e.g. the test-run cache hit).
-        let save = matches!(action.cache_policy(), CachePolicy::SnapshotBased)
-            && (action.snapshot_shared() || !warm_eligible);
-        // Deterministic and snapshot-based actions are cacheable when sealed; permeable,
-        // native, and snapshot-*consuming* are not (§7.2, §8). SnapshotConsuming is
-        // deliberately excluded: its output is not trusted reproducible, so it never
-        // skips. A snapshot is a separate accelerator for the case where an action runs.
-        let cacheable = matches!(
-            action.cache_policy(),
-            CachePolicy::Deterministic | CachePolicy::SnapshotBased
-        ) && matches!(action.execution_mode(), ExecutionMode::Sealed);
+        let owner = action.state_owner();
+        let is_produce = matches!(owner.map(|s| s.access), Some(StateAccess::Produce));
+        let restore_owner = owner.is_some();
+        let warm_eligible = self.warm_reuse && owner.is_some();
+        // Save phase-separated `Produce` snapshots to the CAS for downstream `Read`
+        // consumers; private `Mutate` state skips per-build save when warm reuse keeps
+        // the tree live in place.
+        let save_owner = owner.is_some() && (is_produce || !warm_eligible);
+        let cacheable = action.cache_policy() == CachePolicy::Deterministic
+            && matches!(action.execution_mode(), ExecutionMode::Sealed);
 
         if cacheable {
-            // Verified hit (§3.1): the entry is honored only if its output
-            // blobs are present — `Verify::Stats` is one `stat` per output.
-            // A missing blob (torn store, a GC or import bug) fails open to a
-            // re-run: cost is time, never correctness.
             if let Some(stored) =
                 self.store
                     .actions()
                     .lookup_verified(&key, self.store.cas(), Verify::Stats)?
             {
-                return Ok(ActionResult {
-                    exit_code: stored.exit_code,
-                    outputs: stored.outputs,
-                    cache_hit: true,
-                    provenance: stored.provenance,
-                    skipped_dependency: None,
-                    failure_output: None,
+                let trees_ok = stored.outputs.iter().all(|(name, digest)| {
+                    if action.output_kind(name) == ArtifactKind::Tree {
+                        anneal_snapshot::tree::has_all_blobs(self.store.cas(), digest)
+                            .unwrap_or(false)
+                    } else {
+                        true
+                    }
                 });
+                let snapshots_ok = match owner {
+                    Some(o) if is_produce => o
+                        .paths
+                        .iter()
+                        .all(|p| self.store.snapshots().has(&snapshot_slot_key(&o.key, p))),
+                    _ => true,
+                };
+                if trees_ok && snapshots_ok {
+                    return Ok(ActionResult {
+                        exit_code: stored.exit_code,
+                        outputs: stored.outputs,
+                        cache_hit: true,
+                        provenance: stored.provenance,
+                        skipped_dependency: None,
+                        failure_output: None,
+                    });
+                }
+            }
+
+            // Local miss: consult remote cache for actions that do not need to
+            // materialize a local `Produce` snapshot slot.
+            if !is_produce {
+                if let Some(remote) = &self.remote {
+                    match remote.fetch_action(&key, action, self.store.cas(), self.require_enforced)
+                    {
+                        Ok(Some(stored)) => {
+                            self.guard.actions().insert(&key, &stored)?;
+                            return Ok(ActionResult {
+                                exit_code: stored.exit_code,
+                                outputs: stored.outputs,
+                                cache_hit: true,
+                                provenance: stored.provenance,
+                                skipped_dependency: None,
+                                failure_output: None,
+                            });
+                        }
+                        Ok(None) => {}
+                        Err(msg) => {
+                            eprintln!(
+                                "warning: remote cache fetch failed for {} ({msg}); falling back to local execution",
+                                action.name()
+                            );
+                        }
+                    }
+                }
             }
         }
 
         let result = if warm_eligible {
-            self.run_warm(action, save)?
+            self.run_warm(action, save_owner)?
         } else {
             let root = self.sandbox_root(&key);
-            self.run_core(action, root, restore, save)?
+            self.run_core(action, root, restore_owner, save_owner)?
         };
 
         if result.exit_code == 0 && cacheable {
-            self.guard.actions().insert(
-                &key,
-                &StoredResult {
-                    exit_code: result.exit_code,
-                    outputs: result.outputs.clone(),
-                    provenance: result.provenance.clone(),
-                },
-            )?;
+            let stored = StoredResult {
+                exit_code: result.exit_code,
+                outputs: result.outputs.clone(),
+                provenance: result.provenance.clone(),
+            };
+            self.guard.actions().insert(&key, &stored)?;
+            if let Some(remote) = &self.remote {
+                if let Err(msg) = remote.upload_action(&key, action, &stored, self.store.cas()) {
+                    eprintln!(
+                        "warning: remote cache upload failed for {} ({msg})",
+                        action.name()
+                    );
+                }
+            }
         }
         Ok(result)
     }
@@ -1219,264 +1177,3 @@ fn guard_resolved(action: &Action) -> Result<(), ExecError> {
     }
     Ok(())
 }
-
-/// Wait for `child`, killing it if it exceeds `timeout_ms`.
-/// Read a child pipe to EOF. Runs on its own thread so a query writing more
-/// than a pipe buffer can't deadlock against `wait_with_timeout`.
-fn drain(mut pipe: impl io::Read) -> Vec<u8> {
-    let mut buf = Vec::new();
-    let _ = pipe.read_to_end(&mut buf);
-    buf
-}
-
-/// The last few lines of captured stderr, for the `QueryFailed` diagnostic.
-fn tail(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes);
-    let lines: Vec<&str> = text.lines().collect();
-    let start = lines.len().saturating_sub(10);
-    lines[start..].join("\n")
-}
-
-/// Spawn the sandboxed command and wait for it. stdout/stderr are piped and
-/// drained on threads (the child's stdio is otherwise nulled — see
-/// `apply_sandbox_process_hardening`); on a non-zero exit a bounded tail comes
-/// back for the failure report. `Native` actions keep inherited stdio (§7.2:
-/// run directly in the host context), so their failures carry no tail.
-fn run_command(action: &Action, spec: &SandboxSpec) -> Result<(i32, Option<String>), ExecError> {
-    let mut cmd = sandbox::build_command(action, spec).map_err(ExecError::Sandbox)?;
-    if action.execution_mode() == ExecutionMode::Native {
-        let mut child = cmd.spawn().map_err(ExecError::Spawn)?;
-        let status = wait_with_timeout(&mut child, action.timeout_ms())?;
-        return Ok((status.code().unwrap_or(-1), None));
-    }
-
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(ExecError::Spawn)?;
-    let stdout_pipe = child.stdout.take().expect("stdout was piped above");
-    let stderr_pipe = child.stderr.take().expect("stderr was piped above");
-    let stdout_thread = thread::spawn(move || drain(stdout_pipe));
-    let stderr_thread = thread::spawn(move || drain(stderr_pipe));
-    let status = wait_with_timeout(&mut child, action.timeout_ms())?;
-    let stdout = stdout_thread.join().unwrap_or_default();
-    let stderr = stderr_thread.join().unwrap_or_default();
-    let exit_code = status.code().unwrap_or(-1);
-    let failure_output = (exit_code != 0).then(|| diagnostic_tail(&stderr, &stdout));
-    Ok((exit_code, failure_output))
-}
-
-/// How much of a failed action's output the result carries: enough for a
-/// compiler error with context (rustc/cargo diagnostics span dozens of lines —
-/// the 10-line query `tail` is too tight), bounded so a pathological line
-/// cannot bloat the report.
-const DIAG_TAIL_LINES: usize = 40;
-const DIAG_TAIL_BYTES: usize = 16 * 1024;
-
-/// The last [`DIAG_TAIL_LINES`] lines of stderr — or of stdout when stderr is
-/// empty (some tools report errors there) — capped at [`DIAG_TAIL_BYTES`].
-fn diagnostic_tail(stderr: &[u8], stdout: &[u8]) -> String {
-    let source = if stderr.is_empty() { stdout } else { stderr };
-    let text = String::from_utf8_lossy(source);
-    let lines: Vec<&str> = text.lines().collect();
-    let start = lines.len().saturating_sub(DIAG_TAIL_LINES);
-    let mut tail = lines[start..].join("\n");
-    if tail.len() > DIAG_TAIL_BYTES {
-        let cut = tail.len() - DIAG_TAIL_BYTES;
-        // Keep the *end* (errors conclude the output), on a char boundary.
-        let boundary = (cut..tail.len())
-            .find(|&i| tail.is_char_boundary(i))
-            .unwrap_or(tail.len());
-        tail = format!("[... truncated ...]{}", &tail[boundary..]);
-    }
-    tail
-}
-
-fn wait_with_timeout(child: &mut Child, timeout_ms: u64) -> Result<ExitStatus, ExecError> {
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    loop {
-        if let Some(status) = child.try_wait().map_err(ExecError::Io)? {
-            return Ok(status);
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(ExecError::Timeout { timeout_ms });
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-/// Failure executing an action. (Distinct from a *failed action*, which is a
-/// successful execution with a non-zero exit code.)
-#[derive(Debug)]
-pub enum ExecError {
-    /// A filesystem/CAS error during materialization, capture, or caching.
-    Io(io::Error),
-    /// A native fixed-output download definitively failed (transport, after
-    /// retries, or a 4xx). Hash mismatches are `FixedOutputMismatch`, not this.
-    Fetch {
-        action: String,
-        error: crate::fetch::FetchError,
-    },
-    /// The configured sandbox backend is missing or unusable.
-    Sandbox(SandboxError),
-    /// The command could not be spawned.
-    Spawn(io::Error),
-    /// A declared output was not produced.
-    MissingOutput(String),
-    /// An input referenced an action output that has not been produced (the producer
-    /// did not run before this action, or the reference is dangling).
-    UnresolvedInput { action: String, output: String },
-    /// The action exceeded its timeout and was killed.
-    Timeout { timeout_ms: u64 },
-    /// The action graph contains a dependency cycle, so no execution order exists.
-    DependencyCycle,
-    /// A fixed-output (FOD) action declared other than exactly one output. The pin is a
-    /// single digest, so it pins a single artifact.
-    FixedOutputArity { action: String, outputs: usize },
-    /// A fixed-output (FOD) action produced content whose digest did not match its pin —
-    /// a corrupt download, a compromised mirror, or a moved artifact. Fails closed.
-    FixedOutputMismatch { expected: Digest, actual: Digest },
-    /// The action contract is malformed and was rejected before materialization.
-    InvalidAction(ActionError),
-    /// A tool query exited nonzero. Queries provide analysis facts, so a failed
-    /// query is a build error, never cached; the stderr tail is carried for the
-    /// diagnostic.
-    QueryFailed {
-        name: String,
-        exit_code: i32,
-        stderr_tail: String,
-    },
-    /// The `require_enforced` floor is set and this platform's sealed sandbox
-    /// delivers a weaker grade — fail loudly rather than degrade silently (§2.8).
-    EnforcementBelowFloor { grade: EnforcementGrade },
-}
-
-impl fmt::Display for ExecError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ExecError::Io(e) => write!(f, "I/O error: {e}"),
-            ExecError::Fetch { action, error } => {
-                write!(f, "action {action:?}: {error}")
-            }
-            ExecError::Sandbox(e) => write!(f, "{e}"),
-            ExecError::Spawn(e) => write!(f, "failed to spawn command: {e}"),
-            ExecError::MissingOutput(name) => {
-                write!(f, "action did not produce declared output {name:?}")
-            }
-            ExecError::UnresolvedInput { action, output } => {
-                write!(
-                    f,
-                    "input references unproduced output {output:?} of action {action:?}"
-                )
-            }
-            ExecError::Timeout { timeout_ms } => {
-                write!(f, "action exceeded its {timeout_ms}ms timeout")
-            }
-            ExecError::DependencyCycle => {
-                write!(f, "action graph contains a dependency cycle")
-            }
-            ExecError::FixedOutputArity { action, outputs } => write!(
-                f,
-                "fixed-output action {action:?} must declare exactly one output, has {outputs}"
-            ),
-            ExecError::FixedOutputMismatch { expected, actual } => write!(
-                f,
-                "fixed-output hash mismatch: expected {expected}, fetched {actual}"
-            ),
-            ExecError::InvalidAction(error) => write!(f, "invalid action: {error}"),
-            ExecError::QueryFailed {
-                name,
-                exit_code,
-                stderr_tail,
-            } => write!(
-                f,
-                "query {name:?} exited with code {exit_code}: {stderr_tail}"
-            ),
-            ExecError::EnforcementBelowFloor { grade } => write!(
-                f,
-                "enforcement floor not met: this platform's sealed sandbox delivers \
-                 `{grade}`, but `require_enforced` demands `enforced`; run on a \
-                 Linux-namespace platform or drop the floor"
-            ),
-        }
-    }
-}
-
-impl From<io::Error> for ExecError {
-    fn from(e: io::Error) -> Self {
-        ExecError::Io(e)
-    }
-}
-
-impl std::error::Error for ExecError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            ExecError::Io(e) | ExecError::Spawn(e) => Some(e),
-            ExecError::Sandbox(e) => Some(e),
-            ExecError::InvalidAction(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-/// Failure setting up the OS sandbox backend before the action command starts.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SandboxError {
-    /// Linux sealed execution needs `bwrap` to be installed on the host.
-    BubblewrapNotFound,
-    /// `bwrap` was present, but a small namespace self-test failed.
-    BubblewrapProbeFailed {
-        program: PathBuf,
-        status: Option<i32>,
-        stderr: String,
-    },
-    /// Linux sealed execution could not prepare synthetic account files.
-    SyntheticEtcFailed { message: String },
-    /// The child process could not be prepared with sealed/permeable fd hardening.
-    ProcessHardeningFailed { message: String },
-}
-
-impl fmt::Display for SandboxError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            SandboxError::BubblewrapNotFound => write!(
-                f,
-                "sealed Linux execution requires bubblewrap (`bwrap`) on PATH"
-            ),
-            SandboxError::BubblewrapProbeFailed {
-                program,
-                status,
-                stderr,
-            } => {
-                let status = status
-                    .map(|code| format!("exit status {code}"))
-                    .unwrap_or_else(|| "no exit status".to_owned());
-                if stderr.is_empty() {
-                    write!(
-                        f,
-                        "bubblewrap at `{}` failed the sandbox self-test ({status})",
-                        program.display()
-                    )
-                } else {
-                    write!(
-                        f,
-                        "bubblewrap at `{}` failed the sandbox self-test ({status}): {}",
-                        program.display(),
-                        stderr
-                    )
-                }
-            }
-            SandboxError::SyntheticEtcFailed { message } => {
-                write!(f, "failed to prepare synthetic sandbox /etc: {message}")
-            }
-            SandboxError::ProcessHardeningFailed { message } => {
-                write!(
-                    f,
-                    "failed to prepare sandboxed process file descriptors: {message}"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for SandboxError {}

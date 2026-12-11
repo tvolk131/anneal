@@ -81,14 +81,14 @@ fn hermetic_arm_takes_no_state_grant() {
 
     let incremental = build_action_for(root, ExecMode::Incremental, &exec);
     assert!(
-        incremental.snapshot_key().is_some(),
+        incremental.has_interleaved_mutation(),
         "incremental cargo mutates warm target/ state"
     );
 
     let hermetic = build_action_for(root, ExecMode::Hermetic, &exec);
     assert!(
-        hermetic.snapshot_key().is_none(),
-        "hermetic cargo takes no state grant — cold and promotable"
+        !hermetic.has_interleaved_mutation(),
+        "hermetic cargo takes no interleaved state grant — cold and promotable"
     );
 
     // exec_mode is no longer in `consumed_axes` (it maps to no flag — §13.6), so it does

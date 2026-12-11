@@ -6,18 +6,21 @@
 //! # Actions emitted
 //!
 //! * One coarse **`build`** action (`cargo build --workspace`), declaring each
-//!   member library's `.rlib` as an output.
+//!   member library's `.rlib` and each member binary executable as outputs and
+//!   providers.
 //! * Per `(crate, test_type)` (§12.2), for the types a crate has:
-//!   * **unit** (`--lib`): a **compile/run split** (§12.3). The compile action runs
-//!     `cargo test --no-run --message-format=json`, extracts the test binary, and
-//!     copies it to a stable logical `test-bin` output. The run action consumes that binary
-//!     (an action-graph edge) and executes it. Because the run action's cache key is
-//!     the *content* of the binary, an unrelated edit busts the compile cache but the
-//!     run still **hits** — tests don't re-run when the binary is unchanged.
-//!   * **doc** (`--doc`): a single action. Doc tests produce no reusable binary
-//!     (§12.3), so they are not split.
-//!   * **integration** (`--tests`): a single action for now (multi-binary split
-//!     deferred).
+//!   * **unit** (`--lib`) and **bin unit** (`--bin <name>`): a **compile/run split**
+//!     (§12.3). The compile action runs `cargo test --no-run --message-format=json`,
+//!     extracts the test binary, and copies it to a stable logical `test-bin` output.
+//!     The run action consumes that binary (an action-graph edge) and executes it,
+//!     recording `results.txt` with `ANNEAL_TEST_EXIT`. Because the run action's cache
+//!     key is the *content* of the binary, an unrelated edit busts the compile cache
+//!     but the run still **hits** — tests don't re-run when the binary is unchanged.
+//!   * **doc** (`--doc`): a single action capturing `results.txt` with
+//!     `ANNEAL_TEST_EXIT`. Doc tests produce no reusable binary (§12.3), so they are
+//!     not split.
+//!   * **integration** (`--tests`): a single action capturing `results.txt` with
+//!     `ANNEAL_TEST_EXIT` (multi-binary split deferred).
 //!
 //! All cargo actions are **snapshot based** (§8.2): Cargo's `target/` is restored
 //! before and saved after, so compilation is incremental across runs. They share one
@@ -53,20 +56,23 @@
 //! The `lto`/`debug_info`/`sanitizer`/`coverage` axes map into `RUSTFLAGS` via
 //! [`CargoWorkspace::axis_flags`] (§13.6); `opt_level` rides the Cargo profile.
 //!
-//! Deferred: binary/bin-unit test targets, integration multi-binary split,
-//! separately-addressable test targets; `opt_level` as a typed map entry rather than the
-//! explicit `extra_consumed` (a `FlagSink::CliArg` for `--release`); in fetch mode,
-//! git/`path`-registry deps and non-crates.io registries (vendor those), and a generated
-//! lockfile (needs the staged-graph pass).
+//! Deferred: integration multi-binary split, separately-addressable test targets;
+//! `opt_level` as a typed map entry rather than the explicit `extra_consumed` (a
+//! `FlagSink::CliArg` for `--release`); in fetch mode, git/`path`-registry deps and
+//! non-crates.io registries (vendor those), and a generated lockfile (needs the
+//! staged-graph pass).
+
+mod lockfile;
+mod metadata;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anneal_action::{Action, ActionBuilder, Toolchain};
-use anneal_core::{
-    Axis, Coverage, DebugInfo, Digest, ExecMode, Lto, OptLevel, Sanitizer, ALL_AXES,
-};
+use anneal_core::{Axis, Coverage, DebugInfo, ExecMode, Lto, OptLevel, Sanitizer, ALL_AXES};
 
+use self::lockfile::{assembly_prelude, fetch_action, fetch_plan, vendor_state_shard, with_crates};
+use self::metadata::workspace_crates;
 use crate::axis::{configure_axis_action, AxisFlagMap, FlagSink};
 use crate::context::RuleContext;
 use crate::diagnostics;
@@ -75,7 +81,7 @@ use crate::rule::{Analysis, Rule, RuleError};
 use crate::schema::{AttrSchema, AttrType};
 use crate::state::{Attestation, Concurrency, PersistentStateDecl, StateActionExt, StateKind};
 use crate::toolchain::{
-    nix_base_runtime, nix_lib_toolchain, nix_store_toolchain, nix_toolchain_env,
+    resolve_base_runtime, resolve_named_toolchain, resolve_toolchain, resolve_toolchain_env,
 };
 
 /// Directories never treated as build inputs.
@@ -85,9 +91,6 @@ const IGNORED_DIRS: &[&str] = &["target", ".git", ".anneal"];
 /// `.cargo/config.toml` (the vendored-source replacement) in the sandbox, and a
 /// materialized read-only copy would block that write.
 const FETCH_IGNORED_DIRS: &[&str] = &["target", ".git", ".anneal", ".cargo"];
-
-/// The crates.io registry source string as it appears in `Cargo.lock`.
-const CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
 /// `data` consumes other targets' file outputs — a `nickel_eval`'s generated JSON, or
 /// a `filegroup`'s plain source files — materializing them into the workspace tree as
@@ -156,8 +159,11 @@ impl Rule for CargoWorkspace {
     }
 
     fn analyze(&self, ctx: &RuleContext) -> Result<Analysis, RuleError> {
-        let toolchain = diagnostics::time("cargo_workspace.toolchain.rust", rust_toolchain)?;
-        let runtime = diagnostics::time("cargo_workspace.toolchain.runtime", nix_base_runtime)?;
+        let toolchain =
+            diagnostics::time("cargo_workspace.toolchain.rust", || rust_toolchain(ctx))?;
+        let runtime = diagnostics::time("cargo_workspace.toolchain.runtime", || {
+            resolve_base_runtime(ctx)
+        })?;
 
         // Fetch mode (§FOD): no committed vendor/, but a lockfile with crates.io deps →
         // hash-pin-fetch each crate and assemble a vendor tree in-sandbox. Decided first
@@ -176,12 +182,6 @@ impl Rule for CargoWorkspace {
                 "cargo_workspace: no source files found in the package".to_owned(),
             ));
         }
-        // The in-sandbox vendor-assembly prelude, prepended to every compiling action's
-        // shell command in fetch mode (`None` when pre-vendored / dependency-free).
-        let prelude = fetch_deps.as_ref().map(|d| assembly_prelude(d));
-        let no_deps: Vec<LockDep> = Vec::new();
-        let crate_deps: &[LockDep] = fetch_deps.as_deref().unwrap_or(&no_deps);
-
         let opt_level = ctx.config().axes().opt_level;
         let (profile_dir, release) = match opt_level {
             OptLevel::Debug => ("debug", false),
@@ -195,21 +195,12 @@ impl Rule for CargoWorkspace {
         // env joins the compiling actions; their bin dirs (e.g. `pkg-config`)
         // also join PATH. Unknown name → analysis error.
         let native_lib_names = ctx.attrs().string_list_opt("native_libs")?;
-        let native_libs: Vec<Toolchain> = native_lib_names
-            .iter()
-            .map(|name| nix_lib_toolchain(name))
-            .collect::<Result<_, _>>()?;
-
-        // Compiling/linking env: the rust toolchain's declared env (`DEVELOPER_DIR`
-        // on macOS, so `xcrun`/rustc/cc find the pinned SDK in the scrubbed sandbox)
-        // merged with each native lib's env. A key set to *different* values by two
-        // toolchains is a hard error (compose them into one toolchain in the flake)
-        // so a path-like var like `NIX_LDFLAGS`/`PKG_CONFIG_PATH` is never silently
-        // half-dropped. Applied only to these cargo actions, never the canonical
-        // sandbox env, so other rules are unaffected.
-        let mut env = nix_toolchain_env("rust")?;
+        let mut native_libs: Vec<Toolchain> = Vec::with_capacity(native_lib_names.len());
+        let mut env = resolve_toolchain_env(ctx, "rust")?;
         for name in native_lib_names {
-            merge_toolchain_env(&mut env, nix_toolchain_env(name)?, name)?;
+            let (tc, lib_env) = resolve_named_toolchain(ctx, name)?;
+            native_libs.push(tc);
+            merge_toolchain_env(&mut env, lib_env, name)?;
         }
 
         // Axis→flag mapping (§13.6): the framework renders RUSTFLAGS from this map and
@@ -228,8 +219,9 @@ impl Rule for CargoWorkspace {
             env: &env,
         };
 
-        let crates =
-            diagnostics::time("cargo_workspace.workspace_crates", || workspace_crates(ctx))?;
+        let crates = diagnostics::time("cargo_workspace.workspace_crates", || {
+            workspace_crates(ctx, &toolchain, &sources)
+        })?;
         // The typed form of the old coarse snapshot key (DESIGN.md §2.1 /
         // Appendix A ruling 4): `target/` is **interleaved** state — mutated by
         // the very actions that read it — so declaring it carries the
@@ -277,8 +269,11 @@ impl Rule for CargoWorkspace {
 
         let mut actions = Vec::new();
 
-        // --- fixed-output fetch actions (fetch mode): one per crates.io dependency,
-        // pinned to its lockfile checksum (§FOD). The compiling actions depend on these. ---
+        // --- fixed-output fetch actions + phase-separated vendor assembly (fetch mode) ---
+        // Each crates.io dep becomes a native FixedOutput fetch; a single phase-separated
+        // `vendor` action unpacks every `.crate` tarball ONCE into `["vendor", ".cargo"]`,
+        // and all compiling actions read that state instead of re-untarring per action.
+        let mut vendor_state = None;
         diagnostics::time(
             "cargo_workspace.fetch_actions",
             || -> Result<(), RuleError> {
@@ -286,6 +281,26 @@ impl Rule for CargoWorkspace {
                     for dep in deps {
                         actions.push(fetch_action(dep)?);
                     }
+                    let state = ctx.declare_state(PersistentStateDecl {
+                        namespace: "cargo-vendor",
+                        shard: vendor_state_shard(&runtime, deps),
+                        kind: StateKind::PhaseSeparated,
+                        paths: vec![PathBuf::from("vendor"), PathBuf::from(".cargo")],
+                    })?;
+                    let vendor = with_crates(
+                        Action::builder(
+                            format!("cargo_workspace vendor {label}"),
+                            shell_cmd(&assembly_prelude(deps)),
+                        )
+                        .toolchain(runtime.clone())
+                        .platform_independent()
+                        .configured(ctx.config().clone(), Vec::new()),
+                        deps,
+                    )
+                    .produce_state(&state)?
+                    .try_build()?;
+                    actions.push(vendor);
+                    vendor_state = Some(state);
                 }
                 Ok(())
             },
@@ -298,37 +313,47 @@ impl Rule for CargoWorkspace {
         diagnostics::time(
             "cargo_workspace.build_action",
             || -> Result<(), RuleError> {
-                let build_cmd = cargo_command(
-                    prelude.as_deref(),
-                    cargo_args("build", None, None, release_flag),
-                );
+                let build_cmd = cargo_args("build", None, None, release_flag);
                 let build_id = format!("cargo_workspace build {label}");
-                let mut build = with_crates(
-                    route_data_inputs(
-                        with_sources(cargo_builder(build_id.clone(), build_cmd, &setup), &sources),
-                        &data,
-                    ),
-                    crate_deps,
+                let mut build = route_data_inputs(
+                    with_sources(cargo_builder(build_id.clone(), build_cmd, &setup), &sources),
+                    &data,
                 );
-                for c in crates.iter().filter(|c| c.is_normal_lib()) {
-                    let lib = format!("lib{}.rlib", c.name.replace('-', "_"));
-                    let out = PathBuf::from(format!("target/{profile_dir}/{lib}"));
-                    let name = out.to_string_lossy().into_owned();
-                    build = build.output(name.clone(), out.clone());
-                    // The workspace's exposed interface: its compiled libs.
-                    // Providers are how demand selection (and dependents)
-                    // find the build's outputs — without them, `build` on a
-                    // cargo_workspace target would demand nothing.
-                    provided.push(Artifact {
-                        path: out,
-                        source: ArtifactSource::Output {
-                            action: build_id.clone(),
-                            name,
-                        },
-                    });
+                for c in &crates {
+                    if let Some(lib_name) = &c.rlib_name {
+                        let lib = format!("lib{lib_name}.rlib");
+                        let out = PathBuf::from(format!("target/{profile_dir}/{lib}"));
+                        let name = out.to_string_lossy().into_owned();
+                        build = build.output(name.clone(), out.clone());
+                        // The workspace's exposed interface: its compiled libs and
+                        // binaries. Providers are how demand selection (and
+                        // dependents) find the build's outputs.
+                        provided.push(Artifact {
+                            path: out,
+                            source: ArtifactSource::Output {
+                                action: build_id.clone(),
+                                name,
+                            },
+                            kind: anneal_action::ArtifactKind::File,
+                        });
+                    }
+                    for bin in &c.bins {
+                        let out = PathBuf::from(format!("target/{profile_dir}/{}", bin.name));
+                        let name = out.to_string_lossy().into_owned();
+                        build = build.output(name.clone(), out.clone());
+                        provided.push(Artifact {
+                            path: out,
+                            source: ArtifactSource::Output {
+                                action: build_id.clone(),
+                                name,
+                            },
+                            kind: anneal_action::ArtifactKind::File,
+                        });
+                    }
                 }
                 actions.push(
                     configure_axis_action(build, ctx.config(), &axis_map, &[Axis::OptLevel])
+                        .read_state_opt(vendor_state.as_ref())?
                         .mutate_state_opt(target_state.as_ref())?
                         .try_build()?,
                 );
@@ -341,146 +366,146 @@ impl Rule for CargoWorkspace {
             "cargo_workspace.test_actions",
             || -> Result<(), RuleError> {
                 for c in &crates {
-                    if c.is_normal_lib() {
-                        // unit: compile/run split.
+                    if c.has_lib_unit_tests {
+                        // unit (--lib): compile/run split.
                         let compile_id =
                             format!("cargo_workspace test-compile {label} {} unit", c.name);
                         let run_id = format!("cargo_workspace test-run {label} {} unit", c.name);
-
                         let test_bin_path =
                             PathBuf::from(format!("target/anneal-tests/{}/test-bin", c.name));
-                        let compile = with_crates(
-                            route_data_inputs(
-                                with_sources(
-                                    cargo_builder(
-                                        compile_id.clone(),
-                                        shell_cmd(
-                                            prelude.as_deref(),
-                                            &unit_compile_body(
-                                                &c.name,
-                                                release_flag,
-                                                &test_bin_path,
-                                            ),
-                                        ),
-                                        &setup,
-                                    ),
-                                    &sources,
-                                ),
-                                &data,
-                            ),
-                            crate_deps,
-                        )
-                        .output("test-bin", test_bin_path);
-                        let compile = configure_axis_action(
-                            compile,
-                            ctx.config(),
-                            &axis_map,
-                            &[Axis::OptLevel],
-                        )
-                        .mutate_state_opt(target_state.as_ref())?;
-                        actions.push(compile.try_build()?);
-
-                        // run depends on the compiled binary (an action-graph edge); its cache
-                        // key is the binary's content, so it hits when the binary is unchanged.
-                        // It captures the framework output to `results.txt` and always exits 0
-                        // so a *test failure* is a recorded result (parsed into structured
-                        // form by anneal-test), not a lost action error.
-                        // `test-bin` is a declared input and Linux sealed mode mounts inputs
-                        // read-only, so copy it before restoring the executable bit.
                         let results_path =
                             PathBuf::from(format!("target/anneal-tests/{}/results.txt", c.name));
-                        let run_script = format!(
-                            "cp test-bin test-bin.run\n\
-                     chmod u+x test-bin.run\n\
-                     ./test-bin.run > {} 2>&1; code=$?\n\
-                     printf 'ANNEAL_TEST_EXIT=%s\\n' \"$code\" >> {}\n",
-                            results_path.display(),
-                            results_path.display()
-                        );
-                        let mut run = Action::builder(
-                            run_id,
-                            vec!["sh".to_owned(), "-c".to_owned(), run_script],
-                        )
-                        .dependency_input("test-bin", "test-bin", compile_id, "test-bin")
-                        .output("results.txt", results_path)
-                        // PATH composes from these toolchains' bin dirs at build (+ the
-                        // native-lib bin dirs added just below) — see ActionBuilder.
-                        .toolchain(toolchain.clone())
-                        .toolchain(runtime.clone());
-                        // Native-lib roots mount into the run too: a dynamically-linked
-                        // test binary needs its libraries present at *runtime* (its
-                        // RUNPATH points at the mounted store paths). Env is not needed
-                        // here — the run compiles nothing.
-                        for lib in &native_libs {
-                            run = run.toolchain(lib.clone());
-                        }
-                        let run = run.configured(ctx.config().clone(), Vec::new());
-                        actions.push(run.try_build()?);
+                        emit_test_compile_run_split(
+                            &mut actions,
+                            TestSplitSpec {
+                                pkg: &c.name,
+                                target_selector: "--lib",
+                                compile_id,
+                                run_id,
+                                test_bin_path,
+                                results_path,
+                                release_flag,
+                                setup: &setup,
+                                sources: &sources,
+                                data: &data,
+                                axis_map: &axis_map,
+                                config: ctx.config(),
+                                vendor_state: vendor_state.as_ref(),
+                                target_state: target_state.as_ref(),
+                            },
+                        )?;
+                    }
 
-                        // doc: single action (no reusable binary, §12.3).
-                        let doc = with_crates(
-                            route_data_inputs(
-                                with_sources(
-                                    cargo_builder(
-                                        format!("cargo_workspace test {label} {} doc", c.name),
-                                        cargo_command(
-                                            prelude.as_deref(),
-                                            cargo_args(
-                                                "test",
-                                                Some(&c.name),
-                                                Some("--doc"),
-                                                release_flag,
-                                            ),
-                                        ),
-                                        &setup,
-                                    ),
-                                    &sources,
-                                ),
-                                &data,
-                            ),
-                            crate_deps,
+                    for bin in c.bins.iter().filter(|b| b.testable) {
+                        // bin unit (--bin <name>): compile/run split.
+                        let compile_id = format!(
+                            "cargo_workspace test-compile {label} {} bin {}",
+                            c.name, bin.name
                         );
+                        let run_id = format!(
+                            "cargo_workspace test-run {label} {} bin {}",
+                            c.name, bin.name
+                        );
+                        let test_bin_path = PathBuf::from(format!(
+                            "target/anneal-tests/{}/bin-{}/test-bin",
+                            c.name, bin.name
+                        ));
+                        let results_path = PathBuf::from(format!(
+                            "target/anneal-tests/{}/bin-{}/results.txt",
+                            c.name, bin.name
+                        ));
+                        let selector = format!("--bin {}", bin.name);
+                        emit_test_compile_run_split(
+                            &mut actions,
+                            TestSplitSpec {
+                                pkg: &c.name,
+                                target_selector: &selector,
+                                compile_id,
+                                run_id,
+                                test_bin_path,
+                                results_path,
+                                release_flag,
+                                setup: &setup,
+                                sources: &sources,
+                                data: &data,
+                                axis_map: &axis_map,
+                                config: ctx.config(),
+                                vendor_state: vendor_state.as_ref(),
+                                target_state: target_state.as_ref(),
+                            },
+                        )?;
+                    }
+
+                    if c.has_lib_doctests {
+                        // doc: single action capturing results.txt (no reusable binary, §12.3).
+                        let results_path = PathBuf::from(format!(
+                            "target/anneal-tests/{}/doc-results.txt",
+                            c.name
+                        ));
+                        let doc = route_data_inputs(
+                            with_sources(
+                                cargo_builder(
+                                    format!("cargo_workspace test {label} {} doc", c.name),
+                                    shell_cmd(&cargo_test_capture_body(
+                                        &c.name,
+                                        "--doc",
+                                        release_flag,
+                                        &results_path,
+                                    )),
+                                    &setup,
+                                ),
+                                &sources,
+                            ),
+                            &data,
+                        )
+                        .output("results.txt", results_path);
                         let doc =
                             configure_axis_action(doc, ctx.config(), &axis_map, &[Axis::OptLevel])
+                                .read_state_opt(vendor_state.as_ref())?
                                 .mutate_state_opt(target_state.as_ref())?;
                         actions.push(doc.try_build()?);
                     }
 
-                    if c.has_tests {
-                        // integration: single action for now (multi-binary split deferred).
-                        let integ = with_crates(
-                            route_data_inputs(
-                                with_sources(
-                                    cargo_builder(
-                                        format!(
-                                            "cargo_workspace test {label} {} integration",
-                                            c.name
-                                        ),
-                                        cargo_command(
-                                            prelude.as_deref(),
-                                            cargo_args(
-                                                "test",
-                                                Some(&c.name),
-                                                Some("--tests"),
-                                                release_flag,
-                                            ),
-                                        ),
-                                        &setup,
-                                    ),
-                                    &sources,
-                                ),
-                                &data,
-                            ),
-                            crate_deps,
+                    for test_name in &c.integration_tests {
+                        // Per-integration-binary compile/run split: changing one
+                        // integration test only re-runs that binary, and unrelated
+                        // edits hit the run cache when the test binary is unchanged.
+                        let compile_id = format!(
+                            "cargo_workspace test-compile {label} {} test:{test_name}",
+                            c.name
                         );
-                        let integ = configure_axis_action(
-                            integ,
-                            ctx.config(),
-                            &axis_map,
-                            &[Axis::OptLevel],
-                        )
-                        .mutate_state_opt(target_state.as_ref())?;
-                        actions.push(integ.try_build()?);
+                        let run_id = format!(
+                            "cargo_workspace test-run {label} {} test:{test_name}",
+                            c.name
+                        );
+                        let test_bin_path = PathBuf::from(format!(
+                            "target/anneal-tests/{}/test-{test_name}-bin",
+                            c.name
+                        ));
+                        let results_path = PathBuf::from(format!(
+                            "target/anneal-tests/{}/test-{test_name}-results.txt",
+                            c.name
+                        ));
+                        let selector = format!("--test {test_name}");
+                        emit_test_compile_run_split(
+                            &mut actions,
+                            TestSplitSpec {
+                                pkg: &c.name,
+                                target_selector: &selector,
+                                compile_id,
+                                run_id,
+                                test_bin_path,
+                                results_path,
+                                release_flag,
+                                setup: &setup,
+                                sources: &sources,
+                                data: &data,
+                                axis_map: &axis_map,
+                                config: ctx.config(),
+                                vendor_state: vendor_state.as_ref(),
+                                target_state: target_state.as_ref(),
+                            },
+                        )?;
                     }
                 }
                 Ok(())
@@ -500,36 +525,97 @@ impl Rule for CargoWorkspace {
     }
 }
 
-fn rust_toolchain() -> Result<Toolchain, RuleError> {
+fn rust_toolchain(ctx: &RuleContext) -> Result<Toolchain, RuleError> {
     #[cfg(target_os = "macos")]
     {
-        nix_store_toolchain("rust", &["cargo", "rustc", "cc", "xcrun"])
+        resolve_toolchain(ctx, "rust", &["cargo", "rustc", "cc", "xcrun"])
     }
 
     #[cfg(not(target_os = "macos"))]
     {
-        nix_store_toolchain("rust", &["cargo", "rustc", "cc"])
+        resolve_toolchain(ctx, "rust", &["cargo", "rustc", "cc"])
     }
 }
 
-/// A workspace member crate discovered by introspecting `Cargo.toml`s.
-struct CrateInfo {
-    name: String,
-    /// `src/lib.rs` exists. NOTE: also true for proc-macro crates — distinguish with
-    /// [`CrateInfo::is_normal_lib`].
-    has_lib: bool,
-    /// `[lib] proc-macro = true` — produces a dylib, **not** an rlib.
-    is_proc_macro: bool,
-    has_tests: bool,
+struct TestSplitSpec<'a> {
+    pkg: &'a str,
+    target_selector: &'a str,
+    compile_id: String,
+    run_id: String,
+    test_bin_path: PathBuf,
+    results_path: PathBuf,
+    release_flag: &'a str,
+    setup: &'a CargoActionEnv<'a>,
+    sources: &'a [Artifact],
+    data: &'a [Artifact],
+    axis_map: &'a AxisFlagMap,
+    config: &'a anneal_core::Configuration,
+    vendor_state: Option<&'a crate::state::StateHandle>,
+    target_state: Option<&'a crate::state::StateHandle>,
 }
 
-impl CrateInfo {
-    /// A normal (rlib-producing) library member: has a lib and isn't a proc-macro. Only
-    /// these get a declared `lib<name>.rlib` output and lib/doc test actions; a proc-macro
-    /// member produces a dylib, so declaring its rlib would be a spurious `MissingOutput`.
-    fn is_normal_lib(&self) -> bool {
-        self.has_lib && !self.is_proc_macro
+/// Emit the compile/run split for a single unit-test target (`--lib` or `--bin <name>`).
+fn emit_test_compile_run_split(
+    actions: &mut Vec<Action>,
+    spec: TestSplitSpec<'_>,
+) -> Result<(), RuleError> {
+    let compile = route_data_inputs(
+        with_sources(
+            cargo_builder(
+                spec.compile_id.clone(),
+                shell_cmd(&unit_compile_body(
+                    spec.pkg,
+                    spec.target_selector,
+                    spec.release_flag,
+                    &spec.test_bin_path,
+                )),
+                spec.setup,
+            ),
+            spec.sources,
+        ),
+        spec.data,
+    )
+    .output("test-bin", spec.test_bin_path);
+    let compile = configure_axis_action(compile, spec.config, spec.axis_map, &[Axis::OptLevel])
+        .read_state_opt(spec.vendor_state)?
+        .mutate_state_opt(spec.target_state)?;
+    actions.push(compile.try_build()?);
+
+    // run depends on the compiled binary (an action-graph edge); its cache
+    // key is the binary's content, so it hits when the binary is unchanged.
+    // It captures the framework output to `results.txt` and always exits 0
+    // so a *test failure* is a recorded result (parsed into structured
+    // form by anneal-test), not a lost action error.
+    // `test-bin` is a declared input and Linux sealed mode mounts inputs
+    // read-only, so copy it before restoring the executable bit.
+    let run_script = format!(
+        "cp test-bin test-bin.run\n\
+         chmod u+x test-bin.run\n\
+         ./test-bin.run > {} 2>&1; code=$?\n\
+         printf 'ANNEAL_TEST_EXIT=%s\\n' \"$code\" >> {}\n",
+        spec.results_path.display(),
+        spec.results_path.display()
+    );
+    let mut run = Action::builder(
+        spec.run_id,
+        vec!["sh".to_owned(), "-c".to_owned(), run_script],
+    )
+    .dependency_input("test-bin", "test-bin", spec.compile_id, "test-bin")
+    .output("results.txt", spec.results_path)
+    // PATH composes from these toolchains' bin dirs at build (+ the
+    // native-lib bin dirs added just below) — see ActionBuilder.
+    .toolchain(spec.setup.toolchain.clone())
+    .toolchain(spec.setup.runtime.clone());
+    // Native-lib roots mount into the run too: a dynamically-linked
+    // test binary needs its libraries present at *runtime* (its
+    // RUNPATH points at the mounted store paths). Env is not needed
+    // here — the run compiles nothing.
+    for lib in spec.setup.native_libs {
+        run = run.toolchain(lib.clone());
     }
+    let run = run.configured(spec.config.clone(), Vec::new());
+    actions.push(run.try_build()?);
+    Ok(())
 }
 
 /// The shared environment every `cargo` compiling/linking action runs with:
@@ -632,195 +718,46 @@ fn cargo_args(
     s.split(' ').map(str::to_owned).collect()
 }
 
-/// The shell **body** for a unit-test **compile** action: compile the test binary
-/// without running it, then copy it to the stable declared output path. The `set -eu`
-/// and any fetch-mode vendor prelude are added by [`shell_cmd`].
-fn unit_compile_body(pkg: &str, release_flag: &str, output_path: &Path) -> String {
+/// The shell **body** for a unit-test **compile** action (`--lib` or `--bin <name>`):
+/// compile the test binary without running it, then copy it to the stable declared output
+/// path. The `set -eu` and any fetch-mode vendor prelude are added by [`shell_cmd`].
+fn unit_compile_body(
+    pkg: &str,
+    target_selector: &str,
+    release_flag: &str,
+    output_path: &Path,
+) -> String {
     format!(
-        "cargo test --package {pkg} --lib --no-run --offline --locked{release_flag} --message-format=json > artifacts.json\n\
-         bin=$(grep -o '\"executable\":\"[^\"]*\"' artifacts.json | head -1 | sed 's/^\"executable\":\"//; s/\"$//')\n\
+        "cargo test --package {pkg} {target_selector} --no-run --offline --locked{release_flag} --message-format=json > artifacts.json\n\
+         bin=$(grep '\"test\":true' artifacts.json | grep -o '\"executable\":\"[^\"]*\"' | head -1 | sed 's/^\"executable\":\"//; s/\"$//')\n\
          test -n \"$bin\"\n\
          cp \"$bin\" {}\n",
         output_path.display()
     )
 }
 
-/// Wrap a shell `body` as a sandbox command: `set -eu`, then the fetch-mode vendor
-/// `prelude` (if any), then the body. Used by every compiling action.
-fn shell_cmd(prelude: Option<&str>, body: &str) -> Vec<String> {
-    let mut script = String::from("set -eu\n");
-    if let Some(p) = prelude {
-        script.push_str(p);
-    }
-    script.push_str(body);
-    vec!["sh".to_owned(), "-c".to_owned(), script]
-}
-
-/// Choose a compiling action's command: in pre-vendored / dependency-free builds, run
-/// the `cargo` argv directly (unchanged); in fetch mode, wrap it in a shell that first
-/// runs the vendor-assembly `prelude`.
-fn cargo_command(prelude: Option<&str>, argv: Vec<String>) -> Vec<String> {
-    match prelude {
-        None => argv,
-        // argv tokens are simple and space-free, so re-joining to a shell line is safe.
-        Some(p) => shell_cmd(Some(p), &argv.join(" ")),
-    }
-}
-
-/// One crates.io dependency pinned by `Cargo.lock`: its name, version, and the SHA-256
-/// of its `.crate` tarball (the lockfile `checksum`, which is also the fixed-output pin).
-struct LockDep {
-    name: String,
-    version: String,
-    checksum: String,
-}
-
-impl LockDep {
-    /// The `<name>-<version>` stem shared by the registry path, the `.crate` filename,
-    /// and the extracted vendor directory.
-    fn base(&self) -> String {
-        format!("{}-{}", self.name, self.version)
-    }
-}
-
-/// Decide whether to fetch dependencies (§FOD), and which. `Some(deps)` only when there
-/// is **no** committed `vendor/` **and** `Cargo.lock` lists crates.io dependencies; then
-/// each is hash-pinned-fetched and a vendor tree is assembled in-sandbox. `None` keeps
-/// the pre-vendored / dependency-free path untouched.
-///
-/// Errors on a dependency this increment can't fetch (git, `path`+registry, a non-
-/// crates.io registry, or a v1/v2 lockfile lacking inline checksums) — vendor those.
-fn fetch_plan(ctx: &RuleContext) -> Result<Option<Vec<LockDep>>, RuleError> {
-    if ctx.package_file_exists(Path::new("vendor"))
-        || !ctx.package_file_exists(Path::new("Cargo.lock"))
-    {
-        return Ok(None);
-    }
-    let lock: toml::Value = ctx
-        .read_package_file(Path::new("Cargo.lock"))?
-        .parse()
-        .map_err(|e| RuleError::Message(format!("parsing Cargo.lock: {e}")))?;
-    let packages = match lock.get("package").and_then(|p| p.as_array()) {
-        Some(p) => p,
-        None => return Ok(None),
-    };
-
-    let mut deps = Vec::new();
-    for pkg in packages {
-        // No `source` ⇒ a local workspace member or path dependency: nothing to fetch.
-        let source = match pkg.get("source").and_then(|s| s.as_str()) {
-            Some(s) => s,
-            None => continue,
-        };
-        let name = pkg.get("name").and_then(|n| n.as_str()).unwrap_or_default();
-        let version = pkg
-            .get("version")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        if source != CRATES_IO_SOURCE {
-            return Err(RuleError::Message(format!(
-                "cargo_workspace fetch mode: unsupported dependency source {source:?} for \
-                 {name} {version}; commit a vendor/ directory for this workspace instead"
-            )));
-        }
-        let checksum = pkg
-            .get("checksum")
-            .and_then(|c| c.as_str())
-            .ok_or_else(|| {
-                RuleError::Message(format!(
-                    "cargo_workspace fetch mode: {name} {version} has no inline checksum in \
-                 Cargo.lock (regenerate with a current cargo, or vendor the workspace)"
-                ))
-            })?;
-        deps.push(LockDep {
-            name: name.to_owned(),
-            version: version.to_owned(),
-            checksum: checksum.to_owned(),
-        });
-    }
-    Ok((!deps.is_empty()).then_some(deps))
-}
-
-/// A fixed-output fetch (§FOD) for one crate, performed **natively by the
-/// executor** (in-process rustls with embedded Mozilla roots — no curl, no
-/// sandbox, no toolchain, no host trust configuration): download its `.crate`
-/// from static.crates.io into the single declared output `crate`, pinned to
-/// the lockfile checksum. Cached by output (a present blob skips the
-/// download), verified against the pin (a mismatch fails closed). The
-/// graph-unique name lets the compiling actions reference it.
-fn fetch_action(dep: &LockDep) -> Result<Action, RuleError> {
-    let expected = Digest::from_hex(&dep.checksum).map_err(|e| {
-        RuleError::Message(format!(
-            "{} {}: invalid checksum hex in Cargo.lock: {e}",
-            dep.name, dep.version
-        ))
-    })?;
-    let base = dep.base();
-    let url = format!("https://static.crates.io/crates/{}/{base}.crate", dep.name);
-    let output_path = PathBuf::from(format!(".anneal/fetch/{base}.crate"));
-    Ok(Action::builder(
-        format!("cargo_workspace fetch {base}"),
-        Vec::<String>::new(),
+/// The shell **body** for a single-action Cargo test (`--doc` or `--tests`): run Cargo,
+/// capture combined stdout+stderr to `results_path`, and record `ANNEAL_TEST_EXIT` while
+/// exiting 0 so demand pruning and `anneal test` summarize the outcome cleanly (even under
+/// `set -eu` from [`shell_cmd`]).
+fn cargo_test_capture_body(
+    pkg: &str,
+    type_flag: &str,
+    release_flag: &str,
+    results_path: &Path,
+) -> String {
+    format!(
+        "code=0\n\
+         cargo test --offline --locked --package {pkg} {type_flag}{release_flag} > {} 2>&1 || code=$?\n\
+         printf 'ANNEAL_TEST_EXIT=%s\\n' \"$code\" >> {}\n",
+        results_path.display(),
+        results_path.display()
     )
-    .output("crate", output_path)
-    .platform_independent()
-    .fetch(url, expected)
-    .try_build()?)
 }
 
-/// Add each fetched `.crate` as an input at `.anneal-crates/<base>.crate` (an action-graph
-/// edge to its fetch action). Empty `deps` ⇒ a no-op (pre-vendored / dependency-free).
-fn with_crates(mut builder: ActionBuilder, deps: &[LockDep]) -> ActionBuilder {
-    for dep in deps {
-        let base = dep.base();
-        builder = builder.dependency_input(
-            format!("crate:{base}"),
-            format!(".anneal-crates/{base}.crate"),
-            format!("cargo_workspace fetch {base}"),
-            "crate",
-        );
-    }
-    builder
-}
-
-/// The fetch-mode vendor-assembly prelude: extract each fetched `.crate` into a vendor
-/// tree with its pinned-checksum `.cargo-checksum.json`, then write a `.cargo/config.toml`
-/// that redirects crates.io to that vendor directory — so `cargo build --offline` reads
-/// the deps with no network and no committed `vendor/`. Pure `tar`/`printf`/`cat` (on the
-/// sandbox PATH), with the checksum baked in (no `sha256sum`, which isn't on macOS).
-///
-/// Two deliberate divergences from `cargo vendor`'s own output, both validated on a real
-/// transitive tree (`anneal-analysis/tests/cargo_fetch.rs`):
-///   * **Directory names.** We name *every* dir `<name>-<version>` (the `.crate` tarball's
-///     top-level dir). `cargo vendor` uses a bare `<name>` for single-version crates and
-///     only suffixes to disambiguate multiple versions — but cargo's `directory` source
-///     reads each crate's identity from its inner `Cargo.toml`/`.cargo-checksum.json`, not
-///     the folder name, so the always-suffixed form is accepted (and avoids the bare-vs-
-///     suffixed special case).
-///   * **Empty `files` map.** `cargo vendor` writes a full per-file checksum map; we write
-///     `{"files":{},"package":"<sha>"}`. cargo verifies the `package` checksum against the
-///     lockfile and treats the per-file map as optional local-modification tracking, so an
-///     empty map builds. (If a future cargo / `--frozen` rejects it, bake the per-file
-///     checksums in instead.)
-fn assembly_prelude(deps: &[LockDep]) -> String {
-    let mut s = String::from("mkdir -p vendor .cargo\n");
-    for dep in deps {
-        let base = dep.base();
-        s.push_str(&format!("tar xzf .anneal-crates/{base}.crate -C vendor\n"));
-        s.push_str(&format!(
-            "printf '%s' '{{\"files\":{{}},\"package\":\"{}\"}}' > vendor/{base}/.cargo-checksum.json\n",
-            dep.checksum
-        ));
-    }
-    s.push_str(
-        "cat > .cargo/config.toml <<'CARGOCFG'\n\
-         [source.crates-io]\n\
-         replace-with = \"vendored-sources\"\n\
-         [source.vendored-sources]\n\
-         directory = \"vendor\"\n\
-         CARGOCFG\n",
-    );
-    s
+/// Wrap a shell `body` as a sandbox command with `set -eu`.
+fn shell_cmd(body: &str) -> Vec<String> {
+    vec!["sh".to_owned(), "-c".to_owned(), format!("set -eu\n{body}")]
 }
 
 /// The `cargo-target` state shard: `(toolchain, runtime, lockfile, target_triple,
@@ -859,106 +796,11 @@ fn target_state_shard(
         },
     );
     shard.push(ctx.config().platform().target_triple().to_owned());
-    // The warm-tree shard deliberately uses ALL_AXES — not the action's derived
-    // consumed set. State identity is **per-configuration** (a debug, a release, and an
-    // Incremental vs Hermetic build each want their own `target/` tree so they don't
-    // thrash one another), whereas output identity is per-content (the action key). So
-    // exec_mode is excluded from the action key but kept here: the two are different keys
-    // with different jobs.
     let all_axes = BTreeSet::from(ALL_AXES);
     for (name, value) in ctx.config().axes().consumed(&all_axes) {
         shard.push(format!("{name}={value}"));
     }
     shard
-}
-
-/// Enumerate workspace member crates, noting whether each has a library target and an
-/// integration `tests/` directory.
-///
-/// This is the rule's **workspace-structure** view (members + each member's relevant
-/// target kind). It is *hand-parsed* from the manifests today — pure, in-process,
-/// non-stale (it reads the live `Cargo.toml`s). It intentionally re-derives a *slice* of
-/// `cargo metadata` (members + lib/proc-macro kind), not cargo's full resolution, so it
-/// can drift on the long tail (nested workspaces, `default-members`, multi-level globs).
-/// The clean upgrade is to let cargo report this authoritatively via the staged-graph /
-/// `cargo metadata` path (see TODO); a rule only consumes the returned structure, so the
-/// implementation can swap underneath without touching `analyze`.
-fn workspace_crates(ctx: &RuleContext) -> Result<Vec<CrateInfo>, RuleError> {
-    let root: toml::Value = ctx
-        .read_package_file(Path::new("Cargo.toml"))?
-        .parse()
-        .map_err(|e| RuleError::Message(format!("parsing Cargo.toml: {e}")))?;
-
-    let workspace = root.get("workspace");
-    let exclude: Vec<PathBuf> = workspace
-        .and_then(|w| w.get("exclude"))
-        .and_then(|e| e.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str())
-                .map(PathBuf::from)
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let mut dirs: Vec<PathBuf> = vec![PathBuf::new()]; // the root package, if any
-    if let Some(members) = workspace
-        .and_then(|w| w.get("members"))
-        .and_then(|m| m.as_array())
-    {
-        for member in members.iter().filter_map(|m| m.as_str()) {
-            // Expand a trailing single-level glob (`crates/*`, or a bare `*`) by listing
-            // the immediate subdirectories that contain a `Cargo.toml`. Multi-level globs
-            // (`**`, `a/*/b`) are not yet supported and are skipped.
-            let glob_prefix = if member == "*" {
-                Some("")
-            } else {
-                member.strip_suffix("/*")
-            };
-            match glob_prefix {
-                Some(prefix) => {
-                    for entry in ctx.list_dir(Path::new(prefix))? {
-                        if ctx.package_file_exists(&entry.join("Cargo.toml")) {
-                            dirs.push(entry);
-                        }
-                    }
-                }
-                None if member.contains('*') => continue, // unsupported glob shape
-                None => dirs.push(PathBuf::from(member)),
-            }
-        }
-    }
-    dirs.retain(|d| !exclude.contains(d));
-
-    let mut crates = Vec::new();
-    for dir in dirs {
-        let manifest = dir.join("Cargo.toml");
-        if !ctx.package_file_exists(&manifest) {
-            continue;
-        }
-        let parsed: toml::Value = ctx
-            .read_package_file(&manifest)?
-            .parse()
-            .map_err(|e| RuleError::Message(format!("parsing {}: {e}", manifest.display())))?;
-        if let Some(name) = parsed
-            .get("package")
-            .and_then(|p| p.get("name"))
-            .and_then(|n| n.as_str())
-        {
-            let is_proc_macro = parsed
-                .get("lib")
-                .and_then(|l| l.get("proc-macro"))
-                .and_then(toml::Value::as_bool)
-                .unwrap_or(false);
-            crates.push(CrateInfo {
-                name: name.to_owned(),
-                has_lib: ctx.package_file_exists(&dir.join("src/lib.rs")),
-                is_proc_macro,
-                has_tests: ctx.package_file_exists(&dir.join("tests")),
-            });
-        }
-    }
-    Ok(crates)
 }
 
 #[cfg(test)]

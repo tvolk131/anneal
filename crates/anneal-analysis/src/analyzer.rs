@@ -147,6 +147,8 @@ pub struct Analyzer<'a> {
     /// from every rule's source discovery (they are parked copies of generated
     /// outputs, not sources — see `RuleContext::with_materialized`).
     materialized: BTreeSet<PathBuf>,
+    /// Explicit opt-in to host-probed toolchains (`--host-toolchains`).
+    host_toolchains: bool,
 }
 
 impl<'a> Analyzer<'a> {
@@ -167,7 +169,14 @@ impl<'a> Analyzer<'a> {
             executor: None,
             cone: None,
             materialized: BTreeSet::new(),
+            host_toolchains: false,
         }
+    }
+
+    /// Enable explicit opt-in host-probed toolchain discovery (`--host-toolchains`).
+    pub fn with_host_toolchains(mut self, enabled: bool) -> Self {
+        self.host_toolchains = enabled;
+        self
     }
 
     /// Exclude `anneal materialize`-written tree paths (workspace-relative,
@@ -311,7 +320,8 @@ impl<'a> Analyzer<'a> {
             rule.kind(),
             &self.states,
             &self.materialized,
-        );
+        )
+        .with_host_toolchains(self.host_toolchains);
         let ctx = match self.executor {
             Some(executor) => ctx.with_executor(executor),
             None => ctx,
@@ -346,6 +356,7 @@ impl<'a> Analyzer<'a> {
                             name: name.clone(),
                         },
                     },
+                    kind: input.kind,
                 };
                 if !routed_data.contains(&artifact) {
                     routed_data.push(artifact);

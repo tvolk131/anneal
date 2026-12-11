@@ -9,14 +9,16 @@ use crate::context::RuleContext;
 use crate::providers::{route_data_inputs, Artifact, ArtifactSource, FileSet, ProviderSet};
 use crate::rule::{Analysis, Rule, RuleError};
 use crate::schema::{AttrSchema, AttrType};
-use crate::toolchain::nix_base_runtime;
+use crate::toolchain::{resolve_base_runtime, resolve_named_toolchain};
 
 const FILEGROUP_SCHEMA: &[AttrSchema] = &[AttrSchema::required("srcs", AttrType::StringList)];
 const ALIAS_SCHEMA: &[AttrSchema] = &[AttrSchema::required("actual", AttrType::Label)];
 const GENRULE_SCHEMA: &[AttrSchema] = &[
     AttrSchema::optional("srcs", AttrType::StringList),
     AttrSchema::optional("deps", AttrType::LabelList),
-    AttrSchema::required("outs", AttrType::StringList),
+    AttrSchema::optional("outs", AttrType::StringList),
+    AttrSchema::optional("out_dirs", AttrType::StringList),
+    AttrSchema::optional("toolchains", AttrType::StringList),
     AttrSchema::required("cmd", AttrType::String),
     // An explicit claim that `cmd` is a pure function of its inputs (same
     // inputs ⇒ byte-identical outputs). Opt-in caching: without it the command
@@ -100,20 +102,17 @@ impl Rule for GenRule {
 
     fn analyze(&self, ctx: &RuleContext) -> Result<Analysis, RuleError> {
         let direct_srcs = ctx.attrs().string_list_opt("srcs")?;
-        let outs = ctx.attrs().string_list("outs")?;
+        let outs = ctx.attrs().string_list_opt("outs")?;
+        let out_dirs = ctx.attrs().string_list_opt("out_dirs")?;
         let cmd = ctx.attrs().string("cmd")?;
 
-        if outs.is_empty() {
+        if outs.is_empty() && out_dirs.is_empty() {
             return Err(RuleError::Message(
-                "genrule `outs` must declare at least one output".to_owned(),
+                "genrule must declare at least one output in `outs` or `out_dirs`".to_owned(),
             ));
         }
 
-        // Inputs = direct source files + every file provided by `deps` targets. A
-        // dependency artifact may be a resolved source (`filegroup`) or another
-        // action's produced output (`genrule`); either flows straight through as the
-        // matching input source. The dep-provided set is also this target's routed
-        // data: generated files staged at tree paths the command reads.
+        // Inputs = direct source files + every file/tree provided by `deps` targets.
         let mut inputs: Vec<Artifact> = Vec::new();
         for src in direct_srcs {
             inputs.push(ctx.source_artifact(Path::new(src))?);
@@ -124,38 +123,57 @@ impl Rule for GenRule {
             }
         }
 
-        // `$(SRCS)` expands to every input path; `$(OUTS)` to every output path.
+        // `$(SRCS)` expands to every input path; `$(OUTS)` to every file/dir output path.
         let srcs_joined = inputs
             .iter()
             .map(|a| a.path.to_string_lossy().into_owned())
             .collect::<Vec<_>>()
             .join(" ");
+        let all_outs: Vec<&str> = outs
+            .iter()
+            .chain(out_dirs.iter())
+            .map(String::as_str)
+            .collect();
         let expanded = cmd
             .replace("$(SRCS)", &srcs_joined)
-            .replace("$(OUTS)", &outs.join(" "));
+            .replace("$(OUTS)", &all_outs.join(" "));
 
-        let runtime = nix_base_runtime()?;
+        let runtime = resolve_base_runtime(ctx)?;
+        let extra_toolchain_names = ctx.attrs().string_list_opt("toolchains")?;
 
-        // The action's name doubles as its graph id; outputs are referenced as
-        // `(action_id, output_name)` by any consumer.
         let action_id = format!("genrule {}", ctx.label());
         let command = vec!["sh".to_owned(), "-c".to_owned(), expanded];
-        // PATH composes from the runtime toolchain's bin dirs at build (see ActionBuilder).
         let mut builder = Action::builder(action_id.clone(), command).toolchain(runtime);
-        // Direct srcs flow in as plain source inputs; dep-provided generated files are this
-        // target's routed data (genrule's only Output inputs are dep-provided). Both via the
-        // shared routed-data dispatch.
+        let mut merged_env: BTreeMap<String, String> = BTreeMap::new();
+        for tc_name in extra_toolchain_names {
+            let (tc, tc_env) = resolve_named_toolchain(ctx, tc_name)?;
+            builder = builder.toolchain(tc);
+            for (k, v) in tc_env {
+                if let Some(prev) = merged_env.get(&k) {
+                    if prev != &v {
+                        return Err(RuleError::Message(format!(
+                            "genrule: toolchain `{tc_name}` sets env `{k}` to {v:?}, \
+                             conflicting with {prev:?} from an earlier toolchain"
+                        )));
+                    }
+                } else {
+                    merged_env.insert(k, v);
+                }
+            }
+        }
+        for (k, v) in merged_env {
+            builder = builder.env(k, v);
+        }
         builder = route_data_inputs(builder, &inputs);
         for out in outs {
             builder = builder.output(out.clone(), PathBuf::from(out));
         }
-        // genrule is configuration-invariant for now; per-rule axis mapping (§13.6)
-        // is a later increment.
+        for dir in out_dirs {
+            builder = builder.output_tree(dir.clone(), PathBuf::from(dir));
+        }
         builder = builder.configured(ctx.config().clone(), Vec::new());
 
-        // Expose the produced outputs so dependents can consume them — the digests
-        // are unknown until execution, so they are Output references resolved then.
-        let provided_outputs = outs
+        let mut provided_outputs: Vec<Artifact> = outs
             .iter()
             .map(|out| Artifact {
                 path: PathBuf::from(out),
@@ -163,8 +181,17 @@ impl Rule for GenRule {
                     action: action_id.clone(),
                     name: out.clone(),
                 },
+                kind: anneal_action::ArtifactKind::File,
             })
             .collect();
+        provided_outputs.extend(out_dirs.iter().map(|dir| Artifact {
+            path: PathBuf::from(dir),
+            source: ArtifactSource::Output {
+                action: action_id.clone(),
+                name: dir.clone(),
+            },
+            kind: anneal_action::ArtifactKind::Tree,
+        }));
 
         // Cache policy (P0 #3, resolved): an arbitrary command is
         // `NonCacheable` by default — caching it would assume a purity the

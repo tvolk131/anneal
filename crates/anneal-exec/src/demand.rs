@@ -28,7 +28,7 @@
 
 use std::collections::HashMap;
 
-use anneal_action::{Action, CachePolicy, InputSource};
+use anneal_action::{Action, InputSource, StateAccess};
 
 /// The logical output name the CLI treats as a test result (the same
 /// convention `test`'s summary reads). A `test` operation's terminals are the
@@ -53,12 +53,12 @@ pub fn demanded(actions: &[Action], terminals: &[Terminal]) -> Vec<Action> {
         .enumerate()
         .map(|(i, a)| (a.name(), i))
         .collect();
-    // The snapshot owner for each key, when one is present in this set.
-    let mut owner_of_key: HashMap<anneal_core::Digest, usize> = HashMap::new();
+    // The phase-separated producer for each state key, when one is present in this set.
+    let mut producer_of_key: HashMap<anneal_core::Digest, usize> = HashMap::new();
     for (i, a) in actions.iter().enumerate() {
-        if a.cache_policy() == CachePolicy::SnapshotBased {
-            if let Some(key) = a.snapshot_key() {
-                owner_of_key.entry(key).or_insert(i);
+        for state in a.states() {
+            if state.access == StateAccess::Produce {
+                producer_of_key.entry(state.key).or_insert(i);
             }
         }
     }
@@ -68,7 +68,7 @@ pub fn demanded(actions: &[Action], terminals: &[Terminal]) -> Vec<Action> {
         index: usize,
         actions: &[Action],
         by_name: &HashMap<&str, usize>,
-        owner_of_key: &HashMap<anneal_core::Digest, usize>,
+        producer_of_key: &HashMap<anneal_core::Digest, usize>,
         included: &mut Vec<bool>,
     ) {
         if included[index] {
@@ -84,17 +84,14 @@ pub fn demanded(actions: &[Action], terminals: &[Terminal]) -> Vec<Action> {
             } = &input.source
             {
                 if let Some(&p) = by_name.get(producer.as_str()) {
-                    reach(p, actions, by_name, owner_of_key, included);
+                    reach(p, actions, by_name, producer_of_key, included);
                 }
             }
         }
-        // Snapshot-owner edge: a consumer demands the action that saves the
-        // snapshot it restores, even though no input references it.
-        if action.cache_policy() == CachePolicy::SnapshotConsuming {
-            if let Some(key) = action.snapshot_key() {
-                if let Some(&owner) = owner_of_key.get(&key) {
-                    reach(owner, actions, by_name, owner_of_key, included);
-                }
+        // State-producer edges: every `Read` state demands its `Produce` action.
+        for state in action.read_states() {
+            if let Some(&producer) = producer_of_key.get(&state.key) {
+                reach(producer, actions, by_name, producer_of_key, included);
             }
         }
     }
@@ -102,7 +99,7 @@ pub fn demanded(actions: &[Action], terminals: &[Terminal]) -> Vec<Action> {
     let mut included = vec![false; actions.len()];
     for terminal in terminals {
         if let Some(&index) = by_name.get(terminal.action.as_str()) {
-            reach(index, actions, &by_name, &owner_of_key, &mut included);
+            reach(index, actions, &by_name, &producer_of_key, &mut included);
         }
     }
     actions
@@ -132,14 +129,15 @@ mod tests {
         let key = Digest::of(b"state-key");
         let owner = action("install")
             .output("modules", "node_modules")
-            .snapshot(key, vec![PathBuf::from("node_modules")])
+            .state_produce(key, vec![PathBuf::from("node_modules")])
             .build();
         // A script consumer: source inputs only — no reference to `install`.
-        // Its node_modules arrives by snapshot restore under the same key.
+        // Its node_modules arrives by phase-separated state restore under the same key.
         let consumer = action("script")
             .source_input("src", "src.ts", Digest::of(b"src"))
             .output(TEST_RESULT_OUTPUT, TEST_RESULT_OUTPUT)
-            .snapshot_restore(key, vec![PathBuf::from("node_modules")])
+            .state_read(key, vec![PathBuf::from("node_modules")])
+            .cache_policy(anneal_action::CachePolicy::NonCacheable)
             .build();
         (owner, consumer)
     }

@@ -395,9 +395,7 @@ fn ws_path(ws: &std::path::Path, rel: &str) -> std::path::PathBuf {
 }
 
 /// Demand pruning over a real rule: `build` demands no test actions;
-/// `test` demands the target's own test run. The rule emits build,
-/// test-compile, and test-run actions for one label — exactly the shape
-/// pruning exists for.
+/// `test` demands the target's own test actions (unit, doc, integration).
 #[test]
 fn build_demands_no_test_actions_test_demands_the_test_run() {
     let tmp = cargo_fixture();
@@ -408,6 +406,7 @@ fn build_demands_no_test_actions_test_demands_the_test_run() {
     let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
     let label = anneal_core::Label::parse("//ws:ws").unwrap();
     let g = Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+        .with_executor(&exec)
         .analyze(&label)
         .unwrap();
 
@@ -423,17 +422,340 @@ fn build_demands_no_test_actions_test_demands_the_test_run() {
         "build must demand no test actions: {:?}",
         build_set.iter().map(|a| a.name()).collect::<Vec<_>>()
     );
+    assert!(
+        build_set.len() < g.actions().count(),
+        "build must prune test actions"
+    );
 
     let test_set = anneal_analysis::demanded_actions(&g, &label, true);
     assert!(
         test_set
             .iter()
             .any(|a| a.name().starts_with("cargo_workspace test-run")),
-        "test must demand the target's test-run action"
+        "test must demand the target's unit test-run action"
+    );
+    assert!(
+        test_set.iter().any(|a| a.name().ends_with(" doc")),
+        "test must demand the target's doc test action: {:?}",
+        test_set.iter().map(|a| a.name()).collect::<Vec<_>>()
     );
     assert!(test_set.len() > build_set.len());
+}
+
+#[test]
+fn binary_only_workspace_builds_demands_and_runs_bin_unit_tests() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(ws.join("app/src")).unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [[bin]]\nname = \"custom-app\"\npath = \"src/main.rs\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("app/src/main.rs"),
+        "fn main() { println!(\"ok\"); }\n\
+         #[cfg(test)]\nmod tests {\n\
+             #[test] fn works() { assert_eq!(2 + 2, 4); }\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("BUILD"), "cargo_workspace(name = \"ws\")\n").unwrap();
+    gen_lockfile(&ws);
+
+    let root = tmp.path();
+    let registry = builtin_rules();
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    let cfg = config(OptLevel::Debug);
+    let label = anneal_core::Label::parse("//ws:ws").unwrap();
+    let graph = load_package(root, "ws", &registry).unwrap();
+    let g = Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+        .with_executor(&exec)
+        .analyze(&label)
+        .unwrap();
+
+    // Binary-only workspace must expose its binary as a provider so `build` demands it.
+    let build_set = anneal_analysis::demanded_actions(&g, &label, false);
+    assert_eq!(
+        build_set.len(),
+        1,
+        "binary-only build must demand the build action, got {:?}",
+        build_set.iter().map(|a| a.name()).collect::<Vec<_>>()
+    );
+    let build_results = exec.execute_graph(&build_set).unwrap();
+    assert!(build_results[0].success());
     assert!(
-        test_set.len() < g.actions().count(),
-        "something must be pruned"
+        build_results[0]
+            .outputs
+            .keys()
+            .any(|k| k == "target/debug/custom-app"),
+        "build must capture custom-app binary; got {:?}",
+        build_results[0].outputs.keys().collect::<Vec<_>>()
+    );
+
+    // `test` must demand the binary unit-test compile/run split and capture results.txt.
+    let test_set = anneal_analysis::demanded_actions(&g, &label, true);
+    assert!(
+        test_set
+            .iter()
+            .any(|a| a.name().contains("test-run") && a.name().contains("bin custom-app")),
+        "test must demand bin unit test-run; got {:?}",
+        test_set.iter().map(|a| a.name()).collect::<Vec<_>>()
+    );
+    let test_results = exec.execute_graph(&test_set).unwrap();
+    let run_idx = test_set
+        .iter()
+        .position(|a| a.name().contains("test-run") && a.name().contains("bin custom-app"))
+        .unwrap();
+    assert!(test_results[run_idx].success());
+    let digest = test_results[run_idx]
+        .outputs
+        .get("results.txt")
+        .expect("bin test-run captures results.txt");
+    let text = String::from_utf8(exec.cas().get(digest).unwrap().unwrap()).unwrap();
+    assert!(
+        text.contains("ANNEAL_TEST_EXIT=0"),
+        "expected passing bin unit test; got:\n{text}"
+    );
+}
+
+#[test]
+fn doc_and_integration_tests_are_demanded_and_capture_results() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(ws.join("mylib/src")).unwrap();
+    std::fs::create_dir_all(ws.join("mylib/tests")).unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"mylib\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("mylib/Cargo.toml"),
+        "[package]\nname = \"mylib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("mylib/src/lib.rs"),
+        "/// ```\n/// assert_eq!(mylib::add(1, 2), 3);\n/// ```\n\
+         pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("mylib/tests/integ.rs"),
+        "#[test] fn it_adds() { assert_eq!(mylib::add(2, 3), 5); }\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("BUILD"), "cargo_workspace(name = \"ws\")\n").unwrap();
+    gen_lockfile(&ws);
+
+    let root = tmp.path();
+    let registry = builtin_rules();
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    let cfg = config(OptLevel::Debug);
+    let label = anneal_core::Label::parse("//ws:ws").unwrap();
+    let graph = load_package(root, "ws", &registry).unwrap();
+    let g = Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+        .with_executor(&exec)
+        .analyze(&label)
+        .unwrap();
+
+    let test_set = anneal_analysis::demanded_actions(&g, &label, true);
+    let names: Vec<&str> = test_set.iter().map(|a| a.name()).collect();
+    assert!(names.iter().any(|n| n.ends_with(" doc")), "got {names:?}");
+    assert!(
+        names
+            .iter()
+            .any(|n| n.contains("test-compile") && n.ends_with(" test:integ")),
+        "expected per-integration-binary compile action; got {names:?}"
+    );
+    assert!(
+        names
+            .iter()
+            .any(|n| n.contains("test-run") && n.ends_with(" test:integ")),
+        "expected per-integration-binary run action; got {names:?}"
+    );
+
+    let results = exec.execute_graph(&test_set).unwrap();
+    for suffix in [" unit", " doc", " test:integ"] {
+        let idx = test_set
+            .iter()
+            .position(|a| a.name().ends_with(suffix) && !a.name().contains("test-compile"))
+            .unwrap_or_else(|| panic!("missing test action ending with {suffix:?}"));
+        assert!(results[idx].success(), "{} failed", test_set[idx].name());
+        let digest = results[idx]
+            .outputs
+            .get("results.txt")
+            .expect("results.txt captured");
+        let text = String::from_utf8(exec.cas().get(digest).unwrap().unwrap()).unwrap();
+        assert!(
+            text.contains("ANNEAL_TEST_EXIT=0"),
+            "{} should pass; got:\n{text}",
+            test_set[idx].name()
+        );
+    }
+
+    // Break the integration test: action still exits 0 and records non-zero ANNEAL_TEST_EXIT.
+    std::fs::write(
+        ws.join("mylib/tests/integ.rs"),
+        "#[test] fn it_breaks() { assert_eq!(mylib::add(2, 3), 99); }\n",
+    )
+    .unwrap();
+    let g2 = Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+        .with_executor(&exec)
+        .analyze(&label)
+        .unwrap();
+    let test_set2 = anneal_analysis::demanded_actions(&g2, &label, true);
+    let results2 = exec.execute_graph(&test_set2).unwrap();
+    let integ_idx = test_set2
+        .iter()
+        .position(|a| a.name().contains("test-run") && a.name().ends_with(" test:integ"))
+        .unwrap();
+    assert!(
+        results2[integ_idx].success(),
+        "failing integration test must record results.txt instead of failing the action"
+    );
+    let digest = results2[integ_idx]
+        .outputs
+        .get("results.txt")
+        .expect("results.txt captured on failure");
+    let text = String::from_utf8(exec.cas().get(digest).unwrap().unwrap()).unwrap();
+    assert!(
+        text.contains("ANNEAL_TEST_EXIT=") && !text.contains("ANNEAL_TEST_EXIT=0"),
+        "expected non-zero ANNEAL_TEST_EXIT; got:\n{text}"
+    );
+}
+
+#[test]
+fn cargo_metadata_query_handles_nested_globs_and_custom_lib_paths() {
+    // Multi-level glob (`nested/*/pkg`) and custom `[lib] name/path` cannot be
+    // discovered by the simple fallback; authoritative `cargo metadata` via QuerySpec
+    // resolves them accurately.
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(ws.join("nested/group/pkg/custom")).unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"nested/*/pkg\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("nested/group/pkg/Cargo.toml"),
+        "[package]\nname = \"nested-pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [lib]\nname = \"renamed_lib\"\npath = \"custom/entry.rs\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("nested/group/pkg/custom/entry.rs"),
+        "pub fn answer() -> i32 { 42 }\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("BUILD"), "cargo_workspace(name = \"ws\")\n").unwrap();
+    gen_lockfile(&ws);
+
+    let root = tmp.path();
+    let registry = builtin_rules();
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    let cfg = config(OptLevel::Debug);
+    let label = anneal_core::Label::parse("//ws:ws").unwrap();
+    let graph = load_package(root, "ws", &registry).unwrap();
+    let g = Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+        .with_executor(&exec)
+        .analyze(&label)
+        .unwrap();
+
+    let action = build_action(&g);
+    let result = exec.execute(&action).unwrap();
+    assert!(result.success(), "build failed (exit {})", result.exit_code);
+    assert!(
+        result
+            .outputs
+            .keys()
+            .any(|k| k == "target/debug/librenamed_lib.rlib"),
+        "expected renamed_lib rlib from cargo metadata; got {:?}",
+        result.outputs.keys().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn cargo_metadata_query_hits_cache_across_rs_edits_and_reruns_on_new_targets() {
+    use anneal_action::{QueryError, QueryResult, QueryRunner, QuerySpec};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingRunner<'a> {
+        inner: &'a LocalExecutor,
+        misses: AtomicUsize,
+        hits: AtomicUsize,
+    }
+    impl QueryRunner for CountingRunner<'_> {
+        fn run_query(&self, spec: &QuerySpec) -> Result<QueryResult, QueryError> {
+            let res = self
+                .inner
+                .run_query(spec)
+                .map_err(|e| QueryError(e.to_string()))?;
+            if res.cache_hit {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(res)
+        }
+    }
+
+    let tmp = cargo_fixture();
+    let root = tmp.path();
+    let registry = builtin_rules();
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    let runner = CountingRunner {
+        inner: &exec,
+        misses: AtomicUsize::new(0),
+        hits: AtomicUsize::new(0),
+    };
+    let cfg = config(OptLevel::Debug);
+    let label = anneal_core::Label::parse("//ws:ws").unwrap();
+    let graph = load_package(root, "ws", &registry).unwrap();
+
+    // First analysis: runs `cargo metadata` (1 miss).
+    let _ = Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+        .with_executor(&runner)
+        .analyze(&label)
+        .unwrap();
+    assert_eq!(runner.misses.load(Ordering::Relaxed), 1);
+    assert_eq!(runner.hits.load(Ordering::Relaxed), 0);
+
+    // Edit Rust source inside an existing file: structural `.rs` existence is
+    // unchanged, so the `cargo metadata` query is a cache hit.
+    std::fs::write(
+        root.join("ws/mylib/src/lib.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 { a + b + 1 }\n",
+    )
+    .unwrap();
+    let _ = Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+        .with_executor(&runner)
+        .analyze(&label)
+        .unwrap();
+    assert_eq!(runner.misses.load(Ordering::Relaxed), 1);
+    assert_eq!(runner.hits.load(Ordering::Relaxed), 1);
+
+    // Add a new binary file (`src/main.rs`): query key changes, re-runs `cargo metadata`,
+    // and discovers the new binary target.
+    std::fs::write(root.join("ws/mylib/src/main.rs"), "fn main() {}\n").unwrap();
+    let g3 = Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+        .with_executor(&runner)
+        .analyze(&label)
+        .unwrap();
+    assert_eq!(runner.misses.load(Ordering::Relaxed), 2);
+    assert!(
+        build_action(&g3)
+            .outputs()
+            .keys()
+            .any(|k| k == "target/debug/mylib"),
+        "new src/main.rs must be discovered after query re-run"
     );
 }

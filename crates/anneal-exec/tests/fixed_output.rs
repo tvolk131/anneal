@@ -52,8 +52,8 @@ fn wrong_hash_fails_closed() {
             expected: e,
             actual,
         } => {
-            assert_eq!(e, expected);
-            assert_ne!(actual, expected);
+            assert_eq!(e, anneal_action::ExpectedHash::Sha256(expected));
+            assert_ne!(actual, anneal_action::ExpectedHash::Sha256(expected));
         }
         other => panic!("expected FixedOutputMismatch, got {other:?}"),
     }

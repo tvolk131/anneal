@@ -1,0 +1,170 @@
+//! Tier 3: Explicit opt-in host toolchain discovery (`--host-toolchains`,
+//! `ANNEAL_HOST_TOOLCHAINS=1`, or `provider = "host"` in `anneal.toml`).
+//!
+//! Host-probed toolchains always carry a `host:` identity prefix so
+//! `anneal-exec` structurally caps affected actions at `CacheTier::Local` and
+//! refuses them under `--require-enforced`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anneal_action::Toolchain;
+
+use crate::rule::RuleError;
+
+use super::push_unique;
+
+pub(crate) const HOST_TOOLCHAINS_ENV: &str = "ANNEAL_HOST_TOOLCHAINS";
+
+pub(crate) fn env_host_toolchains_enabled() -> bool {
+    std::env::var(HOST_TOOLCHAINS_ENV)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+pub(crate) fn probe_host_toolchain(
+    name: &str,
+    tools: &[&str],
+) -> Result<(Toolchain, BTreeMap<String, String>), RuleError> {
+    let mut bin_dirs: Vec<PathBuf> = Vec::new();
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut identity_parts: Vec<String> = Vec::new();
+
+    for tool in tools {
+        let found = find_on_host_path(tool, name == "posix-runtime").ok_or_else(|| {
+            RuleError::Message(format!(
+                "host toolchain `{name}` could not find `{tool}` on PATH"
+            ))
+        })?;
+        let bin_dir = found
+            .parent()
+            .ok_or_else(|| {
+                RuleError::Message(format!(
+                    "host tool `{tool}` at `{}` has no parent dir",
+                    found.display()
+                ))
+            })?
+            .to_path_buf();
+        push_unique(&mut bin_dirs, bin_dir.clone());
+        push_unique(&mut roots, bin_dir);
+
+        if let Ok(canon) = fs::canonicalize(&found) {
+            if let Some(canon_parent) = canon.parent() {
+                let mount_root = canon_parent
+                    .parent()
+                    .filter(|p| *p != Path::new("/"))
+                    .unwrap_or(canon_parent)
+                    .to_path_buf();
+                push_unique(&mut roots, mount_root);
+            }
+            let fp = tool_fingerprint(tool, &canon);
+            identity_parts.push(format!("{tool}={}({fp})", canon.display()));
+        } else {
+            identity_parts.push(format!("{tool}={}", found.display()));
+        }
+    }
+
+    // For rustup-managed host `rust`, mount RUSTUP_HOME and macOS SDK so Seatbelt allows execution.
+    if name == "rust" {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let rustup = std::env::var_os("RUSTUP_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".rustup"));
+            if rustup.is_dir() {
+                push_unique(&mut roots, rustup);
+            }
+        }
+        if let Some(dev_dir) = host_developer_dir() {
+            push_unique(&mut roots, dev_dir);
+        }
+    }
+
+    roots.sort();
+    // Prefix with `host:` so `Toolchain::is_host_probed()` structurally caps at `CacheTier::Local`.
+    let identity = format!("host:{}", identity_parts.join(";"));
+    let tc = Toolchain::new(name, identity, bin_dirs, roots)
+        .map_err(|e| RuleError::Message(format!("invalid host toolchain `{name}`: {e}")))?;
+    Ok((tc, host_toolchain_env(name)))
+}
+
+pub(crate) fn host_toolchain_env(name: &str) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    if name == "rust" {
+        if let Some(dev_dir) = host_developer_dir() {
+            env.insert(
+                "DEVELOPER_DIR".to_owned(),
+                dev_dir.to_string_lossy().into_owned(),
+            );
+        }
+    }
+    env
+}
+
+fn find_on_host_path(tool: &str, include_std_bins: bool) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    if include_std_bins {
+        for std_dir in ["/bin", "/usr/bin"] {
+            let p = PathBuf::from(std_dir);
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    for dir in dirs {
+        let candidate = dir.join(tool);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn tool_fingerprint(tool: &str, path: &Path) -> String {
+    if matches!(
+        tool,
+        "rustc" | "cargo" | "node" | "pnpm" | "nickel" | "go" | "python3"
+    ) {
+        if let Ok(out) = Command::new(path).arg("--version").output() {
+            if out.status.success() {
+                let first = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+                if !first.is_empty() {
+                    return first;
+                }
+            }
+        }
+    }
+    match fs::metadata(path) {
+        Ok(m) => format!("sz={}", m.len()),
+        Err(_) => "unknown".to_owned(),
+    }
+}
+
+fn host_developer_dir() -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    if let Some(val) = std::env::var_os("DEVELOPER_DIR").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(val);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    let out = Command::new("/usr/bin/xcode-select")
+        .arg("-p")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    p.is_dir().then_some(p)
+}

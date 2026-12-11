@@ -26,10 +26,11 @@ use crate::context::RuleContext;
 use crate::providers::{Artifact, ArtifactSource, FileSet, ProviderSet};
 use crate::rule::{Analysis, Rule, RuleError};
 use crate::schema::{AttrSchema, AttrType};
-use crate::toolchain::{nix_base_runtime, nix_store_toolchain};
+use crate::toolchain::{resolve_base_runtime, resolve_toolchain};
 
 const SCHEMA: &[AttrSchema] = &[
     AttrSchema::required("src", AttrType::String),
+    AttrSchema::optional("srcs", AttrType::StringList),
     AttrSchema::optional("out", AttrType::String),
     AttrSchema::optional("format", AttrType::String),
 ];
@@ -70,30 +71,43 @@ impl Rule for NickelEval {
             .map(str::to_owned)
             .unwrap_or_else(|| format!("output.{}", default_extension(&format)));
 
-        let toolchain = nix_store_toolchain("nickel", &["nickel"])?;
-        let runtime = nix_base_runtime()?;
+        let toolchain = resolve_toolchain(ctx, "nickel", &["nickel"])?;
+        let runtime = resolve_base_runtime(ctx)?;
 
         let src_artifact = ctx.source_artifact(Path::new(&src))?;
         let ArtifactSource::Source(src_digest) = &src_artifact.source else {
             unreachable!("source_artifact yields a Source");
         };
 
+        let extra_srcs = ctx.attrs().string_list_opt("srcs")?;
         let action_id = format!("nickel_eval {}", ctx.label());
         let script = format!("nickel export {src} --format {format} > {out}");
 
-        let action = Action::builder(
+        let mut builder = Action::builder(
             action_id.clone(),
             vec!["sh".to_owned(), "-c".to_owned(), script],
         )
-        .source_input(src.clone(), PathBuf::from(&src), *src_digest)
-        .output(out.clone(), PathBuf::from(&out))
-        // PATH composes from these toolchains' bin dirs at build (see ActionBuilder).
-        .toolchain(toolchain)
-        .toolchain(runtime)
-        // Pure data evaluation: no axes, no platform dependence ⇒ configuration-
-        // invariant cache key (§6.3).
-        .platform_independent()
-        .configured(ctx.config().clone(), Vec::new());
+        .source_input(src.clone(), PathBuf::from(&src), *src_digest);
+
+        for extra in extra_srcs {
+            if extra == &src {
+                continue;
+            }
+            let art = ctx.source_artifact(Path::new(extra))?;
+            if let ArtifactSource::Source(digest) = art.source {
+                builder = builder.source_input(extra.clone(), PathBuf::from(extra), digest);
+            }
+        }
+
+        let action = builder
+            .output(out.clone(), PathBuf::from(&out))
+            // PATH composes from these toolchains' bin dirs at build (see ActionBuilder).
+            .toolchain(toolchain)
+            .toolchain(runtime)
+            // Pure data evaluation: no axes, no platform dependence ⇒ configuration-
+            // invariant cache key (§6.3).
+            .platform_independent()
+            .configured(ctx.config().clone(), Vec::new());
 
         // Expose the produced JSON so a consumer can route it (e.g. into pnpm).
         let providers = ProviderSet {
@@ -104,6 +118,7 @@ impl Rule for NickelEval {
                         action: action_id,
                         name: out,
                     },
+                    kind: anneal_action::ArtifactKind::File,
                 }],
             }),
         };

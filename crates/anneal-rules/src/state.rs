@@ -141,25 +141,30 @@ pub(crate) fn state_key(rule_kind: &str, owner: &Label, decl: &PersistentStateDe
     Digest::of(&buf)
 }
 
-/// The `StateUse` grants (§2.1), as builder extensions lowering to the snapshot
-/// mechanics. Each grant checks kind legality at analysis time and rejects a
-/// second state on one action (the action model carries one snapshot today).
+/// The `StateUse` grants, as builder extensions lowering to [`ActionBuilder`]'s
+/// decoupled state attachments. Each grant checks kind legality at analysis time and
+/// enforces at most one owned state (`Produce` or `Mutate`) per action while allowing
+/// any number of `Read` phase-separated states.
 pub trait StateActionExt: Sized {
     /// Sole producer of a phase-separated tree: owns and saves the snapshot.
     fn produce_state(self, state: &StateHandle) -> Result<Self, RuleError>;
-    /// Read-only consumer of a phase-separated tree: restores, never saves,
-    /// never caches as if it owned the tree.
+    /// Read-only consumer of a phase-separated tree: restores before running, never saves.
+    /// Does not force `NonCacheable` — rules wrapping opaque scripts opt into
+    /// `CachePolicy::NonCacheable` explicitly.
     fn read_state(self, state: &StateHandle) -> Result<Self, RuleError>;
     /// Read-write use of an interleaved tree — legal only because the handle's
-    /// existence proves an attestation was written. Lowered to a *private*
-    /// snapshot: the warm tree is the live copy, capped Local by the trust layer.
+    /// existence proves an attestation was written.
     fn mutate_state(self, state: &StateHandle) -> Result<Self, RuleError>;
 
-    /// `mutate_state` when a handle is present; pass-through otherwise. The
-    /// Hermetic-arm convenience (DESIGN.md §4.4): rules declare interleaved
-    /// state only under `ExecMode::Incremental` and thread the `Option` —
-    /// hermetic actions get no grant, and action validation enforces that no
-    /// mutator slips through regardless.
+    /// `read_state` when a handle is present; pass-through otherwise.
+    fn read_state_opt(self, state: Option<&StateHandle>) -> Result<Self, RuleError> {
+        match state {
+            Some(state) => self.read_state(state),
+            None => Ok(self),
+        }
+    }
+
+    /// `mutate_state` when a handle is present; pass-through otherwise.
     fn mutate_state_opt(self, state: Option<&StateHandle>) -> Result<Self, RuleError> {
         match state {
             Some(state) => self.mutate_state(state),
@@ -170,9 +175,9 @@ pub trait StateActionExt: Sized {
 
 impl StateActionExt for ActionBuilder {
     fn produce_state(self, state: &StateHandle) -> Result<Self, RuleError> {
-        guard_single_state(&self)?;
+        guard_single_owner(&self)?;
         match state.kind {
-            StateKind::PhaseSeparated => Ok(self.snapshot(state.key, state.paths.clone())),
+            StateKind::PhaseSeparated => Ok(self.state_produce(state.key, state.paths.clone())),
             StateKind::Interleaved { .. } => Err(RuleError::Message(format!(
                 "state {:?}: interleaved state has no producer — every user is a \
                  mutator; use mutate_state",
@@ -182,11 +187,8 @@ impl StateActionExt for ActionBuilder {
     }
 
     fn read_state(self, state: &StateHandle) -> Result<Self, RuleError> {
-        guard_single_state(&self)?;
         match state.kind {
-            StateKind::PhaseSeparated => Ok(self.snapshot_restore(state.key, state.paths.clone())),
-            // §2.5: a reader of interleaved state has an input that exists in
-            // no key — silently stale-able, so the arm does not exist.
+            StateKind::PhaseSeparated => Ok(self.state_read(state.key, state.paths.clone())),
             StateKind::Interleaved { .. } => Err(RuleError::Message(format!(
                 "state {:?}: Read of interleaved state is forbidden (DESIGN.md \
                  §2.5) — its contents are content-tracked in no key, so a reader \
@@ -198,11 +200,9 @@ impl StateActionExt for ActionBuilder {
     }
 
     fn mutate_state(self, state: &StateHandle) -> Result<Self, RuleError> {
-        guard_single_state(&self)?;
+        guard_single_owner(&self)?;
         match state.kind {
-            StateKind::Interleaved { .. } => {
-                Ok(self.snapshot_private(state.key, state.paths.clone()))
-            }
+            StateKind::Interleaved { .. } => Ok(self.state_mutate(state.key, state.paths.clone())),
             StateKind::PhaseSeparated => Err(RuleError::Message(format!(
                 "state {:?}: phase-separated state is immutable for consumers — \
                  produce_state for the one producer, read_state for everyone else",
@@ -212,11 +212,11 @@ impl StateActionExt for ActionBuilder {
     }
 }
 
-fn guard_single_state(builder: &ActionBuilder) -> Result<(), RuleError> {
-    if builder.snapshot_is_set() {
+fn guard_single_owner(builder: &ActionBuilder) -> Result<(), RuleError> {
+    if builder.has_state_owner() {
         return Err(RuleError::Message(
-            "action already uses a persistent state tree; one state per action \
-             today (multi-state actions arrive with the exec-layer state work)"
+            "action already owns a persistent state tree (Produce/Mutate); \
+             at most one owned state per action is allowed"
                 .to_owned(),
         ));
     }
@@ -279,10 +279,30 @@ mod tests {
     }
 
     #[test]
-    fn second_state_on_one_action_is_rejected() {
-        let phase = handle(StateKind::PhaseSeparated);
-        let b = builder().read_state(&phase).unwrap();
-        assert!(b.read_state(&phase).is_err());
+    fn action_can_combine_read_and_mutate_but_not_two_owners() {
+        let phase = StateHandle {
+            key: Digest::of(b"vendor"),
+            kind: StateKind::PhaseSeparated,
+            namespace: "vendor",
+            paths: vec![PathBuf::from("vendor")],
+        };
+        let inter = StateHandle {
+            key: Digest::of(b"target"),
+            kind: interleaved(1),
+            namespace: "target",
+            paths: vec![PathBuf::from("target")],
+        };
+        let combined = builder()
+            .read_state(&phase)
+            .unwrap()
+            .mutate_state(&inter)
+            .unwrap()
+            .build();
+        assert_eq!(combined.states().len(), 2);
+
+        // Two owners (Mutate + Produce) are still rejected.
+        let b = builder().mutate_state(&inter).unwrap();
+        assert!(b.produce_state(&phase).is_err());
     }
 
     #[test]
@@ -327,9 +347,10 @@ mod tests {
     }
 
     #[test]
-    fn mutating_action_lowers_to_private_snapshot() {
+    fn mutating_action_lowers_to_mutate_state_owner() {
         let inter = handle(interleaved(1));
         let action = builder().mutate_state(&inter).unwrap().build();
-        assert_eq!(action.snapshot_key(), Some(inter.key()));
+        assert_eq!(action.state_owner().map(|s| s.key), Some(inter.key()));
+        assert!(action.has_interleaved_mutation());
     }
 }

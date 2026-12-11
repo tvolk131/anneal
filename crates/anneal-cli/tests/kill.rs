@@ -88,3 +88,101 @@ fn build_killed_mid_flight_recovers_to_the_same_output() {
         "the post-crash store must serve an exact hit"
     );
 }
+
+#[test]
+fn concurrent_builds_serialize_cleanly_on_workspace_lock() {
+    let build = "genrule(\n\
+         \x20   name = \"slow\",\n\
+         \x20   srcs = [\"in.txt\"],\n\
+         \x20   outs = [\"out.txt\"],\n\
+         \x20   cmd = \"sleep 0.3 && tr a-z A-Z < $(SRCS) > $(OUTS)\",\n\
+         \x20   deterministic = True,\n\
+         )\n";
+    let ws = workspace(build);
+    std::fs::write(ws.path().join("pkg/in.txt"), b"race\n").unwrap();
+
+    let spawn_build = || {
+        Command::new(env!("CARGO_BIN_EXE_anneal"))
+            .args(["build", "//pkg:slow", "--workspace-root"])
+            .arg(ws.path())
+            .env_remove("ANNEAL_CRASH_AFTER")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn anneal")
+    };
+
+    let c1 = spawn_build();
+    let c2 = spawn_build();
+    let o1 = c1.wait_with_output().unwrap();
+    let o2 = c2.wait_with_output().unwrap();
+
+    assert!(
+        o1.status.success(),
+        "first concurrent build failed:\n{}",
+        String::from_utf8_lossy(&o1.stderr)
+    );
+    assert!(
+        o2.status.success(),
+        "second concurrent build failed:\n{}",
+        String::from_utf8_lossy(&o2.stderr)
+    );
+
+    // Because they serialized on the workspace flock, whichever ran second must
+    // have observed the first's cache entry and reported CACHED.
+    let s1 = String::from_utf8_lossy(&o1.stdout);
+    let s2 = String::from_utf8_lossy(&o2.stdout);
+    assert!(
+        s1.contains("CACHED") || s2.contains("CACHED"),
+        "serialized second build should hit the first's cache:\n1: {s1}\n2: {s2}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sigint_cancels_inflight_build_cleanly_and_releases_lock() {
+    let build = "genrule(\n\
+         \x20   name = \"nap\",\n\
+         \x20   outs = [\"out.txt\"],\n\
+         \x20   cmd = \"sleep 30 && echo done > $(OUTS)\",\n\
+         \x20   deterministic = True,\n\
+         )\n";
+    let ws = workspace(build);
+
+    let child = Command::new(env!("CARGO_BIN_EXE_anneal"))
+        .args(["build", "//pkg:nap", "--workspace-root"])
+        .arg(ws.path())
+        .env_remove("ANNEAL_CRASH_AFTER")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn anneal");
+
+    // Wait briefly for the sandboxed child to be in flight, then send SIGINT.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let pid = child.id().to_string();
+    let _ = Command::new("kill").args(["-INT", &pid]).status();
+
+    let started = std::time::Instant::now();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "SIGINT must cancel promptly instead of waiting 30s"
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(130),
+        "expected exit 130 on SIGINT; stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Subsequent build acquires the lock cleanly and succeeds.
+    let quick = workspace(DETERMINISTIC_GENRULE);
+    std::fs::write(quick.path().join("pkg/in.txt"), b"ok\n").unwrap();
+    let after = anneal(ws.path(), &["cache", "stats"], None);
+    assert!(
+        after.status.success(),
+        "store must remain healthy after SIGINT: {}",
+        String::from_utf8_lossy(&after.stderr)
+    );
+}

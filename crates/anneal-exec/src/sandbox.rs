@@ -39,7 +39,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::executor::SandboxError;
+use crate::error::SandboxError;
 use anneal_action::{Action, ExecutionMode};
 
 #[cfg(target_os = "linux")]

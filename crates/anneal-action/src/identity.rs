@@ -23,11 +23,12 @@
 
 use anneal_core::Digest;
 
-use crate::action::{Action, InputSource};
+use crate::action::{Action, CachePolicy, ExpectedHash, InputSource, StateAccess};
 
 /// The version tag of the identity encoding itself. Bumped when the *meaning*
-/// of an identity changes (v2 added the output map and the network flag).
-const ACTION_IDENTITY_VERSION: &str = "anneal-action-v2";
+/// of an identity changes (v2 added the output map and network flag; v3 added
+/// artifact kinds, decoupled multi-state attachments, and FOD hash pins).
+const ACTION_IDENTITY_VERSION: &str = "anneal-action-v3";
 
 /// The version of the execution contract that identities are computed under.
 /// Folded into every digest: a change in *how actions execute* that could
@@ -48,13 +49,12 @@ pub(crate) struct ActionIdentity {
     /// present so ordinary actions are unaffected by the field (the discipline
     /// that lets the tag encode *kind*, not just version).
     fetch_url: Option<String>,
-    /// Declared inputs, sorted by logical name: `(name, path, writable,
+    /// Declared inputs, sorted by logical name: `(name, path, writable, kind,
     /// source)`. The source is tagged so a blob digest can never collide with
     /// an output reference.
-    inputs: Vec<(String, std::path::PathBuf, bool, InputId)>,
-    /// The complete declared output map (P0 #1): logical name → destination
-    /// path, sorted.
-    outputs: Vec<(String, std::path::PathBuf)>,
+    inputs: Vec<(String, std::path::PathBuf, bool, &'static str, InputId)>,
+    /// The complete declared output map: logical name → (destination path, kind), sorted.
+    outputs: Vec<(String, std::path::PathBuf, &'static str)>,
     env: Vec<(String, String)>,
     /// Toolchains: `(name, identity, bin_dirs, read_only_roots)`, sorted. The
     /// identity is the cache boundary; the mount hints are included too so
@@ -68,7 +68,12 @@ pub(crate) struct ActionIdentity {
     working_directory: std::path::PathBuf,
     execution_mode: &'static str,
     cache_policy: &'static str,
-    snapshot_paths: Vec<std::path::PathBuf>,
+    /// For fixed-output actions: the expected hash pin.
+    fixed_output_pin: Option<String>,
+    /// Persistent state attachments in canonical order: `(access, optional_read_key, sorted_paths)`.
+    /// `Read` state keys enter identity because the restored tree is a semantic input;
+    /// `Produce` and `Mutate` keys are excluded (correctness-neutral accelerators).
+    states: Vec<(&'static str, Option<Digest>, Vec<std::path::PathBuf>)>,
     /// The target triple for platform-sensitive actions; a fixed marker for
     /// platform-independent ones (so their results are shared across
     /// platforms, §6.3).
@@ -105,13 +110,25 @@ impl ActionIdentity {
                             name: name.clone(),
                         },
                     };
-                    (name.clone(), input.path.clone(), input.writable, id)
+                    (
+                        name.clone(),
+                        input.path.clone(),
+                        input.writable,
+                        input.kind.as_str(),
+                        id,
+                    )
                 })
                 .collect(),
             outputs: action
                 .outputs
                 .iter()
-                .map(|(name, path)| (name.clone(), path.clone()))
+                .map(|(name, path)| {
+                    (
+                        name.clone(),
+                        path.clone(),
+                        action.output_kind(name).as_str(),
+                    )
+                })
                 .collect(),
             env: action
                 .env
@@ -133,7 +150,27 @@ impl ActionIdentity {
             working_directory: action.working_directory.clone(),
             execution_mode: action.execution_mode.as_str(),
             cache_policy: action.cache_policy.as_str(),
-            snapshot_paths: action.snapshot_paths.clone(),
+            fixed_output_pin: match action.cache_policy {
+                CachePolicy::FixedOutput { expected } => Some(match expected {
+                    ExpectedHash::Sha256(d) => format!("sha256:{}", d.to_hex()),
+                    ExpectedHash::Sha512(d) => format!("sha512:{}", d.to_hex()),
+                }),
+                _ => None,
+            },
+            states: {
+                let mut states: Vec<_> = action
+                    .states
+                    .iter()
+                    .map(|s| {
+                        let mut paths = s.paths.clone();
+                        paths.sort();
+                        let read_key = (s.access == StateAccess::Read).then_some(s.key);
+                        (s.access.as_str(), read_key, paths)
+                    })
+                    .collect();
+                states.sort();
+                states
+            },
             platform: if action.platform_sensitive {
                 action.config.platform().target_triple().to_owned()
             } else {
@@ -168,10 +205,11 @@ impl ActionIdentity {
         }
 
         write_count(&mut buf, self.inputs.len());
-        for (name, path, writable, id) in &self.inputs {
+        for (name, path, writable, kind, id) in &self.inputs {
             write_str(&mut buf, name);
             write_str(&mut buf, &path.to_string_lossy());
             buf.push(u8::from(*writable));
+            write_str(&mut buf, kind);
             match id {
                 InputId::Blob(digest) => {
                     buf.push(0);
@@ -185,12 +223,12 @@ impl ActionIdentity {
             }
         }
 
-        // The complete declared output map (P0 #1): both the logical name and
-        // the destination path are identity.
+        // The complete declared output map: logical name, destination path, and kind.
         write_count(&mut buf, self.outputs.len());
-        for (name, path) in &self.outputs {
+        for (name, path, kind) in &self.outputs {
             write_str(&mut buf, name);
             write_str(&mut buf, &path.to_string_lossy());
+            write_str(&mut buf, kind);
         }
 
         write_count(&mut buf, self.env.len());
@@ -216,12 +254,25 @@ impl ActionIdentity {
         write_str(&mut buf, &self.working_directory.to_string_lossy());
         write_str(&mut buf, self.execution_mode);
         write_str(&mut buf, self.cache_policy);
+        if let Some(pin) = &self.fixed_output_pin {
+            write_str(&mut buf, "fixed-output-pin");
+            write_str(&mut buf, pin);
+        }
 
-        // The declared snapshot paths are part of the key (§19.1); the snapshot
-        // *key* itself is NOT — a snapshot is a correctness-neutral accelerator.
-        write_count(&mut buf, self.snapshot_paths.len());
-        for path in &self.snapshot_paths {
-            write_str(&mut buf, &path.to_string_lossy());
+        write_count(&mut buf, self.states.len());
+        for (access, read_key, paths) in &self.states {
+            write_str(&mut buf, access);
+            match read_key {
+                Some(k) => {
+                    buf.push(1);
+                    write_bytes(&mut buf, k.as_bytes());
+                }
+                None => buf.push(0),
+            }
+            write_count(&mut buf, paths.len());
+            for path in paths {
+                write_str(&mut buf, &path.to_string_lossy());
+            }
         }
 
         write_str(&mut buf, &self.platform);
@@ -413,14 +464,41 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_paths_change_the_key() {
+    fn state_paths_and_read_keys_change_the_key() {
         let base = Action::builder("a", ["./t"])
-            .snapshot(Digest::of(b"k"), vec!["target".into()])
+            .state_produce(Digest::of(b"k"), vec!["target".into()])
             .build();
-        let diff = Action::builder("a", ["./t"])
-            .snapshot(Digest::of(b"k"), vec!["elsewhere".into()])
+        let diff_path = Action::builder("a", ["./t"])
+            .state_produce(Digest::of(b"k"), vec!["elsewhere".into()])
             .build();
-        assert_ne!(action_digest(&base), action_digest(&diff));
+        assert_ne!(action_digest(&base), action_digest(&diff_path));
+
+        // A Read phase-separated state's key IS a semantic input, so changing it
+        // must change the consumer's action key.
+        let read_a = Action::builder("a", ["./t"])
+            .state_read(Digest::of(b"v1"), vec!["vendor".into()])
+            .build();
+        let read_b = Action::builder("a", ["./t"])
+            .state_read(Digest::of(b"v2"), vec!["vendor".into()])
+            .build();
+        assert_ne!(action_digest(&read_a), action_digest(&read_b));
+    }
+
+    #[test]
+    fn tree_vs_file_input_and_output_kind_change_the_key() {
+        let out_file = Action::builder("a", ["./t"]).output("d", "dist").build();
+        let out_tree = Action::builder("a", ["./t"])
+            .output_tree("d", "dist")
+            .build();
+        assert_ne!(action_digest(&out_file), action_digest(&out_tree));
+
+        let in_file = Action::builder("a", ["./t"])
+            .dependency_input("d", "dist", "p", "d")
+            .build();
+        let in_tree = Action::builder("a", ["./t"])
+            .dependency_tree_input("d", "dist", "p", "d")
+            .build();
+        assert_ne!(action_digest(&in_file), action_digest(&in_tree));
     }
 
     #[test]
@@ -536,16 +614,24 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_key_and_sharing_are_excluded_from_the_key() {
-        // §1.4: a snapshot is a correctness-neutral accelerator, and whether it
-        // is shared changes only where it is saved — neither is the work.
-        let a = Action::builder("a", ["./t"])
-            .snapshot_private(Digest::of(b"k1"), vec!["target".into()])
+    fn owner_state_keys_are_excluded_from_the_key() {
+        // Produce and Mutate keys are correctness-neutral accelerators, not semantic
+        // inputs (Read keys ARE included — covered above).
+        let m1 = Action::builder("a", ["./t"])
+            .state_mutate(Digest::of(b"k1"), vec!["target".into()])
             .build();
-        let b = Action::builder("a", ["./t"])
-            .snapshot(Digest::of(b"k2"), vec!["target".into()])
+        let m2 = Action::builder("a", ["./t"])
+            .state_mutate(Digest::of(b"k2"), vec!["target".into()])
             .build();
-        assert_eq!(action_digest(&a), action_digest(&b));
+        assert_eq!(action_digest(&m1), action_digest(&m2));
+
+        let p1 = Action::builder("a", ["./t"])
+            .state_produce(Digest::of(b"k1"), vec!["vendor".into()])
+            .build();
+        let p2 = Action::builder("a", ["./t"])
+            .state_produce(Digest::of(b"k2"), vec!["vendor".into()])
+            .build();
+        assert_eq!(action_digest(&p1), action_digest(&p2));
     }
 
     // --- The encoding pin ----------------------------------------------------------
@@ -565,7 +651,7 @@ mod tests {
             .build();
         assert_eq!(
             action_digest(&action).to_hex(),
-            "070a3e82a6fe5751f83a6133b3cc1b0b6c1998183162cb4475383ef8ddc284ff"
+            "41483008494766f0816defe3aa21b74b1cedab88ccc3118a73e9272cfb69c8fb"
         );
     }
 }

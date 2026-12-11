@@ -120,6 +120,10 @@ pub struct RuleContext<'a> {
     /// recorded as a source and shadow the producing action's declared output (an
     /// analysis-time hard error), and would perturb source-derived snapshot keys.
     materialized: &'a BTreeSet<PathBuf>,
+    /// Explicit opt-in to host-probed toolchains (`--host-toolchains` /
+    /// `ANNEAL_HOST_TOOLCHAINS=1`). Host-probed toolchains are structurally
+    /// capped at `CacheTier::Local` and forbidden under `--require-enforced`.
+    host_toolchains: bool,
 }
 
 impl<'a> RuleContext<'a> {
@@ -153,7 +157,35 @@ impl<'a> RuleContext<'a> {
             state_registry,
             executor: None,
             materialized,
+            host_toolchains: false,
         }
+    }
+
+    /// Enable explicit opt-in host-probed toolchain discovery for this analysis run.
+    pub fn with_host_toolchains(mut self, enabled: bool) -> Self {
+        self.host_toolchains = enabled;
+        self
+    }
+
+    /// Whether explicit host-probed toolchain discovery is enabled.
+    pub fn host_toolchains(&self) -> bool {
+        self.host_toolchains
+    }
+
+    /// The workspace root directory derived from `package_dir` and the target's package path.
+    pub fn workspace_root(&self) -> PathBuf {
+        let pkg = self.label.package();
+        if pkg.is_empty() {
+            return self.package_dir.to_path_buf();
+        }
+        let depth = Path::new(pkg).components().count();
+        let mut cur = self.package_dir;
+        for _ in 0..depth {
+            if let Some(parent) = cur.parent() {
+                cur = parent;
+            }
+        }
+        cur.to_path_buf()
     }
 
     /// Enable analysis-time tool queries by wiring the executor (§3.6). The only
@@ -177,6 +209,23 @@ impl<'a> RuleContext<'a> {
             namespace: decl.namespace,
             paths: decl.paths,
         })
+    }
+
+    /// Whether this analysis run has a [`QueryRunner`] wired (see
+    /// [`with_executor`](Self::with_executor)). Rules that support both
+    /// authoritative tool queries and a pure query-free fallback check this
+    /// before constructing a [`QuerySpec`].
+    pub fn has_executor(&self) -> bool {
+        self.executor.is_some()
+    }
+
+    /// Store `bytes` in the CAS and return its content digest. Used by rules
+    /// that need synthetic CAS blobs (e.g., empty existence-marker inputs for
+    /// structural tool queries).
+    pub fn put_bytes(&self, bytes: &[u8]) -> Result<anneal_core::Digest, RuleError> {
+        self.cas
+            .put(bytes)
+            .map_err(|error| RuleError::Message(format!("storing bytes in CAS: {error}")))
     }
 
     /// Run (or cache-hit) an analysis-time tool query (§3.6): a sealed,
@@ -230,6 +279,7 @@ impl<'a> RuleContext<'a> {
         Ok(Artifact {
             path: rel,
             source: ArtifactSource::Source(digest),
+            kind: anneal_action::ArtifactKind::File,
         })
     }
 
@@ -348,6 +398,7 @@ impl<'a> RuleContext<'a> {
                 out.push(Artifact {
                     path: rel,
                     source: ArtifactSource::Source(digest),
+                    kind: anneal_action::ArtifactKind::File,
                 });
             }
             // Symlinks and other entry types are skipped in Milestone 1.
@@ -380,6 +431,7 @@ pub struct TestContext {
     state_registry: StateRegistry,
     materialized: BTreeSet<PathBuf>,
     rule_kind: String,
+    host_toolchains: bool,
 }
 
 impl Default for TestContext {
@@ -389,6 +441,7 @@ impl Default for TestContext {
             state_registry: StateRegistry::new(),
             materialized: BTreeSet::new(),
             rule_kind: "test".to_owned(),
+            host_toolchains: false,
         }
     }
 }
@@ -407,6 +460,12 @@ impl TestContext {
     /// Set the materialize-exclusion set (default empty).
     pub fn materialized(mut self, paths: BTreeSet<PathBuf>) -> Self {
         self.materialized = paths;
+        self
+    }
+
+    /// Toggle explicit host-probed toolchain discovery for this test context.
+    pub fn host_toolchains(mut self, enabled: bool) -> Self {
+        self.host_toolchains = enabled;
         self
     }
 
@@ -437,6 +496,7 @@ impl TestContext {
             &self.state_registry,
             &self.materialized,
         )
+        .with_host_toolchains(self.host_toolchains)
     }
 }
 

@@ -19,8 +19,8 @@ use std::path::{Path, PathBuf};
 use anneal_cas::Cas;
 use anneal_core::Digest;
 
-use crate::executor::ExecError;
-use anneal_action::{Action, InputSource};
+use crate::error::ExecError;
+use anneal_action::{Action, ArtifactKind, InputSource};
 
 /// A prepared sandbox: directories created and inputs materialized, ready to run.
 pub(crate) struct PreparedSandbox {
@@ -97,10 +97,18 @@ fn materialize_inputs(cas: &Cas, action: &Action, cwd: &Path) -> Result<(), Exec
             }
         };
         let dest = cwd.join(&input.path);
-        if input.writable {
-            copy_writable_input(cas, digest, &dest).map_err(ExecError::Io)?;
-        } else {
-            cas.link_into(digest, &dest).map_err(ExecError::Io)?;
+        match input.kind {
+            ArtifactKind::File => {
+                if input.writable {
+                    copy_writable_input(cas, digest, &dest).map_err(ExecError::Io)?;
+                } else {
+                    cas.link_into(digest, &dest).map_err(ExecError::Io)?;
+                }
+            }
+            ArtifactKind::Tree => {
+                anneal_snapshot::tree::materialize(cas, digest, &dest, input.writable)
+                    .map_err(ExecError::Io)?;
+            }
         }
     }
     Ok(())
@@ -142,14 +150,25 @@ pub(crate) fn capture(
     let mut outputs = BTreeMap::new();
     for (name, rel_path) in action.outputs() {
         let path = prepared.cwd.join(rel_path);
-        let bytes = std::fs::read(&path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                ExecError::MissingOutput(name.clone())
-            } else {
-                ExecError::Io(e)
+        let digest = match action.output_kind(name) {
+            ArtifactKind::File => {
+                let bytes = std::fs::read(&path).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        ExecError::MissingOutput(name.clone())
+                    } else {
+                        ExecError::Io(e)
+                    }
+                })?;
+                cas.put(&bytes).map_err(ExecError::Io)?
             }
-        })?;
-        let digest = cas.put(&bytes).map_err(ExecError::Io)?;
+            ArtifactKind::Tree => anneal_snapshot::tree::capture(cas, &path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    ExecError::MissingOutput(name.clone())
+                } else {
+                    ExecError::Io(e)
+                }
+            })?,
+        };
         outputs.insert(name.clone(), digest);
     }
     Ok(outputs)

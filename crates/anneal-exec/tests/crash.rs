@@ -23,7 +23,7 @@ fn copy_action(input: Digest, skey: Digest) -> Action {
     support::shell_action("copy", "mkdir -p cache && cp in.txt out.txt")
         .source_input("in", "in.txt", input)
         .output("out", "out.txt")
-        .snapshot_private(skey, vec![PathBuf::from("cache")])
+        .state_mutate(skey, vec![PathBuf::from("cache")])
         .build()
 }
 

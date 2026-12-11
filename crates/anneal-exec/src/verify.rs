@@ -17,7 +17,8 @@ use std::collections::BTreeMap;
 
 use anneal_core::Digest;
 
-use crate::executor::{ActionResult, ExecError, LocalExecutor};
+use crate::error::ExecError;
+use crate::executor::{ActionResult, LocalExecutor};
 use anneal_action::Action;
 
 /// The shared sandbox the verifier (and snapshot priming) run in. Priming and both

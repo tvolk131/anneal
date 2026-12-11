@@ -406,3 +406,37 @@ fn alias_forwards_providers_but_routes_nothing_across_packages() {
         "alias routes nothing across packages"
     );
 }
+
+#[test]
+fn genrule_out_dirs_produces_and_routes_tree_artifacts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::write(
+        root.join("pkg/BUILD"),
+        "genrule(\n    name = \"gen_tree\",\n    out_dirs = [\"bundle\"],\n    \
+         cmd = \"mkdir -p bundle/nested && printf 'hello-tree' > bundle/nested/msg.txt\",\n    \
+         deterministic = True,\n)\n\
+         genrule(\n    name = \"consume_tree\",\n    deps = [\"//pkg:gen_tree\"],\n    \
+         outs = [\"out.txt\"],\n    cmd = \"cat bundle/nested/msg.txt > $(OUTS)\",\n    \
+         deterministic = True,\n)\n",
+    )
+    .unwrap();
+
+    let registry = builtin_rules();
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    let label = Label::parse("//pkg:consume_tree").unwrap();
+    let graph = load_package(root, "pkg", &registry).unwrap();
+    let g = Analyzer::new(&graph, &registry, &host_config(), root, exec.cas())
+        .analyze(&label)
+        .unwrap();
+    let actions: Vec<_> = g.actions().cloned().collect();
+
+    let first = exec.execute_graph(&actions).unwrap();
+    assert!(first.iter().all(|r| r.success()));
+    let out_digest = first.last().unwrap().outputs.get("out.txt").unwrap();
+    assert_eq!(exec.cas().get(out_digest).unwrap().unwrap(), b"hello-tree");
+
+    let second = exec.execute_graph(&actions).unwrap();
+    assert!(second.iter().all(|r| r.cache_hit));
+}

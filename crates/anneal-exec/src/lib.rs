@@ -9,12 +9,15 @@
 //!
 //! | module        | concern                | answers                         |
 //! |---------------|------------------------|---------------------------------|
-//! | `executor`    | orchestration + parallel scheduling | *what runs when, and in what order?* |
-//! | `materializer` | CAS ↔ filesystem (§3.4) | *where do the bytes go?*     |
+//! | `executor`    | orchestration + cache  | *what runs, and is it cached?*  |
+//! | `scheduler`   | parallel DAG runner    | *in what order do actions run?* |
+//! | `staging`     | CAS ↔ sandbox (§3.4)   | *where do the bytes go?*        |
 //! | `sandbox`     | OS isolation (§7.3)    | *what is the action allowed to do?* |
+//! | `process`     | subprocess + signals   | *how are child trees run/killed?* |
 //! | `warm`        | warm-tree reuse (§5)   | *how does native tool state survive?* |
+//! | `remote`      | HTTP remote cache      | *how are promotable blobs shared?* |
 //!
-//! A caller of `execute` never names the sandbox or the materializer; the only
+//! A caller of `execute` never names the sandbox or staging; the only
 //! knob that reaches them is the action's `execution_mode` — data on the
 //! action, not an API.
 //!
@@ -31,6 +34,7 @@
 /// Demand-driven pruning: which actions an operation may run (backward
 /// reachability from demanded outputs over the scheduler's edge set).
 mod demand;
+mod error;
 mod executor;
 /// Native fixed-output downloads (§FOD): the executor fetches pinned blobs
 /// in-process (rustls + embedded Mozilla roots) — no curl, no sandbox, no
@@ -40,15 +44,19 @@ mod fetch;
 /// the manifest-tracked bridge from CAS outputs to what native tools (cargo
 /// run, rust-analyzer) can see. Not part of the [`Executor`] deep module — a
 /// user-facing surface of its own, so it stays a public module rather than
-/// flat re-exports. (Distinct from the private `materializer`, which stages
-/// action *inputs* into sandboxes.)
+/// flat re-exports. (Distinct from the private `staging`, which stages
+/// action *inputs* into sandboxes and captures outputs back into the CAS.)
 pub mod materialize;
-mod materializer;
+mod process;
 /// Tool queries (DESIGN.md §3.6, spiked): sealed, network-denied, stdout-captured
 /// actions whose output feeds analysis. See the module docs for the sandbox-root
 /// stability contract.
 mod query;
+/// Content-addressed HTTP remote cache client (`docs/proposals/remote-cache.md`).
+mod remote;
 mod sandbox;
+mod scheduler;
+mod staging;
 /// Trust plumbing (DESIGN.md §2.4, §2.8): enforcement grades, computed cache
 /// tiers, and cache-entry provenance.
 mod trust;
@@ -58,8 +66,11 @@ mod verify;
 mod warm;
 
 pub use demand::{demanded, Terminal, TEST_RESULT_OUTPUT};
-pub use executor::{ActionResult, ExecError, Executor, LocalExecutor, PhaseTimings, SandboxError};
+pub use error::{ExecError, SandboxError};
+pub use executor::{ActionResult, Executor, LocalExecutor, PhaseTimings};
 pub use fetch::FetchError;
+pub use process::{install_signal_handlers, is_cancelled};
+pub use remote::{RemoteCache, RemoteCacheConfig};
 pub use trust::compute_tier;
 pub use verify::{
     prime_snapshot, verify_correctness_neutral, verify_warm_neutral, NeutralityReport,
@@ -67,4 +78,5 @@ pub use verify::{
 
 // The stored trust vocabulary lives in `anneal-store` (it is what cache entries
 // persist); re-exported here so downstream crates see one vocabulary.
+pub use anneal_snapshot::tree;
 pub use anneal_store::{CacheTier, EnforcementGrade, Provenance};

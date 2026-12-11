@@ -24,7 +24,8 @@ mod identity;
 mod query;
 
 pub use action::{
-    Action, ActionBuilder, ActionError, CachePolicy, ExecutionMode, Input, InputSource, Toolchain,
+    Action, ActionBuilder, ActionError, ArtifactKind, CachePolicy, ExecutionMode, ExpectedHash,
+    Input, InputSource, StateAccess, StateAttachment, Toolchain,
 };
 pub use identity::{action_digest, EXECUTION_CONTRACT_VERSION};
 pub use query::{QueryBuilder, QueryError, QueryResult, QueryRunner, QuerySpec};

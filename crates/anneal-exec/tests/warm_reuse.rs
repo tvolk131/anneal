@@ -22,7 +22,7 @@ fn concat_action(a: Digest, b: Digest, snapshot_key: Digest) -> Action {
         .source_input("a", "a.txt", a)
         .source_input("b", "b.txt", b)
         .output("out", "out.txt")
-        .snapshot(snapshot_key, vec![PathBuf::from("cache")])
+        .state_produce(snapshot_key, vec![PathBuf::from("cache")])
         .build()
 }
 
@@ -77,15 +77,11 @@ fn private_snapshot_skips_cas_save_under_warm_reuse_but_shared_saves() {
     let tmp = tempfile::tempdir().unwrap();
     let store = tmp.path().join(".anneal");
     let exec = LocalExecutor::new(&store).unwrap(); // warm reuse on by default
-    let index = |k: &Digest| {
-        exec.store()
-            .store_root()
-            .join("snapshots/index")
-            .join(k.to_hex())
+    let index_count = || {
+        std::fs::read_dir(exec.store().store_root().join("snapshots/index"))
+            .unwrap()
+            .count()
     };
-    // Distinct input content per action so they have distinct action digests — otherwise
-    // the cache key (which excludes snapshot_key/shared/name) would collide and the second
-    // would cache-hit the first instead of running.
     let make = |tag_name: &str, content: &[u8], key: Digest, private: bool| -> Action {
         let blob = exec.cas().put(content).unwrap();
         let b = support::shell_action(
@@ -95,10 +91,9 @@ fn private_snapshot_skips_cas_save_under_warm_reuse_but_shared_saves() {
         .source_input("in", "in.txt", blob)
         .output("out", "out.txt");
         if private {
-            b.snapshot_private(key, vec![PathBuf::from("cache")])
-                .build()
+            b.state_mutate(key, vec![PathBuf::from("cache")]).build()
         } else {
-            b.snapshot(key, vec![PathBuf::from("cache")]).build()
+            b.state_produce(key, vec![PathBuf::from("cache")]).build()
         }
     };
 
@@ -107,9 +102,10 @@ fn private_snapshot_skips_cas_save_under_warm_reuse_but_shared_saves() {
         .execute(&make("priv", b"private-input", priv_key, true))
         .unwrap()
         .success());
-    assert!(
-        !index(&priv_key).exists(),
-        "private snapshot must not be saved to the CAS under warm reuse"
+    assert_eq!(
+        index_count(),
+        0,
+        "private Mutate state must not be saved to the CAS under warm reuse"
     );
     // ...but the warm dir + commit manifest exist, so reuse still works.
     assert!(
@@ -126,9 +122,10 @@ fn private_snapshot_skips_cas_save_under_warm_reuse_but_shared_saves() {
         .execute(&make("shared", b"shared-input", shared_key, false))
         .unwrap()
         .success());
-    assert!(
-        index(&shared_key).exists(),
-        "shared snapshot must be saved to the CAS for consumers"
+    assert_eq!(
+        index_count(),
+        1,
+        "phase-separated Produce state must be saved to the CAS for consumers"
     );
 }
 

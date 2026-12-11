@@ -173,3 +173,53 @@ fn unsupported_format_is_rejected_at_the_rule_boundary() {
     let msg = err.to_string();
     assert!(msg.contains("format") && msg.contains("xml"), "got: {msg}");
 }
+
+#[test]
+fn multi_file_nickel_imports_via_srcs_build_and_bust_cache() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pkg = tmp.path().join("cfg");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(pkg.join("shared.ncl"), "{ port = 9000 }\n").unwrap();
+    std::fs::write(
+        pkg.join("main.ncl"),
+        "let s = import \"shared.ncl\" in { service = \"api\", port = s.port }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("BUILD"),
+        "nickel_eval(\n\
+         \x20   name = \"cfg\",\n\
+         \x20   src = \"main.ncl\",\n\
+         \x20   srcs = [\"shared.ncl\"],\n\
+         \x20   out = \"out.json\",\n\
+         )\n",
+    )
+    .unwrap();
+
+    let exec = LocalExecutor::new(tmp.path().join(".anneal")).unwrap();
+    let g1 = analyze(tmp.path(), "//cfg:cfg", &host(), &exec).unwrap();
+    let r1 = exec.execute(g1.actions().next().unwrap()).unwrap();
+    assert!(r1.success() && !r1.cache_hit);
+    let json1 = String::from_utf8(
+        exec.cas()
+            .get(r1.outputs.get("out.json").unwrap())
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(json1.contains("9000"), "{json1}");
+
+    // Editing the imported file busts the cache and updates the exported JSON.
+    std::fs::write(pkg.join("shared.ncl"), "{ port = 9090 }\n").unwrap();
+    let g2 = analyze(tmp.path(), "//cfg:cfg", &host(), &exec).unwrap();
+    let r2 = exec.execute(g2.actions().next().unwrap()).unwrap();
+    assert!(r2.success() && !r2.cache_hit);
+    let json2 = String::from_utf8(
+        exec.cas()
+            .get(r2.outputs.get("out.json").unwrap())
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(json2.contains("9090"), "{json2}");
+}

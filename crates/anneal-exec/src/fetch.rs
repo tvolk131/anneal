@@ -19,7 +19,21 @@
 //! proxied environments where the sandboxed-curl fetch could never connect.
 
 use std::fmt;
+use std::sync::OnceLock;
 use std::time::Duration;
+
+/// Process-wide pooled HTTP/TLS agent so hundreds of concurrent FOD crate/npm
+/// downloads reuse keep-alive connections and TLS sessions instead of building
+/// a fresh TLS context per blob.
+fn shared_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(600)))
+            .build()
+            .into()
+    })
+}
 
 /// Transport attempts per URL (curl's `--retry 3` equivalent). Definitive
 /// HTTP failures (4xx) do not retry; transport errors and 5xx/429 back off
@@ -58,16 +72,13 @@ impl std::error::Error for FetchError {}
 /// retries transport-level failures up to [`ATTEMPTS`] times. Verification
 /// against the pin is the caller's job — this function only moves bytes.
 pub(crate) fn download(url: &str) -> Result<Vec<u8>, FetchError> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(600)))
-        .build()
-        .into();
+    let agent = shared_agent();
 
     let mut last = String::new();
     let mut attempts = 0;
     for attempt in 1..=ATTEMPTS {
         attempts = attempt;
-        match try_download(&agent, url) {
+        match try_download(agent, url) {
             Ok(bytes) => return Ok(bytes),
             Err(Retry::No(error)) => {
                 return Err(FetchError {

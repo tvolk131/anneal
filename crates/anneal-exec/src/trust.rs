@@ -5,41 +5,41 @@
 
 pub use anneal_store::{CacheTier, EnforcementGrade};
 
-use anneal_action::{Action, CachePolicy, ExecutionMode};
+use anneal_action::{Action, CachePolicy, ExecutionMode, StateAccess};
 
 /// The executing host platform, for provenance.
 pub(crate) fn host_platform() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
-/// The §2.4 tier table, over the existing action model (DESIGN.md Appendix A
-/// ruling 4 maps the vocabularies: snapshot mutation ≈ `StateUse::Mutate`,
-/// `Deterministic` ≈ `ByteDeterministic`):
+/// Compute the cache tier from an [`Action`] and its host enforcement grade:
 ///
 /// ```text
-/// mode != Sealed                          ⇒ None   (uncacheable by fiat)
-/// NonCacheable | SnapshotConsuming        ⇒ None   (ditto)
-/// FixedOutput                             ⇒ Promotable (pin-verified: the
-///                                           framework checks the output digest
-///                                           against the declared pin wherever
-///                                           it lands, so the verification —
-///                                           not the producing sandbox — is the
-///                                           trust; grade-independent)
-/// SnapshotBased (mutates tool state)      ⇒ at most Local
-/// network permitted (non-FOD)             ⇒ at most Local (§2.4, no exceptions)
-/// Deterministic ∧ Sealed ∧ Enforced       ⇒ Promotable
-/// Deterministic ∧ Sealed ∧ grade < Enforced ⇒ Local  (§2.8)
+/// mode != Sealed                            ⇒ None   (uncacheable by fiat)
+/// NonCacheable                              ⇒ None   (ditto)
+/// FixedOutput                               ⇒ Promotable (pin-verified)
+/// owns state (Mutate or Produce)            ⇒ at most Local
+/// network permitted (non-FOD)               ⇒ at most Local
+/// Deterministic ∧ Sealed ∧ Enforced         ⇒ Promotable
+/// Deterministic ∧ Sealed ∧ grade < Enforced ⇒ Local
 /// ```
 pub fn compute_tier(action: &Action, grade: EnforcementGrade) -> CacheTier {
     if !matches!(action.execution_mode(), ExecutionMode::Sealed) {
         return CacheTier::None;
     }
     match action.cache_policy() {
-        CachePolicy::NonCacheable | CachePolicy::SnapshotConsuming => CacheTier::None,
+        CachePolicy::NonCacheable => CacheTier::None,
         CachePolicy::FixedOutput { .. } => CacheTier::Promotable,
-        CachePolicy::SnapshotBased => CacheTier::Local,
         CachePolicy::Deterministic => {
-            if action.allows_network() {
+            // Interleaved mutators (`Mutate`) and phase-separated producers (`Produce`)
+            // currently cap at Local; pure `Read` consumers with `Deterministic` can
+            // promote under Enforced because their read state keys enter action identity.
+            let owns_state = action
+                .states()
+                .iter()
+                .any(|s| matches!(s.access, StateAccess::Mutate | StateAccess::Produce));
+            let host_probed = action.toolchains().values().any(|t| t.is_host_probed());
+            if owns_state || action.allows_network() || host_probed {
                 CacheTier::Local
             } else if grade == EnforcementGrade::Enforced {
                 CacheTier::Promotable
@@ -79,9 +79,9 @@ mod tests {
     #[test]
     fn snapshot_mutation_caps_at_local_even_enforced() {
         let action = Action::builder("a", vec!["./tool".to_owned()])
-            .snapshot(Digest::of(b"k"), vec!["target".into()])
+            .state_mutate(Digest::of(b"k"), vec!["target".into()])
             .build();
-        assert_eq!(action.cache_policy(), CachePolicy::SnapshotBased);
+        assert_eq!(action.cache_policy(), CachePolicy::Deterministic);
         assert_eq!(
             compute_tier(&action, EnforcementGrade::Enforced),
             CacheTier::Local
@@ -111,14 +111,15 @@ mod tests {
     #[test]
     fn uncacheable_shapes_are_tier_none() {
         let consuming = Action::builder("a", vec!["./tool".to_owned()])
-            .snapshot_restore(Digest::of(b"k"), vec!["target".into()])
+            .state_read(Digest::of(b"k"), vec!["target".into()])
+            .cache_policy(CachePolicy::NonCacheable)
             .build();
         assert_eq!(
             compute_tier(&consuming, EnforcementGrade::Enforced),
             CacheTier::None
         );
         let native = Action::builder("a", vec!["./tool".to_owned()])
-            .snapshot_restore(Digest::of(b"k"), vec!["target".into()])
+            .state_read(Digest::of(b"k"), vec!["target".into()])
             .mode(ExecutionMode::Native)
             .build();
         assert_eq!(
@@ -131,6 +132,24 @@ mod tests {
         assert_eq!(
             compute_tier(&permeable, EnforcementGrade::Enforced),
             CacheTier::None
+        );
+    }
+
+    #[test]
+    fn host_probed_toolchain_caps_at_local_even_enforced() {
+        let tc = anneal_action::Toolchain::new(
+            "sh",
+            "host:sh=/bin/sh",
+            vec!["/bin".into()],
+            vec!["/bin".into()],
+        )
+        .unwrap();
+        let action = Action::builder("a", vec!["sh".to_owned()])
+            .toolchain(tc)
+            .build();
+        assert_eq!(
+            compute_tier(&action, EnforcementGrade::Enforced),
+            CacheTier::Local
         );
     }
 

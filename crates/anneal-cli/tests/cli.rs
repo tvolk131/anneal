@@ -557,3 +557,330 @@ fn test_target_and_base_are_mutually_exclusive() {
         "clap rejects the pair with a usage error, not a panic"
     );
 }
+
+#[test]
+fn test_reports_the_failing_action_name_when_dep_actions_are_pruned() {
+    // Regression: `test()` previously zipped `pipeline.actions` (unpruned) with
+    // `results` (demanded-only), printing the wrong action name on FAIL whenever
+    // upstream dependency test actions were pruned.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let dep = root.join("dep");
+    std::fs::create_dir_all(dep.join("mylib/src")).unwrap();
+    std::fs::write(
+        dep.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"mylib\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dep.join("mylib/Cargo.toml"),
+        "[package]\nname = \"mylib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(dep.join("mylib/src/lib.rs"), "pub fn x() -> i32 { 1 }\n").unwrap();
+    std::fs::write(dep.join("BUILD"), "cargo_workspace(name = \"ws\")\n").unwrap();
+    assert!(Command::new("cargo")
+        .arg("generate-lockfile")
+        .current_dir(&dep)
+        .status()
+        .expect("cargo available")
+        .success());
+
+    let pkg = root.join("pkg");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("BUILD"),
+        "genrule(name = \"failing_test\", deps = [\"//dep:ws\"], outs = [\"results.txt\"], cmd = \"printf 'ANNEAL_TEST_EXIT=1' > $(OUTS)\")\n",
+    )
+    .unwrap();
+
+    let out = anneal(root, &["test", "//pkg:failing_test"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("FAIL  genrule //pkg:failing_test"),
+        "expected failing_test in FAIL line; got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("pruned"),
+        "dep's test actions should have been pruned; got:\n{stdout}"
+    );
+}
+
+#[test]
+fn cache_stats_and_gc_cli_round_trip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pkg = tmp.path().join("pkg");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(pkg.join("in.txt"), b"hello cache\n").unwrap();
+    std::fs::write(
+        pkg.join("BUILD"),
+        "genrule(\n\
+         \x20   name = \"gen\",\n\
+         \x20   srcs = [\"in.txt\"],\n\
+         \x20   outs = [\"out.txt\"],\n\
+         \x20   cmd = \"cat $(SRCS) > $(OUTS)\",\n\
+         \x20   deterministic = True,\n\
+         )\n",
+    )
+    .unwrap();
+
+    let built = anneal(tmp.path(), &["build", "//pkg:gen"]);
+    assert!(built.status.success());
+
+    let stats = anneal(tmp.path(), &["cache", "stats"]);
+    assert!(
+        stats.status.success(),
+        "cache stats failed: {}",
+        String::from_utf8_lossy(&stats.stderr)
+    );
+    let stats_out = String::from_utf8_lossy(&stats.stdout);
+    assert!(stats_out.contains("blobs"), "{stats_out}");
+    assert!(stats_out.contains("actions"), "{stats_out}");
+
+    // Dry-run GC with 0-byte budget reports reclaimable items without deleting.
+    let dry = anneal(
+        tmp.path(),
+        &["cache", "gc", "--dry-run", "--max-bytes", "0"],
+    );
+    assert!(dry.status.success());
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    assert!(dry_out.contains("dry-run"), "{dry_out}");
+    assert!(dry_out.contains("would remove 1 action(s)"), "{dry_out}");
+
+    // Entry still hits cache after dry-run.
+    let hit = anneal(tmp.path(), &["build", "//pkg:gen"]);
+    assert!(String::from_utf8_lossy(&hit.stdout).contains("CACHED"));
+
+    // Real GC with 0-byte budget evicts the entry and its blobs.
+    let gc = anneal(tmp.path(), &["cache", "gc", "--max-bytes", "0"]);
+    assert!(gc.status.success());
+    let gc_out = String::from_utf8_lossy(&gc.stdout);
+    assert!(gc_out.contains("removed 1 action(s)"), "{gc_out}");
+}
+
+#[test]
+fn sealed_action_failure_emits_sandbox_denial_hint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pkg = tmp.path().join("pkg");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("BUILD"),
+        "genrule(\n\
+         \x20   name = \"missing\",\n\
+         \x20   outs = [\"out.txt\"],\n\
+         \x20   cmd = \"cat /nonexistent_anneal_sandbox_probe > $(OUTS)\",\n\
+         )\n",
+    )
+    .unwrap();
+
+    let out = anneal(tmp.path(), &["build", "//pkg:missing"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("hint: sealed action failed under"),
+        "expected actionable sandbox hint in failure output; got:\n{stdout}"
+    );
+}
+
+#[test]
+fn run_executes_built_binary_and_forwards_args() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pkg = tmp.path().join("pkg");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("BUILD"),
+        "genrule(\n\
+         \x20   name = \"hello\",\n\
+         \x20   outs = [\"hello\"],\n\
+         \x20   cmd = \"printf '#!/bin/sh\\necho hi:$1\\n' > $(OUTS) && chmod +x $(OUTS)\",\n\
+         \x20   deterministic = True,\n\
+         )\n",
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_anneal"))
+        .arg("--workspace-root")
+        .arg(tmp.path())
+        .args(["run", "//pkg:hello", "--", "anneal"])
+        .output()
+        .expect("run anneal");
+    assert!(
+        out.status.success(),
+        "anneal run failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("hi:anneal"), "got:\n{stdout}");
+}
+
+#[test]
+fn affected_explain_and_why_all_cli() {
+    let tmp = tempfile::tempdir().unwrap();
+    let write = |pkg: &str, build: &str| {
+        let dir = tmp.path().join(pkg);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("BUILD"), build).unwrap();
+    };
+    write(
+        "base",
+        "genrule(name = \"base\", outs = [\"b\"], cmd = \"true\")\n",
+    );
+    write(
+        "m1",
+        "genrule(name = \"m\", deps = [\"//base:base\"], outs = [\"x\"], cmd = \"true\")\n",
+    );
+    write(
+        "m2",
+        "genrule(name = \"m\", deps = [\"//base:base\"], outs = [\"x\"], cmd = \"true\")\n",
+    );
+    write(
+        "app",
+        "genrule(name = \"app\", deps = [\"//m1:m\", \"//m2:m\"], outs = [\"a\"], cmd = \"true\")\n",
+    );
+    git(tmp.path(), &["init", "-q", "-b", "main"]);
+    std::fs::write(tmp.path().join("base/src.txt"), "v1\n").unwrap();
+    git(tmp.path(), &["add", "."]);
+    git(tmp.path(), &["commit", "-q", "-m", "init"]);
+
+    std::fs::write(tmp.path().join("base/src.txt"), "v2\n").unwrap();
+
+    let why_all = anneal(tmp.path(), &["why", "--all", "//app:app", "//base:base"]);
+    assert!(why_all.status.success());
+    let why_out = String::from_utf8_lossy(&why_all.stdout);
+    assert!(
+        why_out.contains("//app:app → //m1:m → //base:base"),
+        "{why_out}"
+    );
+    assert!(
+        why_out.contains("//app:app → //m2:m → //base:base"),
+        "{why_out}"
+    );
+
+    let aff = anneal(tmp.path(), &["affected", "--since", "HEAD", "--explain"]);
+    assert!(aff.status.success());
+    let aff_out = String::from_utf8_lossy(&aff.stdout);
+    assert!(
+        aff_out.contains("//base:base  (changed: base/src.txt)"),
+        "{aff_out}"
+    );
+    assert!(
+        aff_out
+            .contains("//app:app  (via //app:app → //m1:m → //base:base; changed: base/src.txt)"),
+        "{aff_out}"
+    );
+}
+
+#[test]
+fn host_toolchains_flag_builds_without_nix_manifest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pkg = tmp.path().join("pkg");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(pkg.join("in.txt"), b"host ok\n").unwrap();
+    std::fs::write(
+        pkg.join("BUILD"),
+        "genrule(\n\
+         \x20   name = \"gen\",\n\
+         \x20   srcs = [\"in.txt\"],\n\
+         \x20   outs = [\"out.txt\"],\n\
+         \x20   cmd = \"cat $(SRCS) > $(OUTS)\",\n\
+         \x20   deterministic = True,\n\
+         )\n",
+    )
+    .unwrap();
+
+    // Explicitly clear ANNEAL_TOOLCHAIN_MANIFEST and pass --host-toolchains!
+    let out = Command::new(env!("CARGO_BIN_EXE_anneal"))
+        .args([
+            "build",
+            "//pkg:gen",
+            "--host-toolchains",
+            "--workspace-root",
+        ])
+        .arg(tmp.path())
+        .env_remove("ANNEAL_TOOLCHAIN_MANIFEST")
+        .output()
+        .expect("run anneal");
+    assert!(
+        out.status.success(),
+        "build with --host-toolchains failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("build ok"));
+}
+
+#[test]
+fn anneal_toml_custom_toolchain_with_bzl_macro_builds_without_nix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+
+    // Create a custom local tool in `<tmp>/ext-tool/bin/shout`.
+    let tool_bin_dir = root.join("ext-tool/bin");
+    std::fs::create_dir_all(&tool_bin_dir).unwrap();
+    let shout = tool_bin_dir.join("shout");
+    std::fs::write(&shout, "#!/bin/sh\ntr a-z A-Z\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&shout, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Declare the custom toolchain in anneal.toml (with host fallback for posix-runtime).
+    std::fs::write(
+        root.join("anneal.toml"),
+        format!(
+            "[toolchains]\n\
+             provider = \"host\"\n\n\
+             [toolchains.shout]\n\
+             root = \"{}\"\n\
+             tools = {{ shout = \"bin/shout\" }}\n",
+            root.join("ext-tool").display()
+        ),
+    )
+    .unwrap();
+
+    // Define a reusable Starlark macro in //tools:macros.bzl.
+    std::fs::create_dir_all(root.join("tools")).unwrap();
+    std::fs::write(
+        root.join("tools/macros.bzl"),
+        "def shout_file(name, src, out):\n\
+         \x20   genrule(\n\
+         \x20       name = name,\n\
+         \x20       srcs = [src],\n\
+         \x20       outs = [out],\n\
+         \x20       toolchains = [\"shout\"],\n\
+         \x20       cmd = \"shout < $(SRCS) > $(OUTS)\",\n\
+         \x20       deterministic = True,\n\
+         \x20   )\n",
+    )
+    .unwrap();
+
+    // Consume the macro in //app/BUILD.
+    std::fs::create_dir_all(root.join("app")).unwrap();
+    std::fs::write(root.join("app/in.txt"), "hello macro\n").unwrap();
+    std::fs::write(
+        root.join("app/BUILD"),
+        "load(\"//tools:macros.bzl\", \"shout_file\")\n\
+         shout_file(name = \"loud\", src = \"in.txt\", out = \"out.txt\")\n",
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_anneal"))
+        .args(["build", "//app:loud", "--workspace-root"])
+        .arg(root)
+        .env_remove("ANNEAL_TOOLCHAIN_MANIFEST")
+        .output()
+        .expect("run anneal");
+    assert!(
+        out.status.success(),
+        "anneal.toml + bzl macro build failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("build ok"));
+}

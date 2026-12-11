@@ -58,7 +58,7 @@ fn snapshot_owner_caps_at_local_even_where_enforced() {
         "mkdir -p state && date > state/s && echo ok > out.txt",
     )
     .output("out", "out.txt")
-    .snapshot(anneal_core::Digest::of(b"k"), vec!["state".into()])
+    .state_mutate(anneal_core::Digest::of(b"k"), vec!["state".into()])
     .build();
 
     let result = exec.execute(&action).unwrap();

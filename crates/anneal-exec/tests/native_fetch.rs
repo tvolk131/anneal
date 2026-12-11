@@ -90,8 +90,11 @@ fn hash_mismatch_fails_closed() {
             expected: e,
             actual,
         }) => {
-            assert_eq!(e, expected);
-            assert_eq!(actual, Digest::of(b"not what was pinned"));
+            assert_eq!(e, anneal_action::ExpectedHash::Sha256(expected));
+            assert_eq!(
+                actual,
+                anneal_action::ExpectedHash::Sha256(Digest::of(b"not what was pinned"))
+            );
         }
         other => panic!("expected FixedOutputMismatch, got {other:?}"),
     }
@@ -171,4 +174,51 @@ fn builder_rejects_malformed_fetch_actions() {
         .fetch("http://localhost/x", expected)
         .try_build();
     assert!(with_input.is_err(), "a fetch has no inputs");
+}
+
+#[test]
+fn sha512_native_fetch_verifies_caches_and_rejects_mismatch() {
+    use anneal_core::Sha512Digest;
+
+    let body = b"tarball bytes for sha512 sri test".to_vec();
+    let expected = Sha512Digest::of(&body);
+    let (base, server) = serve(vec![http_response("200 OK", &body)]);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let exec = LocalExecutor::new(tmp.path().join(".anneal")).unwrap();
+    let action = Action::builder("fetch sha512", Vec::<String>::new())
+        .output("tgz", PathBuf::from("pkg.tgz"))
+        .fetch_sha512(format!("{base}/pkg.tgz"), expected)
+        .try_build()
+        .unwrap();
+
+    let first = exec.execute(&action).unwrap();
+    assert!(first.success());
+    assert!(!first.cache_hit);
+    let cas_digest = *first.outputs.get("tgz").unwrap();
+    assert_eq!(exec.cas().get(&cas_digest).unwrap().unwrap(), body);
+    assert_eq!(server.join().unwrap(), 1);
+
+    // Second run hits the cache without contacting the server.
+    let second = exec.execute(&action).unwrap();
+    assert!(second.cache_hit);
+    assert_eq!(second.outputs.get("tgz"), Some(&cas_digest));
+
+    // Wrong SHA-512 pin fails closed.
+    let (base2, _server2) = serve(vec![http_response("200 OK", b"tampered")]);
+    let bad = Action::builder("fetch sha512 bad", Vec::<String>::new())
+        .output("tgz", PathBuf::from("pkg.tgz"))
+        .fetch_sha512(format!("{base2}/pkg.tgz"), expected)
+        .try_build()
+        .unwrap();
+    match exec.execute(&bad) {
+        Err(ExecError::FixedOutputMismatch {
+            expected: anneal_action::ExpectedHash::Sha512(e),
+            actual: anneal_action::ExpectedHash::Sha512(a),
+        }) => {
+            assert_eq!(e, expected);
+            assert_eq!(a, Sha512Digest::of(b"tampered"));
+        }
+        other => panic!("expected Sha512 FixedOutputMismatch, got {other:?}"),
+    }
 }

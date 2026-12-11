@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use anneal_action::{ActionBuilder, InputSource};
+use anneal_action::{ActionBuilder, ArtifactKind, InputSource};
 use anneal_core::Digest;
 
 /// Where an artifact's content comes from — mirroring [`anneal_action::InputSource`],
@@ -39,11 +39,12 @@ impl ArtifactSource {
     }
 }
 
-/// A file exposed by a target, with a logical (relative) path.
+/// A file or directory tree exposed by a target, with a logical (relative) path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Artifact {
     pub path: PathBuf,
     pub source: ArtifactSource,
+    pub kind: ArtifactKind,
 }
 
 /// A set of files exposed by a target.
@@ -80,13 +81,11 @@ pub(crate) fn route_data_inputs(
 ) -> ActionBuilder {
     for artifact in artifacts {
         let name = artifact.path.to_string_lossy().into_owned();
-        // Declare the *role* ("this is data"); `data_input` derives `mirror_to_tree` from
-        // the source kind — a produced output is mirrored, a source blob is not.
-        builder = builder.data_input(
-            name,
-            artifact.path.clone(),
-            artifact.source.to_input_source(),
-        );
+        let source = artifact.source.to_input_source();
+        builder = match artifact.kind {
+            ArtifactKind::File => builder.data_input(name, artifact.path.clone(), source),
+            ArtifactKind::Tree => builder.data_tree_input(name, artifact.path.clone(), source),
+        };
     }
     builder
 }

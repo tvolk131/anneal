@@ -1,0 +1,193 @@
+//! Universal configuration axis flags and runtime execution options.
+
+use std::path::PathBuf;
+
+use anneal_core::{
+    AxisValues, Configuration, Coverage, DebugInfo, ExecMode, Lto, OptLevel, Platform, Sanitizer,
+};
+use anneal_exec::RemoteCacheConfig;
+use clap::Args;
+
+/// The universal configuration axes and runtime options, selectable per
+/// invocation. Each is global so it can appear before or after the subcommand.
+#[derive(Args)]
+pub struct ConfigArgs {
+    /// Workspace root (defaults to the current directory).
+    #[arg(long, global = true, value_name = "DIR")]
+    pub workspace_root: Option<PathBuf>,
+    /// Target platform triple. Defaults to a host placeholder.
+    #[arg(long, global = true, value_name = "TRIPLE")]
+    pub platform: Option<String>,
+    /// `debug` | `release` | `release-with-debuginfo`.
+    #[arg(long, global = true, value_name = "LEVEL")]
+    pub opt_level: Option<String>,
+    /// `off` | `thin` | `full`.
+    #[arg(long, global = true, value_name = "MODE")]
+    pub lto: Option<String>,
+    /// `none` | `line-tables-only` | `full`.
+    #[arg(long, global = true, value_name = "LEVEL")]
+    pub debug_info: Option<String>,
+    /// `none` | `address` | `thread` | `memory` | `undefined`.
+    #[arg(long, global = true, value_name = "KIND")]
+    pub sanitizer: Option<String>,
+    /// `on` | `off`.
+    #[arg(long, global = true, value_name = "STATE")]
+    pub coverage: Option<String>,
+    /// `incremental` | `hermetic`. Incremental actions may use
+    /// warm interleaved tool state (fast, machine-local results); hermetic
+    /// actions may not (cold and state-isolated, with promotable provenance).
+    /// Default: incremental — the dev loop.
+    /// CI passes `--exec-mode hermetic` (with `--require-enforced`).
+    #[arg(long, global = true, value_name = "MODE")]
+    pub exec_mode: Option<String>,
+    /// Max actions to run concurrently. Defaults to the machine's parallelism.
+    /// Scheduling-only — it never affects cache keys or results.
+    #[arg(long, global = true, value_name = "N")]
+    pub jobs: Option<usize>,
+    /// Fail sealed execution on any platform whose sandbox enforcement is below
+    /// `enforced` (Linux namespaces), instead of silently degrading — the
+    /// mandatory CI posture. macOS Seatbelt is `loud-best-effort`,
+    /// so this flag fails sealed actions on macOS by design.
+    #[arg(long, global = true)]
+    pub require_enforced: bool,
+    /// HTTP remote cache base URL (or set `ANNEAL_REMOTE_CACHE`). Only
+    /// `Promotable` entries are uploaded; all downloaded blobs are SHA-256
+    /// verified before entering the local CAS.
+    #[arg(long, global = true, value_name = "URL")]
+    pub remote_cache: Option<String>,
+    /// Optional namespace prefix for the remote cache (or set `ANNEAL_REMOTE_CACHE_NAMESPACE`).
+    #[arg(long, global = true, value_name = "NAME")]
+    pub remote_cache_namespace: Option<String>,
+    /// Download hits from the remote cache without uploading new results.
+    #[arg(long, global = true)]
+    pub remote_cache_read_only: bool,
+    /// Explicitly opt in to discovering toolchains from the host `PATH`
+    /// (or set `ANNEAL_HOST_TOOLCHAINS=1`). Host-probed actions are capped at
+    /// `Local` cache tier and rejected under `--require-enforced`.
+    #[arg(long, global = true)]
+    pub host_toolchains: bool,
+}
+
+/// Execution-level runtime options (scheduling, trust floor, toolchains, remote cache).
+#[derive(Clone)]
+pub struct ExecOptions {
+    pub jobs: Option<usize>,
+    pub require_enforced: bool,
+    pub auto_cone: bool,
+    pub host_toolchains: bool,
+    pub remote_cache: Option<RemoteCacheConfig>,
+}
+
+pub fn build_exec_options(args: &ConfigArgs) -> ExecOptions {
+    let url = args
+        .remote_cache
+        .clone()
+        .or_else(|| std::env::var("ANNEAL_REMOTE_CACHE").ok())
+        .filter(|s| !s.trim().is_empty());
+    let remote_cache = url.map(|base_url| {
+        let mut cfg = RemoteCacheConfig::new(base_url);
+        cfg.namespace = args
+            .remote_cache_namespace
+            .clone()
+            .or_else(|| std::env::var("ANNEAL_REMOTE_CACHE_NAMESPACE").ok())
+            .filter(|s| !s.trim().is_empty());
+        cfg.bearer_token = std::env::var("ANNEAL_REMOTE_CACHE_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        cfg.read_only = args.remote_cache_read_only;
+        cfg
+    });
+    ExecOptions {
+        jobs: args.jobs,
+        require_enforced: args.require_enforced,
+        auto_cone: args.exec_mode.is_none(),
+        host_toolchains: args.host_toolchains,
+        remote_cache,
+    }
+}
+
+/// Build a [`Configuration`] from the axis selectors, defaulting to the host config.
+pub fn build_config(args: &ConfigArgs) -> Result<Configuration, String> {
+    let mut axes = AxisValues::default();
+    if let Some(s) = &args.opt_level {
+        axes.opt_level = parse_opt_level(s)?;
+    }
+    if let Some(s) = &args.lto {
+        axes.lto = parse_lto(s)?;
+    }
+    if let Some(s) = &args.debug_info {
+        axes.debug_info = parse_debug_info(s)?;
+    }
+    if let Some(s) = &args.sanitizer {
+        axes.sanitizer = parse_sanitizer(s)?;
+    }
+    if let Some(s) = &args.coverage {
+        axes.coverage = parse_coverage(s)?;
+    }
+    if let Some(s) = &args.exec_mode {
+        axes.exec_mode = parse_exec_mode(s)?;
+    }
+    let platform = match &args.platform {
+        Some(triple) => Platform::new(triple.clone(), triple.clone()),
+        None => Platform::new("host", "host"),
+    };
+    Ok(Configuration::new(platform, axes))
+}
+
+fn norm(s: &str) -> String {
+    s.trim().replace('-', "_")
+}
+
+fn parse_exec_mode(s: &str) -> Result<ExecMode, String> {
+    match norm(s).as_str() {
+        "incremental" => Ok(ExecMode::Incremental),
+        "hermetic" => Ok(ExecMode::Hermetic),
+        other => Err(format!("invalid --exec-mode {other:?}")),
+    }
+}
+
+fn parse_opt_level(s: &str) -> Result<OptLevel, String> {
+    match norm(s).as_str() {
+        "debug" => Ok(OptLevel::Debug),
+        "release" => Ok(OptLevel::Release),
+        "release_with_debuginfo" => Ok(OptLevel::ReleaseWithDebugInfo),
+        other => Err(format!("invalid --opt-level {other:?}")),
+    }
+}
+
+fn parse_lto(s: &str) -> Result<Lto, String> {
+    match norm(s).as_str() {
+        "off" => Ok(Lto::Off),
+        "thin" => Ok(Lto::Thin),
+        "full" => Ok(Lto::Full),
+        other => Err(format!("invalid --lto {other:?}")),
+    }
+}
+
+fn parse_debug_info(s: &str) -> Result<DebugInfo, String> {
+    match norm(s).as_str() {
+        "none" => Ok(DebugInfo::None),
+        "line_tables_only" => Ok(DebugInfo::LineTablesOnly),
+        "full" => Ok(DebugInfo::Full),
+        other => Err(format!("invalid --debug-info {other:?}")),
+    }
+}
+
+fn parse_sanitizer(s: &str) -> Result<Sanitizer, String> {
+    match norm(s).as_str() {
+        "none" => Ok(Sanitizer::None),
+        "address" => Ok(Sanitizer::Address),
+        "thread" => Ok(Sanitizer::Thread),
+        "memory" => Ok(Sanitizer::Memory),
+        "undefined" => Ok(Sanitizer::Undefined),
+        other => Err(format!("invalid --sanitizer {other:?}")),
+    }
+}
+
+fn parse_coverage(s: &str) -> Result<Coverage, String> {
+    match norm(s).as_str() {
+        "on" => Ok(Coverage::On),
+        "off" => Ok(Coverage::Off),
+        other => Err(format!("invalid --coverage {other:?}")),
+    }
+}

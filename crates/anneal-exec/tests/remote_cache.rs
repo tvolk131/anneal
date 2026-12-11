@@ -1,0 +1,496 @@
+//! Integration tests for the content-addressed HTTP remote cache (`anneal-exec::remote`).
+//!
+//! Uses an in-process loopback HTTP server on `127.0.0.1:0` (no external network).
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use anneal_action::{action_digest, Action};
+use anneal_cas::Cas;
+use anneal_core::{Digest, Sha512Digest};
+use anneal_exec::{
+    CacheTier, EnforcementGrade, Executor, LocalExecutor, Provenance, RemoteCache,
+    RemoteCacheConfig,
+};
+use anneal_store::StoredResult;
+
+mod support;
+
+struct MockCacheState {
+    objects: Mutex<HashMap<String, Vec<u8>>>,
+    puts: AtomicUsize,
+    gets: AtomicUsize,
+    expected_token: Option<String>,
+    force_500: AtomicBool,
+    corrupt_blobs: AtomicBool,
+}
+
+struct MockServer {
+    base_url: String,
+    state: Arc<MockCacheState>,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockServer {
+    fn start(expected_token: Option<&str>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let state = Arc::new(MockCacheState {
+            objects: Mutex::new(HashMap::new()),
+            puts: AtomicUsize::new(0),
+            gets: AtomicUsize::new(0),
+            expected_token: expected_token.map(str::to_owned),
+            force_500: AtomicBool::new(false),
+            corrupt_blobs: AtomicBool::new(false),
+        });
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let st = Arc::clone(&state);
+        let sd = Arc::clone(&shutdown);
+
+        let handle = thread::spawn(move || {
+            while !sd.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        handle_http(&mut stream, &st);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        MockServer {
+            base_url: format!("http://{addr}"),
+            state,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+
+    fn put_raw(&self, path: &str, bytes: Vec<u8>) {
+        self.state
+            .objects
+            .lock()
+            .unwrap()
+            .insert(path.to_owned(), bytes);
+    }
+
+    fn put_count(&self) -> usize {
+        self.state.puts.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn handle_http(stream: &mut std::net::TcpStream, state: &MockCacheState) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("/");
+
+    let mut content_length: usize = 0;
+    let mut auth_header: Option<String> = None;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("authorization") {
+                auth_header = Some(v.trim().to_owned());
+            }
+        }
+    }
+
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 && reader.read_exact(&mut body).is_err() {
+        return;
+    }
+
+    if let Some(expected) = &state.expected_token {
+        let wanted = format!("Bearer {expected}");
+        if auth_header.as_deref() != Some(wanted.as_str()) {
+            write_resp(stream, "401 Unauthorized", b"unauthorized");
+            return;
+        }
+    }
+
+    if state.force_500.load(Ordering::SeqCst) {
+        write_resp(stream, "500 Internal Server Error", b"boom");
+        return;
+    }
+
+    match method {
+        "HEAD" => {
+            let exists = state.objects.lock().unwrap().contains_key(path);
+            if exists {
+                write_resp(stream, "200 OK", b"");
+            } else {
+                write_resp(stream, "404 Not Found", b"");
+            }
+        }
+        "GET" => {
+            state.gets.fetch_add(1, Ordering::SeqCst);
+            let found = state.objects.lock().unwrap().get(path).cloned();
+            match found {
+                Some(mut bytes) => {
+                    if state.corrupt_blobs.load(Ordering::SeqCst) && path.contains("/blobs/") {
+                        bytes = b"POISONED-WRONG-BYTES".to_vec();
+                    }
+                    write_resp(stream, "200 OK", &bytes);
+                }
+                None => write_resp(stream, "404 Not Found", b"not found"),
+            }
+        }
+        "PUT" => {
+            state.puts.fetch_add(1, Ordering::SeqCst);
+            state.objects.lock().unwrap().insert(path.to_owned(), body);
+            write_resp(stream, "200 OK", b"ok");
+        }
+        _ => write_resp(stream, "405 Method Not Allowed", b""),
+    }
+}
+
+fn write_resp(stream: &mut std::net::TcpStream, status: &str, body: &[u8]) {
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
+}
+
+#[test]
+fn remote_cache_uploads_promotable_file_and_tree_and_serves_fresh_executor() {
+    let server = MockServer::start(Some("secret-token"));
+
+    // Build an action with both a file output and a tree output, then upload its
+    // `Promotable` result via `RemoteCache::upload_action` (simulating a Linux
+    // CI runner with `EnforcementGrade::Enforced`).
+    let producer_dir = tempfile::tempdir().unwrap();
+    let producer_cas = Cas::open(producer_dir.path().join("cas")).unwrap();
+
+    let file_digest = producer_cas.put(b"compiled-artifact").unwrap();
+    let tree_src = producer_dir.path().join("dist");
+    std::fs::create_dir_all(tree_src.join("assets")).unwrap();
+    std::fs::write(tree_src.join("assets/app.js"), b"export const x = 42;").unwrap();
+    let tree_digest = anneal_snapshot::tree::capture(&producer_cas, &tree_src).unwrap();
+
+    // Command deliberately fails if ever executed locally — proves the consumer
+    // served everything purely from the remote cache!
+    let action = support::shell_action("build-with-tree", "exit 99")
+        .output("bin", "out.bin")
+        .output_tree("dist", "dist")
+        .build();
+    let key = action_digest(&action);
+
+    let mut cfg = RemoteCacheConfig::new(&server.base_url);
+    cfg.namespace = Some("my-repo".to_owned());
+    cfg.bearer_token = Some("secret-token".to_owned());
+    let client = RemoteCache::new(cfg.clone());
+
+    let stored = StoredResult {
+        exit_code: 0,
+        outputs: BTreeMap::from([
+            ("bin".to_owned(), file_digest),
+            ("dist".to_owned(), tree_digest),
+        ]),
+        provenance: Some(Provenance {
+            platform: "linux-x86_64".to_owned(),
+            grade: EnforcementGrade::Enforced,
+            tier: CacheTier::Promotable,
+        }),
+    };
+
+    assert!(client
+        .upload_action(&key, &action, &stored, &producer_cas)
+        .unwrap());
+    // Uploaded: file_digest + tree child blob + tree manifest blob + action entry = 4 PUTs.
+    assert_eq!(server.put_count(), 4);
+
+    // A brand-new local executor hits the remote cache without running `exit 99`.
+    let consumer_dir = tempfile::tempdir().unwrap();
+    let mut read_only_cfg = cfg;
+    read_only_cfg.read_only = true;
+    let exec = LocalExecutor::new(consumer_dir.path().join(".anneal"))
+        .unwrap()
+        .with_remote_cache(read_only_cfg);
+
+    let res = exec.execute(&action).unwrap();
+    assert!(res.success());
+    assert!(res.cache_hit, "must serve from remote cache");
+    assert_eq!(res.outputs.get("bin"), Some(&file_digest));
+    assert_eq!(res.outputs.get("dist"), Some(&tree_digest));
+    assert_eq!(
+        exec.cas().get(&file_digest).unwrap().as_deref(),
+        Some(&b"compiled-artifact"[..])
+    );
+    assert!(
+        anneal_snapshot::tree::has_all_blobs(exec.cas(), &tree_digest).unwrap(),
+        "tree manifest and all child blobs must be downloaded into local CAS"
+    );
+    assert_eq!(server.put_count(), 4, "read_only consumer must never PUT");
+}
+
+#[test]
+fn trust_gate_refuses_to_upload_local_tier_entries() {
+    let server = MockServer::start(None);
+    let tmp = tempfile::tempdir().unwrap();
+    let cas = Cas::open(tmp.path().join("cas")).unwrap();
+    let blob = cas.put(b"local-only").unwrap();
+
+    let action = support::shell_action("mutating-action", "echo hi > out.txt")
+        .output("out", "out.txt")
+        .state_mutate(Digest::of(b"cargo-target"), vec!["target".into()])
+        .build();
+    let key = action_digest(&action);
+
+    let client = RemoteCache::new(RemoteCacheConfig::new(&server.base_url));
+    let local_stored = StoredResult {
+        exit_code: 0,
+        outputs: BTreeMap::from([("out".to_owned(), blob)]),
+        provenance: Some(Provenance {
+            platform: "linux-x86_64".to_owned(),
+            grade: EnforcementGrade::Enforced,
+            tier: CacheTier::Local,
+        }),
+    };
+    assert!(
+        !client
+            .upload_action(&key, &action, &local_stored, &cas)
+            .unwrap(),
+        "Local-tier entries must never be uploaded"
+    );
+    assert_eq!(server.put_count(), 0);
+
+    // End-to-end through LocalExecutor as well: mutating action runs locally
+    // and never issues any PUT to the remote cache.
+    let exec = LocalExecutor::new(tmp.path().join(".anneal"))
+        .unwrap()
+        .with_remote_cache(RemoteCacheConfig::new(&server.base_url));
+    let res = exec.execute(&action).unwrap();
+    assert!(res.success());
+    assert_eq!(server.put_count(), 0);
+}
+
+#[test]
+fn poisoned_remote_blob_is_rejected_and_fails_open_to_local_execution() {
+    let server = MockServer::start(None);
+    let tmp = tempfile::tempdir().unwrap();
+    let cas = Cas::open(tmp.path().join("cas")).unwrap();
+
+    let action = support::shell_action("echo-honest", "printf honest > out.txt")
+        .output("out", "out.txt")
+        .build();
+    let key = action_digest(&action);
+
+    let honest_digest = cas.put(b"honest").unwrap();
+    let stored = StoredResult {
+        exit_code: 0,
+        outputs: BTreeMap::from([("out".to_owned(), honest_digest)]),
+        provenance: Some(Provenance {
+            platform: "linux-x86_64".to_owned(),
+            grade: EnforcementGrade::Enforced,
+            tier: CacheTier::Promotable,
+        }),
+    };
+    let client = RemoteCache::new(RemoteCacheConfig::new(&server.base_url));
+    assert!(client.upload_action(&key, &action, &stored, &cas).unwrap());
+
+    // Now flip the server into poisoning mode so GET /blobs/* returns wrong bytes!
+    server.state.corrupt_blobs.store(true, Ordering::SeqCst);
+
+    let fresh_dir = tempfile::tempdir().unwrap();
+    let exec = LocalExecutor::new(fresh_dir.path().join(".anneal"))
+        .unwrap()
+        .with_remote_cache(RemoteCacheConfig::new(&server.base_url));
+
+    // Direct fetch_blob must reject without admitting to CAS.
+    let err = client.fetch_blob(exec.cas(), &honest_digest).unwrap_err();
+    assert!(err.contains("digest mismatch"), "got: {err}");
+    assert!(
+        !exec.cas().has(&honest_digest),
+        "poisoned bytes must never enter local CAS"
+    );
+
+    // Executor must fail open and produce the real honest output locally.
+    let res = exec.execute(&action).unwrap();
+    assert!(res.success());
+    assert!(!res.cache_hit, "corrupt remote hit must fall back to local");
+    assert_eq!(res.outputs.get("out"), Some(&honest_digest));
+    assert_eq!(
+        exec.cas().get(&honest_digest).unwrap().as_deref(),
+        Some(&b"honest"[..])
+    );
+}
+
+#[test]
+fn remote_outage_fails_open_to_local_execution() {
+    let server = MockServer::start(None);
+    server.state.force_500.store(true, Ordering::SeqCst);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let exec = LocalExecutor::new(tmp.path().join(".anneal"))
+        .unwrap()
+        .with_remote_cache(RemoteCacheConfig::new(&server.base_url));
+
+    let action = support::shell_action("outage-test", "printf ok > out.txt")
+        .output("out", "out.txt")
+        .build();
+
+    let res = exec.execute(&action).unwrap();
+    assert!(res.success());
+    assert!(!res.cache_hit);
+    assert_eq!(
+        exec.cas()
+            .get(res.outputs.get("out").unwrap())
+            .unwrap()
+            .as_deref(),
+        Some(&b"ok"[..])
+    );
+}
+
+#[test]
+fn enforcement_floor_rejects_weak_remote_provenance() {
+    let server = MockServer::start(None);
+    let tmp = tempfile::tempdir().unwrap();
+    let cas = Cas::open(tmp.path().join("cas")).unwrap();
+    let digest = cas.put(b"weak").unwrap();
+
+    let action = support::shell_action("a", "true")
+        .output("out", "out.txt")
+        .build();
+    let key = action_digest(&action);
+
+    // Manually seed a remote entry claiming LoudBestEffort provenance.
+    let weak_entry = anneal_store::serialize_entry(&StoredResult {
+        exit_code: 0,
+        outputs: BTreeMap::from([("out".to_owned(), digest)]),
+        provenance: Some(Provenance {
+            platform: "macos-aarch64".to_owned(),
+            grade: EnforcementGrade::LoudBestEffort,
+            tier: CacheTier::Promotable,
+        }),
+    });
+    server.put_raw(&format!("/blobs/{}", digest.to_hex()), b"weak".to_vec());
+    server.put_raw(
+        &format!("/actions/{}", key.to_hex()),
+        weak_entry.into_bytes(),
+    );
+
+    let client = RemoteCache::new(RemoteCacheConfig::new(&server.base_url));
+    let consumer_cas = Cas::open(tmp.path().join("consumer-cas")).unwrap();
+
+    assert!(
+        client
+            .fetch_action(&key, &action, &consumer_cas, /*require_enforced*/ true)
+            .unwrap()
+            .is_none(),
+        "require_enforced must reject LoudBestEffort remote entry"
+    );
+    assert!(
+        client
+            .fetch_action(
+                &key,
+                &action,
+                &consumer_cas,
+                /*require_enforced*/ false
+            )
+            .unwrap()
+            .is_some(),
+        "without require_enforced, verified entry is accepted"
+    );
+}
+
+#[test]
+fn fixed_output_sha256_and_sha512_round_trip_through_remote_cache() {
+    let upstream = MockServer::start(None);
+    let remote = MockServer::start(None);
+
+    let payload256 = b"crate-tarball-sha256-payload".to_vec();
+    let d256 = Digest::of(&payload256);
+    upstream.put_raw("/pkg256.crate", payload256.clone());
+
+    let payload512 = b"npm-tarball-sha512-payload".to_vec();
+    let d512 = Sha512Digest::of(&payload512);
+    upstream.put_raw("/pkg512.tgz", payload512.clone());
+
+    let fod256 = Action::builder("fetch-256", Vec::<String>::new())
+        .fetch(format!("{}/pkg256.crate", upstream.base_url), d256)
+        .output("crate", "pkg.crate")
+        .build();
+    let fod512 = Action::builder("fetch-512", Vec::<String>::new())
+        .fetch_sha512(format!("{}/pkg512.tgz", upstream.base_url), d512)
+        .output("tgz", "pkg.tgz")
+        .build();
+
+    // First executor downloads from upstream and uploads to remote cache
+    // (FOD is always CacheTier::Promotable on every OS).
+    let store1 = tempfile::tempdir().unwrap();
+    let exec1 = LocalExecutor::new(store1.path().join(".anneal"))
+        .unwrap()
+        .with_remote_cache(RemoteCacheConfig::new(&remote.base_url));
+
+    let r1 = exec1.execute(&fod256).unwrap();
+    assert!(r1.success() && !r1.cache_hit);
+    let r2 = exec1.execute(&fod512).unwrap();
+    assert!(r2.success() && !r2.cache_hit);
+    assert!(
+        remote.put_count() >= 3,
+        "FOD blobs + SHA-512 entry uploaded"
+    );
+
+    // Shut down upstream completely!
+    drop(upstream);
+
+    // Second fresh executor hits the remote cache without touching upstream.
+    let store2 = tempfile::tempdir().unwrap();
+    let exec2 = LocalExecutor::new(store2.path().join(".anneal"))
+        .unwrap()
+        .with_remote_cache(RemoteCacheConfig::new(&remote.base_url));
+
+    let h1 = exec2.execute(&fod256).unwrap();
+    assert!(h1.success() && h1.cache_hit);
+    assert_eq!(
+        exec2.cas().get(&d256).unwrap().as_deref(),
+        Some(&payload256[..])
+    );
+
+    let h2 = exec2.execute(&fod512).unwrap();
+    assert!(h2.success() && h2.cache_hit);
+    let out512 = h2.outputs.get("tgz").unwrap();
+    assert_eq!(
+        exec2.cas().get(out512).unwrap().as_deref(),
+        Some(&payload512[..])
+    );
+}
