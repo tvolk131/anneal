@@ -52,6 +52,9 @@ pub(crate) struct ActionIdentity {
     /// Daemonless OCI image assembly spec, written only when present so ordinary
     /// actions' digests are unaffected.
     oci_spec: Option<OciImageSpec>,
+    /// Built-in pure-Rust `.zip` extraction spec, written only when present so
+    /// ordinary actions' digests are unaffected.
+    zip_extract_spec: Option<crate::ZipExtractSpec>,
     /// Declared inputs, sorted by logical name: `(name, path, writable, kind,
     /// source)`. The source is tagged so a blob digest can never collide with
     /// an output reference.
@@ -105,6 +108,7 @@ impl ActionIdentity {
             command: action.command.clone(),
             fetch_url: action.fetch_url.clone(),
             oci_spec: action.oci_spec.clone(),
+            zip_extract_spec: action.zip_extract_spec.clone(),
             inputs: action
                 .inputs
                 .iter()
@@ -215,6 +219,18 @@ impl ActionIdentity {
         if let Some(url) = &self.fetch_url {
             write_str(&mut buf, "fetch-url");
             write_str(&mut buf, url);
+        }
+
+        if let Some(spec) = &self.zip_extract_spec {
+            write_str(&mut buf, "zip-extract-v1");
+            write_str(&mut buf, &spec.input_name);
+            match &spec.strip_prefix {
+                Some(p) => {
+                    buf.push(1);
+                    write_str(&mut buf, p);
+                }
+                None => buf.push(0),
+            }
         }
 
         if let Some(spec) = &self.oci_spec {

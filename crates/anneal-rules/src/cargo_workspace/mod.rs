@@ -92,6 +92,7 @@ const SCHEMA: &[AttrSchema] = &[
     AttrSchema::optional("features", AttrType::StringList),
     AttrSchema::optional("all_features", AttrType::Bool),
     AttrSchema::optional("no_default_features", AttrType::Bool),
+    AttrSchema::optional("env", AttrType::Dict),
 ];
 
 pub struct CargoWorkspace;
@@ -180,6 +181,19 @@ impl Rule for CargoWorkspace {
             merge_toolchain_env(&mut env, lib_env, name)?;
         }
 
+        let user_env = ctx.attrs().string_map_opt("env")?;
+        crate::rules::validate_user_env("cargo_workspace", &user_env)?;
+        for reserved in ["CARGO_INCREMENTAL", "RUSTFLAGS"] {
+            if user_env.contains_key(reserved) {
+                return Err(RuleError::Message(format!(
+                    "cargo_workspace: `env` may not set reserved key `{reserved}`"
+                )));
+            }
+        }
+        for (k, v) in &user_env {
+            env.insert(k.clone(), v.clone());
+        }
+
         // Cargo's `--release` profile defaults to `debug = 0`, whereas
         // `OptLevel::ReleaseWithDebugInfo` + `DebugInfo::Full` explicitly requests
         // release optimizations *with* full debug info. Setting
@@ -216,6 +230,7 @@ impl Rule for CargoWorkspace {
                         &native_libs,
                         &sources,
                         &feature_cfg,
+                        &user_env,
                         ctx,
                     )
                 }),
@@ -857,6 +872,7 @@ fn target_state_shard(
     native_libs: &[Toolchain],
     sources: &[Artifact],
     features: &FeatureConfig,
+    user_env: &BTreeMap<String, String>,
     ctx: &RuleContext,
 ) -> Vec<String> {
     let mut shard = vec![
@@ -885,6 +901,9 @@ fn target_state_shard(
         shard.push(format!("{name}={value}"));
     }
     features.push_shard_entries(&mut shard);
+    for (k, v) in user_env {
+        shard.push(format!("env:{k}={v}"));
+    }
     shard
 }
 

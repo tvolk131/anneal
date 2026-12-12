@@ -18,6 +18,7 @@ const COMMAND_TEST_SCHEMA: &[AttrSchema] = &[
     AttrSchema::optional("srcs", AttrType::StringList),
     AttrSchema::optional("deps", AttrType::LabelOrMap),
     AttrSchema::optional("toolchains", AttrType::StringList),
+    AttrSchema::optional("env", AttrType::Dict),
     AttrSchema::required("cmd", AttrType::String),
     AttrSchema::optional("deterministic", AttrType::Bool),
 ];
@@ -28,6 +29,7 @@ const GENRULE_SCHEMA: &[AttrSchema] = &[
     AttrSchema::optional("outs", AttrType::StringList),
     AttrSchema::optional("out_dirs", AttrType::StringList),
     AttrSchema::optional("toolchains", AttrType::StringList),
+    AttrSchema::optional("env", AttrType::Dict),
     AttrSchema::required("cmd", AttrType::String),
     // An explicit claim that `cmd` is a pure function of its inputs (same
     // inputs ⇒ byte-identical outputs). Opt-in caching: without it the command
@@ -167,6 +169,11 @@ impl Rule for GenRule {
                 }
             }
         }
+        let user_env = ctx.attrs().string_map_opt("env")?;
+        validate_user_env("genrule", &user_env)?;
+        for (k, v) in user_env {
+            merged_env.insert(k, v);
+        }
         for (k, v) in merged_env {
             builder = builder.env(k, v);
         }
@@ -281,6 +288,11 @@ impl Rule for CommandTest {
                 }
             }
         }
+        let user_env = ctx.attrs().string_map_opt("env")?;
+        validate_user_env("command_test", &user_env)?;
+        for (k, v) in user_env {
+            merged_env.insert(k, v);
+        }
         for (k, v) in merged_env {
             builder = builder.env(k, v);
         }
@@ -298,6 +310,27 @@ impl Rule for CommandTest {
             providers: ProviderSet::default(),
         })
     }
+}
+
+/// Reject invalid environment variable keys (empty, `=`, NUL) at rule analysis
+/// time with a clear rule-scoped diagnostic.
+pub(crate) fn validate_user_env(
+    rule: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<(), RuleError> {
+    for (k, v) in env {
+        if k.is_empty() || k.contains('=') || k.contains('\0') {
+            return Err(RuleError::Message(format!(
+                "{rule}: invalid `env` key {k:?} (must be non-empty and contain no `=` or NUL)"
+            )));
+        }
+        if v.contains('\0') {
+            return Err(RuleError::Message(format!(
+                "{rule}: `env[{k:?}]` value must not contain NUL bytes"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A registry of rule kinds → implementations, looked up by the loader/analysis.

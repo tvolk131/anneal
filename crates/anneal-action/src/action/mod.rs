@@ -25,6 +25,17 @@ use validate::{
     validate_path_env, validate_relative_path,
 };
 
+/// Specification for a built-in, deterministic pure-Rust `.zip` extractor
+/// executed directly in-process over a declared CAS archive blob input,
+/// emitting one canonical `ArtifactKind::Tree` output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZipExtractSpec {
+    /// Logical name of the declared input holding the `.zip` archive blob.
+    pub input_name: String,
+    /// Optional top-level directory prefix to strip from extracted entry paths.
+    pub strip_prefix: Option<String>,
+}
+
 /// Specification for a built-in, daemonless, deterministic OCI image packager
 /// executed directly in-process over declared CAS inputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -385,6 +396,10 @@ pub struct Action {
     /// [`ActionBuilder::oci_image`]; paired with an empty `command` and single `.oci.tar`
     /// file output.
     pub(crate) oci_spec: Option<OciImageSpec>,
+    /// Built-in deterministic pure-Rust `.zip` extraction spec, set via
+    /// [`ActionBuilder::zip_extract`]; paired with an empty `command` and single
+    /// `Tree` output.
+    pub(crate) zip_extract_spec: Option<ZipExtractSpec>,
     /// Whether this action is a first-class test action. The executor runs its
     /// command directly, captures combined stdout+stderr into CAS under
     /// `TEST_RESULT_OUTPUT` (`"results.txt"`), records the inner process exit
@@ -419,6 +434,7 @@ impl Action {
                 network: false,
                 fetch_url: None,
                 oci_spec: None,
+                zip_extract_spec: None,
                 is_test: false,
             },
             toolchain_order: Vec::new(),
@@ -551,6 +567,11 @@ impl Action {
         self.oci_spec.as_ref()
     }
 
+    /// The built-in pure-Rust `.zip` extraction specification, if this action is one.
+    pub fn zip_extract_spec(&self) -> Option<&ZipExtractSpec> {
+        self.zip_extract_spec.as_ref()
+    }
+
     /// Replace every [`InputSource::Output`] reference with the concrete blob
     /// its producer emitted, via `resolve` (which the engine backs with the
     /// outputs produced earlier in the run). Fails when a reference names an
@@ -590,6 +611,9 @@ impl Action {
         }
         if self.oci_spec.is_some() {
             return self.validate_oci_contract();
+        }
+        if self.zip_extract_spec.is_some() {
+            return self.validate_zip_extract_contract();
         }
         if self.command.is_empty() {
             return Err(ActionError::new(format!(
@@ -819,6 +843,57 @@ impl Action {
                     self.name
                 )));
             }
+        }
+        for (name, input) in &self.inputs {
+            validate_logical_name("input name", name)?;
+            validate_relative_path("input path", &input.path, false)?;
+        }
+        for (name, path) in &self.outputs {
+            validate_logical_name("output name", name)?;
+            validate_relative_path("output path", path, false)?;
+        }
+        Ok(())
+    }
+
+    fn validate_zip_extract_contract(&self) -> Result<(), ActionError> {
+        let spec = self.zip_extract_spec.as_ref().expect("checked");
+        if !self.command.is_empty() {
+            return Err(ActionError::new(format!(
+                "zip_extract action {:?} must not declare a shell command",
+                self.name
+            )));
+        }
+        if self.network {
+            return Err(ActionError::new(format!(
+                "zip_extract action {:?} must not allow network access",
+                self.name
+            )));
+        }
+        if !self.states.is_empty() {
+            return Err(ActionError::new(format!(
+                "zip_extract action {:?} must not attach persistent states",
+                self.name
+            )));
+        }
+        if self.outputs.len() != 1
+            || self
+                .outputs
+                .keys()
+                .any(|name| self.output_kind(name) != ArtifactKind::Tree)
+        {
+            return Err(ActionError::new(format!(
+                "zip_extract action {:?} must declare exactly one Tree output",
+                self.name
+            )));
+        }
+        if !self.inputs.contains_key(&spec.input_name) {
+            return Err(ActionError::new(format!(
+                "zip_extract action {:?} references missing archive input {:?}",
+                self.name, spec.input_name
+            )));
+        }
+        if let Some(prefix) = &spec.strip_prefix {
+            validate_relative_path("zip_extract strip_prefix", Path::new(prefix), false)?;
         }
         for (name, input) in &self.inputs {
             validate_logical_name("input name", name)?;

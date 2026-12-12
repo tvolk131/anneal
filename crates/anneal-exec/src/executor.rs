@@ -241,9 +241,9 @@ impl LocalExecutor {
     /// The provenance of a run executed here, now: host platform, the sealed
     /// enforcement grade this host delivers, and the action's computed tier.
     fn provenance_for(&self, action: &Action) -> Provenance {
-        if action.oci_spec().is_some() {
-            // Pure in-process CAS-to-CAS deterministic packager: zero host
-            // filesystem reads, zero subprocesses, zero network — structurally
+        if action.oci_spec().is_some() || action.zip_extract_spec().is_some() {
+            // Pure in-process CAS-to-CAS deterministic packager/extractor: zero
+            // host filesystem reads, zero subprocesses, zero network — structurally
             // enforced and promotable on every platform.
             return Provenance {
                 platform: trust::host_platform(),
@@ -270,6 +270,7 @@ impl LocalExecutor {
         if !self.require_enforced
             || !matches!(action.execution_mode(), ExecutionMode::Sealed)
             || action.oci_spec().is_some()
+            || action.zip_extract_spec().is_some()
         {
             return Ok(());
         }
@@ -1309,6 +1310,35 @@ impl Executor for LocalExecutor {
                 .cloned()
                 .expect("validated oci_image has one output");
             match crate::oci::build_oci_image(spec, action, self.store.cas()) {
+                Ok(digest) => ActionResult {
+                    exit_code: 0,
+                    test_exit_code: None,
+                    outputs: BTreeMap::from([(out_name, digest)]),
+                    cache_hit: false,
+                    remote_cache_hit: false,
+                    provenance: Some(self.provenance_for(action)),
+                    skipped_dependency: None,
+                    failure_output: None,
+                },
+                Err(msg) => ActionResult {
+                    exit_code: 1,
+                    test_exit_code: None,
+                    outputs: BTreeMap::new(),
+                    cache_hit: false,
+                    remote_cache_hit: false,
+                    provenance: Some(self.provenance_for(action)),
+                    skipped_dependency: None,
+                    failure_output: Some(msg),
+                },
+            }
+        } else if let Some(spec) = action.zip_extract_spec() {
+            let out_name = action
+                .outputs()
+                .keys()
+                .next()
+                .cloned()
+                .expect("validated zip_extract has one output");
+            match crate::zip_extract::extract_zip_tree(spec, action, self.store.cas()) {
                 Ok(digest) => ActionResult {
                     exit_code: 0,
                     test_exit_code: None,

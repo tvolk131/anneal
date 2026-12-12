@@ -114,6 +114,7 @@ pub(crate) fn is_eligible(action: &Action) -> bool {
     matches!(action.execution_mode(), ExecutionMode::Sealed)
         && action.fetch_url().is_none()
         && action.oci_spec().is_none()
+        && action.zip_extract_spec().is_none()
         && action.toolchains().contains_key("rust")
         && action.env().get("CARGO_INCREMENTAL").map(String::as_str) == Some("0")
 }

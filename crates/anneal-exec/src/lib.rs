@@ -68,6 +68,8 @@ mod verify;
 /// The warm-sandbox sync engine (docs/sandboxing.md §5), wired into the executor's
 /// snapshot-owner path via `LocalExecutor::warm_reuse`.
 mod warm;
+/// Built-in deterministic pure-Rust `.zip` extractor.
+mod zip_extract;
 
 pub use demand::{demanded, Terminal, TEST_RESULT_OUTPUT};
 pub use error::{ExecError, SandboxError};

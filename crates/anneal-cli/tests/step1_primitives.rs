@@ -330,3 +330,255 @@ command_test(
         "expected verbose cached fetch line; stdout:\n{stdout_v}"
     );
 }
+
+/// Build a tiny valid uncompressed ZIP archive with Unix file modes in memory.
+fn make_test_zip(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    let mut buf = Vec::new();
+    let mut central = Vec::new();
+    for &(name, payload, unix_mode) in entries {
+        let local_offset = buf.len() as u32;
+        let sum = crc32(payload);
+        buf.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        buf.extend_from_slice(&20u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes()); // Store
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&sum.to_le_bytes());
+        buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(name.as_bytes());
+        buf.extend_from_slice(payload);
+
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&sum.to_le_bytes());
+        central.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&(unix_mode << 16).to_le_bytes());
+        central.extend_from_slice(&local_offset.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let cd_offset = buf.len() as u32;
+    let cd_size = central.len() as u32;
+    buf.extend_from_slice(&central);
+    buf.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&cd_size.to_le_bytes());
+    buf.extend_from_slice(&cd_offset.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf
+}
+
+#[test]
+fn http_file_executable_and_http_archive_zip_work_end_to_end() {
+    let tool_bytes = b"#!/bin/sh\necho tool-ran-ok\n".to_vec();
+    let tool_sha256 = Digest::of(&tool_bytes).to_hex();
+
+    let zip_bytes = make_test_zip(&[
+        ("pkg-2.0/", b"", 0o04_0755),
+        ("pkg-2.0/msg.txt", b"from-zip-v2\n", 0o10_0644),
+        (
+            "pkg-2.0/bin/greet.sh",
+            b"#!/bin/sh\necho zip-exec-ok\n",
+            0o10_0755,
+        ),
+    ]);
+    let zip_sha256 = Digest::of(&zip_bytes).to_hex();
+
+    let mut files = HashMap::new();
+    files.insert("/run-tool".to_owned(), tool_bytes);
+    files.insert("/bundle.zip".to_owned(), zip_bytes);
+    let server = FileServer::start(files);
+
+    let ws = tempfile::tempdir().unwrap();
+    let pkg = ws.path().join("pkg");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(
+        pkg.join("BUILD"),
+        format!(
+            r#"
+http_file(
+    name = "tool",
+    url = "{}/run-tool",
+    sha256 = "{tool_sha256}",
+    out = "mytool",
+    executable = True,
+)
+
+http_archive(
+    name = "zip_bundle",
+    url = "{}/bundle.zip",
+    sha256 = "{zip_sha256}",
+    out_dir = "zipped",
+    strip_prefix = "pkg-2.0",
+)
+
+command_test(
+    name = "check_exec_and_zip",
+    deps = ["//pkg:tool", "//pkg:zip_bundle"],
+    cmd = "test \"$(./mytool)\" = 'tool-ran-ok' && test \"$(./zipped/bin/greet.sh)\" = 'zip-exec-ok' && grep -q 'from-zip-v2' zipped/msg.txt",
+    deterministic = True,
+)
+"#,
+            server.base_url, server.base_url
+        ),
+    )
+    .unwrap();
+
+    let res = anneal(ws.path(), &["test", "//pkg:check_exec_and_zip"]);
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(res.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stdout.contains("1 passed, 0 failed"), "stdout:\n{stdout}");
+}
+
+#[test]
+fn env_attribute_works_and_invalidates_cache_on_genrule_command_test_and_cargo() {
+    let ws = tempfile::tempdir().unwrap();
+    let pkg = ws.path().join("pkg");
+    fs::create_dir_all(&pkg).unwrap();
+
+    let write_build = |val: &str| {
+        fs::write(
+            pkg.join("BUILD"),
+            format!(
+                r#"
+genrule(
+    name = "emit",
+    outs = ["val.txt"],
+    env = {{"GREETING": "{val}"}},
+    cmd = "printf '%s' \"$GREETING\" > $(OUTS)",
+    deterministic = True,
+)
+
+command_test(
+    name = "check",
+    deps = ["//pkg:emit"],
+    env = {{"EXPECTED": "{val}"}},
+    cmd = "test \"$(cat val.txt)\" = \"$EXPECTED\"",
+    deterministic = True,
+)
+"#
+            ),
+        )
+        .unwrap();
+    };
+
+    write_build("hello-v1");
+    let r1 = anneal(ws.path(), &["test", "//pkg:check"]);
+    assert!(
+        r1.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&r1.stdout),
+        String::from_utf8_lossy(&r1.stderr)
+    );
+
+    // Changing `env` must invalidate both `genrule` and `command_test`.
+    write_build("hello-v2");
+    let r2 = anneal(ws.path(), &["test", "//pkg:check"]);
+    let stdout2 = String::from_utf8_lossy(&r2.stdout);
+    assert!(
+        r2.status.success(),
+        "stdout:\n{stdout2}\nstderr:\n{}",
+        String::from_utf8_lossy(&r2.stderr)
+    );
+    assert!(
+        !stdout2.contains("CACHED  genrule //pkg:emit"),
+        "changing env must bust genrule cache; stdout:\n{stdout2}"
+    );
+    assert!(
+        !stdout2.contains("CACHED  command_test //pkg:check"),
+        "changing env must bust command_test cache; stdout:\n{stdout2}"
+    );
+
+    // `cargo_workspace` propagates `env = {...}` to `rustc` (`env!(...)`).
+    let ok_rust = ws.path().join("ok_rust");
+    fs::create_dir_all(ok_rust.join("src")).unwrap();
+    fs::write(
+        ok_rust.join("Cargo.toml"),
+        "[package]\nname = \"env_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ok_rust.join("src/main.rs"),
+        "fn main() { println!(\"{}\", env!(\"APP_ENV_TAG\")); }\n",
+    )
+    .unwrap();
+    fs::write(
+        ok_rust.join("BUILD"),
+        r#"
+cargo_workspace(name = "ws", env = {"APP_ENV_TAG": "build-42"})
+
+command_test(
+    name = "run_env_app",
+    deps = ["//ok_rust:ws[bin:env_app]"],
+    cmd = "test \"$(./env_app)\" = 'build-42'",
+    deterministic = True,
+)
+"#,
+    )
+    .unwrap();
+    let lock = Command::new("cargo")
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(&ok_rust)
+        .output()
+        .expect("cargo generate-lockfile");
+    assert!(lock.status.success());
+    let ok_res = anneal(ws.path(), &["test", "//ok_rust:run_env_app"]);
+    assert!(
+        ok_res.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&ok_res.stdout),
+        String::from_utf8_lossy(&ok_res.stderr)
+    );
+
+    // `cargo_workspace` rejects reserved `CARGO_INCREMENTAL` in `env`.
+    let bad_rust = ws.path().join("bad_rust");
+    fs::create_dir_all(bad_rust.join("src")).unwrap();
+    fs::write(
+        bad_rust.join("Cargo.toml"),
+        "[package]\nname = \"bad\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(bad_rust.join("src/lib.rs"), "").unwrap();
+    fs::write(
+        bad_rust.join("BUILD"),
+        "cargo_workspace(name = \"ws\", env = {\"CARGO_INCREMENTAL\": \"1\"})\n",
+    )
+    .unwrap();
+    let bad = anneal(ws.path(), &["build", "//bad_rust:ws"]);
+    assert!(!bad.status.success());
+    let bad_err = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        bad_err.contains("CARGO_INCREMENTAL"),
+        "expected reserved key diagnostic; stderr:\n{bad_err}"
+    );
+}

@@ -136,6 +136,22 @@ impl Attrs {
         }
     }
 
+    /// An optional string-to-string dict attribute (e.g. `env = { "KEY": "VAL" }`):
+    /// empty when absent, error when present with a non-dict or non-string value.
+    pub fn string_map_opt(&self, name: &str) -> Result<BTreeMap<String, String>, AttrError> {
+        let Some(dict) = self.dict_opt(name)? else {
+            return Ok(BTreeMap::new());
+        };
+        let mut out = BTreeMap::new();
+        for (k, v) in dict {
+            let Some(s) = v.as_str() else {
+                return Err(AttrError::wrong_type(&format!("{name}[{k:?}]"), "string"));
+            };
+            out.insert(k.clone(), s.to_owned());
+        }
+        Ok(out)
+    }
+
     /// An optional label-keyed-string-dict attribute: empty when absent, error when
     /// present with the wrong type. Returns `(label, string)` pairs in declaration order.
     pub fn label_keyed_strings_opt(&self, name: &str) -> Result<&[(Label, String)], AttrError> {

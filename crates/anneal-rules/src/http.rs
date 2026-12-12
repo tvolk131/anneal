@@ -4,17 +4,17 @@
 //! (`CachePolicy::FixedOutput`, pure-Rust `rustls`) to `BUILD` files and `.bzl`
 //! macros without loosening network isolation on `genrule`.
 //!
-//! - `http_file(name, url, sha256 | sha512, out?)` downloads one hash-verified
-//!   file and exports it as a `File` provider.
-//! - `http_archive(name, url, sha256 | sha512, out_dir?, strip_prefix?)`
-//!   downloads one hash-verified tar archive (`.tar`, `.tar.gz`, `.tgz`,
-//!   `.tar.bz2`, `.tar.xz`), extracts it deterministically inside a sealed
-//!   `posix-runtime` sandbox, and exports the extracted directory as a canonical
-//!   `ArtifactKind::Tree` provider.
+//! - `http_file(name, url, sha256 | sha512, out?, executable?)` downloads one
+//!   hash-verified file and exports it as a `File` (or `Executable`) provider.
+//! - `http_archive(name, url, sha256 | sha512, out_dir?, strip_prefix?, archive_type?)`
+//!   downloads one hash-verified archive (`.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`,
+//!   `.tar.xz`, or `.zip`), extracts it deterministically (in-process pure-Rust
+//!   for `.zip`, sealed `posix-runtime` `tar xf` for tarballs), and exports the
+//!   extracted directory as a canonical `ArtifactKind::Tree` provider.
 
 use std::path::{Component, Path, PathBuf};
 
-use anneal_action::{Action, ArtifactKind, CachePolicy};
+use anneal_action::{Action, ArtifactKind, CachePolicy, ZipExtractSpec};
 use anneal_core::{Digest, Sha512Digest};
 
 use crate::context::RuleContext;
@@ -28,6 +28,7 @@ const HTTP_FILE_SCHEMA: &[AttrSchema] = &[
     AttrSchema::optional("sha256", AttrType::String),
     AttrSchema::optional("sha512", AttrType::String),
     AttrSchema::optional("out", AttrType::String),
+    AttrSchema::optional("executable", AttrType::Bool),
 ];
 
 const HTTP_ARCHIVE_SCHEMA: &[AttrSchema] = &[
@@ -36,6 +37,7 @@ const HTTP_ARCHIVE_SCHEMA: &[AttrSchema] = &[
     AttrSchema::optional("sha512", AttrType::String),
     AttrSchema::optional("out_dir", AttrType::String),
     AttrSchema::optional("strip_prefix", AttrType::String),
+    AttrSchema::optional("archive_type", AttrType::String),
 ];
 
 enum PinnedHash {
@@ -124,16 +126,27 @@ impl Rule for HttpFile {
             Some(o) => o.to_owned(),
             None => default_filename_from_url(&url, ctx.label().target()),
         };
+        let executable = ctx.attrs().bool_opt("executable")?.unwrap_or(false);
 
         let action_id = format!("http_file {}", ctx.label());
-        let builder = Action::builder(action_id.clone(), Vec::<String>::new())
-            .output(out.clone(), PathBuf::from(&out))
-            .platform_independent();
+        let builder = Action::builder(action_id.clone(), Vec::<String>::new());
+        let builder = if executable {
+            builder.output_executable(out.clone(), PathBuf::from(&out))
+        } else {
+            builder.output(out.clone(), PathBuf::from(&out))
+        }
+        .platform_independent();
         let builder = match hash {
             PinnedHash::Sha256(d) => builder.fetch(url, d),
             PinnedHash::Sha512(d) => builder.fetch_sha512(url, d),
         };
         let action = builder.try_build()?;
+
+        let kind = if executable {
+            ArtifactKind::Executable
+        } else {
+            ArtifactKind::File
+        };
 
         Ok(Analysis {
             actions: vec![action],
@@ -145,7 +158,7 @@ impl Rule for HttpFile {
                             action: action_id,
                             name: out,
                         },
-                        kind: ArtifactKind::File,
+                        kind,
                     }],
                 }),
                 ..Default::default()
@@ -170,18 +183,21 @@ impl Rule for HttpArchive {
 
     fn analyze(&self, ctx: &RuleContext) -> Result<Analysis, RuleError> {
         let url = ctx.attrs().string("url")?.to_owned();
-        if url
-            .split(['?', '#'])
-            .next()
-            .unwrap_or(&url)
-            .ends_with(".zip")
-        {
-            return Err(RuleError::Message(
-                "http_archive: `.zip` archives are not yet supported in the sealed posix-runtime \
-                 sandbox (use `.tar`, `.tar.gz`, or `.tgz`)"
-                    .to_owned(),
-            ));
-        }
+        let is_zip = match ctx.attrs().string_opt("archive_type")? {
+            Some("zip") => true,
+            Some("tar") => false,
+            Some(other) => {
+                return Err(RuleError::Message(format!(
+                    "http_archive: unsupported `archive_type` {other:?} (expected \"tar\" or \"zip\")"
+                )));
+            }
+            None => url
+                .split(['?', '#'])
+                .next()
+                .unwrap_or(&url)
+                .to_ascii_lowercase()
+                .ends_with(".zip"),
+        };
         let hash = parse_pinned_hash(ctx, "http_archive")?;
         let out_dir = match ctx.attrs().string_opt("out_dir")? {
             Some(d) => d.to_owned(),
@@ -202,38 +218,49 @@ impl Rule for HttpArchive {
         }
         .try_build()?;
 
-        let runtime = resolve_base_runtime(ctx)?;
         let extract_id = format!("http_archive extract {}", ctx.label());
-        let out_q = shell_single_quote(&out_dir);
-        let script = match strip_prefix {
-            Some(prefix) => {
-                let prefix_q = shell_single_quote(&format!(".anneal-extract/{prefix}"));
-                format!(
+        let extract_action = if is_zip {
+            Action::builder(extract_id.clone(), Vec::<String>::new())
+                .dependency_input("archive", ".anneal-archive/archive", fetch_id, "archive")
+                .output_tree(out_dir.clone(), PathBuf::from(&out_dir))
+                .configured(ctx.config().clone(), Vec::new())
+                .zip_extract(ZipExtractSpec {
+                    input_name: "archive".to_owned(),
+                    strip_prefix,
+                })
+                .try_build()?
+        } else {
+            let runtime = resolve_base_runtime(ctx)?;
+            let out_q = shell_single_quote(&out_dir);
+            let script = match strip_prefix {
+                Some(prefix) => {
+                    let prefix_q = shell_single_quote(&format!(".anneal-extract/{prefix}"));
+                    format!(
+                        "set -eu\n\
+                         mkdir -p .anneal-extract {out_q}\n\
+                         tar xf .anneal-archive/archive -C .anneal-extract\n\
+                         test -d {prefix_q}\n\
+                         cp -R {prefix_q}/. {out_q}/\n"
+                    )
+                }
+                None => format!(
                     "set -eu\n\
-                     mkdir -p .anneal-extract {out_q}\n\
-                     tar xf .anneal-archive/archive -C .anneal-extract\n\
-                     test -d {prefix_q}\n\
-                     cp -R {prefix_q}/. {out_q}/\n"
-                )
-            }
-            None => format!(
-                "set -eu\n\
-                 mkdir -p {out_q}\n\
-                 tar xf .anneal-archive/archive -C {out_q}\n"
-            ),
+                     mkdir -p {out_q}\n\
+                     tar xf .anneal-archive/archive -C {out_q}\n"
+                ),
+            };
+            Action::builder(
+                extract_id.clone(),
+                vec!["sh".to_owned(), "-c".to_owned(), script],
+            )
+            .toolchain(runtime)
+            .dependency_input("archive", ".anneal-archive/archive", fetch_id, "archive")
+            .output_tree(out_dir.clone(), PathBuf::from(&out_dir))
+            .platform_independent()
+            .configured(ctx.config().clone(), Vec::new())
+            .cache_policy(CachePolicy::Deterministic)
+            .try_build()?
         };
-
-        let extract_action = Action::builder(
-            extract_id.clone(),
-            vec!["sh".to_owned(), "-c".to_owned(), script],
-        )
-        .toolchain(runtime)
-        .dependency_input("archive", ".anneal-archive/archive", fetch_id, "archive")
-        .output_tree(out_dir.clone(), PathBuf::from(&out_dir))
-        .platform_independent()
-        .configured(ctx.config().clone(), Vec::new())
-        .cache_policy(CachePolicy::Deterministic)
-        .try_build()?;
 
         Ok(Analysis {
             actions: vec![fetch_action, extract_action],

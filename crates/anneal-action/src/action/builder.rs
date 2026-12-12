@@ -408,6 +408,15 @@ impl ActionBuilder {
         self
     }
 
+    /// Declare a **built-in pure-Rust `.zip` extraction** action.
+    pub fn zip_extract(mut self, spec: super::ZipExtractSpec) -> Self {
+        self.action.command.clear();
+        self.action.zip_extract_spec = Some(spec);
+        self.action.cache_policy = CachePolicy::Deterministic;
+        self.action.platform_sensitive = false;
+        self
+    }
+
     pub fn try_build(mut self) -> Result<Action, ActionError> {
         self.compose_path_from_toolchains();
         self.action.validate()?;

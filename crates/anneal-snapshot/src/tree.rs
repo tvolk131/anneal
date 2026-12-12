@@ -47,6 +47,16 @@ pub fn capture(cas: &Cas, dir: &Path) -> io::Result<Digest> {
     cas.put(&encode(&entries))
 }
 
+/// Validate, canonically sort, encode, and store a synthesized tree manifest
+/// directly into `cas` (used by pure-Rust in-process archive extractors).
+pub fn store_manifest(cas: &Cas, mut entries: Vec<TreeEntry>) -> io::Result<Digest> {
+    for entry in &entries {
+        validate_entry_path(&entry.path)?;
+    }
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    cas.put(&encode(&entries))
+}
+
 /// Read and decode a tree manifest blob from the CAS.
 pub fn decode_manifest(cas: &Cas, digest: &Digest) -> io::Result<Vec<TreeEntry>> {
     let bytes = cas.get(digest)?.ok_or_else(|| {
