@@ -1,0 +1,248 @@
+//! End-to-end tests for Anneal's split shared store (`store/` shared across
+//! repositories, `local/` per repository), concurrent `LOCK_SH`/`LOCK_EX`
+//! locking, bidirectional CoW cloning in `anneal-rustc-wrapper`, and warm-tree
+//! expiry (`--warm-max-age-days`).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::thread;
+
+fn wrapper_bin_path() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let mut cur = exe.parent();
+    for _ in 0..5 {
+        if let Some(dir) = cur {
+            let candidate = dir.join("anneal-rustc-wrapper");
+            if candidate.is_file() {
+                return candidate;
+            }
+            cur = dir.parent();
+        }
+    }
+    panic!(
+        "anneal-rustc-wrapper binary missing above `{}` — run `cargo build -p anneal-rustc-wrapper` first",
+        exe.display()
+    );
+}
+
+fn anneal_with_shared_store(root: &Path, shared_store: &Path, args: &[&str]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_anneal"));
+    cmd.env("ANNEAL_STORE_DIR", shared_store)
+        .env("ANNEAL_RUSTC_WRAPPER", wrapper_bin_path());
+    if std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none() {
+        cmd.env("ANNEAL_HOST_TOOLCHAINS", "1");
+    }
+    cmd.arg("--workspace-root")
+        .arg(root)
+        .args(args)
+        .output()
+        .expect("run anneal")
+}
+
+fn make_rust_repo(root: &Path, pkg: &str, bin_name: &str) {
+    let ws = root.join(pkg);
+    let dep_src = ws.join("vendor/shared_core/src");
+    fs::create_dir_all(&dep_src).unwrap();
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::create_dir_all(ws.join(".cargo")).unwrap();
+
+    fs::write(
+        ws.join("vendor/shared_core/Cargo.toml"),
+        "[package]\nname = \"shared_core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dep_src.join("lib.rs"),
+        "pub fn double(x: i32) -> i32 { x * 2 }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("vendor/shared_core/.cargo-checksum.json"),
+        r#"{"files":{}}"#,
+    )
+    .unwrap();
+    fs::write(
+        ws.join(".cargo/config.toml"),
+        "[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n\
+         [source.vendored-sources]\ndirectory = \"vendor\"\n",
+    )
+    .unwrap();
+
+    fs::write(
+        ws.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"{bin_name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\nshared_core = \"0.1.0\"\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        ws.join("src/main.rs"),
+        format!("fn main() {{ println!(\"{bin_name}:{{}}\", shared_core::double(21)); }}\n"),
+    )
+    .unwrap();
+    fs::write(ws.join("BUILD"), "cargo_workspace(name = \"ws\")\n").unwrap();
+
+    let lock = Command::new("cargo")
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(&ws)
+        .output()
+        .expect("cargo generate-lockfile");
+    assert!(
+        lock.status.success(),
+        "cargo generate-lockfile failed:\n{}",
+        String::from_utf8_lossy(&lock.stderr)
+    );
+}
+
+#[test]
+fn separate_repos_share_rustc_crates_via_cow_and_prune_warm_without_evicting_shared_cas() {
+    let _ = wrapper_bin_path();
+    let tmp = tempfile::tempdir().unwrap();
+    let shared_store = tmp.path().join("shared-store");
+    let repo_a = tmp.path().join("repo_a");
+    let repo_b = tmp.path().join("repo_b");
+    make_rust_repo(&repo_a, "svc_a", "app_a");
+    make_rust_repo(&repo_b, "svc_b", "app_b");
+
+    // 1. Build Repo A in Incremental mode (creates per-repo warm target/ in
+    //    `repo_a/.anneal/local/warm/` and CoW-clones `shared_core` into `shared-store`).
+    let a1 = anneal_with_shared_store(
+        &repo_a,
+        &shared_store,
+        &["build", "//svc_a:ws", "--exec-mode", "incremental"],
+    );
+    assert!(
+        a1.status.success(),
+        "repo_a build failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&a1.stdout),
+        String::from_utf8_lossy(&a1.stderr)
+    );
+    assert!(
+        !repo_a.join(".anneal/store").exists(),
+        "split store must not create repo-local .anneal/store"
+    );
+    assert!(repo_a.join(".anneal/local/warm").exists());
+
+    // 2. Build completely separate Repo B in Incremental mode: its `shared_core`
+    //    dependency MUST hit the shared store via `anneal-rustc-wrapper` (and CoW-clone on APFS).
+    let b1 = anneal_with_shared_store(
+        &repo_b,
+        &shared_store,
+        &["build", "//svc_b:ws", "--exec-mode", "incremental"],
+    );
+    let b1_out = String::from_utf8_lossy(&b1.stdout);
+    assert!(
+        b1.status.success(),
+        "repo_b build failed:\nstdout:\n{b1_out}\nstderr:\n{}",
+        String::from_utf8_lossy(&b1.stderr)
+    );
+    assert!(
+        b1_out.contains("rustc cache:") && b1_out.contains("crate hit(s)"),
+        "expected cross-repo rustc cache hit in repo_b; stdout:\n{b1_out}"
+    );
+    if cfg!(target_os = "macos") {
+        assert!(
+            b1_out.contains("CoW clone(s)"),
+            "expected APFS CoW clones in repo_b; stdout:\n{b1_out}"
+        );
+    }
+
+    // 3. `anneal cache stats` reports both the shared store and repo-local warm trees.
+    let stats = anneal_with_shared_store(&repo_a, &shared_store, &["cache", "stats"]);
+    let stats_out = String::from_utf8_lossy(&stats.stdout);
+    assert!(stats.status.success());
+    assert!(
+        stats_out.contains("(shared)") && stats_out.contains("anneal local:"),
+        "expected split store stats output; stdout:\n{stats_out}"
+    );
+
+    // 4. `anneal cache gc --warm-max-age-days 0` frees Repo A's local warm tree
+    //    WITHOUT evicting the shared CAS crates!
+    let gc = anneal_with_shared_store(
+        &repo_a,
+        &shared_store,
+        &["cache", "gc", "--warm-max-age-days", "0"],
+    );
+    let gc_out = String::from_utf8_lossy(&gc.stdout);
+    assert!(
+        gc.status.success(),
+        "gc failed:\nstdout:\n{gc_out}\nstderr:\n{}",
+        String::from_utf8_lossy(&gc.stderr)
+    );
+    assert!(
+        gc_out.contains("1 warm tree(s)"),
+        "expected 1 warm tree removed; stdout:\n{gc_out}"
+    );
+    assert!(
+        gc_out.contains("0 action(s)"),
+        "warm-only expiry must keep shared store actions intact; stdout:\n{gc_out}"
+    );
+
+    // 5. After editing Repo A's main.rs (outer action cache misses, warm dir was pruned),
+    //    `shared_core` STILL hits the shared CAS via `anneal-rustc-wrapper`!
+    fs::write(
+        repo_a.join("svc_a/src/main.rs"),
+        "fn main() { println!(\"app_a_v2:{}\", shared_core::double(21)); }\n",
+    )
+    .unwrap();
+    let a2 = anneal_with_shared_store(
+        &repo_a,
+        &shared_store,
+        &["build", "//svc_a:ws", "--exec-mode", "incremental"],
+    );
+    let a2_out = String::from_utf8_lossy(&a2.stdout);
+    assert!(
+        a2.status.success(),
+        "repo_a rebuild failed:\nstdout:\n{a2_out}\nstderr:\n{}",
+        String::from_utf8_lossy(&a2.stderr)
+    );
+    assert!(
+        a2_out.contains("rustc cache:") && a2_out.contains("crate hit(s)"),
+        "expected instant rustc cache recovery after warm-dir prune; stdout:\n{a2_out}"
+    );
+}
+
+#[test]
+fn separate_repos_build_concurrently_on_shared_store_lock_sh() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shared_store = tmp.path().join("shared-store");
+    let repo_a = tmp.path().join("repo_a");
+    let repo_b = tmp.path().join("repo_b");
+    for (repo, tag) in [(&repo_a, "alpha"), (&repo_b, "beta")] {
+        fs::create_dir_all(repo.join("pkg")).unwrap();
+        fs::write(
+            repo.join("pkg/BUILD"),
+            format!(
+                "genrule(\n\
+                 \x20   name = \"gen\",\n\
+                 \x20   outs = [\"out.txt\"],\n\
+                 \x20   cmd = \"sleep 0.2 && echo {tag} > $(OUTS)\",\n\
+                 \x20   deterministic = True,\n\
+                 )\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    let s1 = shared_store.clone();
+    let s2 = shared_store.clone();
+    let ra = repo_a.clone();
+    let rb = repo_b.clone();
+    let t1 = thread::spawn(move || anneal_with_shared_store(&ra, &s1, &["build", "//pkg:gen"]));
+    let t2 = thread::spawn(move || anneal_with_shared_store(&rb, &s2, &["build", "//pkg:gen"]));
+
+    let o1 = t1.join().unwrap();
+    let o2 = t2.join().unwrap();
+    assert!(
+        o1.status.success(),
+        "repo_a failed:\n{}",
+        String::from_utf8_lossy(&o1.stderr)
+    );
+    assert!(
+        o2.status.success(),
+        "repo_b failed:\n{}",
+        String::from_utf8_lossy(&o2.stderr)
+    );
+}

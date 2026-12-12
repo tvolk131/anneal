@@ -8,6 +8,7 @@ use std::process::{Command, Output};
 
 fn anneal(root: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_anneal"))
+        .env("ANNEAL_STORE_DIR", "local")
         .args(args)
         .arg("--workspace-root")
         .arg(root)
@@ -705,6 +706,7 @@ fn run_executes_built_binary_and_forwards_args() {
     .unwrap();
 
     let out = Command::new(env!("CARGO_BIN_EXE_anneal"))
+        .env("ANNEAL_STORE_DIR", "local")
         .arg("--workspace-root")
         .arg(tmp.path())
         .args(["run", "//pkg:hello", "--", "anneal"])
@@ -796,6 +798,7 @@ fn host_toolchains_flag_builds_without_nix_manifest() {
 
     // Explicitly clear ANNEAL_TOOLCHAIN_MANIFEST and pass --host-toolchains!
     let out = Command::new(env!("CARGO_BIN_EXE_anneal"))
+        .env("ANNEAL_STORE_DIR", "local")
         .args([
             "build",
             "//pkg:gen",
@@ -871,6 +874,7 @@ fn anneal_toml_custom_toolchain_with_bzl_macro_builds_without_nix() {
     .unwrap();
 
     let out = Command::new(env!("CARGO_BIN_EXE_anneal"))
+        .env("ANNEAL_STORE_DIR", "local")
         .args(["build", "//app:loud", "--workspace-root"])
         .arg(root)
         .env_remove("ANNEAL_TOOLCHAIN_MANIFEST")

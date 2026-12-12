@@ -14,7 +14,8 @@ use anneal_core::Digest;
 
 fn anneal(root: &Path, args: &[&str], crash_after: Option<&str>) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_anneal"));
-    cmd.args(args)
+    cmd.env("ANNEAL_STORE_DIR", "local")
+        .args(args)
         .arg("--workspace-root")
         .arg(root)
         .env_remove("ANNEAL_CRASH_AFTER");
@@ -103,6 +104,7 @@ fn concurrent_builds_serialize_cleanly_on_workspace_lock() {
 
     let spawn_build = || {
         Command::new(env!("CARGO_BIN_EXE_anneal"))
+            .env("ANNEAL_STORE_DIR", "local")
             .args(["build", "//pkg:slow", "--workspace-root"])
             .arg(ws.path())
             .env_remove("ANNEAL_CRASH_AFTER")
@@ -150,6 +152,7 @@ fn sigint_cancels_inflight_build_cleanly_and_releases_lock() {
     let ws = workspace(build);
 
     let child = Command::new(env!("CARGO_BIN_EXE_anneal"))
+        .env("ANNEAL_STORE_DIR", "local")
         .args(["build", "//pkg:nap", "--workspace-root"])
         .arg(ws.path())
         .env_remove("ANNEAL_CRASH_AFTER")

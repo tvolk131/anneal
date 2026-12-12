@@ -384,6 +384,102 @@ impl Cas {
         place_blob(&src, dest)
     }
 
+    /// Place a **writable** copy-on-write clone of `digest` at `dest`, creating parent
+    /// directories and replacing any existing file at `dest`.
+    ///
+    /// Uses `clonefile(2)` on macOS/APFS and `ioctl(FICLONE)` on Linux Btrfs/XFS so
+    /// multiple warm `target/deps/*.rlib` trees share physical disk blocks with the
+    /// CAS blob (~0 extra bytes), falling back to a copy on non-CoW/cross-device
+    /// filesystems. **Never hardlinks**, so mutations by Cargo/rustc can never corrupt
+    /// the immutable CAS blob.
+    pub fn clone_writable_into(
+        &self,
+        digest: &Digest,
+        dest: &Path,
+        executable: bool,
+    ) -> io::Result<LinkKind> {
+        let src = self.blob_path(digest);
+        if !src.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("CAS blob {digest} not present"),
+            ));
+        }
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // `clonefile(2)` fails with `EEXIST` if `dest` already exists (common in
+        // warm `target/debug/deps/` directories). Remove any stale file first.
+        match fs::remove_file(dest) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let kind = cow_clone_or_copy(&src, dest)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if executable { 0o755 } else { 0o644 };
+            fs::set_permissions(dest, fs::Permissions::from_mode(mode))?;
+        }
+        #[cfg(not(unix))]
+        let _ = executable;
+        Ok(kind)
+    }
+
+    /// Ingest a freshly produced file `src` into the CAS using a copy-on-write
+    /// clone when the filesystem supports it (1× physical disk blocks even on
+    /// first build), hashing the **private cloned temp file** before atomically
+    /// committing it so CAS immutability holds even if `src` is later mutated.
+    pub fn put_file_cow(&self, src: &Path) -> io::Result<(Digest, LinkKind)> {
+        fs::create_dir_all(&self.objects)?;
+        let nonce = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .objects
+            .join(format!(".tmp.cow.{}.{}", std::process::id(), nonce));
+
+        let kind = match cow_clone_or_copy(src, &tmp) {
+            Ok(k) => k,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
+
+        // Stream-hash the private clone (immune to TOCTOU races on `src` and
+        // bounded RAM even for 100+ MiB `.rlib`s).
+        let digest = match hash_file_streaming(&tmp) {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
+
+        let path = self.blob_path(&digest);
+        if path.exists() {
+            let _ = fs::remove_file(&tmp);
+            return Ok((digest, kind));
+        }
+        let shard = path.parent().expect("blob path always has a shard parent");
+        if let Err(e) = fs::create_dir_all(shard) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        anneal_core::crash_point("blob-put");
+        match fs::rename(&tmp, &path) {
+            Ok(()) => Ok((digest, kind)),
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                if path.exists() {
+                    Ok((digest, kind))
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+
     /// Enumerate all committed blobs currently in the CAS. Ignores temp files
     /// (`.tmp.*`) and non-hex entries. Used by store stats and mark-and-sweep GC.
     pub fn list_blobs(&self) -> io::Result<Vec<BlobMeta>> {
@@ -644,6 +740,89 @@ fn place_blob(src: &Path, dest: &Path) -> io::Result<LinkKind> {
     }
 }
 
+fn hash_file_streaming(path: &Path) -> io::Result<Digest> {
+    use std::io::Read as _;
+    let mut file = fs::File::open(path)?;
+    let mut hasher = DigestHasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize())
+}
+
+/// Copy-on-write clone `src` to a brand-new file at `dest` (distinct inode sharing
+/// physical extents), falling back to `fs::copy` on filesystems without reflinks.
+/// Never hardlinks.
+#[cfg(target_os = "macos")]
+fn cow_clone_or_copy(src: &Path, dest: &Path) -> io::Result<LinkKind> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let to_cstring = |p: &Path| {
+        CString::new(p.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))
+    };
+    let src_c = to_cstring(src)?;
+    let dst_c = to_cstring(dest)?;
+
+    // SAFETY: both arguments are valid NUL-terminated paths; flags 0 is default.
+    let rc = unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) };
+    if rc == 0 {
+        return Ok(LinkKind::Cloned);
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ENOTSUP) | Some(libc::EXDEV) | Some(libc::ENOSYS) => {
+            fs::copy(src, dest)?;
+            Ok(LinkKind::Copied)
+        }
+        _ => Err(err),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn cow_clone_or_copy(src: &Path, dest: &Path) -> io::Result<LinkKind> {
+    use std::os::unix::io::AsRawFd;
+
+    // Linux `_IOW(0x94, 9, int)` = `FICLONE` (Btrfs / XFS / bcachefs).
+    const FICLONE: libc::Ioctl = 0x4004_9409;
+
+    let src_file = fs::File::open(src)?;
+    let dst_file = fs::File::create(dest)?;
+    // SAFETY: both fds are open valid descriptors for the duration of the ioctl.
+    let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
+    if rc == 0 {
+        return Ok(LinkKind::Cloned);
+    }
+    drop(dst_file);
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EOPNOTSUPP)
+        | Some(libc::EXDEV)
+        | Some(libc::EINVAL)
+        | Some(libc::ENOSYS)
+        | Some(libc::EPERM) => {
+            fs::copy(src, dest)?;
+            Ok(LinkKind::Copied)
+        }
+        _ => {
+            let _ = fs::remove_file(dest);
+            Err(err)
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn cow_clone_or_copy(src: &Path, dest: &Path) -> io::Result<LinkKind> {
+    fs::copy(src, dest)?;
+    Ok(LinkKind::Copied)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -660,6 +839,42 @@ mod tests {
             cas.get(&digest).unwrap().as_deref(),
             Some(&b"hello world"[..])
         );
+    }
+
+    #[test]
+    fn bidirectional_cow_clone_preserves_blob_immutability_and_overwrites_stale_dest() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = Cas::open(dir.path().join("cas")).unwrap();
+        let src = dir.path().join("libfoo.rlib");
+        fs::write(&src, b"compiled-rlib-payload").unwrap();
+
+        let (digest, store_kind) = cas.put_file_cow(&src).unwrap();
+        assert_eq!(digest, Digest::of(b"compiled-rlib-payload"));
+        // Mutating the original file must NOT corrupt the CAS blob.
+        fs::write(&src, b"mutated-source").unwrap();
+        assert_eq!(
+            cas.get(&digest).unwrap().as_deref(),
+            Some(&b"compiled-rlib-payload"[..])
+        );
+
+        let dest = dir.path().join("warm/deps/libfoo.rlib");
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&dest, b"stale-warm-artifact").unwrap();
+        let fetch_kind = cas.clone_writable_into(&digest, &dest, true).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"compiled-rlib-payload");
+
+        // Mutating the writable clone must NOT corrupt the CAS blob.
+        fs::write(&dest, b"cargo-overwrote-me").unwrap();
+        assert_eq!(
+            cas.get(&digest).unwrap().as_deref(),
+            Some(&b"compiled-rlib-payload"[..])
+        );
+
+        // On macOS APFS, both directions should CoW-clone when on the same volume.
+        if cfg!(target_os = "macos") {
+            assert_eq!(store_kind, LinkKind::Cloned);
+            assert_eq!(fetch_kind, LinkKind::Cloned);
+        }
     }
 
     #[test]

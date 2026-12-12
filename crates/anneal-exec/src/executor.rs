@@ -481,6 +481,9 @@ impl LocalExecutor {
                         .lookup_verified(&key, self.store.cas(), Verify::Stats)?
                 {
                     if stored.outputs.contains_key(&out_name) {
+                        self.store
+                            .actions()
+                            .touch_if_older(&key, std::time::Duration::from_secs(3600));
                         return Ok(ActionResult {
                             exit_code: stored.exit_code,
                             test_exit_code: stored.test_exit_code,
@@ -1258,6 +1261,9 @@ impl Executor for LocalExecutor {
                     None => !wants_hermetic && !self.require_enforced,
                 };
                 if trees_ok && snapshots_ok && provenance_ok {
+                    self.store
+                        .actions()
+                        .touch_if_older(&key, std::time::Duration::from_secs(3600));
                     return Ok(ActionResult {
                         exit_code: stored.exit_code,
                         test_exit_code: stored.test_exit_code,

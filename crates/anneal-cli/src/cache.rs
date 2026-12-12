@@ -2,15 +2,21 @@
 
 use std::path::Path;
 
-use anneal_store::{GcPolicy, Store};
+use anneal_store::GcPolicy;
 
-pub fn stats(root: &Path) -> Result<i32, String> {
-    let store =
-        Store::open(root.join(".anneal")).map_err(|e| format!("opening .anneal store: {e}"))?;
+use crate::config::{open_workspace_store, ExecOptions};
+
+pub fn stats(root: &Path, opts: &ExecOptions) -> Result<i32, String> {
+    let store = open_workspace_store(root, opts.store_dir.as_deref())?;
     let stats = store
         .stats()
         .map_err(|e| format!("reading store stats: {e}"))?;
-    println!("anneal store: {}", root.join(".anneal").display());
+    if store.is_split() {
+        println!("anneal store: {} (shared)", store.store_root().display());
+        println!("anneal local: {}", store.local_root().display());
+    } else {
+        println!("anneal store: {}", root.join(".anneal").display());
+    }
     println!(
         "  blobs      {:>8}  ({})",
         stats.blobs_count,
@@ -33,25 +39,29 @@ pub fn stats(root: &Path) -> Result<i32, String> {
 
 pub fn gc(
     root: &Path,
+    opts: &ExecOptions,
     dry_run: bool,
     max_bytes: Option<&str>,
     max_age_days: Option<u64>,
     prune_warm: bool,
+    warm_max_age_days: Option<u64>,
 ) -> Result<i32, String> {
     let max_bytes = max_bytes.map(parse_byte_size).transpose()?;
     let max_age =
         max_age_days.map(|days| std::time::Duration::from_secs(days.saturating_mul(86_400)));
-    let store =
-        Store::open(root.join(".anneal")).map_err(|e| format!("opening .anneal store: {e}"))?;
+    let warm_max_age =
+        warm_max_age_days.map(|days| std::time::Duration::from_secs(days.saturating_mul(86_400)));
+    let store = open_workspace_store(root, opts.store_dir.as_deref())?;
     let guard = store
-        .lock()
-        .map_err(|e| format!("acquiring workspace lock: {e}"))?;
+        .lock_exclusive_store()
+        .map_err(|e| format!("acquiring exclusive store lock: {e}"))?;
     let report = guard
         .gc(&GcPolicy {
             dry_run,
             max_age,
             max_bytes,
             prune_warm,
+            warm_max_age,
         })
         .map_err(|e| format!("garbage collection failed: {e}"))?;
     let verb = if report.dry_run {

@@ -181,6 +181,10 @@ enum CacheCommand {
         /// Also prune local warm working trees (`local/warm/`).
         #[arg(long)]
         prune_warm: bool,
+        /// Prune local warm working trees older than this many days without
+        /// expiring shared store CAS/action entries (0 prunes all warm trees).
+        #[arg(long, value_name = "DAYS")]
+        warm_max_age_days: Option<u64>,
     },
     /// Run a self-hosted, disk-backed HTTP remote cache server (`--remote-cache`).
     Serve {
@@ -247,9 +251,9 @@ fn run(cli: Cli) -> Result<i32, String> {
             force,
         } => {
             if list {
-                materialize::list(&root)
+                materialize::list(&root, &opts)
             } else if clean {
-                materialize::clean(target.as_deref(), force, &root)
+                materialize::clean(target.as_deref(), force, &root, &opts)
             } else {
                 let target = target.as_deref().ok_or_else(|| {
                     "materialize requires a target label (or --clean / --list)".to_owned()
@@ -276,18 +280,21 @@ fn run(cli: Cli) -> Result<i32, String> {
             all,
         } => query::why(&from, to.as_deref(), since.as_deref(), all, &root),
         Command::Cache { command } => match command {
-            CacheCommand::Stats => cache::stats(&root),
+            CacheCommand::Stats => cache::stats(&root, &opts),
             CacheCommand::Gc {
                 dry_run,
                 max_bytes,
                 max_age_days,
                 prune_warm,
+                warm_max_age_days,
             } => cache::gc(
                 &root,
+                &opts,
                 dry_run,
                 max_bytes.as_deref(),
                 max_age_days,
                 prune_warm,
+                warm_max_age_days,
             ),
             CacheCommand::Serve {
                 bind,

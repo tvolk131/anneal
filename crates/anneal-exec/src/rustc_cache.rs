@@ -18,8 +18,10 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use anneal_action::{Action, ExecutionMode};
+use anneal_cas::LinkKind;
 use anneal_core::Digest;
 use anneal_store::{
     CacheTier, EnforcementGrade, Provenance, Store, StoredResult, Verify, WorkspaceGuard,
@@ -32,6 +34,7 @@ use crate::trust;
 
 const PLACEHOLDER_CWD: &str = "__ANNEAL_CWD__";
 const PLACEHOLDER_OUT_DIR: &str = "__ANNEAL_OUT_DIR__";
+const LRU_TOUCH_INTERVAL: Duration = Duration::from_secs(3600);
 
 static SOCKET_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -43,6 +46,7 @@ pub struct RustcCacheStats {
     pub misses: u64,
     pub stores: u64,
     pub skipped: u64,
+    pub cow_clones: u64,
 }
 
 #[derive(Default)]
@@ -52,6 +56,7 @@ pub(crate) struct RustcCacheStatsInner {
     pub misses: AtomicU64,
     pub stores: AtomicU64,
     pub skipped: AtomicU64,
+    pub cow_clones: AtomicU64,
 }
 
 impl RustcCacheStatsInner {
@@ -62,6 +67,7 @@ impl RustcCacheStatsInner {
             misses: self.misses.load(Ordering::Relaxed),
             stores: self.stores.load(Ordering::Relaxed),
             skipped: self.skipped.load(Ordering::Relaxed),
+            cow_clones: self.cow_clones.load(Ordering::Relaxed),
         }
     }
 }
@@ -299,6 +305,7 @@ fn handle_manifest(req: &Value, ctx: &ServerCtx) -> Value {
             .lookup_verified(&key, ctx.store.cas(), Verify::Stats)
     {
         if let Some(paths) = decode_manifest_paths(&ctx.store, &stored) {
+            ctx.store.actions().touch_if_older(&key, LRU_TOUCH_INTERVAL);
             return json!({ "ok": true, "dep_paths": paths });
         }
     }
@@ -426,27 +433,29 @@ fn handle_fetch(req: &Value, ctx: &ServerCtx) -> Value {
                 return json!({ "ok": false });
             }
         } else {
-            // Copy from CAS (preserving executable bit if stored as executable; CoW on APFS)
-            // so Cargo/rustc can never mutate an immutable CAS blob via hardlink.
-            let Ok(Some(bytes)) = ctx.store.cas().get(blob_digest) else {
-                return json!({ "ok": false });
-            };
-            if fs::write(&dest, &bytes).is_err() {
-                return json!({ "ok": false });
-            }
-            #[cfg(unix)]
+            // Writable CoW clone from CAS (`clonefile(2)` on macOS/APFS, `FICLONE`
+            // on Linux Btrfs/XFS, copy fallback) — shares physical disk blocks with
+            // the CAS blob without ever hardlinking.
+            let is_exec = meta
+                .get("executables")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(fname.as_str())));
+            match ctx
+                .store
+                .cas()
+                .clone_writable_into(blob_digest, &dest, is_exec)
             {
-                let is_exec = meta
-                    .get("executables")
-                    .and_then(Value::as_array)
-                    .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(fname.as_str())));
-                if is_exec {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o755));
+                Ok(LinkKind::Cloned) => {
+                    ctx.stats.cow_clones.fetch_add(1, Ordering::Relaxed);
                 }
+                Ok(_) => {}
+                Err(_) => return json!({ "ok": false }),
             }
         }
     }
+
+    // Keep hot crate entries fresh for shared-store LRU GC.
+    ctx.store.actions().touch_if_older(&key, LRU_TOUCH_INTERVAL);
 
     let stdout = meta
         .get("stdout")
@@ -549,11 +558,13 @@ fn handle_store(req: &Value, ctx: &ServerCtx) -> Value {
                 Err(_) => return json!({ "ok": false }),
             }
         } else {
-            let Ok(bytes) = fs::read(&full) else {
-                return json!({ "ok": false });
-            };
-            match ctx.store.cas().put(&bytes) {
-                Ok(d) => d,
+            match ctx.store.cas().put_file_cow(&full) {
+                Ok((d, kind)) => {
+                    if kind == LinkKind::Cloned {
+                        ctx.stats.cow_clones.fetch_add(1, Ordering::Relaxed);
+                    }
+                    d
+                }
                 Err(_) => return json!({ "ok": false }),
             }
         };

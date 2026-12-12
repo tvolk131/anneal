@@ -64,9 +64,13 @@ pub struct GcPolicy {
     /// or below `max_bytes` or no evictable roots remain.
     pub max_bytes: Option<u64>,
     /// Also prune machine-local warm directories (`local/warm/` and
-    /// `local/warm-meta/`). When `prune_warm` is true with neither `max_age`
-    /// nor `max_bytes`, all warm directories are pruned.
+    /// `local/warm-meta/`). When `prune_warm` is true with neither `max_age`,
+    /// `warm_max_age`, nor `max_bytes`, all warm directories are pruned.
     pub prune_warm: bool,
+    /// Evict local warm directories older than `warm_max_age` without expiring
+    /// shared `store/` actions or blobs (so forgotten worktrees free disk space
+    /// while shared `rustc` CAS entries stay warm for instant recovery).
+    pub warm_max_age: Option<Duration>,
 }
 
 /// Summary of what [`WorkspaceGuard::gc`] removed (or would remove under `dry_run`).
@@ -147,6 +151,11 @@ impl WorkspaceGuard {
     /// the write capability (`WorkspaceGuard`) so GC never races with an active
     /// build.
     pub fn gc(&self, policy: &GcPolicy) -> io::Result<GcReport> {
+        if !self.exclusive_store {
+            return Err(io::Error::other(
+                "gc on a split store requires Store::lock_exclusive_store()",
+            ));
+        }
         let store = self.store();
         let cas = store.cas();
 
@@ -192,7 +201,7 @@ impl WorkspaceGuard {
                         snapshot_alive[i] = false;
                     }
                 }
-                if policy.prune_warm {
+                if policy.prune_warm && policy.warm_max_age.is_none() {
                     for (i, w) in warm_dirs.iter().enumerate() {
                         if w.modified.is_some_and(|m| m < cutoff) {
                             warm_alive[i] = false;
@@ -200,9 +209,19 @@ impl WorkspaceGuard {
                     }
                 }
             }
-        } else if policy.prune_warm && policy.max_bytes.is_none() {
+        } else if policy.prune_warm && policy.max_bytes.is_none() && policy.warm_max_age.is_none() {
             // Explicit `--prune-warm` without age/size limits drops all warm trees.
             warm_alive.fill(false);
+        }
+
+        if let Some(warm_age) = policy.warm_max_age {
+            if let Some(cutoff) = SystemTime::now().checked_sub(warm_age) {
+                for (i, w) in warm_dirs.iter().enumerate() {
+                    if w.modified.is_some_and(|m| m <= cutoff) {
+                        warm_alive[i] = false;
+                    }
+                }
+            }
         }
 
         // 3. Build refcounts over currently-surviving roots so `--max-bytes`

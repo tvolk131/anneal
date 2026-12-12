@@ -20,6 +20,7 @@ use anneal_core::Digest;
 
 fn anneal(root: &Path, args: &[&str]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_anneal"));
+    cmd.env("ANNEAL_STORE_DIR", "local");
     if std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none() {
         cmd.env("ANNEAL_HOST_TOOLCHAINS", "1");
     }
@@ -179,6 +180,7 @@ fn cache_serve_end_to_end_serves_remote_cache_hits_with_auth_and_hash_checks() {
     .unwrap();
 
     let first = Command::new(env!("CARGO_BIN_EXE_anneal"))
+        .env("ANNEAL_STORE_DIR", "local")
         .arg("--workspace-root")
         .arg(ws.path())
         .args([
@@ -205,6 +207,7 @@ fn cache_serve_end_to_end_serves_remote_cache_hits_with_auth_and_hash_checks() {
 
     // Second build must succeed purely from `anneal cache serve`!
     let second = Command::new(env!("CARGO_BIN_EXE_anneal"))
+        .env("ANNEAL_STORE_DIR", "local")
         .arg("--workspace-root")
         .arg(ws.path())
         .args([

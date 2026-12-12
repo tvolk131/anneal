@@ -15,7 +15,7 @@ use anneal_rules::{builtin_rules, ArtifactSource};
 use anneal_store::Store;
 use anneal_test::{parse_libtest, parse_tap_or_node, TestCase, TestOutcome};
 
-use crate::config::ExecOptions;
+use crate::config::{open_workspace_store, ExecOptions};
 use crate::query::{change_set, incremental_cone, is_target_pattern, resolve_target_pattern};
 
 /// The analyzed pipeline, ready to execute, holding the workspace lock until dropped.
@@ -35,8 +35,7 @@ fn locked_exec(
     root: &Path,
     opts: &ExecOptions,
 ) -> Result<(Store, anneal_store::WorkspaceGuard, LocalExecutor), String> {
-    let store =
-        Store::open(root.join(".anneal")).map_err(|e| format!("opening .anneal store: {e}"))?;
+    let store = open_workspace_store(root, opts.store_dir.as_deref())?;
     let guard = store
         .lock()
         .map_err(|e| format!("acquiring workspace lock: {e}"))?;
@@ -598,8 +597,13 @@ fn print_remote_telemetry(exec: &LocalExecutor, local_hits: usize, remote_hits: 
         } else {
             String::new()
         };
+        let cow_note = if rc.cow_clones > 0 {
+            format!(", {} CoW clone(s)", rc.cow_clones)
+        } else {
+            String::new()
+        };
         println!(
-            "rustc cache: {} crate hit(s){remote_note}, {} miss(es), {} stored",
+            "rustc cache: {} crate hit(s){remote_note}, {} miss(es), {} stored{cow_note}",
             rc.hits, rc.misses, rc.stores
         );
     }

@@ -77,6 +77,13 @@ pub struct ConfigArgs {
     /// `Local` cache tier and rejected under `--require-enforced`.
     #[arg(long, global = true)]
     pub host_toolchains: bool,
+    /// Shared content-addressed store directory (or set `ANNEAL_STORE_DIR`).
+    /// Defaults to `~/Library/Caches/anneal/store` (macOS) or
+    /// `$XDG_CACHE_HOME/anneal/store` (Linux) paired with per-repo
+    /// `<workspace>/.anneal/local/`. Pass `local` to keep `store/` inside
+    /// `<workspace>/.anneal/`.
+    #[arg(long, global = true, value_name = "DIR|local")]
+    pub store_dir: Option<PathBuf>,
     /// Verbose output: show every cached fetch action and full test failure logs.
     #[arg(short, long, global = true)]
     pub verbose: bool,
@@ -91,6 +98,7 @@ pub struct ExecOptions {
     pub incremental_targets: Vec<String>,
     pub host_toolchains: bool,
     pub verbose: bool,
+    pub store_dir: Option<PathBuf>,
     pub remote_cache: Option<RemoteCacheConfig>,
 }
 
@@ -143,8 +151,81 @@ pub fn build_exec_options(args: &ConfigArgs) -> Result<ExecOptions, String> {
         incremental_targets: args.incremental_targets.clone(),
         host_toolchains: args.host_toolchains,
         verbose: args.verbose,
+        store_dir: args.store_dir.clone(),
         remote_cache,
     })
+}
+
+/// Open the workspace's [`anneal_store::Store`]:
+///
+/// 1. Explicit `--store-dir` flag or `ANNEAL_STORE_DIR` env var:
+///    - `"local"` → single-root `<workspace>/.anneal/`
+///    - any other path → split `<path>` + `<workspace>/.anneal/local/`
+/// 2. Default: machine-wide shared store (`~/Library/Caches/anneal/store` on
+///    macOS, `$XDG_CACHE_HOME/anneal/store` or `~/.cache/anneal/store` on
+///    Linux) paired with `<workspace>/.anneal/local/`, falling back to
+///    `<workspace>/.anneal/` if `HOME` is unset or the user cache dir is
+///    unwritable.
+pub fn open_workspace_store(
+    root: &std::path::Path,
+    store_dir_override: Option<&std::path::Path>,
+) -> Result<anneal_store::Store, String> {
+    let explicit = store_dir_override
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| {
+            std::env::var_os("ANNEAL_STORE_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        });
+
+    if let Some(dir) = explicit {
+        if dir
+            .to_str()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("local"))
+        {
+            return anneal_store::Store::open(root.join(".anneal"))
+                .map_err(|e| format!("opening .anneal store: {e}"));
+        }
+        return anneal_store::Store::open_split(dir, root.join(".anneal/local"))
+            .map_err(|e| format!("opening split .anneal store: {e}"));
+    }
+
+    if let Some(shared) = default_shared_store_dir() {
+        match anneal_store::Store::open_split(&shared, root.join(".anneal/local")) {
+            Ok(store) => return Ok(store),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+            {
+                // Sandboxed or read-only HOME (e.g. minimal CI container): fall back
+                // cleanly to a repo-local `.anneal/` store.
+            }
+            Err(e) => {
+                return Err(format!("opening shared store `{}`: {e}", shared.display()));
+            }
+        }
+    }
+
+    anneal_store::Store::open(root.join(".anneal"))
+        .map_err(|e| format!("opening .anneal store: {e}"))
+}
+
+fn default_shared_store_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+        Some(PathBuf::from(home).join("Library/Caches/anneal/store"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(xdg).join("anneal/store"));
+        }
+        let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+        Some(PathBuf::from(home).join(".cache/anneal/store"))
+    }
 }
 
 /// Build a [`Configuration`] from the axis selectors, defaulting to the host config.

@@ -131,6 +131,12 @@ struct StoreInner {
     store_root: PathBuf,
     /// The machine-bound half (`local/`).
     local_root: PathBuf,
+    /// Optional shared-store lock (`store/lock`) when `store_root` is shared
+    /// across multiple repositories (`Store::open_split`). Normal builds take
+    /// `LOCK_SH`; `gc` takes `LOCK_EX`.
+    store_lock_path: Option<PathBuf>,
+    /// Exclusive per-workspace lock (`.anneal/lock` for single-root,
+    /// `local/lock` for split-root).
     lock_path: PathBuf,
     /// Per-warm-key serialization locks: same-key owners share one warm dir
     /// and serialize on it; different keys run free.
@@ -151,12 +157,39 @@ impl Clone for Store {
 }
 
 impl Store {
-    /// Open (creating if necessary) the store rooted at `root` — the `.anneal`
-    /// directory itself.
+    /// Open (creating if necessary) a single-root store at `root` (`.anneal`),
+    /// where `store/`, `local/`, and `lock` all live under `root`.
     pub fn open(root: impl Into<PathBuf>) -> io::Result<Store> {
         let root = root.into();
         let store_root = root.join("store");
         let local_root = root.join("local");
+        Self::open_inner(store_root, local_root, None, root.join("lock"))
+    }
+
+    /// Open (creating if necessary) a split store: a machine-wide shared
+    /// content-addressed `store_root` paired with a per-repository `local_root`.
+    ///
+    /// Normal builds acquire `LOCK_SH` on `store_root/lock` (allowing multiple
+    /// repositories to build and share CAS/action-cache entries concurrently)
+    /// plus `LOCK_EX` on `local_root/lock`. Garbage collection uses
+    /// [`Store::lock_exclusive_store`] to take `LOCK_EX` on `store_root/lock`.
+    pub fn open_split(
+        store_root: impl Into<PathBuf>,
+        local_root: impl Into<PathBuf>,
+    ) -> io::Result<Store> {
+        let store_root = store_root.into();
+        let local_root = local_root.into();
+        let store_lock = store_root.join("lock");
+        let local_lock = local_root.join("lock");
+        Self::open_inner(store_root, local_root, Some(store_lock), local_lock)
+    }
+
+    fn open_inner(
+        store_root: PathBuf,
+        local_root: PathBuf,
+        store_lock_path: Option<PathBuf>,
+        lock_path: PathBuf,
+    ) -> io::Result<Store> {
         for dir in [
             store_root.join("objects"),
             store_root.join("actions"),
@@ -169,7 +202,7 @@ impl Store {
         ] {
             fs::create_dir_all(dir)?;
         }
-        // The format marker: written once; a mismatched marker is a hard error
+        // The format marker: written atomically once; a mismatched marker is a hard error
         // (the store was written by a layout this binary does not know).
         let format_path = store_root.join("format");
         match fs::read_to_string(&format_path) {
@@ -186,7 +219,15 @@ impl Store {
                 ));
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                fs::write(&format_path, STORE_FORMAT)?;
+                let tmp = store_root.join(format!(".format.tmp.{}", std::process::id()));
+                fs::write(&tmp, STORE_FORMAT)?;
+                if let Err(rename_err) = fs::rename(&tmp, &format_path) {
+                    let _ = fs::remove_file(&tmp);
+                    match fs::read_to_string(&format_path) {
+                        Ok(found) if found.trim() == STORE_FORMAT => {}
+                        _ => return Err(rename_err),
+                    }
+                }
             }
             Err(e) => return Err(e),
         }
@@ -199,13 +240,19 @@ impl Store {
                 cas,
                 actions,
                 snapshots,
-                lock_path: root.join("lock"),
+                store_lock_path,
+                lock_path,
                 store_root,
                 local_root,
                 warm_locks: Mutex::new(HashMap::new()),
                 lock_held: AtomicBool::new(false),
             }),
         })
+    }
+
+    /// Whether this store uses a separate shared `store/` directory (split layout).
+    pub fn is_split(&self) -> bool {
+        self.inner.store_lock_path.is_some()
     }
 
     /// The CAS — blob storage shared by every zone.
@@ -289,18 +336,50 @@ impl Store {
     /// not a deadlock. If another *process* holds the lock, this blocks (with
     /// a one-line note about the holder).
     pub fn lock(&self) -> io::Result<WorkspaceGuard> {
+        self.lock_with_store_mode(/* exclusive_store */ false)
+    }
+
+    /// Take the workspace write capability **plus** an exclusive lock on the
+    /// shared `store/` (`LOCK_EX`), blocking until all concurrent builds on
+    /// other repositories finish. Required for `WorkspaceGuard::gc` on split
+    /// stores.
+    pub fn lock_exclusive_store(&self) -> io::Result<WorkspaceGuard> {
+        self.lock_with_store_mode(/* exclusive_store */ true)
+    }
+
+    fn lock_with_store_mode(&self, exclusive_store: bool) -> io::Result<WorkspaceGuard> {
         if self.inner.lock_held.swap(true, Ordering::SeqCst) {
             return Err(io::Error::other(
                 "workspace lock already held by this process",
             ));
         }
-        match self.acquire_flock() {
-            Ok(file) => {
+        // Fixed lock ordering (store lock FIRST, then local lock) prevents
+        // deadlocks between concurrent builds (`LOCK_SH` + local `LOCK_EX`) and
+        // GC (`LOCK_EX` + local `LOCK_EX`).
+        let acquired = (|| -> io::Result<(Option<fs::File>, fs::File)> {
+            let store_file = match &self.inner.store_lock_path {
+                Some(path) => {
+                    let mode = if exclusive_store {
+                        libc::LOCK_EX
+                    } else {
+                        libc::LOCK_SH
+                    };
+                    Some(acquire_flock_at(path, mode, exclusive_store)?)
+                }
+                None => None,
+            };
+            let local_file = acquire_flock_at(&self.inner.lock_path, libc::LOCK_EX, true)?;
+            Ok((store_file, local_file))
+        })();
+        match acquired {
+            Ok((store_file, local_file)) => {
                 self.recover()?;
                 Ok(WorkspaceGuard {
                     store: self.clone(),
+                    exclusive_store: exclusive_store || self.inner.store_lock_path.is_none(),
                     lock: Some(Arc::new(LockHeld {
-                        _file: file,
+                        _store_file: store_file,
+                        _local_file: local_file,
                         clones: AtomicUsize::new(1),
                     })),
                 })
@@ -310,50 +389,6 @@ impl Store {
                 Err(e)
             }
         }
-    }
-
-    /// Open the lock file and take the exclusive flock, blocking on contention.
-    fn acquire_flock(&self) -> io::Result<fs::File> {
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&self.inner.lock_path)?;
-        let fd = file.as_raw_fd();
-        // SAFETY: `fd` is a valid open descriptor owned by `file` for the
-        // call's duration.
-        if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::EWOULDBLOCK) {
-                return Err(err);
-            }
-            // Contended: report who holds it (best-effort) and block.
-            let store_dir = self
-                .inner
-                .lock_path
-                .parent()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| self.inner.lock_path.display().to_string());
-            match fs::read_to_string(&self.inner.lock_path)
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-            {
-                Some(holder) => eprintln!(
-                    "Blocking: waiting for another anneal process (PID {}) on {store_dir}",
-                    holder.trim()
-                ),
-                None => eprintln!("Blocking: waiting for another anneal process on {store_dir}"),
-            }
-            if unsafe { libc::flock(fd, libc::LOCK_EX) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        // We hold the lock — record our PID for the next waiter's diagnostics.
-        // Best-effort; a separate open() doesn't disturb the flock held on
-        // `file`'s descriptor.
-        let _ = fs::write(&self.inner.lock_path, format!("{}\n", std::process::id()));
-        Ok(file)
     }
 
     /// Boot recovery (§3.2): sweep crash-orphaned scratch. Safe under the
@@ -376,11 +411,55 @@ impl Store {
     }
 }
 
-/// One held workspace flock: the file descriptor keeps the `flock` alive (the
-/// field is read by `Drop` semantics, not by code), and `clones` counts guards
+/// Open `path` and acquire `flock(mode)` (`LOCK_SH` or `LOCK_EX`), blocking on
+/// contention with a one-line diagnostic.
+fn acquire_flock_at(path: &Path, mode: libc::c_int, write_pid: bool) -> io::Result<fs::File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)?;
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is a valid open descriptor owned by `file` for the call's duration.
+    if unsafe { libc::flock(fd, mode | libc::LOCK_NB) } != 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EWOULDBLOCK) {
+            return Err(err);
+        }
+        let lock_dir = path
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| path.display().to_string());
+        match fs::read_to_string(path)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(holder) => eprintln!(
+                "Blocking: waiting for another anneal process (PID {}) on {lock_dir}",
+                holder.trim()
+            ),
+            None => eprintln!("Blocking: waiting for another anneal process on {lock_dir}"),
+        }
+        if unsafe { libc::flock(fd, mode) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    if write_pid {
+        let _ = fs::write(path, format!("{}\n", std::process::id()));
+    }
+    Ok(file)
+}
+
+/// One held workspace flock: the file descriptor(s) keep the `flock` alive (the
+/// fields are read by `Drop` semantics, not by code), and `clones` counts guards
 /// sharing it — the flag clears when the last drops.
 struct LockHeld {
-    _file: fs::File,
+    _store_file: Option<fs::File>,
+    _local_file: fs::File,
     clones: AtomicUsize,
 }
 
@@ -394,6 +473,7 @@ struct LockHeld {
 /// while per-warm-key granularity lives in the [`WarmHandle`] below.
 pub struct WorkspaceGuard {
     store: Store,
+    exclusive_store: bool,
     lock: Option<Arc<LockHeld>>,
 }
 
@@ -404,6 +484,7 @@ impl WorkspaceGuard {
     pub fn detached(store: &Store) -> WorkspaceGuard {
         WorkspaceGuard {
             store: store.clone(),
+            exclusive_store: true,
             lock: None,
         }
     }
@@ -436,6 +517,7 @@ impl Clone for WorkspaceGuard {
         }
         WorkspaceGuard {
             store: self.store.clone(),
+            exclusive_store: self.exclusive_store,
             lock: self.lock.clone(),
         }
     }
@@ -640,5 +722,41 @@ mod tests {
         drop(txn);
         drop(warm);
         assert!(guard.warm(&key).mutex_try_lock());
+    }
+
+    #[test]
+    fn split_store_allows_concurrent_repo_builds_and_gates_gc_on_exclusive_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared_store = tmp.path().join("shared-store");
+        let repo_a = Store::open_split(&shared_store, tmp.path().join("repo-a/local")).unwrap();
+        let repo_b = Store::open_split(&shared_store, tmp.path().join("repo-b/local")).unwrap();
+        assert!(repo_a.is_split());
+
+        // Repo A and Repo B both take LOCK_SH on `shared_store` and LOCK_EX on
+        // their own `local/` simultaneously without blocking each other.
+        let guard_a = repo_a.lock().unwrap();
+        let guard_b = repo_b.lock().unwrap();
+
+        // A blob written by Repo A is immediately readable by Repo B.
+        let digest = repo_a.cas().put(b"shared-crate-rlib").unwrap();
+        assert_eq!(
+            repo_b.cas().get(&digest).unwrap().unwrap(),
+            b"shared-crate-rlib"
+        );
+
+        // GC refuses to run under a shared-store read lock (`lock()`).
+        let err = guard_a.gc(&GcPolicy::default()).unwrap_err();
+        assert!(
+            err.to_string().contains("lock_exclusive_store"),
+            "unexpected error: {err}"
+        );
+
+        drop(guard_a);
+        drop(guard_b);
+
+        // Once both builds finish, `lock_exclusive_store()` acquires LOCK_EX and runs GC.
+        let gc_guard = repo_a.lock_exclusive_store().unwrap();
+        let report = gc_guard.gc(&GcPolicy::default()).unwrap();
+        assert_eq!(report.blobs_removed, 1);
     }
 }

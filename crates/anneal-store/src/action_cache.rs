@@ -9,7 +9,7 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anneal_cas::Cas;
 use anneal_core::Digest;
@@ -104,6 +104,28 @@ impl ActionCache {
             }
         }
         Ok(Some(stored))
+    }
+
+    /// Best-effort LRU touch: bumps the entry's mtime to now if it is older
+    /// than `min_age`, keeping frequently-hit entries (such as shared `rustc`
+    /// crate compilations) alive under age/size-based GC without churning disk
+    /// metadata on every single hit.
+    pub fn touch_if_older(&self, key: &Digest, min_age: Duration) {
+        let path = self.entry_path(key);
+        let Ok(meta) = fs::metadata(&path) else {
+            return;
+        };
+        let now = SystemTime::now();
+        let needs_touch = match meta.modified() {
+            Ok(modified) => now.duration_since(modified).unwrap_or(Duration::ZERO) >= min_age,
+            Err(_) => true,
+        };
+        if !needs_touch {
+            return;
+        }
+        if let Ok(file) = fs::OpenOptions::new().write(true).open(&path) {
+            let _ = file.set_modified(now);
+        }
     }
 
     /// Record a result under `key`. Atomic (temp + rename); a racing identical

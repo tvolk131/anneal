@@ -9,6 +9,7 @@ use std::process::{Command, Output};
 
 fn anneal(root: &Path, args: &[&str]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_anneal"));
+    cmd.env("ANNEAL_STORE_DIR", "local");
     if std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none() {
         cmd.env("ANNEAL_HOST_TOOLCHAINS", "1");
     }

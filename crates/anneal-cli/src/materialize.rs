@@ -8,9 +8,8 @@ use anneal_core::{Configuration, Digest, Label};
 use anneal_exec::materialize::{MaterializeStore, TreeState};
 use anneal_exec::{ActionResult, LocalExecutor};
 use anneal_rules::ArtifactSource;
-use anneal_store::Store;
 
-use crate::config::ExecOptions;
+use crate::config::{open_workspace_store, ExecOptions};
 use crate::pipeline::{analyze_target, failure_counts, print_action_status};
 
 pub fn apply(
@@ -117,9 +116,9 @@ pub fn apply(
     Ok(if report.refused.is_empty() { 0 } else { 1 })
 }
 
-pub fn list(root: &Path) -> Result<i32, String> {
-    let store = Store::open(root.join(".anneal"))
-        .and_then(|s| MaterializeStore::open(s.local_root().to_path_buf(), root))
+pub fn list(root: &Path, opts: &ExecOptions) -> Result<i32, String> {
+    let store = open_workspace_store(root, opts.store_dir.as_deref())?;
+    let store = MaterializeStore::open(store.local_root().to_path_buf(), root)
         .map_err(|e| format!("reading materialize manifest: {e}"))?;
     let entries = store.entries();
     if entries.is_empty() {
@@ -140,13 +139,17 @@ pub fn list(root: &Path) -> Result<i32, String> {
     Ok(0)
 }
 
-pub fn clean(target: Option<&str>, force: bool, root: &Path) -> Result<i32, String> {
+pub fn clean(
+    target: Option<&str>,
+    force: bool,
+    root: &Path,
+    opts: &ExecOptions,
+) -> Result<i32, String> {
     let label = target
         .map(|t| Label::parse(t).map_err(|e| format!("invalid target {t:?}: {e}")))
         .transpose()?
         .map(|l| l.to_string());
-    let _store =
-        Store::open(root.join(".anneal")).map_err(|e| format!("opening .anneal store: {e}"))?;
+    let _store = open_workspace_store(root, opts.store_dir.as_deref())?;
     let _guard = _store
         .lock()
         .map_err(|e| format!("acquiring workspace lock: {e}"))?;
