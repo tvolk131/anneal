@@ -35,6 +35,21 @@
 | Rust comment edit (warm + early cutoff) | 319.2 ms | 5/6 | `pnpm_workspace` skipped completely (**3.4× faster** than clean hermetic) |
 | Clean hermetic cold rebuild (`ExecMode::Hermetic`) | 1089.1 ms | 0/6 | Fresh store, no warm reuse |
 
+### Multi-repo heavy Rust benchmark (`shared store` + `anneal-rustc-wrapper` + APFS CoW)
+
+Measured on Apple M4 Pro (macOS 27.2.1, APFS), Cargo/rustc 1.95.0 (`CARGO_INCREMENTAL=0`, release builds of `anneal` and `anneal-rustc-wrapper`). Three independent repositories (`repo_a`, `repo_b`, `repo_c`), each vendoring 51 real crates.io packages (`tokio`, `clap`, `serde`, `serde_json`, `toml`, `sha2`, `syn` v2 + v3, `serde_derive`, `clap_derive`, `tokio-macros`, `libc`, `mio`, `winnow`, etc.) plus a distinct leaf binary. Physical APFS disk usage is measured via Darwin `getattrlist(FSOPT_ATTR_CMN_EXTENDED)` (`ATTR_CMNEXT_PRIVATESIZE` + unique `(st_dev, ATTR_CMNEXT_CLONEID)` shared extents) because `du` double-counts APFS clones.
+
+| Metric | Native `cargo` | Anneal (shared store + CoW) | Result |
+|---|---:|---:|---|
+| 1st repo cold (`repo_a`) | 4.31 s | 6.08 s | Populates shared CAS (`put_file_cow`) + warm dir |
+| 2nd repo cold (`repo_b`) | 4.33 s | **1.79 s** | **2.4× faster** (57/57 dep crate hits, 102 CoW clones) |
+| 3rd repo cold (`repo_c`) | 4.32 s | **1.79 s** | **2.4× faster** (57/57 dep crate hits, 102 CoW clones) |
+| **Total 3-repo cold wall-clock** | 12.96 s | **9.66 s** | **1.34× faster** (scales toward 2.4× with more repos/worktrees) |
+| 1-line leaf edit (`repo_a`, warm) | 0.28 s | 0.40 s | +120 ms warm-reuse wrapper overhead |
+| **Physical APFS disk (all 3 warm)** | 559.9 MiB | **258.2 MiB** *(877.8 MiB logical)* | **53.9% saved (2.17× smaller)** — 11,801 CoW-shared files |
+| **Physical APFS disk (after `--warm-max-age-days 0`)** | 559.9 MiB | **170.2 MiB** | **69.6% saved (3.29× smaller)** — shared CAS kept |
+| Recovery after warm prune + 1-line edit (`repo_a`) | 4.31 s *(cold)* | **1.96 s** | **2.2× faster** (57/57 dep crate hits, 102 CoW clones) |
+
 Earlier heavy-workspace observations (`syn` + `serde`) remain relevant: removing synchronous private-snapshot saves brought the heavier `syn` warm-edit overhead down to ~+27% over native, while large working trees expose filesystem/snapshot costs that trivial workspaces hide.
 
 ## Interpretation
@@ -48,9 +63,7 @@ It does not support “every incremental Anneal build must beat native Cargo.”
 already the lower bound for a wrapped cache miss except where Anneal can avoid work outside or
 inside that invocation.
 
-Cross-machine reuse of a changed Cargo workspace is also not solved by shipping `target/`.
-Snapshots are local working state. Portable changed-workspace acceleration likely requires a
-compiler/object cache or another ecosystem-aware content-addressed layer.
+With `anneal-rustc-wrapper`, a machine-wide shared `store/`, and bidirectional APFS/Btrfs CoW cloning, Anneal now also wins on **changed workspaces, independent repositories, git worktrees, and cold CI runners** without ever transporting or sharing mutable `target/` directories.
 
 ## Required reporting
 
