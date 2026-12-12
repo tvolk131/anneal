@@ -595,3 +595,299 @@ fn incremental_reuses_promotable_remote_hit_and_hermetic_rejects_warm_local_hit(
     let inc_hit = local_exec.execute(&incremental_action).unwrap();
     assert!(inc_hit.cache_hit);
 }
+
+// ---------------------------------------------------------------------------
+// GitHub Actions Cache v2 Twirp mock server + end-to-end tests
+// ---------------------------------------------------------------------------
+
+struct MockGhaState {
+    expected_token: String,
+    blobs: Mutex<HashMap<String, Vec<u8>>>,
+    committed: Mutex<HashMap<String, Vec<u8>>>,
+    corrupt_downloads: AtomicBool,
+}
+
+struct MockGhaServer {
+    base_url: String,
+    state: Arc<MockGhaState>,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockGhaServer {
+    fn start(token: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind GHA mock");
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        listener.set_nonblocking(true).unwrap();
+
+        let state = Arc::new(MockGhaState {
+            expected_token: token.to_owned(),
+            blobs: Mutex::new(HashMap::new()),
+            committed: Mutex::new(HashMap::new()),
+            corrupt_downloads: AtomicBool::new(false),
+        });
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let st = Arc::clone(&state);
+        let sd = Arc::clone(&shutdown);
+        let base_clone = base_url.clone();
+
+        let handle = thread::spawn(move || {
+            while !sd.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        handle_gha_http(&mut stream, &base_clone, &st);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        MockGhaServer {
+            base_url,
+            state,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for MockGhaServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn handle_gha_http(stream: &mut std::net::TcpStream, base_url: &str, state: &MockGhaState) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("/");
+
+    let mut content_length: usize = 0;
+    let mut auth_header: Option<String> = None;
+    let mut blob_type_header: Option<String> = None;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_owned();
+            match kl.as_str() {
+                "content-length" => content_length = val.parse().unwrap_or(0),
+                "authorization" => auth_header = Some(val),
+                "x-ms-blob-type" => blob_type_header = Some(val),
+                _ => {}
+            }
+        }
+    }
+
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        let _ = reader.read_exact(&mut body);
+    }
+
+    // Signed blob upload/download endpoints (Azure SAS-style, no Bearer required).
+    if let Some(key) = path.strip_prefix("/signed-blob/") {
+        let key = key.split('?').next().unwrap_or(key).to_owned();
+        match method {
+            "PUT" => {
+                assert_eq!(blob_type_header.as_deref(), Some("BlockBlob"));
+                state.blobs.lock().unwrap().insert(key, body);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+            "GET" => {
+                let data = state.committed.lock().unwrap().get(&key).cloned();
+                match data {
+                    Some(mut bytes) => {
+                        if state.corrupt_downloads.load(Ordering::SeqCst) && key.contains("-blob-")
+                        {
+                            bytes.push(b'!');
+                        }
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bytes.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(&bytes);
+                    }
+                    None => {
+                        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                }
+            }
+            _ => {
+                let _ = stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        }
+        let _ = stream.flush();
+        return;
+    }
+
+    // Twirp endpoints require Bearer ACTIONS_RUNTIME_TOKEN.
+    let expected_auth = format!("Bearer {}", state.expected_token);
+    if auth_header.as_deref() != Some(expected_auth.as_str()) {
+        let _ = stream.write_all(
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let _ = stream.flush();
+        return;
+    }
+
+    let req_json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    let key = req_json
+        .get("key")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_owned();
+
+    let resp_json = match path {
+        "/twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry" => {
+            if state.committed.lock().unwrap().contains_key(&key) {
+                serde_json::json!({ "ok": false })
+            } else {
+                serde_json::json!({
+                    "ok": true,
+                    "signed_upload_url": format!("{base_url}/signed-blob/{key}?sig=test")
+                })
+            }
+        }
+        "/twirp/github.actions.results.api.v1.CacheService/FinalizeCacheEntryUpload" => {
+            let staged = state.blobs.lock().unwrap().remove(&key);
+            if let Some(bytes) = staged {
+                state.committed.lock().unwrap().insert(key, bytes);
+                serde_json::json!({ "ok": true, "entry_id": "42" })
+            } else {
+                serde_json::json!({ "ok": false })
+            }
+        }
+        "/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL" => {
+            if state.committed.lock().unwrap().contains_key(&key) {
+                serde_json::json!({
+                    "ok": true,
+                    "signed_download_url": format!("{base_url}/signed-blob/{key}?sig=dl"),
+                    "matched_key": key
+                })
+            } else {
+                serde_json::json!({ "ok": false })
+            }
+        }
+        _ => {
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            let _ = stream.flush();
+            return;
+        }
+    };
+
+    let resp_bytes = serde_json::to_vec(&resp_json).unwrap();
+    let hdr = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        resp_bytes.len()
+    );
+    let _ = stream.write_all(hdr.as_bytes());
+    let _ = stream.write_all(&resp_bytes);
+    let _ = stream.flush();
+}
+
+#[test]
+fn github_actions_cache_v2_roundtrip_telemetry_and_tamper_rejection() {
+    let server = MockGhaServer::start("gha-secret-token");
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Use a daemonless oci_image action: structurally Enforced + Promotable on
+    // BOTH macOS and Linux, so producer uploads directly through LocalExecutor!
+    let store1 = tempfile::tempdir().unwrap();
+    let mut cfg1 = RemoteCacheConfig::github_actions(&server.base_url, "gha-secret-token");
+    cfg1.namespace = Some("myrepo".to_owned());
+    let exec1 = LocalExecutor::new(store1.path().join(".anneal"))
+        .unwrap()
+        .with_remote_cache(cfg1);
+
+    let input_blob = exec1.cas().put(b"hello-from-ci").unwrap();
+    let action = Action::builder("oci-gha", Vec::<String>::new())
+        .source_input("msg", "etc/msg.txt", input_blob)
+        .output("img", "app.oci.tar")
+        .oci_image(anneal_action::OciImageSpec {
+            os: "linux".to_owned(),
+            arch: "amd64".to_owned(),
+            tag: Some("ci-test:1".to_owned()),
+            base_input: None,
+            entrypoint: vec!["/bin/true".to_owned()],
+            cmd: vec![],
+            env: BTreeMap::new(),
+            workdir: None,
+            user: None,
+            labels: BTreeMap::new(),
+            exposed_ports: vec![],
+        })
+        .build();
+
+    // 1. Producer misses remote, builds OCI tarball, and uploads blob + action to GHA v2.
+    let r1 = exec1.execute(&action).unwrap();
+    assert!(r1.success() && !r1.cache_hit && !r1.remote_cache_hit);
+    let s1 = exec1.remote_cache_stats().unwrap();
+    assert_eq!(s1.action_misses, 1);
+    assert_eq!(s1.action_uploads, 1);
+    assert_eq!(s1.blob_uploads, 1);
+    assert!(s1.bytes_uploaded > 0);
+
+    // 2. Cold consumer hits GHA v2 remote cache and records exact telemetry!
+    let store2 = tempfile::tempdir().unwrap();
+    let mut cfg2 = RemoteCacheConfig::github_actions(&server.base_url, "gha-secret-token");
+    cfg2.namespace = Some("myrepo".to_owned());
+    let exec2 = LocalExecutor::new(store2.path().join(".anneal"))
+        .unwrap()
+        .with_remote_cache(cfg2);
+    let _ = exec2.cas().put(b"hello-from-ci").unwrap();
+    let r2 = exec2.execute(&action).unwrap();
+    assert!(r2.success());
+    assert!(r2.cache_hit);
+    assert!(r2.remote_cache_hit);
+    assert_eq!(r2.outputs, r1.outputs);
+    let s2 = exec2.remote_cache_stats().unwrap();
+    assert_eq!(s2.action_hits, 1);
+    assert_eq!(s2.blob_downloads, 1);
+    assert!(s2.bytes_downloaded > 0);
+
+    // 3. Tampered signed blob from GHA fails SHA-256 verification before CAS admission
+    //    and fails open to local execution!
+    server.state.corrupt_downloads.store(true, Ordering::SeqCst);
+    let store3 = tempfile::tempdir().unwrap();
+    let mut cfg3 = RemoteCacheConfig::github_actions(&server.base_url, "gha-secret-token");
+    cfg3.namespace = Some("myrepo".to_owned());
+    let exec3 = LocalExecutor::new(store3.path().join(".anneal"))
+        .unwrap()
+        .with_remote_cache(cfg3);
+    let _ = exec3.cas().put(b"hello-from-ci").unwrap();
+    let r3 = exec3.execute(&action).unwrap();
+    assert!(r3.success());
+    assert!(
+        !r3.cache_hit,
+        "corrupt GHA blob must be rejected and rebuilt locally"
+    );
+    assert_eq!(r3.outputs, r1.outputs);
+    assert!(exec3.remote_cache_stats().unwrap().errors >= 1);
+    let _ = tmp;
+}

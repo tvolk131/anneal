@@ -25,6 +25,34 @@ use validate::{
     validate_path_env, validate_relative_path,
 };
 
+/// Specification for a built-in, daemonless, deterministic OCI image packager
+/// executed directly in-process over declared CAS inputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OciImageSpec {
+    /// Target OS for the OCI config (e.g. `"linux"`).
+    pub os: String,
+    /// Target CPU architecture for the OCI config (e.g. `"amd64"`, `"arm64"`).
+    pub arch: String,
+    /// Optional image reference tag written to OCI `index.json` and Docker `manifest.json`.
+    pub tag: Option<String>,
+    /// Optional logical input name of a base OCI image tarball (`oci_image` or `http_file`).
+    pub base_input: Option<String>,
+    /// Container `config.Entrypoint`.
+    pub entrypoint: Vec<String>,
+    /// Container `config.Cmd`.
+    pub cmd: Vec<String>,
+    /// Container `config.Env` (key → value, emitted sorted as `KEY=VALUE`).
+    pub env: BTreeMap<String, String>,
+    /// Container `config.WorkingDir`.
+    pub workdir: Option<String>,
+    /// Container `config.User`.
+    pub user: Option<String>,
+    /// Container `config.Labels`.
+    pub labels: BTreeMap<String, String>,
+    /// Container `config.ExposedPorts` (e.g. `["8080/tcp"]`).
+    pub exposed_ports: Vec<String>,
+}
+
 /// Whether an input or output artifact is a single regular file, a read-only
 /// executable file (`0555` when staged), or a canonical content-addressed
 /// directory tree (stored in the CAS as an `anneal-tree-v1` manifest).
@@ -352,6 +380,11 @@ pub struct Action {
     /// — there is no inner tool. The pin carries the integrity guarantee, so
     /// the embedded root store is availability-only configuration.
     pub(crate) fetch_url: Option<String>,
+    /// For a **built-in daemonless OCI image assembly**: pure in-process CAS-to-CAS
+    /// deterministic OCI image layout + Docker `manifest.json` packager. Set via
+    /// [`ActionBuilder::oci_image`]; paired with an empty `command` and single `.oci.tar`
+    /// file output.
+    pub(crate) oci_spec: Option<OciImageSpec>,
     /// Whether this action is a first-class test action. The executor runs its
     /// command directly, captures combined stdout+stderr into CAS under
     /// `TEST_RESULT_OUTPUT` (`"results.txt"`), records the inner process exit
@@ -385,6 +418,7 @@ impl Action {
                 platform_sensitive: true,
                 network: false,
                 fetch_url: None,
+                oci_spec: None,
                 is_test: false,
             },
             toolchain_order: Vec::new(),
@@ -512,6 +546,11 @@ impl Action {
         self.fetch_url.as_deref()
     }
 
+    /// The daemonless OCI image assembly specification, if this action is one.
+    pub fn oci_spec(&self) -> Option<&OciImageSpec> {
+        self.oci_spec.as_ref()
+    }
+
     /// Replace every [`InputSource::Output`] reference with the concrete blob
     /// its producer emitted, via `resolve` (which the engine backs with the
     /// outputs produced earlier in the run). Fails when a reference names an
@@ -548,6 +587,9 @@ impl Action {
         validate_action_name(&self.name)?;
         if self.fetch_url.is_some() {
             return self.validate_fetch_contract();
+        }
+        if self.oci_spec.is_some() {
+            return self.validate_oci_contract();
         }
         if self.command.is_empty() {
             return Err(ActionError::new(format!(
@@ -731,6 +773,62 @@ impl Action {
             ))),
             None => Ok(()),
         }
+    }
+
+    fn validate_oci_contract(&self) -> Result<(), ActionError> {
+        let spec = self.oci_spec.as_ref().expect("checked");
+        if !self.command.is_empty() {
+            return Err(ActionError::new(format!(
+                "oci_image action {:?} must not declare a shell command",
+                self.name
+            )));
+        }
+        if self.network {
+            return Err(ActionError::new(format!(
+                "oci_image action {:?} must not allow network access",
+                self.name
+            )));
+        }
+        if !self.states.is_empty() {
+            return Err(ActionError::new(format!(
+                "oci_image action {:?} must not attach persistent states",
+                self.name
+            )));
+        }
+        if self.outputs.len() != 1
+            || self
+                .outputs
+                .keys()
+                .any(|name| self.output_kind(name) != ArtifactKind::File)
+        {
+            return Err(ActionError::new(format!(
+                "oci_image action {:?} must declare exactly one regular-file output",
+                self.name
+            )));
+        }
+        if spec.os.is_empty() || spec.arch.is_empty() {
+            return Err(ActionError::new(format!(
+                "oci_image action {:?} must declare non-empty os and arch",
+                self.name
+            )));
+        }
+        if let Some(base) = &spec.base_input {
+            if !self.inputs.contains_key(base) {
+                return Err(ActionError::new(format!(
+                    "oci_image action {:?} references missing base input {base:?}",
+                    self.name
+                )));
+            }
+        }
+        for (name, input) in &self.inputs {
+            validate_logical_name("input name", name)?;
+            validate_relative_path("input path", &input.path, false)?;
+        }
+        for (name, path) in &self.outputs {
+            validate_logical_name("output name", name)?;
+            validate_relative_path("output path", path, false)?;
+        }
+        Ok(())
     }
 
     fn validate_command_contract(&self) -> Result<(), ActionError> {

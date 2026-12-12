@@ -177,6 +177,14 @@ fn build_globals(builder: &mut GlobalsBuilder) {
         record(eval, "tar_pkg", name, kwargs)
     }
 
+    fn oci_image<'v>(
+        #[starlark(require = named)] name: String,
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<NoneType> {
+        record(eval, "oci_image", name, kwargs)
+    }
+
     fn filegroup<'v>(
         #[starlark(require = named)] name: String,
         #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,

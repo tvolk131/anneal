@@ -47,6 +47,8 @@ mod fetch;
 /// flat re-exports. (Distinct from the private `staging`, which stages
 /// action *inputs* into sandboxes and captures outputs back into the CAS.)
 pub mod materialize;
+/// Built-in daemonless deterministic OCI image packager.
+mod oci;
 mod process;
 /// Tool queries (DESIGN.md §3.6, spiked): sealed, network-denied, stdout-captured
 /// actions whose output feeds analysis. See the module docs for the sandbox-root
@@ -70,7 +72,7 @@ pub use error::{ExecError, SandboxError};
 pub use executor::{ActionResult, Executor, LocalExecutor, PhaseTimings};
 pub use fetch::FetchError;
 pub use process::{install_signal_handlers, is_cancelled};
-pub use remote::{RemoteCache, RemoteCacheConfig};
+pub use remote::{RemoteCache, RemoteCacheBackend, RemoteCacheConfig, RemoteCacheStats};
 pub use trust::compute_tier;
 pub use verify::{
     prime_snapshot, verify_correctness_neutral, verify_warm_neutral, NeutralityReport,

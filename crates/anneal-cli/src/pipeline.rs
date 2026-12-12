@@ -130,10 +130,16 @@ pub fn build(
     observer.flush();
 
     let (failed, skipped) = failure_counts(&results);
-    let cached = results.iter().filter(|r| r.cache_hit).count();
+    let remote_hits = results.iter().filter(|r| r.remote_cache_hit).count();
+    let local_hits = results
+        .iter()
+        .filter(|r| r.cache_hit && !r.remote_cache_hit)
+        .count();
+    let cached = local_hits + remote_hits;
     let executed = results.len().saturating_sub(cached + skipped);
     let total = pipeline.actions.len();
     let elapsed = started.elapsed().as_secs_f64();
+    print_remote_telemetry(&pipeline.exec, local_hits, remote_hits);
     if failed > 0 || skipped > 0 {
         eprintln!(
             "build FAILED — {failed}/{} action(s) failed ({skipped} skipped) in {elapsed:.2}s",
@@ -194,9 +200,15 @@ fn build_pattern(
     observer.flush();
 
     let (failed, skipped) = failure_counts(&results);
-    let cached = results.iter().filter(|r| r.cache_hit).count();
+    let remote_hits = results.iter().filter(|r| r.remote_cache_hit).count();
+    let local_hits = results
+        .iter()
+        .filter(|r| r.cache_hit && !r.remote_cache_hit)
+        .count();
+    let cached = local_hits + remote_hits;
     let executed = results.len().saturating_sub(cached + skipped);
     let elapsed = started.elapsed().as_secs_f64();
+    print_remote_telemetry(&exec, local_hits, remote_hits);
     if failed > 0 || skipped > 0 {
         eprintln!(
             "build FAILED — {failed}/{} action(s) failed ({skipped} skipped, {cached} cached) across {} target(s) in {elapsed:.2}s",
@@ -484,7 +496,13 @@ fn test_targets(
         .map_err(|e| e.to_string())?;
     observer.flush();
     let (failed_actions, skipped) = failure_counts(&results);
-    let cached = results.iter().filter(|r| r.cache_hit).count();
+    let remote_hits = results.iter().filter(|r| r.remote_cache_hit).count();
+    let local_hits = results
+        .iter()
+        .filter(|r| r.cache_hit && !r.remote_cache_hit)
+        .count();
+    let cached = local_hits + remote_hits;
+    print_remote_telemetry(&exec, local_hits, remote_hits);
     let mut passed = 0usize;
     let mut failed = 0usize;
     let mut saw_test = false;
@@ -555,7 +573,9 @@ pub fn print_action_status(action: &Action, result: &ActionResult) {
         println!("    skip  {} (dependency failed: {root})", action.name());
         return;
     }
-    let status = if result.cache_hit {
+    let status = if result.remote_cache_hit {
+        "REMOTE"
+    } else if result.cache_hit {
         "CACHED"
     } else if result.success() {
         "ok"
@@ -567,6 +587,37 @@ pub fn print_action_status(action: &Action, result: &ActionResult) {
         for line in output.lines() {
             println!("          | {line}");
         }
+    }
+}
+
+fn print_remote_telemetry(exec: &LocalExecutor, local_hits: usize, remote_hits: usize) {
+    let Some(stats) = exec.remote_cache_stats() else {
+        return;
+    };
+    println!(
+        "remote cache: {remote_hits} remote hit(s), {local_hits} local hit(s), {} miss(es), {} upload(s) ({} down across {} blob(s), {} up across {} blob(s))",
+        stats.action_misses,
+        stats.action_uploads,
+        format_bytes(stats.bytes_downloaded),
+        stats.blob_downloads,
+        format_bytes(stats.bytes_uploaded),
+        stats.blob_uploads,
+    );
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.2} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
     }
 }
 

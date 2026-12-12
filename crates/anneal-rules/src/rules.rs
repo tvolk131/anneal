@@ -326,6 +326,7 @@ pub fn builtin_rules() -> RuleRegistry {
     rules.insert("alias", Box::new(Alias));
     rules.insert("http_file", Box::new(crate::http::HttpFile));
     rules.insert("http_archive", Box::new(crate::http::HttpArchive));
+    rules.insert("oci_image", Box::new(crate::oci::OciImage));
     rules.insert("tar_pkg", Box::new(crate::pkg::TarPkg));
     rules.insert(
         "cargo_workspace",

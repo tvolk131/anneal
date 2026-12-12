@@ -399,6 +399,15 @@ impl ActionBuilder {
         self
     }
 
+    /// Declare a **built-in daemonless OCI image assembly** action.
+    pub fn oci_image(mut self, spec: super::OciImageSpec) -> Self {
+        self.action.command.clear();
+        self.action.oci_spec = Some(spec);
+        self.action.cache_policy = CachePolicy::Deterministic;
+        self.action.platform_sensitive = false;
+        self
+    }
+
     pub fn try_build(mut self) -> Result<Action, ActionError> {
         self.compose_path_from_toolchains();
         self.action.validate()?;

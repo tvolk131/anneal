@@ -226,3 +226,283 @@ fn warm_reuse_is_neutral_across_a_revert() {
         report.warm,
     );
 }
+
+#[test]
+fn warm_reuse_recovers_neutrally_after_interrupted_commit_and_corrupt_manifest() {
+    // P0 trust gate: simulate a crash between `WarmTxn::begin` (manifest deleted)
+    // and `WarmTxn::commit`, leaving a populated warm `target/` + stale v1 files
+    // on disk, AND a torn/corrupt manifest file. In both cases the next warm run
+    // MUST treat the warm tree as unproven, cold-populate safely, and match a
+    // cold clean build of v2 byte-for-byte.
+    let tmp = two_crate_fixture();
+    let root = tmp.path();
+    let registry = builtin_rules();
+    let cfg = debug_config();
+    let host_fallback = std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none();
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    let label = Label::parse("//ws:ws").unwrap();
+
+    let build_action = |exec: &LocalExecutor| -> Action {
+        let graph = load_package(root, "ws", &registry).unwrap();
+        Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+            .with_host_toolchains(host_fallback)
+            .analyze(&label)
+            .unwrap()
+            .actions()
+            .find(|a| a.name().starts_with("cargo_workspace build"))
+            .expect("a build action")
+            .clone()
+    };
+
+    let v1 = build_action(&exec);
+    // Populate warm dir cleanly at v1.
+    let r1 = exec.run_warm_uncached(&v1, /*fresh*/ true).unwrap();
+    assert!(r1.success());
+
+    // Edit upstream `corelib` (so stale warm artifacts would visibly diverge if reused unsafely).
+    std::fs::write(
+        root.join("ws/corelib/src/lib.rs"),
+        "pub fn base() -> i32 { 999 }\n",
+    )
+    .unwrap();
+    let v2 = build_action(&exec);
+
+    // Case A: simulate crash right after `WarmTxn::begin` — remove all warm-meta manifests
+    // while leaving `local/warm/` intact with v1's files & compiled artifacts.
+    let warm_meta = exec.store().local_root().join("warm-meta");
+    for entry in std::fs::read_dir(&warm_meta).unwrap().flatten() {
+        let manifest = entry.path().join("inputs");
+        if manifest.exists() {
+            std::fs::remove_file(&manifest).unwrap();
+        }
+    }
+    let after_missing_manifest = exec.run_warm_uncached(&v2, /*fresh*/ false).unwrap();
+    assert!(after_missing_manifest.success());
+
+    // Case B: simulate torn/corrupt manifest write on disk.
+    for entry in std::fs::read_dir(&warm_meta).unwrap().flatten() {
+        let manifest = entry.path().join("inputs");
+        std::fs::write(&manifest, b"CORRUPT_HALF_WRITTEN_HEADER\x00\xff").unwrap();
+    }
+    let after_corrupt_manifest = exec.run_warm_uncached(&v2, /*fresh*/ false).unwrap();
+    assert!(after_corrupt_manifest.success());
+
+    // Cold reference build of v2 at the same warm path.
+    let cold = exec.run_warm_uncached(&v2, /*fresh*/ true).unwrap();
+    assert!(cold.success());
+    assert!(!cold.outputs.is_empty());
+
+    assert_eq!(
+        after_missing_manifest.outputs, cold.outputs,
+        "warm build after interrupted commit (missing manifest) diverged from cold build"
+    );
+    assert_eq!(
+        after_corrupt_manifest.outputs, cold.outputs,
+        "warm build after torn/corrupt manifest diverged from cold build"
+    );
+}
+
+#[test]
+fn cargo_feature_toggle_warm_vs_cold_is_correctness_neutral() {
+    // Toggling Cargo features shards `target_state_shard`, ensuring warm `target/`
+    // state from one feature set never pollutes another and matches cold builds.
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(ws.join("featlib/src")).unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"featlib\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("featlib/Cargo.toml"),
+        "[package]\nname = \"featlib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [features]\nfast = []\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("featlib/src/lib.rs"),
+        "pub fn mode() -> u32 {\n\
+         #[cfg(feature = \"fast\")] { return 2; }\n\
+         #[cfg(not(feature = \"fast\"))] { return 1; }\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("BUILD"),
+        "cargo_workspace(name = \"base\")\n\
+         cargo_workspace(name = \"fast\", features = [\"fast\"])\n",
+    )
+    .unwrap();
+    assert!(std::process::Command::new("cargo")
+        .arg("generate-lockfile")
+        .current_dir(&ws)
+        .status()
+        .unwrap()
+        .success());
+
+    let root = tmp.path();
+    let registry = builtin_rules();
+    let cfg = debug_config();
+    let host_fallback = std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none();
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+
+    let build_for = |target: &str| -> Action {
+        let graph = load_package(root, "ws", &registry).unwrap();
+        let label = Label::parse(target).unwrap();
+        Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+            .with_host_toolchains(host_fallback)
+            .analyze(&label)
+            .unwrap()
+            .actions()
+            .find(|a| a.name().starts_with("cargo_workspace build"))
+            .expect("build action")
+            .clone()
+    };
+
+    let base_v1 = build_for("//ws:base");
+    let fast_v1 = build_for("//ws:fast");
+    // Prime both feature shards.
+    let base_cold = exec.run_warm_uncached(&base_v1, true).unwrap();
+    let fast_cold = exec.run_warm_uncached(&fast_v1, true).unwrap();
+    assert!(base_cold.success() && fast_cold.success());
+    assert_ne!(
+        base_cold.outputs, fast_cold.outputs,
+        "enabling `fast` feature must produce a distinct artifact"
+    );
+
+    // Edit source and verify warm reuse on `fast` matches cold `fast`.
+    std::fs::write(
+        ws.join("featlib/src/lib.rs"),
+        "pub fn mode() -> u32 {\n\
+         #[cfg(feature = \"fast\")] { return 20; }\n\
+         #[cfg(not(feature = \"fast\"))] { return 10; }\n\
+         }\n",
+    )
+    .unwrap();
+    let fast_v2 = build_for("//ws:fast");
+    let report = verify_warm_neutral(&exec, &fast_v1, &fast_v2).unwrap();
+    assert!(
+        report.is_neutral(),
+        "feature-flagged warm build diverged from cold build: {:?}",
+        report.divergences()
+    );
+}
+
+#[test]
+fn pnpm_workspace_warm_vs_cold_is_neutral_across_edits_reverts_and_interrupted_commits() {
+    // Verify `pnpm_workspace` build-script outputs are byte-identical between warm
+    // and cold runs across source edits, content reverts, and interrupted warm commits.
+    let has_node = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "command -v node >/dev/null 2>&1 && command -v pnpm >/dev/null 2>&1",
+        ])
+        .status()
+        .is_ok_and(|s| s.success());
+    if std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none() && !has_node {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("web");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(
+        ws.join("package.json"),
+        r#"{
+  "name": "neutral-web",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "build": "node build.mjs"
+  }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\n\nimporters:\n  .:\n    dependencies: {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("build.mjs"),
+        r#"import fs from 'node:fs';
+const msg = fs.readFileSync('src/msg.txt', 'utf8').trim();
+fs.mkdirSync('dist', { recursive: true });
+fs.writeFileSync('dist/bundle.txt', `built:${msg}\n`);
+"#,
+    )
+    .unwrap();
+    std::fs::write(ws.join("src/msg.txt"), "version-one\n").unwrap();
+    std::fs::write(
+        ws.join("BUILD"),
+        r#"pnpm_workspace(
+    name = "web",
+    scripts = {
+        "build": {
+            "kind": "build",
+            "output_dirs": ["dist"],
+        },
+    },
+)
+"#,
+    )
+    .unwrap();
+
+    let root = tmp.path();
+    let registry = builtin_rules();
+    let cfg = debug_config();
+    let host_fallback = std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none();
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    let label = Label::parse("//web:web").unwrap();
+
+    let analyze_actions = |exec: &LocalExecutor| -> Vec<Action> {
+        let graph = load_package(root, "web", &registry).unwrap();
+        Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+            .with_host_toolchains(host_fallback)
+            .analyze(&label)
+            .unwrap()
+            .actions()
+            .cloned()
+            .collect()
+    };
+
+    // Prime phase-separated install snapshot (`Produce`) once.
+    let v1_actions = analyze_actions(&exec);
+    let r_v1 = exec.execute_graph(&v1_actions).unwrap();
+    assert!(r_v1.iter().all(|r| r.success()));
+
+    let build_v1 = v1_actions
+        .iter()
+        .find(|a| a.name().starts_with("pnpm_workspace build"))
+        .expect("pnpm build action")
+        .clone();
+
+    // Edit source → v2
+    std::fs::write(ws.join("src/msg.txt"), "version-two\n").unwrap();
+    let v2_actions = analyze_actions(&exec);
+    let build_v2 = v2_actions
+        .iter()
+        .find(|a| a.name().starts_with("pnpm_workspace build"))
+        .expect("pnpm build action")
+        .clone();
+
+    // Verify cold vs snapshot-restored on edit (v2) AND revert (v1).
+    let rep_edit = verify_correctness_neutral(&exec, &build_v2).unwrap();
+    assert!(
+        rep_edit.is_neutral(),
+        "pnpm build edit diverged cold vs warm: {:?}",
+        rep_edit.divergences()
+    );
+    let rep_revert = verify_correctness_neutral(&exec, &build_v1).unwrap();
+    assert!(
+        rep_revert.is_neutral(),
+        "pnpm build revert diverged cold vs warm: {:?}",
+        rep_revert.divergences()
+    );
+    assert_ne!(
+        rep_edit.cold, rep_revert.cold,
+        "v1 and v2 outputs must be distinct"
+    );
+}

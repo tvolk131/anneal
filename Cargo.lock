@@ -137,6 +137,7 @@ dependencies = [
  "anneal-core",
  "anneal-snapshot",
  "anneal-store",
+ "flate2",
  "libc",
  "serde_json",
  "tempfile",

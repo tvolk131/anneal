@@ -11,13 +11,14 @@ anneal-cas = { path = "../anneal-cas" }
 anneal-snapshot = { path = "../anneal-snapshot" }
 anneal-store = { path = "../anneal-store" }
 libc = "0.2"
+flate2 = "1"
+serde_json = "1"
 # Native fixed-output fetch (src/fetch.rs): pure-Rust HTTP/TLS with Mozilla's
 # root store compiled in — defaults are rustls + ring + webpki-roots.
 ureq = "3"
 
 [dev-dependencies]
 anneal-action = { path = "../anneal-action" }
-serde_json = "1"
 tempfile = "3"
 
 [lints]

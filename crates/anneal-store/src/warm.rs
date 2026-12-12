@@ -186,7 +186,16 @@ impl WarmManifest {
 pub(crate) fn load_warm_manifest(path: &Path) -> io::Result<Recovered<WarmManifest>> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Recovered::Absent),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+            ) =>
+        {
+            // Absent or non-UTF-8 torn bytes are "unproven", not a fatal error:
+            // degrade cleanly so the caller cold-populates.
+            return Ok(Recovered::Absent);
+        }
         Err(e) => return Err(e),
     };
     let mut lines = text.lines();

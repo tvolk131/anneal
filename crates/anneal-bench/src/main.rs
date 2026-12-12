@@ -26,9 +26,9 @@ use std::time::{Duration, Instant};
 
 use anneal_action::Action;
 use anneal_analysis::Analyzer;
-use anneal_core::{AxisValues, Configuration, Label, OptLevel, Platform};
+use anneal_core::{AxisValues, Configuration, ExecMode, Label, OptLevel, Platform};
 use anneal_exec::{LocalExecutor, PhaseTimings};
-use anneal_loader::load_package;
+use anneal_loader::{load_closure, load_package};
 use anneal_rules::{builtin_rules, start_rule_timings, take_rule_timings, RuleTiming};
 
 #[derive(Debug, Clone)]
@@ -54,12 +54,20 @@ impl FrontendTimings {
 }
 
 fn main() {
-    // Three workloads:
+    // Four workloads:
+    //  * `--polyglot` — copies `examples/polyglot/` and measures the full
+    //    Nickel → Cargo → rust_ts_types → pnpm → tar_pkg + oci_image pipeline
+    //    (cold, no-op, clean-checkout warm CAS, Rust→TS early cutoff, warm edit).
     //  * `--repo <ws> --edit <rel-src>` — a pre-vendored *real* repo (clone + `cargo vendor`
     //    + a BUILD file done by the caller); pkg = the dir's basename.
     //  * `heavy` — a synthetic workspace with a heavy real dep (`syn`, vendored here).
     //  * default `[N]` — N trivial dependency-free crates.
     let args: Vec<String> = std::env::args().collect();
+
+    if args.iter().any(|a| a == "--polyglot") {
+        run_polyglot_bench();
+        return;
+    }
 
     let _tmp; // holds the synthetic-mode tempdir alive (None in --repo mode)
     let ws: PathBuf;
@@ -545,5 +553,156 @@ fn report_rule_timings(title: &str, analyze_total: Duration, timings: &[RuleTimi
         "| **measured subspans** | **{:.1} ms** | {:.0}% |",
         ms(measured),
         pct(measured),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Polyglot benchmark (`--polyglot`): examples/polyglot/ end-to-end
+// ---------------------------------------------------------------------------
+
+fn copy_dir_skip_build(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if matches!(
+            name.to_str(),
+            Some(".anneal" | "target" | "node_modules" | ".pnpm-store" | ".git")
+        ) {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&name);
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir_skip_build(&from, &to);
+        } else {
+            std::fs::copy(&from, &to).unwrap();
+        }
+    }
+}
+
+fn run_polyglot_target(
+    exec: &LocalExecutor,
+    root: &Path,
+    label: &Label,
+    exec_mode: ExecMode,
+) -> (Duration, usize, usize, Vec<String>) {
+    let start = Instant::now();
+    let registry = builtin_rules();
+    let graph = load_closure(root, label, &registry).expect("load_closure");
+    let cfg = Configuration::new(
+        Platform::new("host", "host"),
+        AxisValues {
+            opt_level: OptLevel::Debug,
+            exec_mode,
+            ..Default::default()
+        },
+    );
+    let host_fallback = std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none();
+    let analyzed = Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+        .with_executor(exec)
+        .with_host_toolchains(host_fallback)
+        .analyze(label)
+        .expect("analyze polyglot");
+    let actions = anneal_analysis::demanded_actions(&analyzed, label, false);
+    let results = exec.execute_graph(&actions).expect("execute polyglot");
+    assert!(
+        results.iter().all(|r| r.success()),
+        "polyglot action failed: {:?}",
+        results
+            .iter()
+            .zip(&actions)
+            .filter(|(r, _)| !r.success())
+            .map(|(r, a)| (a.name().to_owned(), r.failure_output.clone()))
+            .collect::<Vec<_>>()
+    );
+    let cached = results.iter().filter(|r| r.cache_hit).count();
+    let executed_names: Vec<String> = results
+        .iter()
+        .zip(&actions)
+        .filter(|(r, _)| !r.cache_hit)
+        .map(|(_, a)| a.name().to_owned())
+        .collect();
+    (start.elapsed(), actions.len(), cached, executed_names)
+}
+
+fn run_polyglot_bench() {
+    let showcase = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/polyglot")
+        .canonicalize()
+        .expect("examples/polyglot exists");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path().join("polyglot");
+    copy_dir_skip_build(&showcase, &ws);
+
+    let bundle = Label::parse("//release:bundle").unwrap();
+    let image = Label::parse("//release:image").unwrap();
+    let exec = LocalExecutor::new(ws.join(".anneal")).expect("open .anneal");
+
+    // 1. Cold full polyglot build (Nickel → Cargo → rust_ts_types → pnpm → tar_pkg).
+    let (cold_dur, cold_total, cold_cached, _) =
+        run_polyglot_target(&exec, &ws, &bundle, ExecMode::Incremental);
+    let (oci_dur, _, _, _) = run_polyglot_target(&exec, &ws, &image, ExecMode::Incremental);
+
+    // 2. Exact no-op rebuild (best of 3).
+    let mut noop_dur = Duration::MAX;
+    let mut noop_cached = 0;
+    for _ in 0..3 {
+        let (d, _, c, _) = run_polyglot_target(&exec, &ws, &bundle, ExecMode::Incremental);
+        if d < noop_dur {
+            noop_dur = d;
+            noop_cached = c;
+        }
+    }
+
+    // 3. Cross-language early cutoff: comment edit in Rust core that leaves
+    //    `api-types.ts` unchanged → Rust rebuilds, `ts_types` reruns & cuts off,
+    //    `pnpm_workspace` stays cached!
+    let core_lib = ws.join("api/crates/core/src/lib.rs");
+    let orig_core = std::fs::read_to_string(&core_lib).unwrap();
+    std::fs::write(
+        &core_lib,
+        format!("{orig_core}\n// early-cutoff benchmark comment\n"),
+    )
+    .unwrap();
+    let (cutoff_dur, cutoff_total, cutoff_cached, cutoff_executed) =
+        run_polyglot_target(&exec, &ws, &bundle, ExecMode::Incremental);
+    let pnpm_skipped = !cutoff_executed
+        .iter()
+        .any(|name| name.starts_with("pnpm_workspace"));
+
+    // 4. Hermetic cold rebuild of the same edited state (separate fresh store).
+    let tmp_herm = tempfile::tempdir().expect("tempdir");
+    let ws_herm = tmp_herm.path().join("polyglot");
+    copy_dir_skip_build(&ws, &ws_herm);
+    let herm_exec = LocalExecutor::new(ws_herm.join(".anneal")).expect("open hermetic .anneal");
+    let (herm_dur, _, _, _) =
+        run_polyglot_target(&herm_exec, &ws_herm, &bundle, ExecMode::Hermetic);
+
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    println!("# Anneal polyglot benchmark — examples/polyglot/ (Nickel → Rust → TS → pnpm → tar_pkg + oci_image)\n");
+    println!("| Scenario | Wall-clock | Actions (cached/total) | Notes |");
+    println!("|---|---:|---:|---|");
+    println!(
+        "| Cold polyglot build (`//release:bundle`) | {:.1} ms | {cold_cached}/{cold_total} | Full pipeline cold |",
+        ms(cold_dur)
+    );
+    println!(
+        "| Daemonless OCI image (`//release:image`, warm deps) | {:.1} ms | — | Pure-Rust CAS→OCI assembly |",
+        ms(oci_dur)
+    );
+    println!(
+        "| Exact no-op rebuild (`//release:bundle`) | {:.1} ms | {noop_cached}/{cold_total} | {:.1}× faster than cold |",
+        ms(noop_dur),
+        cold_dur.as_secs_f64() / noop_dur.as_secs_f64()
+    );
+    println!(
+        "| Rust comment edit (warm + early cutoff) | {:.1} ms | {cutoff_cached}/{cutoff_total} | pnpm skipped = {pnpm_skipped} ({:.1}× faster than cold hermetic) |",
+        ms(cutoff_dur),
+        herm_dur.as_secs_f64() / cutoff_dur.as_secs_f64()
+    );
+    println!(
+        "| Clean hermetic cold rebuild | {:.1} ms | 0/{cold_total} | Fresh store, `ExecMode::Hermetic` |",
+        ms(herm_dur)
     );
 }

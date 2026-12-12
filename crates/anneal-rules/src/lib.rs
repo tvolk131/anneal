@@ -29,6 +29,7 @@ mod context;
 mod diagnostics;
 mod http;
 mod nickel_eval;
+mod oci;
 mod pkg;
 mod pnpm_workspace;
 mod providers;
@@ -47,6 +48,7 @@ pub use context::{ResolvedDep, RuleContext, SourcePathRecorder, StateRegistry, T
 pub use diagnostics::{start_rule_timings, take_rule_timings, RuleTiming};
 pub use http::{HttpArchive, HttpFile};
 pub use nickel_eval::NickelEval;
+pub use oci::OciImage;
 pub use pkg::TarPkg;
 pub use pnpm_workspace::PnpmWorkspace;
 pub use providers::{Artifact, ArtifactSource, FileSet, ProviderSet};

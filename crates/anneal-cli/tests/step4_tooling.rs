@@ -226,8 +226,8 @@ fn cache_serve_end_to_end_serves_remote_cache_hits_with_auth_and_hash_checks() {
         String::from_utf8_lossy(&second.stderr)
     );
     assert!(
-        stdout2.contains("CACHED  http_file //pkg:asset"),
-        "expected remote cache hit; stdout:\n{stdout2}"
+        stdout2.contains("REMOTE  http_file //pkg:asset") && stdout2.contains("1 remote hit(s)"),
+        "expected remote cache hit + telemetry; stdout:\n{stdout2}"
     );
 
     // Clean shutdown via SIGTERM.
@@ -463,4 +463,141 @@ command_test(
             "tar_pkg output blob {d} differed across clean rebuilds (non-deterministic tar/gzip)"
         );
     }
+}
+
+#[test]
+fn zero_nix_toolchain_add_and_build_without_nix_or_host_flag() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Build a fake Node tarball matching `node-v22.14.0-<suffix>`.
+    let plat_key = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    let (suffix, ext) = match plat_key.as_str() {
+        "macos-aarch64" => ("darwin-arm64", "tar.gz"),
+        "macos-x86_64" => ("darwin-x64", "tar.gz"),
+        "linux-x86_64" => ("linux-x64", "tar.gz"),
+        "linux-aarch64" => ("linux-arm64", "tar.gz"),
+        _ => return,
+    };
+    let prefix = format!("node-v22.14.0-{suffix}");
+    let bin_dir = tmp.path().join(&prefix).join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    for tool in ["node", "npm", "npx"] {
+        let p = bin_dir.join(tool);
+        fs::write(&p, format!("#!/bin/sh\necho fake-{tool}-22.14.0\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let archive_name = format!("{prefix}.{ext}");
+    let archive_path = tmp.path().join(&archive_name);
+    assert!(Command::new("tar")
+        .args(["-czf"])
+        .arg(&archive_path)
+        .args(["-C"])
+        .arg(tmp.path())
+        .arg(&prefix)
+        .status()
+        .unwrap()
+        .success());
+    let archive_bytes = fs::read(&archive_path).unwrap();
+    let archive_hex = anneal_core::Digest::of(&archive_bytes).to_hex();
+    let shasums = format!("{archive_hex}  {archive_name}\n").into_bytes();
+
+    let server = FileServer::start(HashMap::from([
+        ("/v22.14.0/SHASUMS256.txt".to_owned(), shasums),
+        (format!("/v22.14.0/{archive_name}"), archive_bytes),
+    ]));
+
+    let ws = tempfile::tempdir().unwrap();
+    let tc_cache = tempfile::tempdir().unwrap();
+    let pkg = ws.path().join("pkg");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(
+        pkg.join("BUILD"),
+        r#"
+genrule(
+    name = "run_node",
+    outs = ["ver.txt"],
+    toolchains = ["node"],
+    cmd = "node --version > $(OUTS)",
+    deterministic = True,
+)
+
+oci_image(
+    name = "img",
+    deps = {"//pkg:run_node": "etc/node-ver.txt"},
+    entrypoint = ["/bin/sh"],
+    tag = "zero-nix:test",
+)
+"#,
+    )
+    .unwrap();
+
+    // 1. `anneal toolchain add node 22.14.0` against mock dist server.
+    let add = Command::new(env!("CARGO_BIN_EXE_anneal"))
+        .env("ANNEAL_NODE_DIST_BASE", &server.base_url)
+        .arg("--workspace-root")
+        .arg(ws.path())
+        .args([
+            "toolchain",
+            "add",
+            "node",
+            "22.14.0",
+            "--platforms",
+            &plat_key,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        add.status.success(),
+        "toolchain add failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&add.stdout),
+        String::from_utf8_lossy(&add.stderr)
+    );
+    let toml_text = fs::read_to_string(ws.path().join("anneal.toml")).unwrap();
+    assert!(toml_text.contains("[toolchains.node]"), "{toml_text}");
+    assert!(toml_text.contains(&archive_hex), "{toml_text}");
+
+    // 2. Build BOTH `//pkg:run_node` and `//pkg:img` with ZERO Nix manifest and
+    //    ZERO `--host-toolchains` / `ANNEAL_HOST_TOOLCHAINS`!
+    let build = Command::new(env!("CARGO_BIN_EXE_anneal"))
+        .env_remove("ANNEAL_TOOLCHAIN_MANIFEST")
+        .env_remove("ANNEAL_HOST_TOOLCHAINS")
+        .env("ANNEAL_TOOLCHAIN_CACHE", tc_cache.path())
+        .arg("--workspace-root")
+        .arg(ws.path())
+        .args(["build", "//pkg:img"])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "Zero-Nix build failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // 3. `anneal init` detects version pins from repo config files.
+    fs::write(
+        ws.path().join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"1.85.0\"\n",
+    )
+    .unwrap();
+    fs::write(ws.path().join(".node-version"), "v22.14.0\n").unwrap();
+    let init = Command::new(env!("CARGO_BIN_EXE_anneal"))
+        .arg("--workspace-root")
+        .arg(ws.path())
+        .args(["init", "--dry-run"])
+        .output()
+        .unwrap();
+    let init_out = String::from_utf8_lossy(&init.stdout);
+    assert!(init.status.success(), "{init_out}");
+    assert!(
+        init_out.contains("anneal toolchain add rust 1.85.0"),
+        "expected rust hint:\n{init_out}"
+    );
+    assert!(
+        init_out.contains("anneal toolchain add node 22.14.0"),
+        "expected node hint:\n{init_out}"
+    );
 }

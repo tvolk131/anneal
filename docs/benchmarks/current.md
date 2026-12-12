@@ -1,49 +1,41 @@
 # Current benchmark findings
 
-> **Status:** Engineering measurements, last consolidated July 14, 2026.
+> **Status:** Engineering measurements, refreshed December 11, 2026 on macOS arm64 (release build of `anneal-bench`, Nix toolchain manifest, `CARGO_INCREMENTAL=0`).
 > Results are indicative rather than release guarantees and should be refreshed when the
 > executor, snapshot protocol, or benchmark environment changes materially.
 
 ## What the benchmark asks
 
-The Cargo harness compares Anneal with the same Cargo invocation wrapped by the current
-`cargo_workspace` rule. Both paths set `CARGO_INCREMENTAL=0`, so the comparison isolates
-Anneal's orchestration, sandbox, cache, and managed-state costs. It does not compare Anneal
-against Cargo's normal developer-default rustc incremental-codegen configuration.
+`anneal-bench` provides two harnesses:
 
-Run the harness with:
+1. **Cargo vs. native `cargo`** (`cargo run -p anneal-bench --release [-- N | heavy | --repo ...]`):
+   compares Anneal with the exact Cargo invocation wrapped by `cargo_workspace` (`cargo build --offline --locked --workspace`, `CARGO_INCREMENTAL=0`), isolating Anneal's orchestration, sandbox, cache, and managed-state costs.
+2. **Polyglot end-to-end showcase** (`cargo run -p anneal-bench --release -- --polyglot`):
+   benchmarks [`examples/polyglot/`](../../examples/polyglot/) (Nickel → Cargo → `rust_ts_types` → multi-package `pnpm_workspace` → `tar_pkg` + daemonless `oci_image`) across cold build, daemonless OCI assembly, exact no-op cache hit, cross-language early cutoff, and clean hermetic rebuild.
 
-```console
-cargo run -p anneal-bench --release [-- N]
-```
+## Latest measurements (macOS arm64, release build)
 
-The important scenarios are:
+### Synthetic 8-crate Cargo workspace (`./target/release/anneal-bench 8`)
 
-- cold execution;
-- warm execution after a small source change;
-- exact no-op action-cache reuse;
-- a fresh checkout with a populated local Anneal store;
-- realistic large `target/` directories;
-- generated outputs whose bytes do not change.
+| Scenario | Anneal | Native `cargo` | Result |
+|---|---:|---:|---|
+| Cold build | 685 ms | 145 ms | +372% vs native (first cold run + snapshot save; steady cold phase total 217 ms, wrapping overhead 23.8 ms / 11%) |
+| Single-package change (CAS snapshot restore) | 123.9 ms | 65.5 ms | +89% vs native |
+| Single-package change (warm-dir reuse) | 94.6 ms | 65.5 ms | +44% vs native |
+| No-op rebuild | 1.3 ms | 25.1 ms | **19.1× faster** |
+| Fresh checkout, warm local CAS | 1.3 ms | 145 ms | **110.6× faster** |
 
-## Current observations
+### Polyglot showcase (`./target/release/anneal-bench --polyglot`)
 
-Measurements recorded during the warm-directory and private-snapshot work showed:
+| Scenario | Wall-clock | Actions (cached/total) | Notes |
+|---|---:|---:|---|
+| Cold polyglot build (`//release:bundle`) | 1451.8 ms | 0/6 | Full Nickel → Cargo → TS → pnpm → tar_pkg cold build |
+| Daemonless OCI image (`//release:image`, warm deps) | 18.3 ms | — | Pure-Rust in-process CAS → `.oci.tar` assembly |
+| Exact no-op rebuild (`//release:bundle`) | 2.9 ms | 6/6 | **~500× faster** than cold |
+| Rust comment edit (warm + early cutoff) | 319.2 ms | 5/6 | `pnpm_workspace` skipped completely (**3.4× faster** than clean hermetic) |
+| Clean hermetic cold rebuild (`ExecMode::Hermetic`) | 1089.1 ms | 0/6 | Fresh store, no warm reuse |
 
-- exact no-op cache hits roughly 10–55 times faster than invoking Cargo in the synthetic
-  workspace;
-- fresh checkouts with a populated local Anneal store roughly 90–300 times faster than native
-  Cargo without `target/` in that synthetic scenario;
-- warm one-package changes in trivial multi-package workspaces approximately 36–58% slower
-  than the equivalent native invocation;
-- removing synchronous private-snapshot saves reduced a heavier `syn` warm-edit comparison
-  from roughly +62% to roughly +27% over native;
-- a separate `serde` experiment still showed roughly +109% on a warm one-change miss, while
-  file-digest memoization improved its no-op path to roughly 1.7 times native.
-
-These numbers vary by machine and workspace shape. Trivial crates exaggerate fixed wrapping
-costs, while large working directories expose snapshot and filesystem costs that trivial
-compile-time percentages can hide.
+Earlier heavy-workspace observations (`syn` + `serde`) remain relevant: removing synchronous private-snapshot saves brought the heavier `syn` warm-edit overhead down to ~+27% over native, while large working trees expose filesystem/snapshot costs that trivial workspaces hide.
 
 ## Interpretation
 

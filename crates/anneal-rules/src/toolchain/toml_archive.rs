@@ -11,11 +11,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use anneal_action::Toolchain;
-use anneal_core::Digest;
+use anneal_core::{Digest, DigestHasher};
 use serde::Deserialize;
 
 use crate::rule::RuleError;
 
+use super::host::{host_developer_dir, linux_system_lib_roots};
 use super::push_unique;
 
 /// Serialize archive provisioning within a process.
@@ -54,6 +55,22 @@ pub(crate) struct ToolchainsSection {
     pub(crate) entries: BTreeMap<String, toml::Value>,
 }
 
+/// One component archive merged into a multi-component toolchain sysroot
+/// (e.g. official Rust `rustc` + `cargo` + `rust-std` dist tarballs).
+#[derive(Debug, Default, Clone, Deserialize)]
+pub(crate) struct TomlToolchainComponent {
+    pub(crate) url: String,
+    pub(crate) sha256: String,
+    /// Optional subdirectory inside the tarball's single top-level directory
+    /// (e.g. `rustc`, `cargo`, `rust-std-aarch64-apple-darwin`) whose contents
+    /// are merged into the toolchain sysroot.
+    #[serde(default)]
+    pub(crate) subdir: Option<String>,
+    /// Optional explicit directory prefix to strip from the tarball before merging.
+    #[serde(default)]
+    pub(crate) strip_prefix: Option<String>,
+}
+
 /// One `[toolchains.<name>]` entry in `anneal.toml`.
 #[derive(Debug, Default, Clone, Deserialize)]
 pub(crate) struct TomlToolchainEntry {
@@ -69,6 +86,14 @@ pub(crate) struct TomlToolchainEntry {
     /// Archive format: `"tar"` (default) or `"binary"` (single executable).
     #[serde(default)]
     pub(crate) format: Option<String>,
+    /// Multi-component archives merged into one sysroot (alternative to `url` + `sha256`).
+    #[serde(default)]
+    pub(crate) components: Vec<TomlToolchainComponent>,
+    /// Optional system ABI integration (`"rust-linker"` or `"none"`). Defaults to
+    /// `"rust-linker"` for pinned `[toolchains.rust]` so `rustc` can invoke the
+    /// platform C linker and OS SDK inside the sandbox.
+    #[serde(default)]
+    pub(crate) host_abi: Option<String>,
     /// Static local root directory (alternative to `url` + `sha256`).
     #[serde(default)]
     pub(crate) root: Option<PathBuf>,
@@ -96,6 +121,10 @@ pub(crate) struct TomlToolchainOverride {
     pub(crate) strip_prefix: Option<String>,
     #[serde(default)]
     pub(crate) format: Option<String>,
+    #[serde(default)]
+    pub(crate) components: Option<Vec<TomlToolchainComponent>>,
+    #[serde(default)]
+    pub(crate) host_abi: Option<String>,
     #[serde(default)]
     pub(crate) root: Option<PathBuf>,
     #[serde(default)]
@@ -156,6 +185,12 @@ pub(crate) fn apply_platform_override(entry: &TomlToolchainEntry) -> TomlToolcha
         if ov.format.is_some() {
             resolved.format = ov.format.clone();
         }
+        if let Some(components) = &ov.components {
+            resolved.components = components.clone();
+        }
+        if ov.host_abi.is_some() {
+            resolved.host_abi = ov.host_abi.clone();
+        }
         if ov.root.is_some() {
             resolved.root = ov.root.clone();
         }
@@ -172,6 +207,42 @@ pub(crate) fn apply_platform_override(entry: &TomlToolchainEntry) -> TomlToolcha
     resolved
 }
 
+fn effective_host_abi<'a>(
+    name: &str,
+    entry: &'a TomlToolchainEntry,
+    is_pinned_archive: bool,
+) -> Option<&'a str> {
+    match entry.host_abi.as_deref() {
+        Some("none") | Some("") => None,
+        Some(other) => Some(other),
+        None if is_pinned_archive && name == "rust" => Some("rust-linker"),
+        None => None,
+    }
+}
+
+/// Resolve environment variables for a Tier 2 `anneal.toml` toolchain entry,
+/// including platform-specific `host_abi` variables (e.g. `DEVELOPER_DIR` for
+/// macOS Rust linking).
+pub(crate) fn resolved_toolchain_env(
+    name: &str,
+    raw: &TomlToolchainEntry,
+) -> BTreeMap<String, String> {
+    let entry = apply_platform_override(raw);
+    let is_pinned = entry.url.is_some() || !entry.components.is_empty();
+    let mut env = entry.env.clone();
+    if effective_host_abi(name, &entry, is_pinned) == Some("rust-linker")
+        && !env.contains_key("DEVELOPER_DIR")
+    {
+        if let Some(dev_dir) = host_developer_dir() {
+            env.insert(
+                "DEVELOPER_DIR".to_owned(),
+                dev_dir.to_string_lossy().into_owned(),
+            );
+        }
+    }
+    env
+}
+
 pub(crate) fn materialize_toml_toolchain(
     ws_root: &Path,
     name: &str,
@@ -179,23 +250,29 @@ pub(crate) fn materialize_toml_toolchain(
     required_tools: Option<&[&str]>,
 ) -> Result<(Toolchain, BTreeMap<String, String>), RuleError> {
     let entry = apply_platform_override(raw);
+    let is_pinned_archive = entry.url.is_some() || !entry.components.is_empty();
 
-    let (base_root, identity_prefix) = match (&entry.url, &entry.sha256) {
-        (Some(url), Some(sha256_hex)) => {
-            let expected = Digest::from_hex(sha256_hex).map_err(|_| {
-                RuleError::Message(format!(
-                    "`[toolchains.{name}]` invalid sha256 {sha256_hex:?} in anneal.toml"
-                ))
-            })?;
-            let unpacked = provision_archive(ws_root, name, url, expected, &entry)?;
-            (Some(unpacked), format!("archive:{sha256_hex}"))
+    let (base_root, identity_prefix) = if !entry.components.is_empty() {
+        let (unpacked, composite_hex) = provision_components(ws_root, name, &entry.components)?;
+        (Some(unpacked), format!("archive:{composite_hex}"))
+    } else {
+        match (&entry.url, &entry.sha256) {
+            (Some(url), Some(sha256_hex)) => {
+                let expected = Digest::from_hex(sha256_hex).map_err(|_| {
+                    RuleError::Message(format!(
+                        "`[toolchains.{name}]` invalid sha256 {sha256_hex:?} in anneal.toml"
+                    ))
+                })?;
+                let unpacked = provision_archive(ws_root, name, url, expected, &entry)?;
+                (Some(unpacked), format!("archive:{sha256_hex}"))
+            }
+            (Some(_), None) => {
+                return Err(RuleError::Message(format!(
+                    "`[toolchains.{name}]` specifies `url` without `sha256` — remote toolchains must be hash-pinned"
+                )));
+            }
+            (None, _) => (entry.root.clone(), format!("local:{name}")),
         }
-        (Some(_), None) => {
-            return Err(RuleError::Message(format!(
-                "`[toolchains.{name}]` specifies `url` without `sha256` — remote toolchains must be hash-pinned"
-            )));
-        }
-        (None, _) => (entry.root.clone(), format!("local:{name}")),
     };
 
     let mut roots: Vec<PathBuf> = Vec::new();
@@ -225,6 +302,9 @@ pub(crate) fn materialize_toml_toolchain(
 
     let mut bin_dirs: Vec<PathBuf> = Vec::new();
     let mut identity_parts: Vec<String> = vec![identity_prefix];
+    if is_pinned_archive {
+        identity_parts.push(format!("platform={}", host_platform_key()));
+    }
 
     for tool in &tool_names {
         let declared = entry.tools.get(tool).ok_or_else(|| {
@@ -243,7 +323,7 @@ pub(crate) fn materialize_toml_toolchain(
             abs_root.join(declared)
         } else {
             return Err(RuleError::Message(format!(
-                "`[toolchains.{name}]` tool `{tool}` is relative (`{}`), but no `url` or `root` is configured",
+                "`[toolchains.{name}]` tool `{tool}` is relative (`{}`), but no `url`, `components`, or `root` is configured",
                 declared.display()
             )));
         };
@@ -268,21 +348,329 @@ pub(crate) fn materialize_toml_toolchain(
         if !roots.iter().any(|r| canon_bin.starts_with(r)) {
             push_unique(&mut roots, canon_bin);
         }
-        identity_parts.push(format!("{tool}={}", canon_tool.display()));
+        if is_pinned_archive {
+            // Portable identity: hash the relative tool layout inside the archive,
+            // never the machine-local unpack directory path, so remote cache keys
+            // match across developer machines and CI runners.
+            let rel_display = declared.to_string_lossy().replace('\\', "/");
+            identity_parts.push(format!("{tool}={rel_display}"));
+        } else {
+            identity_parts.push(format!("{tool}={}", canon_tool.display()));
+        }
+    }
+
+    // Wire optional system ABI integration (e.g. macOS CLT / Linux system linker
+    // for pinned Rust toolchains) and Linux dynamic-loader roots for pinned archives.
+    let mut env = entry.env.clone();
+    let host_abi = effective_host_abi(name, &entry, is_pinned_archive);
+    if let Some(abi) = host_abi {
+        identity_parts.push(format!("host_abi={abi}"));
+        match abi {
+            "rust-linker" => {
+                if let Some(dev_dir) = host_developer_dir() {
+                    push_unique(&mut roots, dev_dir.clone());
+                    env.entry("DEVELOPER_DIR".to_owned())
+                        .or_insert_with(|| dev_dir.to_string_lossy().into_owned());
+                }
+                // Ensure `cc` / `ld` are discoverable after the pinned Rust `bin/` dir.
+                let usr_bin = PathBuf::from("/usr/bin");
+                if usr_bin.is_dir() {
+                    push_unique(&mut bin_dirs, usr_bin.clone());
+                    push_unique(&mut roots, usr_bin);
+                }
+                for p in linux_system_lib_roots() {
+                    push_unique(&mut roots, p);
+                }
+            }
+            other => {
+                return Err(RuleError::Message(format!(
+                    "`[toolchains.{name}]` unsupported host_abi {other:?} (expected `rust-linker` or `none`)"
+                )));
+            }
+        }
+    } else if is_pinned_archive {
+        // Official Linux upstream archives (Node, Rust, Go, uv) dynamically link
+        // against system glibc / ld-linux. Mount standard read-only loader/lib
+        // roots on Linux so `bubblewrap` can execute them.
+        for p in linux_system_lib_roots() {
+            push_unique(&mut roots, p);
+        }
     }
 
     roots.sort();
-    for r in &roots {
-        identity_parts.push(format!("root={}", r.display()));
+    if is_pinned_archive {
+        // Explicit user-declared `read_only_roots` still enter identity.
+        for extra in &entry.read_only_roots {
+            identity_parts.push(format!("extra_root={}", extra.display()));
+        }
+    } else {
+        for r in &roots {
+            identity_parts.push(format!("root={}", r.display()));
+        }
     }
 
     let tc = Toolchain::new(name, identity_parts.join(";"), bin_dirs, roots)
         .map_err(|e| RuleError::Message(format!("invalid `[toolchains.{name}]`: {e}")))?;
-    Ok((tc, entry.env))
+    Ok((tc, env))
 }
 
-/// Download a SHA-256 pinned archive/binary and unpack it atomically into
-/// `<ws_root>/.anneal/local/toolchains/<sha256>/`.
+/// Resolve the content-addressed unpacked toolchain cache directory.
+///
+/// Order: `ANNEAL_TOOLCHAIN_CACHE` → `$XDG_CACHE_HOME/anneal/toolchains` →
+/// `$HOME/.cache/anneal/toolchains` → fallback `<ws_root>/.anneal/local/toolchains`.
+/// Falls back cleanly to `<ws_root>/.anneal/local/toolchains` if the user cache
+/// directory is not writable (e.g. inside a read-only sandbox).
+pub(crate) fn toolchain_cache_root(ws_root: &Path) -> PathBuf {
+    if let Ok(explicit) = std::env::var("ANNEAL_TOOLCHAIN_CACHE") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    let user_candidate = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(|v| PathBuf::from(v).join("anneal/toolchains"))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".cache/anneal/toolchains"))
+        });
+    if let Some(dir) = user_candidate {
+        if fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+    }
+    ws_root.join(".anneal/local/toolchains")
+}
+
+fn download_and_verify(name: &str, url: &str, expected: Digest) -> Result<Vec<u8>, RuleError> {
+    let mut resp = shared_http_agent().get(url).call().map_err(|e| {
+        RuleError::Message(format!("downloading toolchain `{name}` from `{url}`: {e}"))
+    })?;
+    let bytes = resp
+        .body_mut()
+        .with_config()
+        .limit(2 * 1024 * 1024 * 1024)
+        .read_to_vec()
+        .map_err(|e| {
+            RuleError::Message(format!(
+                "reading toolchain `{name}` archive from `{url}`: {e}"
+            ))
+        })?;
+    let actual = Digest::of(&bytes);
+    if actual != expected {
+        return Err(RuleError::Message(format!(
+            "toolchain `{name}` SHA-256 mismatch for `{url}`: expected {expected}, got {actual}"
+        )));
+    }
+    Ok(bytes)
+}
+
+fn unpack_tar_bytes(
+    tc_base: &Path,
+    name: &str,
+    hex: &str,
+    nonce: u64,
+    bytes: &[u8],
+    dest: &Path,
+) -> Result<(), RuleError> {
+    let archive_tmp = tc_base.join(format!(".archive.{hex}.{}.{nonce}", std::process::id()));
+    fs::write(&archive_tmp, bytes).map_err(|e| RuleError::Message(e.to_string()))?;
+    fs::create_dir_all(dest).map_err(|e| RuleError::Message(e.to_string()))?;
+    let out = Command::new("tar")
+        .args(["-xf"])
+        .arg(&archive_tmp)
+        .args(["-C"])
+        .arg(dest)
+        .output()
+        .map_err(|e| RuleError::Message(format!("running `tar` for toolchain `{name}`: {e}")));
+    let _ = fs::remove_file(&archive_tmp);
+    let out = out?;
+    if !out.status.success() {
+        return Err(RuleError::Message(format!(
+            "unpacking toolchain `{name}` archive failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Recursively merge `src` directory contents into `dst`, preserving symlinks and
+/// executable bits. Used to combine multi-component sysroots (`rustc` + `cargo` +
+/// `rust-std`) without running `install.sh`.
+fn merge_dir_into(src: &Path, dst: &Path) -> Result<(), RuleError> {
+    fs::create_dir_all(dst)
+        .map_err(|e| RuleError::Message(format!("mkdir `{}`: {e}", dst.display())))?;
+    for entry in fs::read_dir(src)
+        .map_err(|e| RuleError::Message(format!("reading `{}`: {e}", src.display())))?
+    {
+        let entry = entry.map_err(|e| RuleError::Message(e.to_string()))?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&from).map_err(|e| RuleError::Message(e.to_string()))?;
+        if meta.file_type().is_dir() {
+            merge_dir_into(&from, &to)?;
+        } else if to.exists() || fs::symlink_metadata(&to).is_ok() {
+            // Skip duplicate metadata files (e.g. `manifest.in` across components)
+            // when a component already installed the same path.
+            continue;
+        } else {
+            fs::rename(&from, &to).map_err(|e| {
+                RuleError::Message(format!(
+                    "moving `{}` to `{}`: {e}",
+                    from.display(),
+                    to.display()
+                ))
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Download and merge multi-component SHA-256 pinned archives into one
+/// content-addressed sysroot directory.
+fn provision_components(
+    ws_root: &Path,
+    name: &str,
+    components: &[TomlToolchainComponent],
+) -> Result<(PathBuf, String), RuleError> {
+    let mut parsed: Vec<(&TomlToolchainComponent, Digest)> = Vec::with_capacity(components.len());
+    let mut hasher = DigestHasher::new();
+    hasher.update(b"anneal-toolchain-components-v1\n");
+    for comp in components {
+        let digest = Digest::from_hex(&comp.sha256).map_err(|_| {
+            RuleError::Message(format!(
+                "`[toolchains.{name}]` invalid component sha256 {:?} in anneal.toml",
+                comp.sha256
+            ))
+        })?;
+        hasher.update(digest.to_hex().as_bytes());
+        hasher.update(b"|");
+        if let Some(s) = &comp.strip_prefix {
+            hasher.update(s.as_bytes());
+        }
+        hasher.update(b"|");
+        if let Some(s) = &comp.subdir {
+            hasher.update(s.as_bytes());
+        }
+        hasher.update(b"\n");
+        parsed.push((comp, digest));
+    }
+    let composite_hex = hasher.finalize().to_hex();
+
+    let tc_base = toolchain_cache_root(ws_root);
+    let dest = tc_base.join(&composite_hex);
+    let marker = dest.join(".anneal-complete");
+    if marker.is_file() {
+        return Ok((dest, composite_hex));
+    }
+
+    let lock = PROVISION_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().unwrap();
+    if marker.is_file() {
+        return Ok((dest, composite_hex));
+    }
+
+    fs::create_dir_all(&tc_base).map_err(|e| {
+        RuleError::Message(format!(
+            "creating toolchain directory `{}`: {e}",
+            tc_base.display()
+        ))
+    })?;
+
+    let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let staging = tc_base.join(format!(
+        ".tmp.{composite_hex}.{}.{nonce}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging).map_err(|e| {
+        RuleError::Message(format!("creating staging dir `{}`: {e}", staging.display()))
+    })?;
+
+    let work_result: Result<(), RuleError> = (|| {
+        for (idx, (comp, expected)) in parsed.iter().enumerate() {
+            let bytes = download_and_verify(name, &comp.url, *expected)?;
+            let raw_dir = staging.join(format!(".comp-raw-{idx}"));
+            unpack_tar_bytes(
+                &tc_base,
+                name,
+                &expected.to_hex(),
+                nonce.wrapping_add(idx as u64),
+                &bytes,
+                &raw_dir,
+            )?;
+
+            let base_in_tar = if let Some(prefix) = &comp.strip_prefix {
+                let p = raw_dir.join(prefix);
+                if !p.is_dir() {
+                    return Err(RuleError::Message(format!(
+                        "toolchain `{name}` component strip_prefix `{prefix}` not found in unpacked archive"
+                    )));
+                }
+                p
+            } else {
+                // If the archive contains a single top-level directory (standard for
+                // Rust dist tarballs like `rustc-1.85.0-aarch64-apple-darwin/`), step into it.
+                let mut entries: Vec<PathBuf> = fs::read_dir(&raw_dir)
+                    .map_err(|e| RuleError::Message(e.to_string()))?
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .collect();
+                if entries.len() == 1 && entries[0].is_dir() {
+                    entries.remove(0)
+                } else {
+                    raw_dir.clone()
+                }
+            };
+
+            let src = match &comp.subdir {
+                Some(sub) => {
+                    let p = base_in_tar.join(sub);
+                    if !p.is_dir() {
+                        return Err(RuleError::Message(format!(
+                            "toolchain `{name}` component subdir `{sub}` not found inside `{}`",
+                            base_in_tar.display()
+                        )));
+                    }
+                    p
+                }
+                None => base_in_tar,
+            };
+
+            merge_dir_into(&src, &staging)?;
+            let _ = fs::remove_dir_all(&raw_dir);
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = work_result {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+
+    fs::write(
+        staging.join(".anneal-complete"),
+        format!("{composite_hex}\n"),
+    )
+    .map_err(|e| RuleError::Message(format!("writing toolchain marker: {e}")))?;
+
+    match fs::rename(&staging, &dest) {
+        Ok(()) => Ok((dest, composite_hex)),
+        Err(e) => {
+            let _ = fs::remove_dir_all(&staging);
+            if marker.is_file() {
+                Ok((dest, composite_hex))
+            } else {
+                Err(RuleError::Message(format!(
+                    "publishing unpacked toolchain `{name}`: {e}"
+                )))
+            }
+        }
+    }
+}
+
+/// Download a SHA-256 pinned archive/binary and unpack it atomically into the
+/// content-addressed toolchain cache (`<cache>/<sha256>/`).
 fn provision_archive(
     ws_root: &Path,
     name: &str,
@@ -291,7 +679,7 @@ fn provision_archive(
     entry: &TomlToolchainEntry,
 ) -> Result<PathBuf, RuleError> {
     let hex = expected.to_hex();
-    let tc_base = ws_root.join(".anneal/local/toolchains");
+    let tc_base = toolchain_cache_root(ws_root);
     let dest = tc_base.join(&hex);
     let marker = dest.join(".anneal-complete");
     if marker.is_file() {
@@ -311,27 +699,7 @@ fn provision_archive(
         ))
     })?;
 
-    let mut resp = shared_http_agent().get(url).call().map_err(|e| {
-        RuleError::Message(format!("downloading toolchain `{name}` from `{url}`: {e}"))
-    })?;
-    let bytes = resp
-        .body_mut()
-        .with_config()
-        .limit(2 * 1024 * 1024 * 1024)
-        .read_to_vec()
-        .map_err(|e| {
-            RuleError::Message(format!(
-                "reading toolchain `{name}` archive from `{url}`: {e}"
-            ))
-        })?;
-
-    // Verify SHA-256 BEFORE touching the filesystem.
-    let actual = Digest::of(&bytes);
-    if actual != expected {
-        return Err(RuleError::Message(format!(
-            "toolchain `{name}` SHA-256 mismatch for `{url}`: expected {expected}, got {actual}"
-        )));
-    }
+    let bytes = download_and_verify(name, url, expected)?;
 
     let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
     let staging = tc_base.join(format!(".tmp.{hex}.{}.{nonce}", std::process::id()));
@@ -363,31 +731,12 @@ fn provision_archive(
             Ok(())
         }
         "tar" => {
-            let archive_tmp = tc_base.join(format!(".archive.{hex}.{}.{nonce}", std::process::id()));
-            fs::write(&archive_tmp, &bytes).map_err(|e| RuleError::Message(e.to_string()))?;
             let unpack_dir = if entry.strip_prefix.is_some() {
                 staging.join(".raw")
             } else {
                 staging.clone()
             };
-            fs::create_dir_all(&unpack_dir).map_err(|e| RuleError::Message(e.to_string()))?;
-            let out = Command::new("tar")
-                .args(["-xf"])
-                .arg(&archive_tmp)
-                .args(["-C"])
-                .arg(&unpack_dir)
-                .output()
-                .map_err(|e| {
-                    RuleError::Message(format!("running `tar` for toolchain `{name}`: {e}"))
-                });
-            let _ = fs::remove_file(&archive_tmp);
-            let out = out?;
-            if !out.status.success() {
-                return Err(RuleError::Message(format!(
-                    "unpacking toolchain `{name}` archive failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                )));
-            }
+            unpack_tar_bytes(&tc_base, name, &hex, nonce, &bytes, &unpack_dir)?;
             if let Some(prefix) = &entry.strip_prefix {
                 let src = unpack_dir.join(prefix);
                 if !src.is_dir() {

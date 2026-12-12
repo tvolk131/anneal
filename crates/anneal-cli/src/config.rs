@@ -59,10 +59,12 @@ pub struct ConfigArgs {
     /// so this flag fails sealed actions on macOS by design.
     #[arg(long, global = true)]
     pub require_enforced: bool,
-    /// HTTP remote cache base URL (or set `ANNEAL_REMOTE_CACHE`). Only
-    /// `Promotable` entries are uploaded; all downloaded blobs are SHA-256
+    /// Remote cache endpoint (or set `ANNEAL_REMOTE_CACHE`): an HTTP cache URL
+    /// (`https://...`), `gha` (auto-reads GitHub Actions `ACTIONS_RESULTS_URL` +
+    /// `ACTIONS_RUNTIME_TOKEN`), or `gha+<url>` for a custom GHA Cache v2 URL.
+    /// Only `Promotable` entries are uploaded; all downloaded blobs are SHA-256
     /// verified before entering the local CAS.
-    #[arg(long, global = true, value_name = "URL")]
+    #[arg(long, global = true, value_name = "URL|gha")]
     pub remote_cache: Option<String>,
     /// Optional namespace prefix for the remote cache (or set `ANNEAL_REMOTE_CACHE_NAMESPACE`).
     #[arg(long, global = true, value_name = "NAME")]
@@ -92,26 +94,49 @@ pub struct ExecOptions {
     pub remote_cache: Option<RemoteCacheConfig>,
 }
 
-pub fn build_exec_options(args: &ConfigArgs) -> ExecOptions {
+pub fn build_exec_options(args: &ConfigArgs) -> Result<ExecOptions, String> {
     let url = args
         .remote_cache
         .clone()
         .or_else(|| std::env::var("ANNEAL_REMOTE_CACHE").ok())
         .filter(|s| !s.trim().is_empty());
-    let remote_cache = url.map(|base_url| {
-        let mut cfg = RemoteCacheConfig::new(base_url);
-        cfg.namespace = args
-            .remote_cache_namespace
-            .clone()
-            .or_else(|| std::env::var("ANNEAL_REMOTE_CACHE_NAMESPACE").ok())
-            .filter(|s| !s.trim().is_empty());
-        cfg.bearer_token = std::env::var("ANNEAL_REMOTE_CACHE_TOKEN")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-        cfg.read_only = args.remote_cache_read_only;
-        cfg
-    });
-    ExecOptions {
+    let remote_cache = match url {
+        Some(spec) => {
+            let trimmed = spec.trim();
+            let mut cfg = if trimmed.eq_ignore_ascii_case("gha") {
+                RemoteCacheConfig::from_github_actions_env()?
+            } else if let Some(custom_url) = trimmed
+                .strip_prefix("gha+")
+                .or_else(|| trimmed.strip_prefix("GHA+"))
+            {
+                let token = std::env::var("ANNEAL_REMOTE_CACHE_TOKEN")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        std::env::var("ACTIONS_RUNTIME_TOKEN")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .unwrap_or_default();
+                RemoteCacheConfig::github_actions(custom_url, token)
+            } else {
+                let mut c = RemoteCacheConfig::new(trimmed);
+                c.bearer_token = std::env::var("ANNEAL_REMOTE_CACHE_TOKEN")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty());
+                c
+            };
+            cfg.namespace = args
+                .remote_cache_namespace
+                .clone()
+                .or_else(|| std::env::var("ANNEAL_REMOTE_CACHE_NAMESPACE").ok())
+                .filter(|s| !s.trim().is_empty());
+            cfg.read_only = args.remote_cache_read_only;
+            Some(cfg)
+        }
+        None => None,
+    };
+    Ok(ExecOptions {
         jobs: args.jobs,
         require_enforced: args.require_enforced,
         auto_cone: args.exec_mode.is_none(),
@@ -119,7 +144,7 @@ pub fn build_exec_options(args: &ConfigArgs) -> ExecOptions {
         host_toolchains: args.host_toolchains,
         verbose: args.verbose,
         remote_cache,
-    }
+    })
 }
 
 /// Build a [`Configuration`] from the axis selectors, defaulting to the host config.

@@ -147,6 +147,7 @@ fn polyglot_showcase_builds_tests_runs_materializes_and_early_cutoffs() {
     assert!(build_out.contains("genrule //api:ts_types"));
     assert!(build_out.contains("pnpm_workspace build //web:web build"));
     assert!(build_out.contains("tar_pkg //release:bundle"));
+    assert!(build_out.contains("oci_image //release:image"));
 
     // 2. Run ALL tests across Nickel, Rust (unit+doc+integration), Node, and tar_pkg smoke
     //    with a single `anneal test //...` invocation!
@@ -187,7 +188,7 @@ fn polyglot_showcase_builds_tests_runs_materializes_and_early_cutoffs() {
         "build with dirty root README.md",
     );
     assert!(
-        root_doc_build.contains("exec mode: 0 incremental / 7 hermetic target(s)"),
+        root_doc_build.contains("exec mode: 0 incremental / 8 hermetic target(s)"),
         "dirty unowned root README.md must NOT flip targets to Incremental:\n{root_doc_build}"
     );
     fs::write(&readme, orig_readme).unwrap();
@@ -200,8 +201,8 @@ fn polyglot_showcase_builds_tests_runs_materializes_and_early_cutoffs() {
         "build --incremental //api:api",
     );
     assert!(
-        pinned_build.contains("exec mode: 5 incremental / 2 hermetic target(s)"),
-        "expected //api:api + 4 dependents incremental and //config:* hermetic:\n{pinned_build}"
+        pinned_build.contains("exec mode: 6 incremental / 2 hermetic target(s)"),
+        "expected //api:api + 5 dependents incremental and //config:* hermetic:\n{pinned_build}"
     );
 
     // 5. Early cutoff across the Rust → TypeScript boundary:

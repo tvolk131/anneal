@@ -113,6 +113,10 @@ enum Command {
         /// Preview files that would be created without writing anything.
         #[arg(long)]
         dry_run: bool,
+        /// Resolve and SHA-256 pin detected toolchains (`rust-toolchain.toml`,
+        /// `.node-version`, `packageManager`, `go.mod`) into `anneal.toml`.
+        #[arg(long)]
+        pin_toolchains: bool,
     },
     /// Manage pinned toolchains in `anneal.toml`.
     Toolchain {
@@ -123,6 +127,17 @@ enum Command {
 
 #[derive(Subcommand)]
 enum ToolchainCommand {
+    /// Resolve an official upstream release manifest (`rust`, `node`, `pnpm`,
+    /// `go`, `uv`, `nickel`) and write per-platform SHA-256 pins into `anneal.toml`.
+    Add {
+        /// Preset name: `rust`, `node`, `pnpm`, `go`, `uv`, or `nickel`.
+        preset: String,
+        /// Version string (e.g. `1.85.0`, `22.14.0`, `10.6.0`, `1.24.1`, `0.6.6`).
+        version: String,
+        /// Comma-separated platforms to pin (default: `macos-aarch64,macos-x86_64,linux-x86_64,linux-aarch64`).
+        #[arg(long, value_delimiter = ',', value_name = "OS-ARCH")]
+        platforms: Vec<String>,
+    },
     /// Download a toolchain archive/binary, compute its SHA-256, and pin it in `anneal.toml`.
     Pin {
         /// Logical toolchain name (e.g. `mytool`, `rust`, `node`, `nickel`).
@@ -210,7 +225,7 @@ fn run(cli: Cli) -> Result<i32, String> {
         None => std::env::current_dir().map_err(|e| format!("cannot read current dir: {e}"))?,
     };
     let config = build_config(&cli.config)?;
-    let opts = build_exec_options(&cli.config);
+    let opts = build_exec_options(&cli.config)?;
     match cli.command {
         Command::Build { target } => pipeline::build(&target, &config, &root, &opts),
         Command::Run { target, bin, args } => {
@@ -288,8 +303,23 @@ fn run(cli: Cli) -> Result<i32, String> {
                 max_bytes,
             }),
         },
-        Command::Init { dry_run } => init::run(&root, dry_run),
+        Command::Init {
+            dry_run,
+            pin_toolchains,
+        } => init::run(&root, dry_run, pin_toolchains),
         Command::Toolchain { command } => match command {
+            ToolchainCommand::Add {
+                preset,
+                version,
+                platforms,
+            } => toolchain_cmd::add(
+                &root,
+                toolchain_cmd::AddOptions {
+                    preset,
+                    version,
+                    platforms,
+                },
+            ),
             ToolchainCommand::Pin {
                 name,
                 url,

@@ -23,7 +23,7 @@
 
 use anneal_core::Digest;
 
-use crate::action::{Action, CachePolicy, ExpectedHash, InputSource, StateAccess};
+use crate::action::{Action, CachePolicy, ExpectedHash, InputSource, OciImageSpec, StateAccess};
 
 /// The version tag of the identity encoding itself. Bumped when the *meaning*
 /// of an identity changes (v2 added the output map and network flag; v3 added
@@ -49,6 +49,9 @@ pub(crate) struct ActionIdentity {
     /// present so ordinary actions are unaffected by the field (the discipline
     /// that lets the tag encode *kind*, not just version).
     fetch_url: Option<String>,
+    /// Daemonless OCI image assembly spec, written only when present so ordinary
+    /// actions' digests are unaffected.
+    oci_spec: Option<OciImageSpec>,
     /// Declared inputs, sorted by logical name: `(name, path, writable, kind,
     /// source)`. The source is tagged so a blob digest can never collide with
     /// an output reference.
@@ -101,6 +104,7 @@ impl ActionIdentity {
         ActionIdentity {
             command: action.command.clone(),
             fetch_url: action.fetch_url.clone(),
+            oci_spec: action.oci_spec.clone(),
             inputs: action
                 .inputs
                 .iter()
@@ -211,6 +215,62 @@ impl ActionIdentity {
         if let Some(url) = &self.fetch_url {
             write_str(&mut buf, "fetch-url");
             write_str(&mut buf, url);
+        }
+
+        if let Some(spec) = &self.oci_spec {
+            write_str(&mut buf, "oci-image-v1");
+            write_str(&mut buf, &spec.os);
+            write_str(&mut buf, &spec.arch);
+            match &spec.tag {
+                Some(t) => {
+                    buf.push(1);
+                    write_str(&mut buf, t);
+                }
+                None => buf.push(0),
+            }
+            match &spec.base_input {
+                Some(b) => {
+                    buf.push(1);
+                    write_str(&mut buf, b);
+                }
+                None => buf.push(0),
+            }
+            write_count(&mut buf, spec.entrypoint.len());
+            for arg in &spec.entrypoint {
+                write_str(&mut buf, arg);
+            }
+            write_count(&mut buf, spec.cmd.len());
+            for arg in &spec.cmd {
+                write_str(&mut buf, arg);
+            }
+            write_count(&mut buf, spec.env.len());
+            for (k, v) in &spec.env {
+                write_str(&mut buf, k);
+                write_str(&mut buf, v);
+            }
+            match &spec.workdir {
+                Some(w) => {
+                    buf.push(1);
+                    write_str(&mut buf, w);
+                }
+                None => buf.push(0),
+            }
+            match &spec.user {
+                Some(u) => {
+                    buf.push(1);
+                    write_str(&mut buf, u);
+                }
+                None => buf.push(0),
+            }
+            write_count(&mut buf, spec.labels.len());
+            for (k, v) in &spec.labels {
+                write_str(&mut buf, k);
+                write_str(&mut buf, v);
+            }
+            write_count(&mut buf, spec.exposed_ports.len());
+            for p in &spec.exposed_ports {
+                write_str(&mut buf, p);
+            }
         }
 
         write_count(&mut buf, self.inputs.len());
@@ -694,5 +754,33 @@ mod tests {
         let regular = Action::builder("a", ["./t"]).build();
         let test = Action::builder("a", ["./t"]).test_action().build();
         assert_ne!(action_digest(&regular), action_digest(&test));
+    }
+
+    #[test]
+    fn oci_spec_changes_the_key() {
+        let make = |tag: Option<&str>| {
+            Action::builder("img", Vec::<String>::new())
+                .source_input("f", "etc/app.txt", Digest::of(b"hello"))
+                .output("out", "app.oci.tar")
+                .oci_image(OciImageSpec {
+                    os: "linux".to_owned(),
+                    arch: "amd64".to_owned(),
+                    tag: tag.map(str::to_owned),
+                    base_input: None,
+                    entrypoint: vec!["/bin/app".to_owned()],
+                    cmd: vec![],
+                    env: std::collections::BTreeMap::new(),
+                    workdir: None,
+                    user: None,
+                    labels: std::collections::BTreeMap::new(),
+                    exposed_ports: vec![],
+                })
+                .build()
+        };
+        assert_ne!(
+            action_digest(&make(Some("v1"))),
+            action_digest(&make(Some("v2")))
+        );
+        assert_ne!(action_digest(&make(Some("v1"))), action_digest(&make(None)));
     }
 }

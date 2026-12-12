@@ -8,8 +8,10 @@
 
 ## Priority 0 — correctness and trust
 
-- [ ] Expand cold-versus-warm correctness-neutrality verification across representative
-      Cargo and pnpm pipelines, including content reverts and interrupted warm-state commits.
+- [ ] Expand cold-versus-warm correctness-neutrality verification to large external npm and
+      multi-crate crates.io dependency graphs (single-workspace Cargo edits, reverts, feature
+      toggles, interrupted/corrupt warm manifests, and pnpm edit/revert neutrality are verified in
+      `crates/anneal-analysis/tests/snapshot_neutrality.rs`).
 
 ## Priority 1 — production operation
 
@@ -20,7 +22,6 @@
 
 - [ ] Add stable diagnostic codes and actionable undeclared-input messages based on behavior
       the current sandbox can actually report.
-- [ ] Add detailed per-run byte transfer and remote-vs-local cache hit breakdown telemetry.
 
 ## Performance and CI
 
@@ -34,8 +35,8 @@
       workspaces as the sole percentage gate.
 - [ ] Design portable ecosystem stores for cross-machine Cargo and pnpm reuse; do not transport
       `target/` or `node_modules` working snapshots.
-- [ ] Add native S3/R2 (SigV4) or GitHub Actions cache backends alongside the built-in
-      `anneal cache serve` HTTP server.
+- [ ] Add native S3/R2 (SigV4) cache backend alongside the built-in `anneal cache serve` HTTP
+      server and GitHub Actions Cache v2 (`--remote-cache gha`) backend.
 
 Current benchmark methodology and indicative measurements live in
 [`docs/benchmarks/current.md`](docs/benchmarks/current.md).

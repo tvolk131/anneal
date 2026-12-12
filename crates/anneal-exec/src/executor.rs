@@ -53,6 +53,9 @@ pub struct ActionResult {
     pub outputs: BTreeMap<String, Digest>,
     /// Whether this result was served from the action cache (no re-execution).
     pub cache_hit: bool,
+    /// Whether this cache hit was hydrated from the remote cache rather than
+    /// already present in the local `.anneal/store/`.
+    pub remote_cache_hit: bool,
     /// Producing platform, enforcement grade, and computed tier (§2.8). Present
     /// on successful runs and on cache hits whose entry recorded it; `None` on
     /// failures and pre-provenance cache entries.
@@ -84,6 +87,7 @@ impl ActionResult {
             test_exit_code: None,
             outputs: BTreeMap::new(),
             cache_hit: false,
+            remote_cache_hit: false,
             provenance: None,
             skipped_dependency: Some(root),
             failure_output: None,
@@ -191,10 +195,16 @@ impl LocalExecutor {
         }
     }
 
-    /// Attach a content-addressed HTTP remote cache.
+    /// Attach a content-addressed remote cache (HTTP or GitHub Actions).
     pub fn with_remote_cache(mut self, config: RemoteCacheConfig) -> Self {
         self.remote = Some(RemoteCache::new(config));
         self
+    }
+
+    /// Snapshot of remote cache transfer & hit/miss telemetry, if a remote cache
+    /// is attached.
+    pub fn remote_cache_stats(&self) -> Option<crate::RemoteCacheStats> {
+        self.remote.as_ref().map(RemoteCache::stats)
     }
 
     /// Enable the §2.8 enforcement floor: sealed execution fails on any platform
@@ -210,6 +220,17 @@ impl LocalExecutor {
     /// The provenance of a run executed here, now: host platform, the sealed
     /// enforcement grade this host delivers, and the action's computed tier.
     fn provenance_for(&self, action: &Action) -> Provenance {
+        if action.oci_spec().is_some() {
+            // Pure in-process CAS-to-CAS deterministic packager: zero host
+            // filesystem reads, zero subprocesses, zero network — structurally
+            // enforced and promotable on every platform.
+            return Provenance {
+                platform: trust::host_platform(),
+                grade: EnforcementGrade::Enforced,
+                tier: trust::CacheTier::Promotable,
+                warm_state: false,
+            };
+        }
         let grade = sandbox::sealed_enforcement_grade();
         let warm_state = action
             .state_owner()
@@ -225,7 +246,10 @@ impl LocalExecutor {
     /// Fail sealed execution when the platform grade is below the configured floor
     /// or when a host-probed (unpinned) toolchain is attached under `--require-enforced`.
     fn check_enforcement_floor(&self, action: &Action) -> Result<(), ExecError> {
-        if !self.require_enforced || !matches!(action.execution_mode(), ExecutionMode::Sealed) {
+        if !self.require_enforced
+            || !matches!(action.execution_mode(), ExecutionMode::Sealed)
+            || action.oci_spec().is_some()
+        {
             return Ok(());
         }
         let grade = sandbox::sealed_enforcement_grade();
@@ -398,6 +422,7 @@ impl LocalExecutor {
                         test_exit_code: None,
                         outputs: BTreeMap::from([(out_name, expected_digest)]),
                         cache_hit: true,
+                        remote_cache_hit: false,
                         provenance: Some(self.provenance_for(action)),
                         skipped_dependency: None,
                         failure_output: None,
@@ -411,6 +436,7 @@ impl LocalExecutor {
                                 test_exit_code: None,
                                 outputs: BTreeMap::from([(out_name, expected_digest)]),
                                 cache_hit: true,
+                                remote_cache_hit: true,
                                 provenance: Some(self.provenance_for(action)),
                                 skipped_dependency: None,
                                 failure_output: None,
@@ -438,6 +464,7 @@ impl LocalExecutor {
                             test_exit_code: stored.test_exit_code,
                             outputs: stored.outputs,
                             cache_hit: true,
+                            remote_cache_hit: false,
                             provenance: stored.provenance,
                             skipped_dependency: None,
                             failure_output: None,
@@ -460,6 +487,7 @@ impl LocalExecutor {
                                         test_exit_code: stored.test_exit_code,
                                         outputs: stored.outputs,
                                         cache_hit: true,
+                                        remote_cache_hit: true,
                                         provenance: stored.provenance,
                                         skipped_dependency: None,
                                         failure_output: None,
@@ -545,6 +573,7 @@ impl LocalExecutor {
                 test_exit_code: None,
                 outputs: BTreeMap::from([(out_name, cas_digest)]),
                 cache_hit: false,
+                remote_cache_hit: false,
                 provenance: Some(provenance),
                 skipped_dependency: None,
                 failure_output: None,
@@ -733,6 +762,7 @@ impl LocalExecutor {
             test_exit_code,
             outputs,
             cache_hit: false,
+            remote_cache_hit: false,
             provenance,
             skipped_dependency: None,
             failure_output,
@@ -958,6 +988,7 @@ impl LocalExecutor {
             test_exit_code,
             outputs,
             cache_hit: false,
+            remote_cache_hit: false,
             provenance,
             skipped_dependency: None,
             failure_output,
@@ -1173,6 +1204,7 @@ impl Executor for LocalExecutor {
                         test_exit_code: stored.test_exit_code,
                         outputs: stored.outputs,
                         cache_hit: true,
+                        remote_cache_hit: false,
                         provenance: stored.provenance,
                         skipped_dependency: None,
                         failure_output: None,
@@ -1193,6 +1225,7 @@ impl Executor for LocalExecutor {
                                 test_exit_code: stored.test_exit_code,
                                 outputs: stored.outputs,
                                 cache_hit: true,
+                                remote_cache_hit: true,
                                 provenance: stored.provenance,
                                 skipped_dependency: None,
                                 failure_output: None,
@@ -1210,7 +1243,36 @@ impl Executor for LocalExecutor {
             }
         }
 
-        let result = if warm_eligible {
+        let result = if let Some(spec) = action.oci_spec() {
+            let out_name = action
+                .outputs()
+                .keys()
+                .next()
+                .cloned()
+                .expect("validated oci_image has one output");
+            match crate::oci::build_oci_image(spec, action, self.store.cas()) {
+                Ok(digest) => ActionResult {
+                    exit_code: 0,
+                    test_exit_code: None,
+                    outputs: BTreeMap::from([(out_name, digest)]),
+                    cache_hit: false,
+                    remote_cache_hit: false,
+                    provenance: Some(self.provenance_for(action)),
+                    skipped_dependency: None,
+                    failure_output: None,
+                },
+                Err(msg) => ActionResult {
+                    exit_code: 1,
+                    test_exit_code: None,
+                    outputs: BTreeMap::new(),
+                    cache_hit: false,
+                    remote_cache_hit: false,
+                    provenance: Some(self.provenance_for(action)),
+                    skipped_dependency: None,
+                    failure_output: Some(msg),
+                },
+            }
+        } else if warm_eligible {
             self.run_warm(action, save_owner)?
         } else {
             let root = self.sandbox_root(&key);

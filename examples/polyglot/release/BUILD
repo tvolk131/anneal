@@ -10,6 +10,22 @@ tar_pkg(
     prefix = "polyglot-release",
 )
 
+oci_image(
+    name = "image",
+    deps = {
+        "//api:api[bin:api-server]": "usr/local/bin/api-server",
+        "//web:web[build]": "srv/web",
+        "//config:app_config": "etc/polyglot/app.json",
+    },
+    entrypoint = ["/usr/local/bin/api-server"],
+    cmd = ["--health"],
+    env = {"POLYGLOT_CONFIG": "/etc/polyglot/app.json"},
+    workdir = "/srv/web",
+    exposed_ports = ["8080/tcp"],
+    labels = {"org.opencontainers.image.title": "anneal-polyglot-demo"},
+    tag = "polyglot-demo:latest",
+)
+
 command_test(
     name = "smoke",
     deps = ["//release:bundle"],

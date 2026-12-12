@@ -76,26 +76,9 @@ pub(crate) fn probe_host_toolchain(
         }
     }
 
-    // On Linux, host-probed binaries dynamically link against the system dynamic
-    // loader and shared libraries (`/lib`, `/lib64`, `/usr/lib`, ...). Without
-    // mounting these read-only inside `bubblewrap`, `execvp` fails with ENOENT.
-    // Host-probed toolchains remain structurally capped at `CacheTier::Local` and
-    // rejected under `--require-enforced`.
     #[cfg(target_os = "linux")]
-    for sys_root in [
-        "/bin",
-        "/lib",
-        "/lib64",
-        "/usr/lib",
-        "/usr/lib64",
-        "/usr/libexec",
-        "/etc/alternatives",
-        "/etc/ld.so.cache",
-    ] {
-        let p = PathBuf::from(sys_root);
-        if p.exists() {
-            push_unique(&mut roots, p);
-        }
+    for p in linux_system_lib_roots() {
+        push_unique(&mut roots, p);
     }
 
     roots.sort();
@@ -104,6 +87,88 @@ pub(crate) fn probe_host_toolchain(
     let tc = Toolchain::new(name, identity, bin_dirs, roots)
         .map_err(|e| RuleError::Message(format!("invalid host toolchain `{name}`: {e}")))?;
     Ok((tc, host_toolchain_env(name)))
+}
+
+/// Resolve standard OS POSIX base utilities (`/bin`, `/usr/bin`) for Tier 2
+/// (`anneal.toml`) pinned workspaces where the user pinned language compilers
+/// without Nix. Strictly restricted to standard system paths (`/bin`, `/usr/bin`)
+/// — never searches arbitrary user `PATH` directories.
+pub(crate) fn system_posix_runtime(tools: &[&str]) -> Result<Toolchain, RuleError> {
+    let std_bins = [Path::new("/bin"), Path::new("/usr/bin")];
+    let mut bin_dirs: Vec<PathBuf> = Vec::new();
+    let mut roots: Vec<PathBuf> = Vec::new();
+
+    for tool in tools {
+        let found = std_bins
+            .iter()
+            .map(|d| d.join(tool))
+            .find(|p| p.is_file())
+            .ok_or_else(|| {
+                RuleError::Message(format!(
+                    "system posix-runtime could not find `{tool}` in /bin or /usr/bin; \
+                     declare `[toolchains.posix-runtime]` in `anneal.toml` or pass `--host-toolchains`"
+                ))
+            })?;
+        if let Some(parent) = found.parent() {
+            push_unique(&mut bin_dirs, parent.to_path_buf());
+            push_unique(&mut roots, parent.to_path_buf());
+        }
+        if let Ok(canon) = fs::canonicalize(&found) {
+            if let Some(canon_parent) = canon.parent() {
+                let mount_root = canon_parent
+                    .parent()
+                    .filter(|p| *p != Path::new("/"))
+                    .unwrap_or(canon_parent)
+                    .to_path_buf();
+                push_unique(&mut roots, mount_root);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    for p in linux_system_lib_roots() {
+        push_unique(&mut roots, p);
+    }
+
+    roots.sort();
+    let mut sorted_tools: Vec<&str> = tools.to_vec();
+    sorted_tools.sort_unstable();
+    sorted_tools.dedup();
+    let identity = format!(
+        "sys-posix:{}-{};tools={}",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        sorted_tools.join(",")
+    );
+    Toolchain::new("posix-runtime", identity, bin_dirs, roots)
+        .map_err(|e| RuleError::Message(format!("invalid system posix-runtime: {e}")))
+}
+
+/// Standard Linux read-only system roots required for dynamically linked binaries
+/// (including official upstream tarballs of Rust, Node, Go, uv) inside `bubblewrap`.
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_system_lib_roots() -> Vec<PathBuf> {
+    [
+        "/bin",
+        "/usr/bin",
+        "/lib",
+        "/lib64",
+        "/usr/lib",
+        "/usr/lib64",
+        "/usr/libexec",
+        "/etc/alternatives",
+        "/etc/ld.so.cache",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .filter(|p| p.exists())
+    .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub(crate) fn linux_system_lib_roots() -> Vec<PathBuf> {
+    Vec::new()
 }
 
 pub(crate) fn host_toolchain_env(name: &str) -> BTreeMap<String, String> {
@@ -183,7 +248,7 @@ fn tool_fingerprint(tool: &str, path: &Path) -> String {
     }
 }
 
-fn host_developer_dir() -> Option<PathBuf> {
+pub(crate) fn host_developer_dir() -> Option<PathBuf> {
     if !cfg!(target_os = "macos") {
         return None;
     }

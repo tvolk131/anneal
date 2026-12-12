@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::toolchain_cmd::{self, AddOptions};
+
 const SKIP_DIRS: &[&str] = &[
     ".git",
     ".anneal",
@@ -19,7 +21,121 @@ const SKIP_DIRS: &[&str] = &[
     "build",
 ];
 
-pub fn run(root: &Path, dry_run: bool) -> Result<i32, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedToolchain {
+    pub preset: String,
+    pub version: String,
+    pub source: String,
+}
+
+pub fn detect_toolchain_hints(root: &Path) -> Vec<DetectedToolchain> {
+    let mut hints = Vec::new();
+
+    // Rust: `rust-toolchain.toml` or `rust-toolchain`
+    if let Ok(text) = fs::read_to_string(root.join("rust-toolchain.toml")) {
+        if let Ok(val) = text.parse::<toml::Value>() {
+            if let Some(ch) = val
+                .get("toolchain")
+                .and_then(|t| t.get("channel"))
+                .and_then(|c| c.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                hints.push(DetectedToolchain {
+                    preset: "rust".to_owned(),
+                    version: ch.to_owned(),
+                    source: "rust-toolchain.toml".to_owned(),
+                });
+            }
+        }
+    } else if let Ok(text) = fs::read_to_string(root.join("rust-toolchain")) {
+        if let Some(ch) = text.lines().next().map(str::trim).filter(|s| !s.is_empty()) {
+            hints.push(DetectedToolchain {
+                preset: "rust".to_owned(),
+                version: ch.to_owned(),
+                source: "rust-toolchain".to_owned(),
+            });
+        }
+    }
+
+    // Node: `.node-version` or `.nvmrc`
+    for file in [".node-version", ".nvmrc"] {
+        if let Ok(text) = fs::read_to_string(root.join(file)) {
+            if let Some(raw) = text.lines().next().map(str::trim).filter(|s| !s.is_empty()) {
+                let ver = raw.strip_prefix('v').unwrap_or(raw);
+                if ver.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                    hints.push(DetectedToolchain {
+                        preset: "node".to_owned(),
+                        version: ver.to_owned(),
+                        source: file.to_owned(),
+                    });
+                    break;
+                }
+            }
+        }
+    }
+
+    // pnpm: root or immediate subdir `package.json` `"packageManager": "pnpm@10.6.0"`
+    let mut pkg_candidates = vec![root.join("package.json")];
+    if let Ok(rd) = fs::read_dir(root) {
+        for entry in rd.flatten() {
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                let name = entry.file_name();
+                if let Some(s) = name.to_str() {
+                    if !s.starts_with('.') && !SKIP_DIRS.contains(&s) {
+                        pkg_candidates.push(entry.path().join("package.json"));
+                    }
+                }
+            }
+        }
+    }
+    for pkg_path in pkg_candidates {
+        if let Ok(text) = fs::read_to_string(&pkg_path) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(pm) = val.get("packageManager").and_then(|v| v.as_str()) {
+                    if let Some(ver) = pm.strip_prefix("pnpm@") {
+                        let clean = ver.split('+').next().unwrap_or(ver).trim();
+                        if !clean.is_empty() {
+                            let rel = pkg_path
+                                .strip_prefix(root)
+                                .unwrap_or(&pkg_path)
+                                .display()
+                                .to_string();
+                            hints.push(DetectedToolchain {
+                                preset: "pnpm".to_owned(),
+                                version: clean.to_owned(),
+                                source: rel,
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Go: `go.mod` `go 1.24.1`
+    if let Ok(text) = fs::read_to_string(root.join("go.mod")) {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("go ") {
+                let ver = rest.trim();
+                if ver.split('.').count() >= 3 {
+                    hints.push(DetectedToolchain {
+                        preset: "go".to_owned(),
+                        version: ver.to_owned(),
+                        source: "go.mod".to_owned(),
+                    });
+                }
+                break;
+            }
+        }
+    }
+
+    hints
+}
+
+pub fn run(root: &Path, dry_run: bool, pin_toolchains: bool) -> Result<i32, String> {
     let mut planned: BTreeMap<PathBuf, String> = BTreeMap::new();
 
     // Scan root + immediate subdirectories (up to depth 2) for Cargo / pnpm / Nickel.
@@ -130,6 +246,37 @@ pub fn run(root: &Path, dry_run: bool) -> Result<i32, String> {
         .unwrap_or(false);
     if !has_anneal_ignore {
         println!("note: add `.anneal/` to `.gitignore` so local build state stays untracked");
+    }
+
+    let hints = detect_toolchain_hints(root);
+    if !hints.is_empty() {
+        if pin_toolchains && !dry_run {
+            for hint in &hints {
+                println!(
+                    "pinning detected toolchain `{} {}` (from {})...",
+                    hint.preset, hint.version, hint.source
+                );
+                toolchain_cmd::add(
+                    root,
+                    AddOptions {
+                        preset: hint.preset.clone(),
+                        version: hint.version.clone(),
+                        platforms: Vec::new(),
+                    },
+                )?;
+            }
+        } else {
+            println!("detected toolchain version hints:");
+            for hint in &hints {
+                println!(
+                    "  anneal toolchain add {} {}   # from {}",
+                    hint.preset, hint.version, hint.source
+                );
+            }
+            if !pin_toolchains {
+                println!("tip: re-run with `anneal init --pin-toolchains` or run the commands above to pin them in anneal.toml");
+            }
+        }
     }
 
     if dry_run {
