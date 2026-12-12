@@ -66,15 +66,10 @@ pub(crate) fn probe_host_toolchain(
         }
     }
 
-    // For rustup-managed host `rust`, mount RUSTUP_HOME and macOS SDK so Seatbelt allows execution.
+    // For rustup-managed host `rust`, mount RUSTUP_HOME and macOS SDK so Seatbelt/bwrap allow execution.
     if name == "rust" {
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            let rustup = std::env::var_os("RUSTUP_HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join(".rustup"));
-            if rustup.is_dir() {
-                push_unique(&mut roots, rustup);
-            }
+        if let Some(rustup) = host_rustup_home() {
+            push_unique(&mut roots, rustup);
         }
         if let Some(dev_dir) = host_developer_dir() {
             push_unique(&mut roots, dev_dir);
@@ -94,6 +89,7 @@ pub(crate) fn probe_host_toolchain(
         "/usr/lib",
         "/usr/lib64",
         "/usr/libexec",
+        "/etc/alternatives",
         "/etc/ld.so.cache",
     ] {
         let p = PathBuf::from(sys_root);
@@ -113,6 +109,17 @@ pub(crate) fn probe_host_toolchain(
 pub(crate) fn host_toolchain_env(name: &str) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     if name == "rust" {
+        if let Some(rustup) = host_rustup_home() {
+            env.insert(
+                "RUSTUP_HOME".to_owned(),
+                rustup.to_string_lossy().into_owned(),
+            );
+        }
+        if let Ok(tc) = std::env::var("RUSTUP_TOOLCHAIN") {
+            if !tc.is_empty() {
+                env.insert("RUSTUP_TOOLCHAIN".to_owned(), tc);
+            }
+        }
         if let Some(dev_dir) = host_developer_dir() {
             env.insert(
                 "DEVELOPER_DIR".to_owned(),
@@ -121,6 +128,13 @@ pub(crate) fn host_toolchain_env(name: &str) -> BTreeMap<String, String> {
         }
     }
     env
+}
+
+fn host_rustup_home() -> Option<PathBuf> {
+    let candidate = std::env::var_os("RUSTUP_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".rustup")))?;
+    candidate.is_dir().then_some(candidate)
 }
 
 fn find_on_host_path(tool: &str, include_std_bins: bool) -> Option<PathBuf> {

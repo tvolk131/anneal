@@ -42,7 +42,9 @@ use anneal_core::{Digest, Sha512Digest};
 
 use crate::attrs::AttrValue;
 use crate::context::RuleContext;
-use crate::providers::{route_data_inputs, Artifact, ArtifactSource, FileSet, ProviderSet};
+use crate::providers::{
+    resolve_routed_deps, route_data_inputs, Artifact, ArtifactSource, FileSet, ProviderSet,
+};
 use crate::rule::{Analysis, Rule, RuleError};
 use crate::schema::{AttrSchema, AttrType};
 use crate::state::{PersistentStateDecl, StateActionExt, StateKind};
@@ -54,7 +56,7 @@ use crate::toolchain::{resolve_base_runtime, resolve_toolchain};
 /// to the consuming scripts, which read it by relative path.
 const SCHEMA: &[AttrSchema] = &[
     AttrSchema::optional("scripts", AttrType::Dict),
-    AttrSchema::optional("data", AttrType::LabelKeyedStringDict),
+    AttrSchema::optional("data", AttrType::LabelOrMap),
 ];
 
 /// The sandbox-relative pnpm store directory, kept inside the sandbox (rather than a
@@ -62,7 +64,7 @@ const SCHEMA: &[AttrSchema] = &[
 const STORE_DIR: &str = ".pnpm-store";
 
 /// Directories never treated as build inputs.
-const IGNORED_DIRS: &[&str] = &["node_modules", ".git", ".anneal"];
+const IGNORED_DIRS: &[&str] = &["node_modules", STORE_DIR, ".git", ".anneal"];
 
 pub struct PnpmWorkspace;
 
@@ -95,34 +97,60 @@ impl Rule for PnpmWorkspace {
                 )
             })?;
         let package_json = ctx.source_artifact(Path::new("package.json"))?;
+        let mut install_manifests = vec![package_json];
+        let mut state_paths = vec![PathBuf::from("node_modules"), PathBuf::from(STORE_DIR)];
+        if ctx.package_file_exists(Path::new("pnpm-workspace.yaml")) {
+            install_manifests.push(ctx.source_artifact(Path::new("pnpm-workspace.yaml"))?);
+            let member_manifests =
+                ctx.source_tree_filtered(Path::new("."), IGNORED_DIRS, |rel| {
+                    rel != Path::new("package.json")
+                        && rel.file_name() == Some(std::ffi::OsStr::new("package.json"))
+                })?;
+            for manifest in member_manifests {
+                if let Some(member_dir) = manifest.path.parent() {
+                    if !member_dir.as_os_str().is_empty() {
+                        let nm = member_dir.join("node_modules");
+                        if !state_paths.contains(&nm) {
+                            state_paths.push(nm);
+                        }
+                    }
+                }
+                install_manifests.push(manifest);
+            }
+        }
 
         let lockfile_text = ctx.read_package_file(Path::new("pnpm-lock.yaml"))?;
         let npm_deps = parse_pnpm_lock_packages(&lockfile_text)?;
 
         let label = ctx.label().clone();
-        // node_modules + store is **phase-separated** state:
+        // node_modules (+ member node_modules) + store is **phase-separated** state:
         // produced by exactly one action (install), consumed read-only by every
         // script.
         let modules_state = ctx.declare_state(PersistentStateDecl {
             namespace: "pnpm-node-modules",
-            shard: modules_state_shard(&toolchain, &runtime, source_digest(&lockfile), ctx),
+            shard: modules_state_shard(
+                &toolchain,
+                &runtime,
+                source_digest(&lockfile),
+                &install_manifests,
+                ctx,
+            ),
             kind: StateKind::PhaseSeparated,
-            paths: vec![PathBuf::from("node_modules"), PathBuf::from(STORE_DIR)],
+            paths: state_paths.clone(),
         })?;
 
         let mut actions = Vec::new();
 
         // --- fixed-output fetch actions for external npm tarballs (SHA-512 SRI pinned) ---
-        for (idx, dep) in npm_deps.iter().enumerate() {
-            let output_path = PathBuf::from(format!(".anneal/fetch/npm-{idx}.tgz"));
-            let fetch = Action::builder(
-                format!("pnpm_workspace fetch {}", dep.pkg_id),
-                Vec::<String>::new(),
-            )
-            .output("tgz", output_path)
-            .platform_independent()
-            .fetch_sha512(dep.url.clone(), dep.integrity)
-            .try_build()?;
+        // Scoped by `label` so two `pnpm_workspace` targets sharing a package never collide
+        // on action name in the scheduler; the constant output path keeps their FOD cache
+        // keys identical so the downloaded tarball is shared across targets.
+        for dep in &npm_deps {
+            let fetch = Action::builder(fetch_action_name(&label, dep), Vec::<String>::new())
+                .output("tgz", PathBuf::from(".anneal/fetch/npm.tgz"))
+                .platform_independent()
+                .fetch_sha512(dep.url.clone(), dep.integrity)
+                .try_build()?;
             actions.push(fetch);
         }
 
@@ -137,14 +165,17 @@ impl Rule for PnpmWorkspace {
             install = install.dependency_input(
                 format!("npm:{idx}"),
                 format!(".anneal-npm/{idx}.tgz"),
-                format!("pnpm_workspace fetch {}", dep.pkg_id),
+                fetch_action_name(&label, dep),
                 "tgz",
             );
+        }
+        for manifest in &install_manifests {
+            install = add_source(install, manifest);
         }
         // pnpm may atomically refresh the lockfile (and in fetch mode we rewrite the
         // sandbox copy to point `tarball` at the fetched local `.tgz` blobs). Give it a
         // private writable copy while keeping the lockfile digest in the action key.
-        let install = add_writable_source(add_source(install, &package_json), &lockfile)
+        let install = add_writable_source(install, &lockfile)
             .configured(ctx.config().clone(), Vec::new())
             .produce_state(&modules_state)?
             .try_build()?;
@@ -152,14 +183,16 @@ impl Rule for PnpmWorkspace {
 
         // --- per-script actions: read node_modules; NonCacheable unless deterministic=True ---
         let mut provided: Vec<Artifact> = Vec::new();
+        let mut groups: std::collections::BTreeMap<String, FileSet> =
+            std::collections::BTreeMap::new();
         if let Some(scripts) = ctx.attrs().dict_opt("scripts")? {
             // Scripts need the actual source to run; install does not.
             let sources = ctx.source_tree(Path::new("."), IGNORED_DIRS)?;
             // Plain-path `data` routing: each routed file/tree is a direct input to the
-            // consuming scripts at its per-edge destination.
-            let routed = resolve_data(ctx)?;
+            // consuming scripts at its natural or per-edge destination path.
+            let routed = resolve_routed_deps(ctx, "data", "pnpm_workspace")?;
 
-            for (script_index, (name, spec)) in scripts.iter().enumerate() {
+            for (name, spec) in scripts {
                 let spec = spec.as_dict().ok_or_else(|| {
                     RuleError::Message(format!("pnpm_workspace: scripts[{name:?}] must be a table"))
                 })?;
@@ -185,14 +218,16 @@ impl Rule for PnpmWorkspace {
 
                 match kind {
                     "test" => {
-                        let results_path =
-                            PathBuf::from(format!(".anneal/pnpm-tests/{script_index}/results.txt"));
                         let action = route_data_inputs(
                             with_sources(
                                 with_env(
                                     Action::builder(
                                         format!("pnpm_workspace test {label} {name}"),
-                                        test_command(name, &results_path),
+                                        vec![
+                                            "sh".to_owned(),
+                                            "-c".to_owned(),
+                                            format!("exec node \"$(command -v pnpm)\" run {name}"),
+                                        ],
                                     ),
                                     &toolchain,
                                     &runtime,
@@ -201,7 +236,7 @@ impl Rule for PnpmWorkspace {
                             ),
                             &routed,
                         )
-                        .output("results.txt", results_path)
+                        .test_action()
                         .configured(ctx.config().clone(), Vec::new())
                         .read_state(&modules_state)?
                         .cache_policy(policy)
@@ -209,16 +244,34 @@ impl Rule for PnpmWorkspace {
                         actions.push(action);
                     }
                     "build" => {
-                        let outs: Vec<String> = spec
-                            .get("outputs")
-                            .and_then(AttrValue::as_string_list)
-                            .map(<[String]>::to_vec)
-                            .unwrap_or_default();
-                        let out_dirs: Vec<String> = spec
-                            .get("output_dirs")
-                            .and_then(AttrValue::as_string_list)
-                            .map(<[String]>::to_vec)
-                            .unwrap_or_default();
+                        let outs: Vec<String> = match spec.get("outputs") {
+                            None => Vec::new(),
+                            Some(v) => v
+                                .as_string_list()
+                                .ok_or_else(|| {
+                                    RuleError::Message(format!(
+                                        "pnpm_workspace: scripts[{name:?}].outputs must be a list of strings"
+                                    ))
+                                })?
+                                .to_vec(),
+                        };
+                        let out_dirs: Vec<String> = match spec.get("output_dirs") {
+                            None => Vec::new(),
+                            Some(v) => v
+                                .as_string_list()
+                                .ok_or_else(|| {
+                                    RuleError::Message(format!(
+                                        "pnpm_workspace: scripts[{name:?}].output_dirs must be a list of strings"
+                                    ))
+                                })?
+                                .to_vec(),
+                        };
+                        if outs.is_empty() && out_dirs.is_empty() {
+                            return Err(RuleError::Message(format!(
+                                "pnpm_workspace: scripts[{name:?}] with kind \"build\" must declare \
+                                 at least one entry in `outputs` or `output_dirs`"
+                            )));
+                        }
                         let action_id = format!("pnpm_workspace build {label} {name}");
                         let mut builder = route_data_inputs(
                             with_sources(
@@ -238,27 +291,40 @@ impl Rule for PnpmWorkspace {
                             ),
                             &routed,
                         );
+                        let mut script_provided = Vec::new();
                         for out in &outs {
                             builder = builder.output(out.clone(), PathBuf::from(out));
-                            provided.push(Artifact {
+                            let art = Artifact {
                                 path: PathBuf::from(out),
                                 source: ArtifactSource::Output {
                                     action: action_id.clone(),
                                     name: out.clone(),
                                 },
                                 kind: ArtifactKind::File,
-                            });
+                            };
+                            script_provided.push(art.clone());
+                            provided.push(art);
                         }
                         for dir in &out_dirs {
                             builder = builder.output_tree(dir.clone(), PathBuf::from(dir));
-                            provided.push(Artifact {
+                            let art = Artifact {
                                 path: PathBuf::from(dir),
                                 source: ArtifactSource::Output {
                                     action: action_id.clone(),
                                     name: dir.clone(),
                                 },
                                 kind: ArtifactKind::Tree,
-                            });
+                            };
+                            script_provided.push(art.clone());
+                            provided.push(art);
+                        }
+                        if !script_provided.is_empty() {
+                            groups.insert(
+                                name.clone(),
+                                FileSet {
+                                    files: script_provided,
+                                },
+                            );
                         }
                         let action = builder
                             .configured(ctx.config().clone(), Vec::new())
@@ -277,29 +343,17 @@ impl Rule for PnpmWorkspace {
             }
         }
 
-        let providers = if provided.is_empty() {
+        let providers = if provided.is_empty() && groups.is_empty() {
             ProviderSet::default()
         } else {
             ProviderSet {
-                files: Some(FileSet { files: provided }),
+                files: (!provided.is_empty()).then_some(FileSet { files: provided }),
+                groups,
             }
         };
 
         Ok(Analysis { actions, providers })
     }
-}
-
-/// The shell command for a `test`-kind script: run it, capture stdout+stderr to
-/// `results.txt`, record the inner exit code, and **always exit 0** so a test failure is
-/// recorded data (parsed by `anneal-test`), not a lost action error.
-fn test_command(script: &str, results_path: &Path) -> Vec<String> {
-    let body = format!(
-        "node \"$(command -v pnpm)\" run {script} > {} 2>&1; code=$?\n\
-         printf 'ANNEAL_TEST_EXIT=%s\\n' \"$code\" >> {}\n",
-        results_path.display(),
-        results_path.display()
-    );
-    vec!["sh".to_owned(), "-c".to_owned(), body]
 }
 
 /// Apply the shared environment: the toolchains (whose bin dirs compose into PATH at
@@ -324,51 +378,6 @@ fn with_sources(mut builder: ActionBuilder, sources: &[Artifact]) -> ActionBuild
         };
     }
     builder
-}
-
-/// Resolve the `data` routing (plain-path, §4): each `{ "//dep": "dest" }` entry becomes the
-/// dep's single provided file re-pathed to `dest`. The result is attached as a **direct input
-/// to the consuming scripts** (not install). M1 routes a single file per edge; a multi-file
-/// provider is a deferred (tree-artifact) case.
-fn resolve_data(ctx: &RuleContext) -> Result<Vec<Artifact>, RuleError> {
-    let mut routed = Vec::new();
-    for (dep_label, dest) in ctx.attrs().label_keyed_strings_opt("data")? {
-        let dep = ctx
-            .deps()
-            .iter()
-            .find(|d| &d.label == dep_label)
-            .ok_or_else(|| {
-                RuleError::Message(format!(
-                    "pnpm_workspace: data dependency {dep_label} was not resolved"
-                ))
-            })?;
-        let files = dep
-            .providers
-            .files
-            .as_ref()
-            .map(|fs| fs.files.as_slice())
-            .unwrap_or(&[]);
-        match files {
-            [one] => routed.push(Artifact {
-                path: PathBuf::from(dest),
-                source: one.source.clone(),
-                kind: one.kind,
-            }),
-            [] => {
-                return Err(RuleError::Message(format!(
-                    "pnpm_workspace: data dependency {dep_label} provides no files to route"
-                )))
-            }
-            many => {
-                return Err(RuleError::Message(format!(
-                    "pnpm_workspace: data dependency {dep_label} provides {} files; plain-path \
-                     routing needs exactly one (multi-file routing is deferred)",
-                    many.len()
-                )))
-            }
-        }
-    }
-    Ok(routed)
 }
 
 /// Add a single resolved source artifact as a content-addressed input at its own path.
@@ -399,22 +408,35 @@ fn source_digest(artifact: &Artifact) -> Digest {
 }
 
 /// The `pnpm-node-modules` state shard — `(toolchain, runtime, pnpm-lock.yaml,
-/// platform)` (§6 of the pnpm doc). The toolchain term is the canonical
-/// `/nix/store/...` identity for pnpm/node. **Node version is intentionally not a
-/// separate term**: with `--ignore-scripts` there is no install-time native
+/// install manifests, platform)` (§6 of the pnpm doc). The toolchain term is the
+/// canonical `/nix/store/...` identity for pnpm/node. **Node version is intentionally
+/// not a separate term**: with `--ignore-scripts` there is no install-time native
 /// compilation, so `node_modules` content does not depend on it.
 fn modules_state_shard(
     toolchain: &Toolchain,
     runtime: &Toolchain,
     lockfile: Digest,
+    install_manifests: &[Artifact],
     ctx: &RuleContext,
 ) -> Vec<String> {
-    vec![
+    let mut shard = vec![
         toolchain.identity().to_owned(),
         runtime.identity().to_owned(),
         lockfile.to_hex(),
         ctx.config().platform().target_triple().to_owned(),
-    ]
+    ];
+    for manifest in install_manifests {
+        shard.push(format!(
+            "{}={}",
+            manifest.path.to_string_lossy(),
+            source_digest(manifest).to_hex()
+        ));
+    }
+    shard
+}
+
+fn fetch_action_name(label: &anneal_core::Label, dep: &NpmDep) -> String {
+    format!("pnpm_workspace fetch {label} {}", dep.pkg_id)
 }
 
 /// One external npm package pinned in `pnpm-lock.yaml`'s `packages:` section.

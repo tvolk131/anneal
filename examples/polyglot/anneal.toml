@@ -1,0 +1,6 @@
+# Standalone polyglot showcase workspace for Anneal.
+#
+# By default, Anneal resolves toolchains from `ANNEAL_TOOLCHAIN_MANIFEST` (e.g.
+# inside `nix develop` or CI). Without Nix, run with `--host-toolchains` or pin
+# toolchains here via `anneal toolchain pin`.
+[toolchains]

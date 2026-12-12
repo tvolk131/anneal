@@ -221,6 +221,7 @@ fn remote_cache_uploads_promotable_file_and_tree_and_serves_fresh_executor() {
 
     let stored = StoredResult {
         exit_code: 0,
+        test_exit_code: None,
         outputs: BTreeMap::from([
             ("bin".to_owned(), file_digest),
             ("dist".to_owned(), tree_digest),
@@ -229,6 +230,7 @@ fn remote_cache_uploads_promotable_file_and_tree_and_serves_fresh_executor() {
             platform: "linux-x86_64".to_owned(),
             grade: EnforcementGrade::Enforced,
             tier: CacheTier::Promotable,
+            warm_state: false,
         }),
     };
 
@@ -278,11 +280,13 @@ fn trust_gate_refuses_to_upload_local_tier_entries() {
     let client = RemoteCache::new(RemoteCacheConfig::new(&server.base_url));
     let local_stored = StoredResult {
         exit_code: 0,
+        test_exit_code: None,
         outputs: BTreeMap::from([("out".to_owned(), blob)]),
         provenance: Some(Provenance {
             platform: "linux-x86_64".to_owned(),
             grade: EnforcementGrade::Enforced,
             tier: CacheTier::Local,
+            warm_state: true,
         }),
     };
     assert!(
@@ -317,11 +321,13 @@ fn poisoned_remote_blob_is_rejected_and_fails_open_to_local_execution() {
     let honest_digest = cas.put(b"honest").unwrap();
     let stored = StoredResult {
         exit_code: 0,
+        test_exit_code: None,
         outputs: BTreeMap::from([("out".to_owned(), honest_digest)]),
         provenance: Some(Provenance {
             platform: "linux-x86_64".to_owned(),
             grade: EnforcementGrade::Enforced,
             tier: CacheTier::Promotable,
+            warm_state: false,
         }),
     };
     let client = RemoteCache::new(RemoteCacheConfig::new(&server.base_url));
@@ -395,11 +401,13 @@ fn enforcement_floor_rejects_weak_remote_provenance() {
     // Manually seed a remote entry claiming LoudBestEffort provenance.
     let weak_entry = anneal_store::serialize_entry(&StoredResult {
         exit_code: 0,
+        test_exit_code: None,
         outputs: BTreeMap::from([("out".to_owned(), digest)]),
         provenance: Some(Provenance {
             platform: "macos-aarch64".to_owned(),
             grade: EnforcementGrade::LoudBestEffort,
             tier: CacheTier::Promotable,
+            warm_state: false,
         }),
     });
     server.put_raw(&format!("/blobs/{}", digest.to_hex()), b"weak".to_vec());
@@ -493,4 +501,97 @@ fn fixed_output_sha256_and_sha512_round_trip_through_remote_cache() {
         exec2.cas().get(out512).unwrap().as_deref(),
         Some(&payload512[..])
     );
+}
+
+#[test]
+fn incremental_reuses_promotable_remote_hit_and_hermetic_rejects_warm_local_hit() {
+    use anneal_core::{AxisValues, Configuration, ExecMode, Platform};
+
+    let server = MockServer::start(None);
+    let tmp = tempfile::tempdir().unwrap();
+    let producer_cas = Cas::open(tmp.path().join("producer-cas")).unwrap();
+    let out_digest = producer_cas.put(b"clean-output\n").unwrap();
+
+    let hermetic_cfg = Configuration::new(
+        Platform::new("host", "host"),
+        AxisValues {
+            exec_mode: ExecMode::Hermetic,
+            ..Default::default()
+        },
+    );
+    let incremental_cfg = Configuration::new(
+        Platform::new("host", "host"),
+        AxisValues {
+            exec_mode: ExecMode::Incremental,
+            ..Default::default()
+        },
+    );
+
+    let hermetic_action = support::shell_action("compile", "printf 'clean-output\\n' > out.txt")
+        .output("out", "out.txt")
+        .configured(hermetic_cfg, Vec::new())
+        .build();
+    let incremental_action = support::shell_action("compile", "printf 'clean-output\\n' > out.txt")
+        .output("out", "out.txt")
+        .configured(incremental_cfg, Vec::new())
+        .state_mutate(Digest::of(b"cargo-target"), vec!["target".into()])
+        .build();
+
+    // Shared semantic action key!
+    assert_eq!(
+        action_digest(&hermetic_action),
+        action_digest(&incremental_action)
+    );
+
+    // 1. Seed the remote cache with a Promotable Hermetic result.
+    let key = action_digest(&hermetic_action);
+    let client = RemoteCache::new(RemoteCacheConfig::new(&server.base_url));
+    let stored = StoredResult {
+        exit_code: 0,
+        test_exit_code: None,
+        outputs: BTreeMap::from([("out".to_owned(), out_digest)]),
+        provenance: Some(Provenance {
+            platform: "linux-x86_64".to_owned(),
+            grade: EnforcementGrade::Enforced,
+            tier: CacheTier::Promotable,
+            warm_state: false,
+        }),
+    };
+    assert!(client
+        .upload_action(&key, &hermetic_action, &stored, &producer_cas)
+        .unwrap());
+
+    // An Incremental build on a fresh machine hits that Promotable remote entry!
+    let dev_store = tempfile::tempdir().unwrap();
+    let dev_exec = LocalExecutor::new(dev_store.path().join(".anneal"))
+        .unwrap()
+        .with_remote_cache(RemoteCacheConfig::new(&server.base_url));
+    let hit = dev_exec.execute(&incremental_action).unwrap();
+    assert!(hit.success());
+    assert!(
+        hit.cache_hit,
+        "Incremental build must reuse Promotable remote cache hit"
+    );
+
+    // 2. Locally: an Incremental run writes warm_state=true; a subsequent Hermetic
+    //    run MUST reject the warm entry and re-verify cold, after which both
+    //    Hermetic and Incremental hit the clean entry.
+    let local_store = tempfile::tempdir().unwrap();
+    let local_exec = LocalExecutor::new(local_store.path().join(".anneal")).unwrap();
+    let warm_run = local_exec.execute(&incremental_action).unwrap();
+    assert!(warm_run.success() && !warm_run.cache_hit);
+    assert!(warm_run.provenance.as_ref().unwrap().warm_state);
+
+    let herm_run = local_exec.execute(&hermetic_action).unwrap();
+    assert!(herm_run.success());
+    assert!(
+        !herm_run.cache_hit,
+        "Hermetic run must NOT accept a warm-state local cache hit"
+    );
+    assert!(!herm_run.provenance.as_ref().unwrap().warm_state);
+
+    let herm_hit = local_exec.execute(&hermetic_action).unwrap();
+    assert!(herm_hit.cache_hit);
+    let inc_hit = local_exec.execute(&incremental_action).unwrap();
+    assert!(inc_hit.cache_hit);
 }

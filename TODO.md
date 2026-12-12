@@ -54,10 +54,11 @@ Current benchmark methodology and indicative measurements live in
 
 - [ ] Separate a cross-machine portable pnpm store from local `node_modules` working state.
 - [ ] Model lifecycle and native-build actions explicitly.
-- [ ] Add structured JavaScript test results and test-result policy.
+- [ ] Add structured JSON test-result parsers (Vitest/Jest/Mocha) and configurable test-result
+      policy alongside the built-in TAP v13/v14 and `node --test` parsers.
 - [ ] Add generated-package name-resolution routing after its dependency and tree-artifact
       requirements are explicit.
-- [ ] Add a meaningful snapshot-restore neutrality test using nontrivial dependencies.
+- [ ] Expand snapshot-restore neutrality verification to large external npm dependency graphs.
 
 ### Generic rules
 

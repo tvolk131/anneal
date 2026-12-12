@@ -25,12 +25,14 @@ use validate::{
     validate_path_env, validate_relative_path,
 };
 
-/// Whether an input or output artifact is a single regular file or a canonical
-/// content-addressed directory tree (stored in the CAS as an `anneal-tree-v1` manifest).
+/// Whether an input or output artifact is a single regular file, a read-only
+/// executable file (`0555` when staged), or a canonical content-addressed
+/// directory tree (stored in the CAS as an `anneal-tree-v1` manifest).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ArtifactKind {
     #[default]
     File,
+    Executable,
     Tree,
 }
 
@@ -38,6 +40,7 @@ impl ArtifactKind {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             ArtifactKind::File => "file",
+            ArtifactKind::Executable => "executable",
             ArtifactKind::Tree => "tree",
         }
     }
@@ -349,6 +352,12 @@ pub struct Action {
     /// — there is no inner tool. The pin carries the integrity guarantee, so
     /// the embedded root store is availability-only configuration.
     pub(crate) fetch_url: Option<String>,
+    /// Whether this action is a first-class test action. The executor runs its
+    /// command directly, captures combined stdout+stderr into CAS under
+    /// `TEST_RESULT_OUTPUT` (`"results.txt"`), records the inner process exit
+    /// code on [`ActionResult::test_exit_code`], and reports action exit 0 so
+    /// failing tests are recorded data rather than graph-aborting build errors.
+    pub(crate) is_test: bool,
 }
 
 impl Action {
@@ -376,6 +385,7 @@ impl Action {
                 platform_sensitive: true,
                 network: false,
                 fetch_url: None,
+                is_test: false,
             },
             toolchain_order: Vec::new(),
         }
@@ -405,6 +415,12 @@ impl Action {
 
     pub fn cache_policy(&self) -> CachePolicy {
         self.cache_policy
+    }
+
+    /// Whether this action is a first-class test action (executor captures
+    /// combined stdout+stderr and inner exit code as recorded test data).
+    pub fn is_test(&self) -> bool {
+        self.is_test
     }
 
     /// The configuration this action runs under (§3.3).

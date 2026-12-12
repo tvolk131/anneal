@@ -519,8 +519,9 @@ fn binary_only_workspace_builds_demands_and_runs_bin_unit_tests() {
         .get("results.txt")
         .expect("bin test-run captures results.txt");
     let text = String::from_utf8(exec.cas().get(digest).unwrap().unwrap()).unwrap();
-    assert!(
-        text.contains("ANNEAL_TEST_EXIT=0"),
+    assert_eq!(
+        test_results[run_idx].test_exit_code,
+        Some(0),
         "expected passing bin unit test; got:\n{text}"
     );
 }
@@ -591,8 +592,9 @@ fn doc_and_integration_tests_are_demanded_and_capture_results() {
             .get("results.txt")
             .expect("results.txt captured");
         let text = String::from_utf8(exec.cas().get(digest).unwrap().unwrap()).unwrap();
-        assert!(
-            text.contains("ANNEAL_TEST_EXIT=0"),
+        assert_eq!(
+            results[idx].test_exit_code,
+            Some(0),
             "{} should pass; got:\n{text}",
             test_set[idx].name()
         );
@@ -624,8 +626,9 @@ fn doc_and_integration_tests_are_demanded_and_capture_results() {
         .expect("results.txt captured on failure");
     let text = String::from_utf8(exec.cas().get(digest).unwrap().unwrap()).unwrap();
     assert!(
-        text.contains("ANNEAL_TEST_EXIT=") && !text.contains("ANNEAL_TEST_EXIT=0"),
-        "expected non-zero ANNEAL_TEST_EXIT; got:\n{text}"
+        matches!(results2[integ_idx].test_exit_code, Some(c) if c != 0),
+        "expected non-zero test_exit_code; got {:?}, output:\n{text}",
+        results2[integ_idx].test_exit_code
     );
 }
 
@@ -828,7 +831,7 @@ fn bin_matches_fixture() {
     let digest = results[integ_idx].outputs.get("results.txt").unwrap();
     let text = String::from_utf8(exec.cas().get(digest).unwrap().unwrap()).unwrap();
     assert!(
-        text.contains("ANNEAL_TEST_EXIT=0") && text.contains("bin_matches_fixture ... ok"),
+        results[integ_idx].test_exit_code == Some(0) && text.contains("bin_matches_fixture ... ok"),
         "expected CARGO_BIN_EXE + CARGO_MANIFEST_DIR integration test to pass; got:\n{text}"
     );
 }
@@ -914,8 +917,9 @@ fn multi_crate_workspace_uses_one_coarse_unit_compile_and_parallel_runs() {
         if action.name().contains("test-run") {
             let digest = res.outputs.get("results.txt").unwrap();
             let text = String::from_utf8(exec.cas().get(digest).unwrap().unwrap()).unwrap();
-            assert!(
-                text.contains("ANNEAL_TEST_EXIT=0"),
+            assert_eq!(
+                res.test_exit_code,
+                Some(0),
                 "{} did not pass:\n{text}",
                 action.name()
             );
@@ -1058,4 +1062,128 @@ fn cdylib_staticlib_and_proc_macro_only_workspaces_export_valid_build_outputs() 
     assert!(results_pm[0]
         .outputs
         .contains_key("target/.anneal-build.ok"));
+}
+
+#[test]
+fn cargo_workspace_feature_flags_compile_test_and_bust_cache() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(ws.join("mylib/src")).unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"mylib\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("mylib/Cargo.toml"),
+        "[package]\nname = \"mylib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [features]\n\
+         default = [\"alpha\"]\n\
+         alpha = []\n\
+         beta = []\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("mylib/src/lib.rs"),
+        "pub fn enabled() -> &'static str {\n\
+             if cfg!(feature = \"beta\") && !cfg!(feature = \"alpha\") {\n\
+                 \"beta-only\"\n\
+             } else if cfg!(feature = \"alpha\") && cfg!(feature = \"beta\") {\n\
+                 \"both\"\n\
+             } else {\n\
+                 \"default\"\n\
+             }\n\
+         }\n\
+         #[cfg(test)]\n\
+         mod tests {\n\
+             #[test]\n\
+             fn check_beta_only() {\n\
+                 assert_eq!(super::enabled(), \"beta-only\");\n\
+             }\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("BUILD"),
+        "cargo_workspace(\n\
+             name = \"ws\",\n\
+             no_default_features = True,\n\
+             features = [\"beta\"],\n\
+         )\n\
+         cargo_workspace(\n\
+             name = \"ws_all\",\n\
+             all_features = True,\n\
+         )\n\
+         cargo_workspace(\n\
+             name = \"ws_invalid\",\n\
+             all_features = True,\n\
+             features = [\"beta\"],\n\
+         )\n",
+    )
+    .unwrap();
+    gen_lockfile(&ws);
+
+    let root = tmp.path();
+    let registry = builtin_rules();
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    let cfg = config(OptLevel::Debug);
+    let graph = load_package(root, "ws", &registry).unwrap();
+
+    // 1. Conflicting `all_features = True` + `features` is rejected at analysis time.
+    let err = Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+        .with_executor(&exec)
+        .analyze(&anneal_core::Label::parse("//ws:ws_invalid").unwrap())
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("all_features"),
+        "expected conflict error for all_features + features, got: {err}"
+    );
+
+    // 2. `no_default_features = True` + `features = ["beta"]` passes the unit test asserting beta-only.
+    let label = anneal_core::Label::parse("//ws:ws").unwrap();
+    let g = Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+        .with_executor(&exec)
+        .analyze(&label)
+        .unwrap();
+    let test_actions = anneal_analysis::demanded_actions(&g, &label, true);
+    let test_res = exec.execute_graph(&test_actions).unwrap();
+    for (a, r) in test_actions.iter().zip(&test_res) {
+        assert!(
+            r.success(),
+            "action {} failed (exit {}): {:?}",
+            a.name(),
+            r.exit_code,
+            r.failure_output
+        );
+    }
+    let run_idx = test_actions
+        .iter()
+        .position(|a| a.name().starts_with("cargo_workspace test-run"))
+        .expect("unit test-run");
+    let results_txt = String::from_utf8(
+        exec.cas()
+            .get(test_res[run_idx].outputs.get("results.txt").unwrap())
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        test_res[run_idx].test_exit_code,
+        Some(0),
+        "expected beta-only unit test to pass; results:\n{results_txt}"
+    );
+
+    // 3. `all_features = True` produces a distinct build cache key from `no_default_features + beta`.
+    let g_all = Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+        .with_executor(&exec)
+        .analyze(&anneal_core::Label::parse("//ws:ws_all").unwrap())
+        .unwrap();
+    let b1 = exec.execute(&build_action(&g)).unwrap();
+    assert!(b1.success());
+    let b2 = exec.execute(&build_action(&g_all)).unwrap();
+    assert!(b2.success());
+    assert!(
+        !b2.cache_hit,
+        "all_features build must not reuse the beta-only build cache entry"
+    );
 }

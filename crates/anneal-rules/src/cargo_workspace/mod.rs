@@ -67,7 +67,9 @@ use self::metadata::workspace_crates;
 use crate::axis::{configure_axis_action, AxisFlagMap, FlagSink};
 use crate::context::RuleContext;
 use crate::diagnostics;
-use crate::providers::{route_data_inputs, Artifact, ArtifactSource, FileSet, ProviderSet};
+use crate::providers::{
+    resolve_routed_deps, route_data_inputs, Artifact, ArtifactSource, FileSet, ProviderSet,
+};
 use crate::rule::{Analysis, Rule, RuleError};
 use crate::schema::{AttrSchema, AttrType};
 use crate::state::{Attestation, Concurrency, PersistentStateDecl, StateActionExt, StateKind};
@@ -85,8 +87,11 @@ const IGNORED_DIRS: &[&str] = &["target", ".git", ".anneal"];
 const FETCH_IGNORED_DIRS: &[&str] = &["target", ".git", ".anneal", ".cargo"];
 
 const SCHEMA: &[AttrSchema] = &[
-    AttrSchema::optional("data", AttrType::LabelList),
+    AttrSchema::optional("data", AttrType::LabelOrMap),
     AttrSchema::optional("native_libs", AttrType::StringList),
+    AttrSchema::optional("features", AttrType::StringList),
+    AttrSchema::optional("all_features", AttrType::Bool),
+    AttrSchema::optional("no_default_features", AttrType::Bool),
 ];
 
 pub struct CargoWorkspace;
@@ -162,6 +167,9 @@ impl Rule for CargoWorkspace {
         };
         let release_flag = if release { " --release" } else { "" };
 
+        let feature_cfg = FeatureConfig::from_attrs(ctx)?;
+        let feature_shell_flags = feature_cfg.shell_flags();
+
         // Workspace `native_libs`: extra Nix/configured native libraries this workspace links.
         let native_lib_names = ctx.attrs().string_list_opt("native_libs")?;
         let mut native_libs: Vec<Toolchain> = Vec::with_capacity(native_lib_names.len());
@@ -192,7 +200,7 @@ impl Rule for CargoWorkspace {
         };
 
         let crates = diagnostics::time("cargo_workspace.workspace_crates", || {
-            workspace_crates(ctx, &toolchain, &sources)
+            workspace_crates(ctx, &toolchain, &env, &sources)
         })?;
 
         let incremental = ctx.config().axes().exec_mode == ExecMode::Incremental;
@@ -202,7 +210,14 @@ impl Rule for CargoWorkspace {
             Some(ctx.declare_state(PersistentStateDecl {
                 namespace: "cargo-target",
                 shard: diagnostics::time("cargo_workspace.state_shard", || {
-                    target_state_shard(&toolchain, &runtime, &native_libs, &sources, ctx)
+                    target_state_shard(
+                        &toolchain,
+                        &runtime,
+                        &native_libs,
+                        &sources,
+                        &feature_cfg,
+                        ctx,
+                    )
                 }),
                 kind: StateKind::Interleaved {
                     concurrency: Concurrency::Exclusive,
@@ -220,12 +235,8 @@ impl Rule for CargoWorkspace {
         let label = ctx.label().clone();
 
         let data: Vec<Artifact> = diagnostics::time("cargo_workspace.data_deps", || {
-            ctx.deps()
-                .iter()
-                .filter_map(|dep| dep.providers.files.as_ref())
-                .flat_map(|file_set| file_set.files.iter().cloned())
-                .collect()
-        });
+            resolve_routed_deps(ctx, "data", "cargo_workspace")
+        })?;
 
         let mut actions = Vec::new();
 
@@ -272,26 +283,85 @@ impl Rule for CargoWorkspace {
 
         // --- coarse build action ---
         let mut provided: Vec<Artifact> = Vec::new();
+        let mut groups: BTreeMap<String, FileSet> = BTreeMap::new();
         diagnostics::time(
             "cargo_workspace.build_action",
             || -> Result<(), RuleError> {
                 let build_id = format!("cargo_workspace build {label}");
 
-                let mut declared_outputs: Vec<PathBuf> = Vec::new();
+                let mut declared_outputs: Vec<(PathBuf, anneal_action::ArtifactKind)> = Vec::new();
+                let mut bin_artifacts: Vec<Artifact> = Vec::new();
+                let mut lib_artifacts: Vec<Artifact> = Vec::new();
                 for c in &crates {
+                    let mut crate_libs: Vec<Artifact> = Vec::new();
                     if let Some(lib_name) = &c.rlib_name {
-                        declared_outputs.push(PathBuf::from(format!(
-                            "target/{profile_dir}/lib{lib_name}.rlib"
-                        )));
+                        let out_rel = format!("target/{profile_dir}/lib{lib_name}.rlib");
+                        declared_outputs
+                            .push((PathBuf::from(&out_rel), anneal_action::ArtifactKind::File));
+                        crate_libs.push(Artifact {
+                            path: PathBuf::from(format!("lib{lib_name}.rlib")),
+                            source: ArtifactSource::Output {
+                                action: build_id.clone(),
+                                name: out_rel,
+                            },
+                            kind: anneal_action::ArtifactKind::File,
+                        });
                     }
                     for extra in &c.extra_lib_files {
+                        let out_rel = format!("target/{profile_dir}/{extra}");
                         declared_outputs
-                            .push(PathBuf::from(format!("target/{profile_dir}/{extra}")));
+                            .push((PathBuf::from(&out_rel), anneal_action::ArtifactKind::File));
+                        crate_libs.push(Artifact {
+                            path: PathBuf::from(extra),
+                            source: ArtifactSource::Output {
+                                action: build_id.clone(),
+                                name: out_rel,
+                            },
+                            kind: anneal_action::ArtifactKind::File,
+                        });
+                    }
+                    if !crate_libs.is_empty() {
+                        lib_artifacts.extend(crate_libs.iter().cloned());
+                        groups.insert(format!("lib:{}", c.name), FileSet { files: crate_libs });
                     }
                     for bin in &c.bins {
-                        declared_outputs
-                            .push(PathBuf::from(format!("target/{profile_dir}/{}", bin.name)));
+                        let out_rel = format!("target/{profile_dir}/{}", bin.name);
+                        declared_outputs.push((
+                            PathBuf::from(&out_rel),
+                            anneal_action::ArtifactKind::Executable,
+                        ));
+                        let bin_art = Artifact {
+                            path: PathBuf::from(&bin.name),
+                            source: ArtifactSource::Output {
+                                action: build_id.clone(),
+                                name: out_rel,
+                            },
+                            kind: anneal_action::ArtifactKind::Executable,
+                        };
+                        groups.insert(
+                            format!("bin:{}", bin.name),
+                            FileSet {
+                                files: vec![bin_art.clone()],
+                            },
+                        );
+                        bin_artifacts.push(bin_art);
                     }
+                }
+                if !bin_artifacts.is_empty() {
+                    groups.insert(
+                        "bins".to_owned(),
+                        FileSet {
+                            files: bin_artifacts,
+                        },
+                    );
+                }
+                if !lib_artifacts.is_empty() {
+                    groups.insert(
+                        "libs".to_owned(),
+                        FileSet {
+                            files: lib_artifacts,
+                        },
+                    );
                 }
 
                 // A workspace with only proc-macro crates produces no top-level file in
@@ -299,15 +369,15 @@ impl Rule for CargoWorkspace {
                 // so `anneal build` still demands and executes the build action.
                 let build_cmd = if declared_outputs.is_empty() {
                     let stamp = PathBuf::from("target/.anneal-build.ok");
-                    declared_outputs.push(stamp.clone());
+                    declared_outputs.push((stamp.clone(), anneal_action::ArtifactKind::File));
                     shell_cmd(&format!(
-                        "cargo build --offline --locked --workspace{release_flag}\n\
+                        "cargo build --offline --locked --workspace{release_flag}{feature_shell_flags}\n\
                          mkdir -p target\n\
                          printf 'ok\\n' > {}\n",
                         stamp.display()
                     ))
                 } else {
-                    cargo_args("build", None, None, release_flag)
+                    cargo_args("build", None, None, release_flag, &feature_cfg)
                 };
 
                 let mut build = route_data_inputs(
@@ -315,19 +385,24 @@ impl Rule for CargoWorkspace {
                     &data,
                 );
                 let mut seen_outputs = BTreeSet::new();
-                for out in declared_outputs {
+                for (out, kind) in declared_outputs {
                     let name = out.to_string_lossy().into_owned();
                     if !seen_outputs.insert(name.clone()) {
                         continue;
                     }
-                    build = build.output(name.clone(), out.clone());
+                    build = match kind {
+                        anneal_action::ArtifactKind::Executable => {
+                            build.output_executable(name.clone(), out.clone())
+                        }
+                        _ => build.output(name.clone(), out.clone()),
+                    };
                     provided.push(Artifact {
                         path: out,
                         source: ArtifactSource::Output {
                             action: build_id.clone(),
                             name,
                         },
-                        kind: anneal_action::ArtifactKind::File,
+                        kind,
                     });
                 }
                 actions.push(
@@ -363,10 +438,6 @@ impl Rule for CargoWorkspace {
                                 c.name
                             )),
                             run_id: format!("cargo_workspace test-run {label} {} unit", c.name),
-                            results_path: PathBuf::from(format!(
-                                "target/anneal-tests/{}/results.txt",
-                                c.name
-                            )),
                         });
                     }
                     for bin in c.bins.iter().filter(|b| b.testable) {
@@ -384,10 +455,6 @@ impl Rule for CargoWorkspace {
                                 "cargo_workspace test-run {label} {} bin {}",
                                 c.name, bin.name
                             ),
-                            results_path: PathBuf::from(format!(
-                                "target/anneal-tests/{}/bin-{}/results.txt",
-                                c.name, bin.name
-                            )),
                         });
                     }
                 }
@@ -396,7 +463,11 @@ impl Rule for CargoWorkspace {
                 // actions (1x dependency compilation in Hermetic mode + binary early-cutoff).
                 if !unit_targets.is_empty() {
                     let compile_id = format!("cargo_workspace test-compile {label} unit");
-                    let body = workspace_unit_compile_body(&unit_targets, release_flag);
+                    let body = workspace_unit_compile_body(
+                        &unit_targets,
+                        release_flag,
+                        &feature_shell_flags,
+                    );
                     let mut compile = route_data_inputs(
                         with_sources(
                             cargo_builder(compile_id.clone(), shell_cmd(&body), &setup),
@@ -405,7 +476,7 @@ impl Rule for CargoWorkspace {
                         &data,
                     );
                     for t in &unit_targets {
-                        compile = compile.output(t.out_name.clone(), t.bin_path.clone());
+                        compile = compile.output_executable(t.out_name.clone(), t.bin_path.clone());
                     }
                     let compile =
                         configure_axis_action(compile, ctx.config(), &axis_map, &[Axis::OptLevel])
@@ -420,23 +491,18 @@ impl Rule for CargoWorkspace {
 
                 // 2. Doc tests: one coarse workspace action when any crate has doctests.
                 if crates.iter().any(|c| c.has_lib_doctests) {
-                    let results_path = PathBuf::from("target/anneal-tests/doc-results.txt");
                     let doc = route_data_inputs(
                         with_sources(
                             cargo_builder(
                                 format!("cargo_workspace test {label} doc"),
-                                shell_cmd(&workspace_test_capture_body(
-                                    "--doc",
-                                    release_flag,
-                                    &results_path,
-                                )),
+                                cargo_args("test", None, Some("--doc"), release_flag, &feature_cfg),
                                 &setup,
                             ),
                             &sources,
                         ),
                         &data,
                     )
-                    .output("results.txt", results_path);
+                    .test_action();
                     let doc =
                         configure_axis_action(doc, ctx.config(), &axis_map, &[Axis::OptLevel])
                             .read_state_opt(vendor_state.as_ref())?
@@ -449,23 +515,24 @@ impl Rule for CargoWorkspace {
                 // `env!("CARGO_MANIFEST_DIR")`, and workspace fixtures working identically on
                 // both Linux and macOS while compiling dependencies once in Hermetic mode.
                 if crates.iter().any(|c| !c.integration_tests.is_empty()) {
-                    let results_path = PathBuf::from("target/anneal-tests/integration-results.txt");
                     let integ = route_data_inputs(
                         with_sources(
                             cargo_builder(
                                 format!("cargo_workspace test {label} integration"),
-                                shell_cmd(&workspace_test_capture_body(
-                                    "--tests",
+                                cargo_args(
+                                    "test",
+                                    None,
+                                    Some("--tests"),
                                     release_flag,
-                                    &results_path,
-                                )),
+                                    &feature_cfg,
+                                ),
                                 &setup,
                             ),
                             &sources,
                         ),
                         &data,
                     )
-                    .output("results.txt", results_path);
+                    .test_action();
                     let integ =
                         configure_axis_action(integ, ctx.config(), &axis_map, &[Axis::OptLevel])
                             .read_state_opt(vendor_state.as_ref())?
@@ -477,11 +544,12 @@ impl Rule for CargoWorkspace {
             },
         )?;
 
-        let providers = if provided.is_empty() {
+        let providers = if provided.is_empty() && groups.is_empty() {
             ProviderSet::default()
         } else {
             ProviderSet {
-                files: Some(FileSet { files: provided }),
+                files: (!provided.is_empty()).then_some(FileSet { files: provided }),
+                groups,
             }
         };
         Ok(Analysis { actions, providers })
@@ -508,7 +576,6 @@ struct UnitTestTarget {
     out_name: String,
     bin_path: PathBuf,
     run_id: String,
-    results_path: PathBuf,
 }
 
 /// Build the per-binary `test-run` action for one unit/bin-unit test executable.
@@ -518,27 +585,16 @@ fn build_unit_test_run(
     setup: &CargoActionEnv<'_>,
     config: &anneal_core::Configuration,
 ) -> Result<Action, RuleError> {
-    let run_script = format!(
-        "cp test-bin test-bin.run\n\
-         chmod u+x test-bin.run\n\
-         ./test-bin.run > {} 2>&1; code=$?\n\
-         printf 'ANNEAL_TEST_EXIT=%s\\n' \"$code\" >> {}\n",
-        target.results_path.display(),
-        target.results_path.display()
-    );
-    let mut run = Action::builder(
-        target.run_id.clone(),
-        vec!["sh".to_owned(), "-c".to_owned(), run_script],
-    )
-    .dependency_input(
-        "test-bin",
-        "test-bin",
-        compile_id.to_owned(),
-        target.out_name.clone(),
-    )
-    .output("results.txt", target.results_path.clone())
-    .toolchain(setup.toolchain.clone())
-    .toolchain(setup.runtime.clone());
+    let mut run = Action::builder(target.run_id.clone(), vec!["./test-bin".to_owned()])
+        .dependency_executable_input(
+            "test-bin",
+            "test-bin",
+            compile_id.to_owned(),
+            target.out_name.clone(),
+        )
+        .test_action()
+        .toolchain(setup.toolchain.clone())
+        .toolchain(setup.runtime.clone());
     for lib in setup.native_libs {
         run = run.toolchain(lib.clone());
     }
@@ -550,7 +606,11 @@ fn build_unit_test_run(
 /// invocation and extracts each target's exact executable from
 /// `--message-format=json` using package ID, target name, kind, and relative
 /// `src_path`.
-fn workspace_unit_compile_body(targets: &[UnitTestTarget], release_flag: &str) -> String {
+fn workspace_unit_compile_body(
+    targets: &[UnitTestTarget],
+    release_flag: &str,
+    feature_shell_flags: &str,
+) -> String {
     let any_lib = targets.iter().any(|t| !t.is_bin);
     let any_bin = targets.iter().any(|t| t.is_bin);
     let selectors = match (any_lib, any_bin) {
@@ -561,7 +621,7 @@ fn workspace_unit_compile_body(targets: &[UnitTestTarget], release_flag: &str) -
     };
 
     let mut body = format!(
-        "cargo test --workspace {selectors} --no-run --offline --locked{release_flag} --message-format=json > artifacts.json\n"
+        "cargo test --workspace {selectors} --no-run --offline --locked{release_flag}{feature_shell_flags} --message-format=json > artifacts.json\n"
     );
     for t in targets {
         let pkg_re = regex_escape_ere(&t.pkg);
@@ -680,11 +740,97 @@ fn with_sources(mut builder: ActionBuilder, sources: &[Artifact]) -> ActionBuild
     builder
 }
 
+struct FeatureConfig {
+    features: Vec<String>,
+    all_features: bool,
+    no_default_features: bool,
+}
+
+impl FeatureConfig {
+    fn from_attrs(ctx: &RuleContext) -> Result<Self, RuleError> {
+        let all_features = ctx.attrs().bool_opt("all_features")?.unwrap_or(false);
+        let no_default_features = ctx
+            .attrs()
+            .bool_opt("no_default_features")?
+            .unwrap_or(false);
+        let raw_features = ctx.attrs().string_list_opt("features")?;
+        if all_features && (no_default_features || !raw_features.is_empty()) {
+            return Err(RuleError::Message(
+                "cargo_workspace: `all_features = True` cannot be combined with `features` or \
+                 `no_default_features = True`"
+                    .to_owned(),
+            ));
+        }
+        let mut features = Vec::with_capacity(raw_features.len());
+        for feat in raw_features {
+            if feat.is_empty()
+                || feat
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || c == ',')
+            {
+                return Err(RuleError::Message(format!(
+                    "cargo_workspace: invalid feature name {feat:?}"
+                )));
+            }
+            features.push(feat.clone());
+        }
+        Ok(Self {
+            features,
+            all_features,
+            no_default_features,
+        })
+    }
+
+    fn push_args(&self, args: &mut Vec<String>) {
+        if self.no_default_features {
+            args.push("--no-default-features".to_owned());
+        }
+        if self.all_features {
+            args.push("--all-features".to_owned());
+        }
+        if !self.features.is_empty() {
+            args.push("--features".to_owned());
+            args.push(self.features.join(","));
+        }
+    }
+
+    fn shell_flags(&self) -> String {
+        let mut out = String::new();
+        if self.no_default_features {
+            out.push_str(" --no-default-features");
+        }
+        if self.all_features {
+            out.push_str(" --all-features");
+        }
+        if !self.features.is_empty() {
+            out.push_str(" --features ");
+            out.push_str(&shell_single_quote(&self.features.join(",")));
+        }
+        out
+    }
+
+    fn push_shard_entries(&self, shard: &mut Vec<String>) {
+        if self.no_default_features {
+            shard.push("no_default_features=true".to_owned());
+        }
+        if self.all_features {
+            shard.push("all_features=true".to_owned());
+        }
+        if !self.features.is_empty() {
+            let mut sorted: Vec<&str> = self.features.iter().map(String::as_str).collect();
+            sorted.sort_unstable();
+            sorted.dedup();
+            shard.push(format!("features={}", sorted.join(",")));
+        }
+    }
+}
+
 fn cargo_args(
     sub: &str,
     pkg: Option<&str>,
     type_flag: Option<&str>,
     release_flag: &str,
+    features: &FeatureConfig,
 ) -> Vec<String> {
     let mut s = format!("cargo {sub} --offline --locked");
     match pkg {
@@ -696,26 +842,9 @@ fn cargo_args(
         s.push_str(flag);
     }
     s.push_str(release_flag);
-    s.split(' ').map(str::to_owned).collect()
-}
-
-/// Shell body for a coarse workspace test action (`--doc` or `--tests`): run Cargo
-/// across the workspace, capture combined stdout+stderr to `results_path`, and
-/// record `ANNEAL_TEST_EXIT` while exiting 0 so demand pruning and `anneal test`
-/// summarize failures as structured data.
-fn workspace_test_capture_body(type_flag: &str, release_flag: &str, results_path: &Path) -> String {
-    let parent = results_path
-        .parent()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| ".".to_owned());
-    format!(
-        "mkdir -p {parent}\n\
-         code=0\n\
-         cargo test --offline --locked --workspace {type_flag}{release_flag} > {} 2>&1 || code=$?\n\
-         printf 'ANNEAL_TEST_EXIT=%s\\n' \"$code\" >> {}\n",
-        results_path.display(),
-        results_path.display()
-    )
+    let mut args: Vec<String> = s.split(' ').map(str::to_owned).collect();
+    features.push_args(&mut args);
+    args
 }
 
 fn shell_cmd(body: &str) -> Vec<String> {
@@ -727,6 +856,7 @@ fn target_state_shard(
     runtime: &Toolchain,
     native_libs: &[Toolchain],
     sources: &[Artifact],
+    features: &FeatureConfig,
     ctx: &RuleContext,
 ) -> Vec<String> {
     let mut shard = vec![
@@ -754,6 +884,7 @@ fn target_state_shard(
     for (name, value) in ctx.config().axes().consumed(&all_axes) {
         shard.push(format!("{name}={value}"));
     }
+    features.push_shard_entries(&mut shard);
     shard
 }
 

@@ -82,6 +82,8 @@ pub(crate) struct ActionIdentity {
     consumed_axes: Vec<(String, String)>,
     /// The network capability: a different sandbox contract is different work.
     network: bool,
+    /// Whether this action runs with first-class test output/exit capture.
+    is_test: bool,
 }
 
 /// An input's content source, tagged by shape.
@@ -158,9 +160,15 @@ impl ActionIdentity {
                 _ => None,
             },
             states: {
+                // `Mutate` (interleaved warm state) is attested correctness-neutral (§1.4)
+                // and governs cache provenance (`warm_state` / `CacheTier::Local`), NOT
+                // semantic action identity — excluding it lets `Incremental` runs reuse
+                // `Hermetic` / remote `Promotable` cache hits while `Hermetic` runs filter
+                // out `warm_state == true` entries on lookup.
                 let mut states: Vec<_> = action
                     .states
                     .iter()
+                    .filter(|s| s.access != StateAccess::Mutate)
                     .map(|s| {
                         let mut paths = s.paths.clone();
                         paths.sort();
@@ -184,6 +192,7 @@ impl ActionIdentity {
                 .map(|(axis, value)| (axis.to_owned(), value.to_owned()))
                 .collect(),
             network: action.network,
+            is_test: action.is_test,
         }
     }
 
@@ -284,6 +293,9 @@ impl ActionIdentity {
         }
 
         buf.push(u8::from(self.network));
+        if self.is_test {
+            write_str(&mut buf, "test-action");
+        }
         buf
     }
 }
@@ -615,14 +627,17 @@ mod tests {
 
     #[test]
     fn owner_state_keys_are_excluded_from_the_key() {
-        // Produce and Mutate keys are correctness-neutral accelerators, not semantic
-        // inputs (Read keys ARE included — covered above).
+        // Produce keys are correctness-neutral accelerators, and Mutate attachments
+        // are completely excluded from semantic action identity (incremental and
+        // hermetic runs share one action key and filter hits by provenance).
+        let hermetic = Action::builder("a", ["./t"]).build();
         let m1 = Action::builder("a", ["./t"])
             .state_mutate(Digest::of(b"k1"), vec!["target".into()])
             .build();
         let m2 = Action::builder("a", ["./t"])
             .state_mutate(Digest::of(b"k2"), vec!["target".into()])
             .build();
+        assert_eq!(action_digest(&hermetic), action_digest(&m1));
         assert_eq!(action_digest(&m1), action_digest(&m2));
 
         let p1 = Action::builder("a", ["./t"])
@@ -653,5 +668,31 @@ mod tests {
             action_digest(&action).to_hex(),
             "41483008494766f0816defe3aa21b74b1cedab88ccc3118a73e9272cfb69c8fb"
         );
+    }
+
+    #[test]
+    fn executable_vs_file_kind_changes_the_key() {
+        let out_file = Action::builder("a", ["./t"])
+            .output("bin", "out/tool")
+            .build();
+        let out_exec = Action::builder("a", ["./t"])
+            .output_executable("bin", "out/tool")
+            .build();
+        assert_ne!(action_digest(&out_file), action_digest(&out_exec));
+
+        let in_file = Action::builder("a", ["./t"])
+            .dependency_input("bin", "tool", "prod", "bin")
+            .build();
+        let in_exec = Action::builder("a", ["./t"])
+            .dependency_executable_input("bin", "tool", "prod", "bin")
+            .build();
+        assert_ne!(action_digest(&in_file), action_digest(&in_exec));
+    }
+
+    #[test]
+    fn test_action_flag_changes_the_key() {
+        let regular = Action::builder("a", ["./t"]).build();
+        let test = Action::builder("a", ["./t"]).test_action().build();
+        assert_ne!(action_digest(&regular), action_digest(&test));
     }
 }

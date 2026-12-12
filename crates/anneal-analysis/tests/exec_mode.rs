@@ -91,13 +91,9 @@ fn hermetic_arm_takes_no_state_grant() {
         "hermetic cargo takes no interleaved state grant — cold and promotable"
     );
 
-    // exec_mode is no longer in `consumed_axes` (it maps to no flag — §13.6), so it does
-    // NOT enter the key as an axis value. The two variants' keys still differ, but for a
-    // different, legitimate reason: the Incremental arm is `SnapshotBased` with a `target/`
-    // snapshot path and the Hermetic arm is `Deterministic` with none — that execution-
-    // contract difference (`cache_policy` + `snapshot_paths`) is part of the action key,
-    // even though the snapshot's *identity* key is not (§8.2). So warm and cold builds
-    // remain distinct actions; dropping exec_mode from `consumed` does not, by itself,
-    // collapse them.
-    assert_ne!(action_digest(&incremental), action_digest(&hermetic));
+    // Interleaved `Mutate` state is attested correctness-neutral (§1.4) and excluded
+    // from semantic action identity: Incremental and Hermetic share one action digest
+    // so Incremental builds can reuse Promotable remote hits, while provenance
+    // filtering (`warm_state`) ensures Hermetic never trusts a warm local entry.
+    assert_eq!(action_digest(&incremental), action_digest(&hermetic));
 }

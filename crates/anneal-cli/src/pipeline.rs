@@ -13,10 +13,10 @@ use anneal_exec::{ActionResult, LocalExecutor};
 use anneal_loader::{load_closure, load_workspace};
 use anneal_rules::{builtin_rules, ArtifactSource};
 use anneal_store::Store;
-use anneal_test::{parse_libtest, TestOutcome};
+use anneal_test::{parse_libtest, parse_tap_or_node, TestCase, TestOutcome};
 
 use crate::config::ExecOptions;
-use crate::query::{change_set, incremental_cone};
+use crate::query::{change_set, incremental_cone, is_target_pattern, resolve_target_pattern};
 
 /// The analyzed pipeline, ready to execute, holding the workspace lock until dropped.
 pub struct Pipeline {
@@ -70,11 +70,11 @@ pub fn analyze_target(
         .with_materialized_paths(materialized)
         .with_host_toolchains(opts.host_toolchains);
     let analyzer = if opts.auto_cone {
-        match incremental_cone(root, &graph) {
+        match incremental_cone(root, &graph, &opts.incremental_targets)? {
             Some(cone) => {
                 let total = graph.len();
                 println!(
-                    "focus cone: {} incremental / {} hermetic target(s)",
+                    "exec mode: {} incremental / {} hermetic target(s)",
                     cone.len(),
                     total.saturating_sub(cone.len())
                 );
@@ -86,7 +86,7 @@ pub fn analyze_target(
         analyzer
     };
     let alias_actual = graph
-        .get(&label)
+        .get(&label.base())
         .filter(|d| d.kind == "alias")
         .and_then(|d| d.deps.first().cloned());
     let analyzed = analyzer.analyze(&label).map_err(|e| e.to_string())?;
@@ -103,48 +103,22 @@ pub fn analyze_target(
 }
 
 fn demanded_for(pipeline: &Pipeline, include_tests: bool) -> (Vec<Action>, usize) {
-    let mut terminals: Vec<anneal_exec::Terminal> = pipeline
-        .graph
-        .providers(&pipeline.label)
-        .into_iter()
-        .flat_map(|p| p.files.iter().flat_map(|f| f.files.iter()))
-        .filter_map(|artifact| match &artifact.source {
-            ArtifactSource::Output { action, name } => Some(anneal_exec::Terminal {
-                action: action.clone(),
-                output: name.clone(),
-            }),
-            ArtifactSource::Source(_) => None,
-        })
-        .collect();
-    if include_tests {
-        for action in pipeline
-            .graph
-            .target_actions(&pipeline.label)
-            .into_iter()
-            .flatten()
-        {
-            for name in action.outputs().keys() {
-                if name == anneal_exec::TEST_RESULT_OUTPUT {
-                    terminals.push(anneal_exec::Terminal {
-                        action: action.name().to_owned(),
-                        output: name.clone(),
-                    });
-                }
-            }
-        }
-    }
-    let demanded = anneal_exec::demanded(&pipeline.actions, &terminals);
-    let pruned = pipeline.actions.len() - demanded.len();
+    let demanded =
+        anneal_analysis::demanded_actions(&pipeline.graph, &pipeline.label, include_tests);
+    let pruned = pipeline.actions.len().saturating_sub(demanded.len());
     (demanded, pruned)
 }
 
-/// Analyze and execute a target's action graph; return the process exit code.
+/// Analyze and execute a target (or target pattern like `//...`, `//pkg/...`, `//pkg:all`).
 pub fn build(
     target: &str,
     config: &Configuration,
     root: &Path,
     opts: &ExecOptions,
 ) -> Result<i32, String> {
+    if is_target_pattern(target) {
+        return build_pattern(target, config, root, opts);
+    }
     let started = Instant::now();
     let pipeline = analyze_target(target, config, root, opts)?;
     let (actions, pruned) = demanded_for(&pipeline, /*include_tests*/ false);
@@ -171,6 +145,70 @@ pub fn build(
             "build ok — {}/{} action(s) demanded ({executed} executed, {cached} cached, {pruned} pruned) in {elapsed:.2}s",
             actions.len(),
             total
+        );
+        Ok(0)
+    }
+}
+
+fn build_pattern(
+    pattern: &str,
+    config: &Configuration,
+    root: &Path,
+    opts: &ExecOptions,
+) -> Result<i32, String> {
+    let started = Instant::now();
+    let (graph, labels) = resolve_target_pattern(root, pattern)?;
+    let registry = builtin_rules();
+    let (store, _guard, exec) = locked_exec(root, opts)?;
+    let materialized = MaterializeStore::open(store.local_root(), root)
+        .map_err(|e| format!("reading materialize manifest: {e}"))?
+        .paths();
+    let mut analyzer = Analyzer::new(&graph, &registry, config, root, exec.cas())
+        .with_executor(&exec)
+        .with_materialized_paths(materialized)
+        .with_host_toolchains(opts.host_toolchains);
+    if opts.auto_cone {
+        if let Some(cone) = incremental_cone(root, &graph, &opts.incremental_targets)? {
+            let total = graph.len();
+            println!(
+                "exec mode: {} incremental / {} hermetic target(s)",
+                cone.len(),
+                total.saturating_sub(cone.len())
+            );
+            analyzer = analyzer.with_incremental_cone(cone);
+        }
+    }
+
+    let mut by_name: BTreeMap<String, Action> = BTreeMap::new();
+    for label in &labels {
+        let analyzed = analyzer.analyze(label).map_err(|e| e.to_string())?;
+        for action in anneal_analysis::demanded_actions(&analyzed, label, false) {
+            by_name.entry(action.name().to_owned()).or_insert(action);
+        }
+    }
+    let actions: Vec<Action> = by_name.into_values().collect();
+    let observer = ProgressObserver::new(opts.verbose);
+    let results = exec
+        .execute_graph_observed(&actions, &|action, result| observer.observe(action, result))
+        .map_err(|e| e.to_string())?;
+    observer.flush();
+
+    let (failed, skipped) = failure_counts(&results);
+    let cached = results.iter().filter(|r| r.cache_hit).count();
+    let executed = results.len().saturating_sub(cached + skipped);
+    let elapsed = started.elapsed().as_secs_f64();
+    if failed > 0 || skipped > 0 {
+        eprintln!(
+            "build FAILED — {failed}/{} action(s) failed ({skipped} skipped, {cached} cached) across {} target(s) in {elapsed:.2}s",
+            actions.len(),
+            labels.len()
+        );
+        Ok(1)
+    } else {
+        println!(
+            "build ok — {} action(s) across {} target(s) ({executed} executed, {cached} cached) in {elapsed:.2}s",
+            actions.len(),
+            labels.len()
         );
         Ok(0)
     }
@@ -210,11 +248,14 @@ pub fn run_target(
     let mut candidates: Vec<(String, PathBuf, Digest)> = Vec::new();
     for artifact in pipeline
         .graph
-        .providers(&pipeline.label)
+        .providers_for(&pipeline.label)
         .into_iter()
-        .flat_map(|p| p.files.iter().flat_map(|f| f.files.iter()))
+        .flat_map(|p| p.files.into_iter().flat_map(|f| f.files.into_iter()))
     {
-        if artifact.kind != anneal_action::ArtifactKind::File {
+        if !matches!(
+            artifact.kind,
+            anneal_action::ArtifactKind::File | anneal_action::ArtifactKind::Executable
+        ) {
             continue;
         }
         let ArtifactSource::Output { action, name } = &artifact.source else {
@@ -314,6 +355,10 @@ pub fn test(
     root: &Path,
     opts: &ExecOptions,
 ) -> Result<i32, String> {
+    if is_target_pattern(target) {
+        let (graph, labels) = resolve_target_pattern(root, target)?;
+        return test_targets(&graph, &labels, target, config, root, opts);
+    }
     let started = Instant::now();
     let pipeline = analyze_target(target, config, root, opts)?;
     let (actions, pruned) = demanded_for(&pipeline, /*include_tests*/ true);
@@ -386,20 +431,31 @@ pub fn test_affected(
         return Ok(0);
     }
     eprintln!("{} affected target(s) since {base_desc}", affected.len());
+    test_targets(&graph, &affected, &base_desc, config, root, opts)
+}
 
+fn test_targets(
+    graph: &anneal_loader::TargetGraph,
+    labels: &[Label],
+    scope_desc: &str,
+    config: &Configuration,
+    root: &Path,
+    opts: &ExecOptions,
+) -> Result<i32, String> {
+    let registry = builtin_rules();
     let (store, _guard, exec) = locked_exec(root, opts)?;
-    let materialized = MaterializeStore::open(store.local_root().to_path_buf(), root)
+    let materialized = MaterializeStore::open(store.local_root(), root)
         .map_err(|e| format!("reading materialize manifest: {e}"))?
         .paths();
-    let mut analyzer = Analyzer::new(&graph, &registry, config, root, exec.cas())
+    let mut analyzer = Analyzer::new(graph, &registry, config, root, exec.cas())
         .with_executor(&exec)
         .with_materialized_paths(materialized)
         .with_host_toolchains(opts.host_toolchains);
     if opts.auto_cone {
-        if let Some(cone) = incremental_cone(root, &graph) {
+        if let Some(cone) = incremental_cone(root, graph, &opts.incremental_targets)? {
             let total = graph.len();
             println!(
-                "focus cone: {} incremental / {} hermetic target(s)",
+                "exec mode: {} incremental / {} hermetic target(s)",
                 cone.len(),
                 total.saturating_sub(cone.len())
             );
@@ -408,7 +464,7 @@ pub fn test_affected(
     }
 
     let mut by_name: BTreeMap<String, Action> = BTreeMap::new();
-    for label in &affected {
+    for label in labels {
         let analyzed = analyzer.analyze(label).map_err(|e| e.to_string())?;
         for action in anneal_analysis::demanded_actions(&analyzed, label, true) {
             by_name.entry(action.name().to_owned()).or_insert(action);
@@ -416,9 +472,9 @@ pub fn test_affected(
     }
     let actions: Vec<Action> = by_name.into_values().collect();
     println!(
-        "{} demanded action(s) across {} affected target(s)",
+        "{} demanded action(s) across {} target(s) ({scope_desc})",
         actions.len(),
-        affected.len()
+        labels.len()
     );
 
     let started = Instant::now();
@@ -446,14 +502,14 @@ pub fn test_affected(
     let elapsed = started.elapsed().as_secs_f64();
     if !saw_test && failed_actions == 0 && skipped == 0 {
         println!(
-            "tests: no test actions among the affected targets — {} action(s) executed as compile validation ({cached} cached) in {elapsed:.2}s",
+            "tests: no test actions among the matched targets — {} action(s) executed as compile validation ({cached} cached) in {elapsed:.2}s",
             actions.len()
         );
         return Ok(0);
     }
     println!(
-        "tests: {passed} passed, {failed} failed — {} affected target(s), {} action(s) ({cached} cached) in {elapsed:.2}s",
-        affected.len(),
+        "tests: {passed} passed, {failed} failed — {} target(s), {} action(s) ({cached} cached) in {elapsed:.2}s",
+        labels.len(),
         actions.len()
     );
     if failed > 0 || failed_actions > 0 || skipped > 0 {
@@ -524,7 +580,16 @@ pub fn failure_counts(results: &[ActionResult]) -> (usize, usize) {
 }
 
 fn read_test_result(exec: &LocalExecutor, result: &ActionResult) -> Option<(bool, String)> {
-    let digest = result.outputs.get("results.txt")?;
+    if let Some(code) = result.test_exit_code {
+        let text = result
+            .outputs
+            .get(anneal_exec::TEST_RESULT_OUTPUT)
+            .and_then(|d| exec.cas().get(d).ok().flatten())
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+        return Some((code == 0, text));
+    }
+    let digest = result.outputs.get(anneal_exec::TEST_RESULT_OUTPUT)?;
     let bytes = exec.cas().get(digest).ok().flatten()?;
     let text = String::from_utf8_lossy(&bytes).into_owned();
     for line in text.lines() {
@@ -537,12 +602,20 @@ fn read_test_result(exec: &LocalExecutor, result: &ActionResult) -> Option<(bool
 
 fn print_test_failure(action_name: &str, text: &str, verbose: bool) {
     println!("  FAIL  {action_name}");
-    let report = parse_libtest(text);
-    let failed_cases: Vec<_> = report
+    let libtest_report = parse_libtest(text);
+    let mut failed_cases: Vec<TestCase> = libtest_report
         .cases
-        .iter()
+        .into_iter()
         .filter(|c| c.outcome == TestOutcome::Failed)
         .collect();
+    if failed_cases.is_empty() {
+        let tap_report = parse_tap_or_node(text);
+        failed_cases = tap_report
+            .cases
+            .into_iter()
+            .filter(|c| c.outcome == TestOutcome::Failed)
+            .collect();
+    }
 
     if !failed_cases.is_empty() {
         let max_cases = if verbose { failed_cases.len() } else { 10 };

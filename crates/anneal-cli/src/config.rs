@@ -40,6 +40,15 @@ pub struct ConfigArgs {
     /// CI passes `--exec-mode hermetic` (with `--require-enforced`).
     #[arg(long, global = true, value_name = "MODE")]
     pub exec_mode: Option<String>,
+    /// Keep TARGET (and its transitive dependents) in incremental mode with warm
+    /// state even when the working tree is clean. Repeatable.
+    #[arg(
+        long = "incremental",
+        global = true,
+        value_name = "TARGET",
+        conflicts_with = "exec_mode"
+    )]
+    pub incremental_targets: Vec<String>,
     /// Max actions to run concurrently. Defaults to the machine's parallelism.
     /// Scheduling-only — it never affects cache keys or results.
     #[arg(long, global = true, value_name = "N")]
@@ -77,6 +86,7 @@ pub struct ExecOptions {
     pub jobs: Option<usize>,
     pub require_enforced: bool,
     pub auto_cone: bool,
+    pub incremental_targets: Vec<String>,
     pub host_toolchains: bool,
     pub verbose: bool,
     pub remote_cache: Option<RemoteCacheConfig>,
@@ -105,6 +115,7 @@ pub fn build_exec_options(args: &ConfigArgs) -> ExecOptions {
         jobs: args.jobs,
         require_enforced: args.require_enforced,
         auto_cone: args.exec_mode.is_none(),
+        incremental_targets: args.incremental_targets.clone(),
         host_toolchains: args.host_toolchains,
         verbose: args.verbose,
         remote_cache,

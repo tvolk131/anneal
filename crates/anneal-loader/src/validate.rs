@@ -32,6 +32,15 @@ pub(crate) fn build_target(
             location.clone(),
         )
     })?;
+    if label.subtarget().is_some() {
+        return Err(LoadError::schema(
+            format!(
+                "invalid target name {:?}: target declarations cannot include `[subtarget]`",
+                raw.name
+            ),
+            location,
+        ));
+    }
 
     // Reject unknown attributes.
     let known: BTreeSet<&str> = schema.iter().map(|a| a.name).collect();
@@ -92,7 +101,7 @@ fn coerce(ty: AttrType, raw: &RawValue) -> Result<(AttrValue, Vec<Label>), Strin
             let label = Label::parse(s).map_err(|e| format!("must be a valid label: {e}"))?;
             Ok((AttrValue::Label(label.clone()), vec![label]))
         }
-        (AttrType::LabelList, RawValue::StringList(v)) => {
+        (AttrType::LabelList | AttrType::LabelOrMap, RawValue::StringList(v)) => {
             let mut labels = Vec::with_capacity(v.len());
             for s in v {
                 labels
@@ -105,7 +114,7 @@ fn coerce(ty: AttrType, raw: &RawValue) -> Result<(AttrValue, Vec<Label>), Strin
         (AttrType::Dict, RawValue::Dict(_)) => Ok((natural(raw), Vec::new())),
         // A label-keyed string dict: keys parse as labels (→ dep edges, like LabelList),
         // values must be strings.
-        (AttrType::LabelKeyedStringDict, RawValue::Dict(m)) => {
+        (AttrType::LabelKeyedStringDict | AttrType::LabelOrMap, RawValue::Dict(m)) => {
             let mut pairs = Vec::with_capacity(m.len());
             let mut labels = Vec::with_capacity(m.len());
             for (key, value) in m {
@@ -148,5 +157,6 @@ fn type_name(ty: AttrType) -> &'static str {
         AttrType::Bool => "bool",
         AttrType::Dict => "dict",
         AttrType::LabelKeyedStringDict => "label-keyed string dict",
+        AttrType::LabelOrMap => "list of labels or label-keyed string dict",
     }
 }

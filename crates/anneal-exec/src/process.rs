@@ -62,15 +62,20 @@ pub(crate) fn tail(bytes: &[u8]) -> String {
     lines[start..].join("\n")
 }
 
+/// Captured output of a spawned command.
+pub(crate) struct CommandOutput {
+    pub exit_code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub failure_output: Option<String>,
+}
+
 /// Spawn the sandboxed command and wait for it. stdout/stderr are piped and
 /// drained on threads (the child's stdio is otherwise nulled — see
 /// `apply_sandbox_process_hardening`); on a non-zero exit a bounded tail comes
 /// back for the failure report. `Native` actions keep inherited stdio (§7.2:
 /// run directly in the host context), so their failures carry no tail.
-pub(crate) fn run_command(
-    action: &Action,
-    spec: &SandboxSpec,
-) -> Result<(i32, Option<String>), ExecError> {
+pub(crate) fn run_command(action: &Action, spec: &SandboxSpec) -> Result<CommandOutput, ExecError> {
     if is_cancelled() {
         return Err(ExecError::Cancelled);
     }
@@ -79,7 +84,12 @@ pub(crate) fn run_command(
     if action.execution_mode() == ExecutionMode::Native {
         let mut child = cmd.spawn().map_err(ExecError::Spawn)?;
         let status = wait_with_timeout(&mut child, action.timeout_ms())?;
-        return Ok((status.code().unwrap_or(-1), None));
+        return Ok(CommandOutput {
+            exit_code: status.code().unwrap_or(-1),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            failure_output: None,
+        });
     }
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -92,7 +102,7 @@ pub(crate) fn run_command(
     let stdout = stdout_thread.join().unwrap_or_default();
     let stderr = stderr_thread.join().unwrap_or_default();
     let exit_code = status.code().unwrap_or(-1);
-    let failure_output = (exit_code != 0).then(|| {
+    let failure_output = (exit_code != 0 && !action.is_test()).then(|| {
         let mut tail = diagnostic_tail(&stderr, &stdout);
         if let Some(hint) = sandbox_denial_hint(action, &tail) {
             if !tail.is_empty() {
@@ -102,7 +112,12 @@ pub(crate) fn run_command(
         }
         tail
     });
-    Ok((exit_code, failure_output))
+    Ok(CommandOutput {
+        exit_code,
+        stdout,
+        stderr,
+        failure_output,
+    })
 }
 
 /// If a failed `Sealed` action's stderr/stdout shows common sandbox isolation

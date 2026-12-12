@@ -103,6 +103,31 @@ impl ActionBuilder {
         self
     }
 
+    /// Like [`dependency_input`](Self::dependency_input), for an executable file output
+    /// (staged read-only with `+x` permissions so consumers can execute it directly).
+    pub fn dependency_executable_input(
+        mut self,
+        name: impl Into<String>,
+        path: impl Into<PathBuf>,
+        action_id: impl Into<String>,
+        output_name: impl Into<String>,
+    ) -> Self {
+        self.action.inputs.insert(
+            name.into(),
+            Input {
+                path: path.into(),
+                source: InputSource::Output {
+                    action: action_id.into(),
+                    name: output_name.into(),
+                },
+                writable: false,
+                mirror_to_tree: false,
+                kind: ArtifactKind::Executable,
+            },
+        );
+        self
+    }
+
     /// Like [`dependency_input`](Self::dependency_input), for a tree (directory) output.
     pub fn dependency_tree_input(
         mut self,
@@ -149,6 +174,28 @@ impl ActionBuilder {
         self
     }
 
+    /// Like [`data_input`](Self::data_input), for an executable file artifact
+    /// (staged read-only with `+x` permissions).
+    pub fn data_executable_input(
+        mut self,
+        name: impl Into<String>,
+        path: impl Into<PathBuf>,
+        source: InputSource,
+    ) -> Self {
+        let mirror_to_tree = matches!(source, InputSource::Output { .. });
+        self.action.inputs.insert(
+            name.into(),
+            Input {
+                path: path.into(),
+                source,
+                writable: false,
+                mirror_to_tree,
+                kind: ArtifactKind::Executable,
+            },
+        );
+        self
+    }
+
     /// Like [`data_input`](Self::data_input), for a tree (directory) artifact.
     pub fn data_tree_input(
         mut self,
@@ -175,6 +222,17 @@ impl ActionBuilder {
         let name = name.into();
         self.action.outputs.insert(name.clone(), path.into());
         self.action.output_kinds.remove(&name);
+        self
+    }
+
+    /// Declare an expected executable file output at `path` (relative to the working directory).
+    /// Downstream consumers receive it staged read-only with `+x` permissions (`0555`).
+    pub fn output_executable(mut self, name: impl Into<String>, path: impl Into<PathBuf>) -> Self {
+        let name = name.into();
+        self.action.outputs.insert(name.clone(), path.into());
+        self.action
+            .output_kinds
+            .insert(name, ArtifactKind::Executable);
         self
     }
 
@@ -238,6 +296,16 @@ impl ActionBuilder {
     ) -> Self {
         self.action.config = config;
         self.action.consumed_axes = consumed_axes.into_iter().collect();
+        self
+    }
+
+    /// Mark this action as a first-class test action. The executor runs its
+    /// command directly, captures combined stdout+stderr into CAS under
+    /// `"results.txt"`, records the inner exit code on `ActionResult::test_exit_code`,
+    /// and reports action exit 0 so failing tests are recorded data rather than
+    /// graph-aborting build errors.
+    pub fn test_action(mut self) -> Self {
+        self.action.is_test = true;
         self
     }
 

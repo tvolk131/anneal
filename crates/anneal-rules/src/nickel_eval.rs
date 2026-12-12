@@ -121,6 +121,7 @@ impl Rule for NickelEval {
                     kind: anneal_action::ArtifactKind::File,
                 }],
             }),
+            ..Default::default()
         };
 
         Ok(Analysis {

@@ -349,10 +349,23 @@ impl<'a> RuleContext<'a> {
         rel: &Path,
         ignore_dirs: &[&str],
     ) -> Result<Vec<Artifact>, RuleError> {
+        self.source_tree_filtered(rel, ignore_dirs, |_| true)
+    }
+
+    /// Like [`source_tree`](Self::source_tree), but only ingests and records
+    /// files whose package-relative path satisfies `predicate`. Used by rules
+    /// like `pnpm_workspace` to stage only manifest files (`package.json`) into
+    /// an install action without hashing or attaching application sources.
+    pub fn source_tree_filtered(
+        &self,
+        rel: &Path,
+        ignore_dirs: &[&str],
+        predicate: impl Fn(&Path) -> bool,
+    ) -> Result<Vec<Artifact>, RuleError> {
         let rel = package_relative_path(rel, "source tree path", true)?;
         let base = self.package_dir.join(&rel);
         let mut artifacts = Vec::new();
-        self.walk_tree(&base, ignore_dirs, &mut artifacts)?;
+        self.walk_tree(&base, ignore_dirs, &predicate, &mut artifacts)?;
         // Deterministic order so the resulting action is stable.
         artifacts.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(artifacts)
@@ -362,6 +375,7 @@ impl<'a> RuleContext<'a> {
         &self,
         dir: &Path,
         ignore_dirs: &[&str],
+        predicate: &impl Fn(&Path) -> bool,
         out: &mut Vec<Artifact>,
     ) -> Result<(), RuleError> {
         let source_err = |path: &Path, error| RuleError::Source {
@@ -381,14 +395,18 @@ impl<'a> RuleContext<'a> {
                 {
                     continue;
                 }
-                self.walk_tree(&path, ignore_dirs, out)?;
+                // Skip nested standalone Anneal workspaces (matching `load_workspace`).
+                if path.join("anneal.toml").is_file() {
+                    continue;
+                }
+                self.walk_tree(&path, ignore_dirs, predicate, out)?;
             } else if file_type.is_file() {
                 let rel = path
                     .strip_prefix(self.package_dir)
                     .unwrap_or(&path)
                     .to_path_buf();
-                if self.is_materialized(&rel) {
-                    continue; // a tree copy of a generated output, not a source
+                if self.is_materialized(&rel) || !predicate(&rel) {
+                    continue; // a tree copy of a generated output, or filtered out
                 }
                 let digest = self
                     .cas
@@ -596,5 +614,34 @@ mod tests {
         let ctx = tc.context(label, &attrs, &config, &pkg, &cas, &deps);
         let artifacts = ctx.source_tree(Path::new("."), &[]).unwrap();
         assert_eq!(artifacts.len(), 2);
+    }
+
+    #[test]
+    fn source_tree_skips_nested_standalone_workspaces() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("anneal.toml"), "[toolchains]\n").unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+        let nested = root.join("examples/demo");
+        std::fs::create_dir_all(nested.join("sub")).unwrap();
+        std::fs::write(nested.join("anneal.toml"), "[toolchains]\n").unwrap();
+        std::fs::write(nested.join("sub/file.rs"), "// nested workspace\n").unwrap();
+
+        let cas = Cas::open(tmp.path().join("cas")).unwrap();
+        let attrs = Attrs::builder().build();
+        let config = Configuration::new(Platform::new("host", "host"), AxisValues::default());
+        let label = Label::parse("//:ws").unwrap();
+        let deps: Vec<ResolvedDep> = Vec::new();
+        let tc = TestContext::new();
+        let ctx = tc.context(label, &attrs, &config, &root, &cas, &deps);
+
+        let artifacts = ctx.source_tree(Path::new("."), &[]).unwrap();
+        let paths: Vec<&Path> = artifacts.iter().map(|a| a.path.as_path()).collect();
+        assert_eq!(
+            paths,
+            vec![Path::new("anneal.toml"), Path::new("src/lib.rs")]
+        );
     }
 }

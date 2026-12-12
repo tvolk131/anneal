@@ -207,7 +207,7 @@ fn routed_files(
                     .get(name)
                     .ok_or_else(|| format!("action {action:?} did not produce output {name:?}"))?;
                 match artifact.kind {
-                    anneal_action::ArtifactKind::File => {
+                    anneal_action::ArtifactKind::File | anneal_action::ArtifactKind::Executable => {
                         files.push((artifact.path.clone(), *digest));
                     }
                     anneal_action::ArtifactKind::Tree => {

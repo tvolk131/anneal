@@ -26,6 +26,9 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredResult {
     pub exit_code: i32,
+    /// For first-class test actions: the inner test command's exit code (while
+    /// `exit_code` is 0 because test failure is recorded data).
+    pub test_exit_code: Option<i32>,
     pub outputs: BTreeMap<String, Digest>,
     pub provenance: Option<Provenance>,
 }
@@ -210,13 +213,25 @@ impl ActionCache {
 /// identifiers (no whitespace), so the format is unambiguous.
 pub fn serialize_entry(result: &StoredResult) -> String {
     let mut s = format!("exit {}\n", result.exit_code);
+    if let Some(code) = result.test_exit_code {
+        s.push_str(&format!("test_exit {code}\n"));
+    }
     if let Some(prov) = &result.provenance {
-        s.push_str(&format!(
-            "prov {} {} {}\n",
-            prov.platform,
-            prov.grade.as_str(),
-            prov.tier.as_str()
-        ));
+        if prov.warm_state {
+            s.push_str(&format!(
+                "prov {} {} {} warm\n",
+                prov.platform,
+                prov.grade.as_str(),
+                prov.tier.as_str()
+            ));
+        } else {
+            s.push_str(&format!(
+                "prov {} {} {}\n",
+                prov.platform,
+                prov.grade.as_str(),
+                prov.tier.as_str()
+            ));
+        }
     }
     for (name, digest) in &result.outputs {
         s.push_str(&format!("out {} {}\n", name, digest.to_hex()));
@@ -239,21 +254,37 @@ pub fn parse_entry(text: &str) -> io::Result<StoredResult> {
 
     let mut outputs = BTreeMap::new();
     let mut provenance = None;
+    let mut test_exit_code = None;
     for line in lines {
         if line.is_empty() {
             continue;
         }
+        if let Some(rest) = line.strip_prefix("test_exit ") {
+            test_exit_code = Some(
+                rest.trim()
+                    .parse()
+                    .map_err(|_| invalid("bad `test_exit` code"))?,
+            );
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("prov ") {
             let mut parts = rest.split(' ');
-            let (platform, grade, tier) = (parts.next(), parts.next(), parts.next());
+            let (platform, grade, tier, extra) =
+                (parts.next(), parts.next(), parts.next(), parts.next());
             let (Some(platform), Some(grade), Some(tier)) = (platform, grade, tier) else {
                 return Err(invalid("malformed `prov` line"));
+            };
+            let warm_state = match extra {
+                None => false,
+                Some("warm") => true,
+                Some(_) => return Err(invalid("bad provenance warm flag")),
             };
             provenance = Some(Provenance {
                 platform: platform.to_owned(),
                 grade: EnforcementGrade::parse(grade)
                     .ok_or_else(|| invalid("bad provenance grade"))?,
                 tier: CacheTier::parse(tier).ok_or_else(|| invalid("bad provenance tier"))?,
+                warm_state,
             });
             continue;
         }
@@ -269,6 +300,7 @@ pub fn parse_entry(text: &str) -> io::Result<StoredResult> {
 
     Ok(StoredResult {
         exit_code,
+        test_exit_code,
         outputs,
         provenance,
     })
@@ -288,11 +320,13 @@ mod tests {
         outputs.insert("log".to_owned(), Digest::of(b"log"));
         let stored = StoredResult {
             exit_code: 0,
+            test_exit_code: None,
             outputs,
             provenance: Some(Provenance {
                 platform: "testos-testarch".to_owned(),
                 grade: EnforcementGrade::Enforced,
                 tier: CacheTier::Promotable,
+                warm_state: false,
             }),
         };
 
@@ -327,6 +361,7 @@ mod tests {
                 &key,
                 &StoredResult {
                     exit_code: 0,
+                    test_exit_code: None,
                     outputs: BTreeMap::from([("out".to_owned(), Digest::of(b"never stored"))]),
                     provenance: None,
                 },
@@ -345,6 +380,7 @@ mod tests {
                 &key,
                 &StoredResult {
                     exit_code: 0,
+                    test_exit_code: None,
                     outputs: BTreeMap::from([("out".to_owned(), digest)]),
                     provenance: None,
                 },

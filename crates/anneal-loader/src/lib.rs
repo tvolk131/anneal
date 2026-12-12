@@ -142,9 +142,13 @@ const WORKSPACE_IGNORED_DIRS: &[&str] =
     &[".git", ".hg", ".svn", ".anneal", "target", "node_modules"];
 
 /// Recursively collect package paths (directories containing a `BUILD` file), relative to
-/// the workspace root and `/`-separated. Symlinked directories are not followed.
+/// the workspace root and `/`-separated. Symlinked directories and nested standalone
+/// workspaces (subdirectories containing their own `anneal.toml`) are skipped.
 fn collect_packages(root: &Path, rel: &Path, out: &mut Vec<String>) -> Result<(), LoadError> {
     let dir = root.join(rel);
+    if !rel.as_os_str().is_empty() && dir.join("anneal.toml").is_file() {
+        return Ok(());
+    }
     if dir.join("BUILD").is_file() {
         out.push(package_path(rel));
     }

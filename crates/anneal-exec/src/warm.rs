@@ -52,6 +52,7 @@ pub(crate) struct SyncStats {
 /// `desired` (`path -> digest`). Returns the per-category counts. Touches only
 /// the paths in `old` and `desired` — never `target/` or anything else in the
 /// tree.
+#[cfg(test)]
 pub(crate) fn sync(
     cas: &Cas,
     cwd: &Path,
@@ -59,11 +60,23 @@ pub(crate) fn sync(
     desired: &BTreeMap<PathBuf, Digest>,
     writable: &BTreeSet<PathBuf>,
 ) -> io::Result<SyncStats> {
+    sync_with_executables(cas, cwd, old, desired, writable, &BTreeSet::new())
+}
+
+pub(crate) fn sync_with_executables(
+    cas: &Cas,
+    cwd: &Path,
+    old: &WarmManifest,
+    desired: &BTreeMap<PathBuf, Digest>,
+    writable: &BTreeSet<PathBuf>,
+    executable: &BTreeSet<PathBuf>,
+) -> io::Result<SyncStats> {
     let mut stats = SyncStats::default();
 
     // Added / changed / unchanged.
     for (rel, digest) in desired {
         let is_writable = writable.contains(rel);
+        let is_executable = executable.contains(rel);
         match old.entry(rel) {
             Some(prev) if prev.digest == *digest && !is_writable => {
                 // Drift check: the baseline says this digest is already placed;
@@ -73,16 +86,16 @@ pub(crate) fn sync(
                 if prev.matches_file(&cwd.join(rel)) {
                     stats.left += 1;
                 } else {
-                    place_fresh(cas, &cwd.join(rel), digest, is_writable)?;
+                    place_fresh(cas, &cwd.join(rel), digest, is_writable, is_executable)?;
                     stats.replaced += 1;
                 }
             }
             Some(_) => {
-                place_fresh(cas, &cwd.join(rel), digest, is_writable)?;
+                place_fresh(cas, &cwd.join(rel), digest, is_writable, is_executable)?;
                 stats.replaced += 1;
             }
             None => {
-                place_fresh(cas, &cwd.join(rel), digest, is_writable)?;
+                place_fresh(cas, &cwd.join(rel), digest, is_writable, is_executable)?;
                 stats.added += 1;
             }
         }
@@ -105,7 +118,13 @@ pub(crate) fn sync(
 /// first — it may be read-only and/or a shared-inode clone, and a plain overwrite would
 /// either fail or carry a stale mtime. `fs::write` of a new file stamps mtime = now,
 /// which is the freshness cargo's mtime-based check requires (§5.5).
-fn place_fresh(cas: &Cas, dest: &Path, digest: &Digest, writable: bool) -> io::Result<()> {
+fn place_fresh(
+    cas: &Cas,
+    dest: &Path,
+    digest: &Digest,
+    writable: bool,
+    executable: bool,
+) -> io::Result<()> {
     // Crash-injection point: after the old file is removed and before the new
     // bytes land — the "torn warm input" crash state. The commit record is
     // already gone (BEGIN), so the next run cold-populates rather than trust
@@ -122,7 +141,7 @@ fn place_fresh(cas: &Cas, dest: &Path, digest: &Digest, writable: bool) -> io::R
         fs::create_dir_all(parent)?;
     }
     fs::write(dest, &bytes)?;
-    set_mode(dest, writable)
+    set_mode(dest, writable, executable)
 }
 
 /// Remove a file if present (idempotent). Works on a read-only file — removal needs write
@@ -136,16 +155,19 @@ fn remove(dest: &Path) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn set_mode(path: &Path, writable: bool) -> io::Result<()> {
+fn set_mode(path: &Path, writable: bool, executable: bool) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(
-        path,
-        fs::Permissions::from_mode(if writable { 0o644 } else { 0o444 }),
-    )
+    let mode = match (writable, executable) {
+        (true, true) => 0o755,
+        (true, false) => 0o644,
+        (false, true) => 0o555,
+        (false, false) => 0o444,
+    };
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
 #[cfg(not(unix))]
-fn set_mode(_path: &Path, _writable: bool) -> io::Result<()> {
+fn set_mode(_path: &Path, _writable: bool, _executable: bool) -> io::Result<()> {
     Ok(())
 }
 
@@ -196,7 +218,7 @@ mod tests {
         // and mtime, so the inner tool's fingerprint skips it.
         let (_t, cas, cwd) = setup();
         let d = cas.put(b"hello").unwrap();
-        place_fresh(&cas, &cwd.join("src/lib.rs"), &d, false).unwrap();
+        place_fresh(&cas, &cwd.join("src/lib.rs"), &d, false, false).unwrap();
         let before_ino = inode(&cwd.join("src/lib.rs"));
         let before_mtime = mtime(&cwd.join("src/lib.rs"));
 
@@ -237,7 +259,7 @@ mod tests {
         let (_t, cas, cwd) = setup();
         let d = cas.put(b"hello").unwrap();
         let p = cwd.join("src/lib.rs");
-        place_fresh(&cas, &p, &d, false).unwrap();
+        place_fresh(&cas, &p, &d, false, false).unwrap();
         let committed = manifest(&cwd, &[("src/lib.rs", d)]);
 
         // Simulate drift: touch the file's mtime without changing content.
@@ -336,8 +358,8 @@ mod tests {
         let keep = cas.put(b"keep").unwrap();
         let gone = cas.put(b"gone").unwrap();
         let fresh = cas.put(b"fresh").unwrap();
-        place_fresh(&cas, &cwd.join("keep.rs"), &keep, false).unwrap();
-        place_fresh(&cas, &cwd.join("gone.rs"), &gone, false).unwrap();
+        place_fresh(&cas, &cwd.join("keep.rs"), &keep, false, false).unwrap();
+        place_fresh(&cas, &cwd.join("gone.rs"), &gone, false, false).unwrap();
 
         let stats = sync(
             &cas,
@@ -371,7 +393,7 @@ mod tests {
         let (_t, cas, cwd) = setup();
         let a = cas.put(b"a").unwrap();
         let b = cas.put(b"b").unwrap();
-        place_fresh(&cas, &cwd.join("x.rs"), &a, false).unwrap();
+        place_fresh(&cas, &cwd.join("x.rs"), &a, false, false).unwrap();
         assert_eq!(
             fs::metadata(cwd.join("x.rs")).unwrap().permissions().mode() & 0o777,
             0o444
@@ -395,7 +417,7 @@ mod tests {
         let (_t, cas, cwd) = setup();
         let lock = cas.put(b"lockfile").unwrap();
         let p = cwd.join("pnpm-lock.yaml");
-        place_fresh(&cas, &p, &lock, true).unwrap();
+        place_fresh(&cas, &p, &lock, true, false).unwrap();
         fs::write(&p, b"mutated by tool").unwrap();
 
         let stats = sync(
@@ -429,7 +451,7 @@ mod tests {
         let (_t, cas, cwd) = setup();
         let d = cas.put(b"x").unwrap();
         let p = cwd.join("a.rs");
-        place_fresh(&cas, &p, &d, false).unwrap();
+        place_fresh(&cas, &p, &d, false, false).unwrap();
         let baseline = WarmManifest::new(
             "owner",
             [(

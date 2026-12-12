@@ -99,11 +99,11 @@ pub fn affected(workspace_root: &Path, graph: &TargetGraph, changed: &[PathBuf])
         .map(|t| t.label.clone())
         .collect();
 
-    // 4. Reverse-dependency index: dep → the targets that declared it.
-    let mut rdeps: HashMap<&Label, Vec<&Label>> = HashMap::new();
+    // 4. Reverse-dependency index: base dep → the targets that declared it.
+    let mut rdeps: HashMap<Label, Vec<&Label>> = HashMap::new();
     for target in graph.targets() {
         for dep in &target.deps {
-            rdeps.entry(dep).or_default().push(&target.label);
+            rdeps.entry(dep.base()).or_default().push(&target.label);
         }
     }
 
@@ -139,6 +139,7 @@ pub fn shortest_path(
     from: &Label,
     targets: &BTreeSet<Label>,
 ) -> Option<Vec<Label>> {
+    let from = &from.base();
     if targets.contains(from) {
         return Some(vec![from.clone()]);
     }
@@ -152,17 +153,18 @@ pub fn shortest_path(
         let Some(decl) = graph.get(&node) else {
             continue;
         };
-        let mut deps: Vec<&Label> = decl.deps.iter().collect();
+        let mut deps: Vec<Label> = decl.deps.iter().map(Label::base).collect();
         deps.sort();
+        deps.dedup();
         for dep in deps {
             if !visited.insert(dep.clone()) {
                 continue;
             }
             parent.insert(dep.clone(), node.clone());
-            if targets.contains(dep) {
-                return Some(reconstruct(&parent, from, dep));
+            if targets.contains(&dep) {
+                return Some(reconstruct(&parent, from, &dep));
             }
-            queue.push_back(dep.clone());
+            queue.push_back(dep);
         }
     }
     None
@@ -254,6 +256,8 @@ pub fn why_all(
     to: &Label,
     limit: usize,
 ) -> (Vec<Vec<Label>>, bool) {
+    let from = &from.base();
+    let to = &to.base();
     if limit == 0 {
         return (Vec::new(), why(graph, from, to).is_some());
     }
@@ -271,15 +275,16 @@ pub fn why_all(
         let Some(decl) = graph.get(last) else {
             continue;
         };
-        let mut deps: Vec<&Label> = decl.deps.iter().collect();
+        let mut deps: Vec<Label> = decl.deps.iter().map(Label::base).collect();
         deps.sort();
+        deps.dedup();
         for dep in deps {
-            if path.contains(dep) {
+            if path.contains(&dep) {
                 continue; // keep paths simple (cycle-safe)
             }
             let mut next = path.clone();
             next.push(dep.clone());
-            if dep == to {
+            if &dep == to {
                 if paths.len() < limit {
                     paths.push(next);
                 } else {

@@ -2,7 +2,7 @@
 //! --no-deps` via `QuerySpec` when an executor is wired, with a query-free
 //! `Cargo.toml` fallback for executor-less analysis.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anneal_action::{QuerySpec, Toolchain};
@@ -50,11 +50,12 @@ pub(super) struct CrateInfo {
 pub(super) fn workspace_crates(
     ctx: &RuleContext,
     toolchain: &Toolchain,
+    toolchain_env: &BTreeMap<String, String>,
     sources: &[Artifact],
 ) -> Result<Vec<CrateInfo>, RuleError> {
     let target_triple = ctx.config().platform().target_triple();
     if ctx.has_executor() {
-        workspace_crates_from_metadata(ctx, toolchain, sources, target_triple)
+        workspace_crates_from_metadata(ctx, toolchain, toolchain_env, sources, target_triple)
     } else {
         workspace_crates_from_manifests(ctx, target_triple)
     }
@@ -138,6 +139,7 @@ fn strip_workspace_root(workspace_root: &str, src_path: &str) -> String {
 fn workspace_crates_from_metadata(
     ctx: &RuleContext,
     toolchain: &Toolchain,
+    toolchain_env: &BTreeMap<String, String>,
     sources: &[Artifact],
     target_triple: &str,
 ) -> Result<Vec<CrateInfo>, RuleError> {
@@ -155,6 +157,11 @@ fn workspace_crates_from_metadata(
     .toolchain(toolchain.clone())
     .env("CARGO_TERM_COLOR", "never")
     .timeout_ms(120_000);
+    for (k, v) in toolchain_env {
+        if matches!(k.as_str(), "RUSTUP_HOME" | "RUSTUP_TOOLCHAIN") {
+            builder = builder.env(k, v);
+        }
+    }
 
     let mut empty_digest: Option<Digest> = None;
     for artifact in sources {

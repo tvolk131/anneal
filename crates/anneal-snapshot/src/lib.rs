@@ -45,6 +45,10 @@ pub struct SnapshotSlot {
     pub modified: Option<SystemTime>,
 }
 
+/// Sentinel manifest bytes representing a validly-absent `Produce` state
+/// directory (the producer succeeded without creating that optional path).
+const ABSENT_MANIFEST: &[u8] = b"ANNEAL_SNAP_ABSENT_V1";
+
 /// A content-addressed store of directory snapshots.
 pub struct SnapshotStore {
     /// `<root>/index/<key_hex>` maps a snapshot key to its manifest digest.
@@ -80,6 +84,16 @@ impl SnapshotStore {
         Ok(true)
     }
 
+    /// Record an explicit empty/absent snapshot slot for `key` (used when a
+    /// `Produce` state owner succeeds without creating an optional state
+    /// directory). Subsequent [`has`](Self::has) returns `true`, and
+    /// [`restore`](Self::restore) returns `Ok(true)` without creating `dir`.
+    pub fn save_absent(&self, cas: &Cas, key: &Digest) -> io::Result<()> {
+        let manifest_digest = cas.put(ABSENT_MANIFEST)?;
+        anneal_core::crash_point("snapshot-manifest");
+        write_index(&self.index_path(key), &manifest_digest)
+    }
+
     /// Restore the snapshot for `key` into `dir` (created if needed). Returns `false`
     /// if no snapshot exists for the key (a cold start — handled gracefully, §8.2).
     ///
@@ -96,6 +110,9 @@ impl SnapshotStore {
             // an incomplete import or a bug could produce it): cold start.
             return Ok(false);
         };
+        if manifest == ABSENT_MANIFEST {
+            return Ok(true);
+        }
         let Ok(entries) = decode(&manifest) else {
             // A corrupt manifest blob is the same accelerator-only failure.
             return Ok(false);
@@ -195,6 +212,9 @@ impl SnapshotStore {
         let Some(bytes) = cas.get(manifest_digest)? else {
             return Ok(Vec::new());
         };
+        if bytes == ABSENT_MANIFEST {
+            return Ok(Vec::new());
+        }
         let Ok(entries) = decode(&bytes) else {
             return Ok(Vec::new());
         };
@@ -497,6 +517,29 @@ mod tests {
             .save(&cas, &Digest::of(b"k"), &tmp.path().join("does-not-exist"))
             .unwrap();
         assert!(!saved);
+    }
+
+    #[test]
+    fn save_absent_marks_slot_present_and_restores_without_creating_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas = Cas::open(tmp.path().join("cas")).unwrap();
+        let store = SnapshotStore::open(tmp.path().join("snap")).unwrap();
+        let key = Digest::of(b"optional-member-node-modules");
+
+        store.save_absent(&cas, &key).unwrap();
+        assert!(store.has(&key));
+
+        let dst = tmp.path().join("should-not-exist");
+        assert!(store.restore(&cas, &key, &dst).unwrap());
+        assert!(!dst.exists(), "absent slot restore must not create dir");
+
+        let slots = store.list_slots().unwrap();
+        assert_eq!(slots.len(), 1);
+        assert!(
+            SnapshotStore::manifest_referenced_blobs(&cas, &slots[0].manifest)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

@@ -22,6 +22,9 @@ pub enum AttrType {
     /// parsed as labels and become dependency edges (like [`AttrType::LabelList`]); each
     /// value is per-edge consumer-side metadata (e.g. a routing destination, §5.4).
     LabelKeyedStringDict,
+    /// Either a list of target labels (`["//pkg:t"]`, staged at natural paths) or a
+    /// label-keyed destination map (`{ "//pkg:t": "dest" }`, remapped to `dest`).
+    LabelOrMap,
 }
 
 /// One attribute in a rule's schema. `name` is implicit (handled uniformly by the

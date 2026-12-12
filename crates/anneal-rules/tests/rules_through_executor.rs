@@ -218,6 +218,6 @@ fn genrule_without_outs_is_an_error() {
     );
     assert!(matches!(
         ProviderSet::default(),
-        ProviderSet { files: None }
+        ProviderSet { files: None, .. }
     ));
 }

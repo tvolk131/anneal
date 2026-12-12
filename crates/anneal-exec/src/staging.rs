@@ -100,10 +100,16 @@ fn materialize_inputs(cas: &Cas, action: &Action, cwd: &Path) -> Result<(), Exec
         match input.kind {
             ArtifactKind::File => {
                 if input.writable {
-                    copy_writable_input(cas, digest, &dest).map_err(ExecError::Io)?;
+                    copy_input_with_mode(cas, digest, &dest, 0o644).map_err(ExecError::Io)?;
                 } else {
                     cas.link_into(digest, &dest).map_err(ExecError::Io)?;
                 }
+            }
+            ArtifactKind::Executable => {
+                // Stage as a private copy with `+x` so CAS hardlinks stay `0444`
+                // while consumers can execute the artifact directly without `cp` + `chmod`.
+                let mode = if input.writable { 0o755 } else { 0o555 };
+                copy_input_with_mode(cas, digest, &dest, mode).map_err(ExecError::Io)?;
             }
             ArtifactKind::Tree => {
                 anneal_snapshot::tree::materialize(cas, digest, &dest, input.writable)
@@ -114,8 +120,9 @@ fn materialize_inputs(cas: &Cas, action: &Action, cwd: &Path) -> Result<(), Exec
     Ok(())
 }
 
-/// Materialize a mutable input as a private writable copy instead of a CAS hardlink.
-fn copy_writable_input(cas: &Cas, digest: &Digest, dest: &Path) -> io::Result<()> {
+/// Materialize an input as a private copy with an explicit Unix permission mode
+/// instead of a shared-inode `0444` CAS hardlink.
+fn copy_input_with_mode(cas: &Cas, digest: &Digest, dest: &Path, mode: u32) -> io::Result<()> {
     let bytes = cas.get(digest)?.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -126,17 +133,17 @@ fn copy_writable_input(cas: &Cas, digest: &Digest, dest: &Path) -> io::Result<()
         fs::create_dir_all(parent)?;
     }
     fs::write(dest, &bytes)?;
-    set_writable(dest)
+    set_mode(dest, mode)
 }
 
 #[cfg(unix)]
-fn set_writable(path: &Path) -> io::Result<()> {
+fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o644))
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
 #[cfg(not(unix))]
-fn set_writable(_path: &Path) -> io::Result<()> {
+fn set_mode(_path: &Path, _mode: u32) -> io::Result<()> {
     Ok(())
 }
 
@@ -151,7 +158,7 @@ pub(crate) fn capture(
     for (name, rel_path) in action.outputs() {
         let path = prepared.cwd.join(rel_path);
         let digest = match action.output_kind(name) {
-            ArtifactKind::File => {
+            ArtifactKind::File | ArtifactKind::Executable => {
                 let bytes = std::fs::read(&path).map_err(|e| {
                     if e.kind() == std::io::ErrorKind::NotFound {
                         ExecError::MissingOutput(name.clone())

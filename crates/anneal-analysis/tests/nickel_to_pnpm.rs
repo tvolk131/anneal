@@ -138,8 +138,10 @@ fn pnpm_test_reads_the_nickel_generated_json() {
         out.contains("GREETING=hello"),
         "routed value not seen; results:\n{out}"
     );
-    assert!(
-        out.contains("ANNEAL_TEST_EXIT=0"),
+    let test_res = &results[idx(&actions, "pnpm_workspace test")];
+    assert_eq!(
+        test_res.test_exit_code,
+        Some(0),
         "test should have passed; results:\n{out}"
     );
 }

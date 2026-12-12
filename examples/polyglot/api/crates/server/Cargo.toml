@@ -1,0 +1,15 @@
+[package]
+name = "polyglot-server"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "api-server"
+path = "src/main.rs"
+
+[[bin]]
+name = "ts-export"
+path = "src/bin/ts_export.rs"
+
+[dependencies]
+polyglot-core = { path = "../core" }

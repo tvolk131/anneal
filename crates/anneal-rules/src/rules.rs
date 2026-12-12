@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use anneal_action::Action;
 
 use crate::context::RuleContext;
-use crate::providers::{route_data_inputs, Artifact, ArtifactSource, FileSet, ProviderSet};
+use crate::providers::{
+    resolve_routed_deps, route_data_inputs, Artifact, ArtifactSource, FileSet, ProviderSet,
+};
 use crate::rule::{Analysis, Rule, RuleError};
 use crate::schema::{AttrSchema, AttrType};
 use crate::toolchain::{resolve_base_runtime, resolve_named_toolchain};
@@ -14,7 +16,7 @@ use crate::toolchain::{resolve_base_runtime, resolve_named_toolchain};
 const FILEGROUP_SCHEMA: &[AttrSchema] = &[AttrSchema::required("srcs", AttrType::StringList)];
 const COMMAND_TEST_SCHEMA: &[AttrSchema] = &[
     AttrSchema::optional("srcs", AttrType::StringList),
-    AttrSchema::optional("deps", AttrType::LabelList),
+    AttrSchema::optional("deps", AttrType::LabelOrMap),
     AttrSchema::optional("toolchains", AttrType::StringList),
     AttrSchema::required("cmd", AttrType::String),
     AttrSchema::optional("deterministic", AttrType::Bool),
@@ -22,7 +24,7 @@ const COMMAND_TEST_SCHEMA: &[AttrSchema] = &[
 const ALIAS_SCHEMA: &[AttrSchema] = &[AttrSchema::required("actual", AttrType::Label)];
 const GENRULE_SCHEMA: &[AttrSchema] = &[
     AttrSchema::optional("srcs", AttrType::StringList),
-    AttrSchema::optional("deps", AttrType::LabelList),
+    AttrSchema::optional("deps", AttrType::LabelOrMap),
     AttrSchema::optional("outs", AttrType::StringList),
     AttrSchema::optional("out_dirs", AttrType::StringList),
     AttrSchema::optional("toolchains", AttrType::StringList),
@@ -59,6 +61,7 @@ impl Rule for FileGroup {
             actions: Vec::new(),
             providers: ProviderSet {
                 files: Some(FileSet { files }),
+                ..Default::default()
             },
         })
     }
@@ -124,11 +127,7 @@ impl Rule for GenRule {
         for src in direct_srcs {
             inputs.push(ctx.source_artifact(Path::new(src))?);
         }
-        for dep in ctx.deps() {
-            if let Some(file_set) = &dep.providers.files {
-                inputs.extend(file_set.files.iter().cloned());
-            }
-        }
+        inputs.extend(resolve_routed_deps(ctx, "deps", "genrule")?);
 
         // `$(SRCS)` expands to every input path; `$(OUTS)` to every file/dir output path.
         let srcs_joined = inputs
@@ -217,6 +216,7 @@ impl Rule for GenRule {
                 files: Some(FileSet {
                     files: provided_outputs,
                 }),
+                ..Default::default()
             },
         })
     }
@@ -247,11 +247,7 @@ impl Rule for CommandTest {
         for src in direct_srcs {
             inputs.push(ctx.source_artifact(Path::new(src))?);
         }
-        for dep in ctx.deps() {
-            if let Some(file_set) = &dep.providers.files {
-                inputs.extend(file_set.files.iter().cloned());
-            }
-        }
+        inputs.extend(resolve_routed_deps(ctx, "deps", "command_test")?);
 
         let srcs_joined = inputs
             .iter()
@@ -263,19 +259,11 @@ impl Rule for CommandTest {
         let runtime = resolve_base_runtime(ctx)?;
         let extra_toolchain_names = ctx.attrs().string_list_opt("toolchains")?;
 
-        let results_path = PathBuf::from(".anneal/command-tests/results.txt");
-        let script = format!(
-            "mkdir -p .anneal/command-tests\n\
-             code=0\n\
-             ( {expanded} ) > {} 2>&1 || code=$?\n\
-             printf 'ANNEAL_TEST_EXIT=%s\\n' \"$code\" >> {}\n",
-            results_path.display(),
-            results_path.display()
-        );
-
         let action_id = format!("command_test {}", ctx.label());
-        let command = vec!["sh".to_owned(), "-c".to_owned(), script];
-        let mut builder = Action::builder(action_id, command).toolchain(runtime);
+        let command = vec!["sh".to_owned(), "-c".to_owned(), expanded];
+        let mut builder = Action::builder(action_id, command)
+            .toolchain(runtime)
+            .test_action();
         let mut merged_env: BTreeMap<String, String> = BTreeMap::new();
         for tc_name in extra_toolchain_names {
             let (tc, tc_env) = resolve_named_toolchain(ctx, tc_name)?;
@@ -296,9 +284,7 @@ impl Rule for CommandTest {
         for (k, v) in merged_env {
             builder = builder.env(k, v);
         }
-        builder = route_data_inputs(builder, &inputs)
-            .output("results.txt", results_path)
-            .configured(ctx.config().clone(), Vec::new());
+        builder = route_data_inputs(builder, &inputs).configured(ctx.config().clone(), Vec::new());
 
         let deterministic = ctx.attrs().bool_opt("deterministic")?.unwrap_or(false);
         let builder = if deterministic {

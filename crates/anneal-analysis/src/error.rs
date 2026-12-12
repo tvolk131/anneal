@@ -11,6 +11,12 @@ use anneal_rules::RuleError;
 pub enum AnalysisError {
     /// A referenced target is not present in the graph.
     MissingTarget(Label),
+    /// A subtarget selector (`//pkg:target[group]`) named an unknown output group.
+    UnknownSubtarget {
+        target: Label,
+        subtarget: String,
+        available: Vec<String>,
+    },
     /// A dependency cycle was detected reaching this label.
     Cycle(Label),
     /// The target's rule kind has no registered implementation.
@@ -48,6 +54,24 @@ impl fmt::Display for AnalysisError {
         match self {
             AnalysisError::MissingTarget(label) => {
                 write!(f, "no such target `{label}` in the graph")
+            }
+            AnalysisError::UnknownSubtarget {
+                target,
+                subtarget,
+                available,
+            } => {
+                if available.is_empty() {
+                    write!(
+                        f,
+                        "`{target}` does not expose output group `[{subtarget}]` (it exposes no named groups)"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "`{target}` does not expose output group `[{subtarget}]`; available: {}",
+                        available.join(", ")
+                    )
+                }
             }
             AnalysisError::Cycle(label) => {
                 write!(f, "dependency cycle detected at `{label}`")

@@ -148,6 +148,7 @@ impl Rule for HttpFile {
                         kind: ArtifactKind::File,
                     }],
                 }),
+                ..Default::default()
             },
         })
     }
@@ -247,6 +248,7 @@ impl Rule for HttpArchive {
                         kind: ArtifactKind::Tree,
                     }],
                 }),
+                ..Default::default()
             },
         })
     }

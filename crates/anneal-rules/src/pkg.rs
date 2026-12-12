@@ -11,14 +11,16 @@ use std::path::{Component, Path, PathBuf};
 use anneal_action::{Action, ArtifactKind, CachePolicy};
 
 use crate::context::RuleContext;
-use crate::providers::{route_data_inputs, Artifact, ArtifactSource, FileSet, ProviderSet};
+use crate::providers::{
+    resolve_routed_deps, route_data_inputs, Artifact, ArtifactSource, FileSet, ProviderSet,
+};
 use crate::rule::{Analysis, Rule, RuleError};
 use crate::schema::{AttrSchema, AttrType};
 use crate::toolchain::resolve_base_runtime;
 
 const TAR_PKG_SCHEMA: &[AttrSchema] = &[
     AttrSchema::optional("srcs", AttrType::StringList),
-    AttrSchema::optional("deps", AttrType::LabelList),
+    AttrSchema::optional("deps", AttrType::LabelOrMap),
     AttrSchema::optional("out", AttrType::String),
     AttrSchema::optional("compression", AttrType::String),
     AttrSchema::optional("prefix", AttrType::String),
@@ -94,11 +96,7 @@ impl Rule for TarPkg {
         for src in direct_srcs {
             inputs.push(ctx.source_artifact(Path::new(src))?);
         }
-        for dep in ctx.deps() {
-            if let Some(file_set) = &dep.providers.files {
-                inputs.extend(file_set.files.iter().cloned());
-            }
-        }
+        inputs.extend(resolve_routed_deps(ctx, "deps", "tar_pkg")?);
         if inputs.is_empty() {
             return Err(RuleError::Message(
                 "tar_pkg: must declare at least one input via `srcs` or `deps`".to_owned(),
@@ -132,6 +130,14 @@ impl Rule for TarPkg {
                     script.push_str(&format!(
                         "cp {} {}\n",
                         shell_single_quote(&rel),
+                        shell_single_quote(&dest)
+                    ));
+                }
+                ArtifactKind::Executable => {
+                    script.push_str(&format!(
+                        "cp {} {}\nchmod 0755 {}\n",
+                        shell_single_quote(&rel),
+                        shell_single_quote(&dest),
                         shell_single_quote(&dest)
                     ));
                 }
@@ -212,6 +218,7 @@ impl Rule for TarPkg {
                         kind: ArtifactKind::File,
                     }],
                 }),
+                ..Default::default()
             },
         })
     }

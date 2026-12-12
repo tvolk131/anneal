@@ -21,11 +21,16 @@ pub struct Label {
     package: String,
     /// Target name within the package.
     target: String,
+    /// Optional Buck2-style subtarget / output group selector (`//pkg:target[group]`).
+    subtarget: Option<String>,
 }
 
 impl Label {
     /// Parse an absolute label. The target defaults to the last package segment
     /// when omitted (`//crates/my_lib` ⇒ `//crates/my_lib:my_lib`).
+    ///
+    /// Supports an optional Buck2-style output-group subtarget suffix:
+    /// `//api:api[bin:ts-export]` or `//api[bin:ts-export]`.
     pub fn parse(s: &str) -> Result<Label, LabelParseError> {
         if s.starts_with('@') {
             return Err(LabelParseError::RepoUnsupported);
@@ -35,9 +40,26 @@ impl Label {
             return Err(LabelParseError::Glob);
         }
 
-        let (package, explicit_target) = match rest.split_once(':') {
+        // Peel off an optional trailing `[subtarget]` before splitting `package:target`
+        // so colons inside subtarget names (e.g. `[bin:api-server]`) parse cleanly.
+        let (head, subtarget) = if rest.contains('[') || rest.contains(']') {
+            let Some((h, tail)) = rest.split_once('[') else {
+                return Err(LabelParseError::BadSubtarget(rest.to_owned()));
+            };
+            let Some(sub) = tail.strip_suffix(']') else {
+                return Err(LabelParseError::BadSubtarget(tail.to_owned()));
+            };
+            if !is_subtarget_name(sub) {
+                return Err(LabelParseError::BadSubtarget(sub.to_owned()));
+            }
+            (h, Some(sub.to_owned()))
+        } else {
+            (rest, None)
+        };
+
+        let (package, explicit_target) = match head.split_once(':') {
             Some((p, t)) => (p, Some(t)),
-            None => (rest, None),
+            None => (head, None),
         };
 
         if !package.is_empty() {
@@ -65,6 +87,7 @@ impl Label {
         Ok(Label {
             package: package.to_owned(),
             target,
+            subtarget,
         })
     }
 
@@ -76,6 +99,20 @@ impl Label {
     /// The target name within the package.
     pub fn target(&self) -> &str {
         &self.target
+    }
+
+    /// Optional output-group subtarget selector (`//api:api[bin:ts-export]` → `Some("bin:ts-export")`).
+    pub fn subtarget(&self) -> Option<&str> {
+        self.subtarget.as_deref()
+    }
+
+    /// Return the base target label with any `[subtarget]` selector stripped.
+    pub fn base(&self) -> Label {
+        Label {
+            package: self.package.clone(),
+            target: self.target.clone(),
+            subtarget: None,
+        }
     }
 }
 
@@ -99,9 +136,25 @@ fn is_target_name(s: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
 }
 
+/// `subtarget = [a-zA-Z0-9_][a-zA-Z0-9_\-.:/]*` (no `..` or brackets)
+fn is_subtarget_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphanumeric() || c == '_' => {}
+        _ => return false,
+    }
+    if s.contains("..") {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/'))
+}
+
 impl fmt::Display for Label {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "//{}:{}", self.package, self.target)
+        match &self.subtarget {
+            Some(sub) => write!(f, "//{}:{}[{sub}]", self.package, self.target),
+            None => write!(f, "//{}:{}", self.package, self.target),
+        }
     }
 }
 
@@ -124,6 +177,8 @@ pub enum LabelParseError {
     BadPackage(String),
     /// The target name violated the grammar.
     BadTarget(String),
+    /// The `[subtarget]` selector violated the grammar.
+    BadSubtarget(String),
     /// `//` with an empty package and no explicit target.
     MissingTarget,
 }
@@ -140,6 +195,7 @@ impl fmt::Display for LabelParseError {
             }
             LabelParseError::BadPackage(p) => write!(f, "invalid package path {p:?}"),
             LabelParseError::BadTarget(t) => write!(f, "invalid target name {t:?}"),
+            LabelParseError::BadSubtarget(s) => write!(f, "invalid subtarget selector {s:?}"),
             LabelParseError::MissingTarget => f.write_str("label `//` needs an explicit `:target`"),
         }
     }
@@ -201,5 +257,32 @@ mod tests {
             Label::parse("//pkg:-bad"),
             Err(LabelParseError::BadTarget(_))
         ));
+        assert!(matches!(
+            Label::parse("//pkg:t[]"),
+            Err(LabelParseError::BadSubtarget(_))
+        ));
+        assert!(matches!(
+            Label::parse("//pkg:t[unclosed"),
+            Err(LabelParseError::BadSubtarget(_))
+        ));
+        assert!(matches!(
+            Label::parse("//pkg:t[bad..sub]"),
+            Err(LabelParseError::BadSubtarget(_))
+        ));
+    }
+
+    #[test]
+    fn parses_subtarget_selectors() {
+        let l = parse("//api:api[bin:ts-export]");
+        assert_eq!(l.package(), "api");
+        assert_eq!(l.target(), "api");
+        assert_eq!(l.subtarget(), Some("bin:ts-export"));
+        assert_eq!(l.to_string(), "//api:api[bin:ts-export]");
+        assert_eq!(l.base().to_string(), "//api:api");
+        assert_eq!(l.base().subtarget(), None);
+
+        let implied = parse("//api[bins]");
+        assert_eq!(implied.to_string(), "//api:api[bins]");
+        assert_eq!(implied.subtarget(), Some("bins"));
     }
 }

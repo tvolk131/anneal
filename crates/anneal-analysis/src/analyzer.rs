@@ -64,23 +64,37 @@ impl ActionGraph {
         self.targets.get(label)
     }
 
-    /// The providers a target exposed.
+    /// The providers a target exposed (for base labels without subtargets).
     pub fn providers(&self, label: &Label) -> Option<&ProviderSet> {
-        self.targets.get(label).map(|t| &t.providers)
+        self.targets.get(&label.base()).map(|t| &t.providers)
+    }
+
+    /// The providers resolved for `label`, narrowing to its `[subtarget]` output
+    /// group when present.
+    pub fn providers_for(&self, label: &Label) -> Option<ProviderSet> {
+        let base = self.targets.get(&label.base())?;
+        match label.subtarget() {
+            Some(sub) => base.providers.select(sub),
+            None => Some(base.providers.clone()),
+        }
     }
 
     /// The generated files a target's build routes into its package tree
     /// (workspace-relative destinations) — the set `anneal materialize` parks
     /// so native tools see what the sandbox sees.
     pub fn routed_data(&self, label: &Label) -> Option<&[Artifact]> {
-        self.targets.get(label).map(|t| t.routed_data.as_slice())
+        self.targets
+            .get(&label.base())
+            .map(|t| t.routed_data.as_slice())
     }
 
     /// The actions one target's rule contributed (the per-target slice the
     /// flat [`ActionGraph::actions`] view concatenates). Demand selection
     /// reads this to find a target's test-result outputs.
     pub fn target_actions(&self, label: &Label) -> Option<&[Action]> {
-        self.targets.get(label).map(|t| t.actions.as_slice())
+        self.targets
+            .get(&label.base())
+            .map(|t| t.actions.as_slice())
     }
 
     /// The targets in dependency order.
@@ -97,26 +111,28 @@ impl ActionGraph {
 /// its own — callers resolve alias chains first.
 pub fn demanded_actions(graph: &ActionGraph, label: &Label, include_tests: bool) -> Vec<Action> {
     let mut terminals: Vec<anneal_exec::Terminal> = graph
-        .providers(label)
+        .providers_for(label)
         .into_iter()
-        .flat_map(|p| p.files.iter().flat_map(|f| f.files.iter()))
-        .filter_map(|artifact| match &artifact.source {
+        .flat_map(|p| p.files.into_iter().flat_map(|f| f.files.into_iter()))
+        .filter_map(|artifact| match artifact.source {
             ArtifactSource::Output { action, name } => Some(anneal_exec::Terminal {
-                action: action.clone(),
-                output: name.clone(),
+                action,
+                output: name,
             }),
             ArtifactSource::Source(_) => None,
         })
         .collect();
     if include_tests {
         for action in graph.target_actions(label).into_iter().flatten() {
-            for name in action.outputs().keys() {
-                if name == anneal_exec::TEST_RESULT_OUTPUT {
-                    terminals.push(anneal_exec::Terminal {
-                        action: action.name().to_owned(),
-                        output: name.clone(),
-                    });
-                }
+            if action.is_test()
+                || action
+                    .outputs()
+                    .contains_key(anneal_exec::TEST_RESULT_OUTPUT)
+            {
+                terminals.push(anneal_exec::Terminal {
+                    action: action.name().to_owned(),
+                    output: anneal_exec::TEST_RESULT_OUTPUT.to_owned(),
+                });
             }
         }
     }
@@ -247,13 +263,24 @@ impl<'a> Analyzer<'a> {
         let mut order = Vec::new();
         let mut in_progress = HashSet::new();
         let source_paths = SourcePathRecorder::default();
+        let base = root.base();
         self.visit(
-            root,
+            &base,
             &mut targets,
             &mut order,
             &mut in_progress,
             &source_paths,
         )?;
+        if let Some(sub) = root.subtarget() {
+            let prov = &targets[&base].providers;
+            if prov.select(sub).is_none() {
+                return Err(AnalysisError::UnknownSubtarget {
+                    target: base,
+                    subtarget: sub.to_owned(),
+                    available: prov.group_names().into_iter().map(str::to_owned).collect(),
+                });
+            }
+        }
         let graph = ActionGraph { targets, order };
         graph.validate_generated_paths(&source_paths.paths())?;
         Ok(graph)
@@ -281,19 +308,37 @@ impl<'a> Analyzer<'a> {
 
         // Analyze dependencies first so their providers are available.
         for dep in &decl.deps {
-            self.assert_monotone(label, dep)?;
-            self.visit(dep, targets, order, in_progress, source_paths)?;
+            let dep_base = dep.base();
+            self.assert_monotone(label, &dep_base)?;
+            self.visit(&dep_base, targets, order, in_progress, source_paths)?;
         }
 
-        // Thread each dependency's providers into this target's context.
-        let resolved_deps: Vec<ResolvedDep> = decl
-            .deps
-            .iter()
-            .map(|dep| ResolvedDep {
+        // Thread each dependency's providers into this target's context, narrowing
+        // to the requested `[subtarget]` output group when present.
+        let mut resolved_deps = Vec::with_capacity(decl.deps.len());
+        for dep in &decl.deps {
+            let dep_base = dep.base();
+            let base_providers = &targets[&dep_base].providers;
+            let providers =
+                match dep.subtarget() {
+                    Some(sub) => base_providers.select(sub).ok_or_else(|| {
+                        AnalysisError::UnknownSubtarget {
+                            target: dep_base.clone(),
+                            subtarget: sub.to_owned(),
+                            available: base_providers
+                                .group_names()
+                                .into_iter()
+                                .map(str::to_owned)
+                                .collect(),
+                        }
+                    })?,
+                    None => base_providers.clone(),
+                };
+            resolved_deps.push(ResolvedDep {
                 label: dep.clone(),
-                providers: targets[dep].providers.clone(),
-            })
-            .collect();
+                providers,
+            });
+        }
 
         let rule = self
             .registry

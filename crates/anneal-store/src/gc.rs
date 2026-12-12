@@ -530,6 +530,7 @@ mod tests {
                 &action_key,
                 &StoredResult {
                     exit_code: 0,
+                    test_exit_code: None,
                     outputs: BTreeMap::from([("out".to_owned(), kept_blob)]),
                     provenance: None,
                 },
@@ -579,6 +580,7 @@ mod tests {
                 &Digest::of(b"tree-action"),
                 &StoredResult {
                     exit_code: 0,
+                    test_exit_code: None,
                     outputs: BTreeMap::from([("dist".to_owned(), tree_digest)]),
                     provenance: None,
                 },
@@ -631,6 +633,7 @@ mod tests {
                 &old_key,
                 &StoredResult {
                     exit_code: 0,
+                    test_exit_code: None,
                     outputs: BTreeMap::from([("out".to_owned(), old_blob)]),
                     provenance: None,
                 },
@@ -642,6 +645,7 @@ mod tests {
                 &new_key,
                 &StoredResult {
                     exit_code: 0,
+                    test_exit_code: None,
                     outputs: BTreeMap::from([("out".to_owned(), new_blob)]),
                     provenance: None,
                 },

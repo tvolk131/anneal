@@ -198,18 +198,74 @@ pub fn affected(
     Ok(0)
 }
 
-/// The focus cone for the demanded graph: labels whose packages own dirty files
-/// plus their transitive dependents (`None` = color everything Incremental).
-pub fn incremental_cone(root: &Path, graph: &TargetGraph) -> Option<HashSet<Label>> {
-    let dirty = anneal_query::changes::dirty(root).ok()?;
-    if dirty.is_empty() {
-        return Some(HashSet::new());
+/// The incremental cone for the demanded graph: labels whose packages own dirty
+/// files plus any explicitly pinned `--incremental` targets, closed upward over
+/// transitive dependents (`None` = non-git workspace with no pins → uniform default).
+///
+/// Unowned files (e.g. a root `README.md` with no root package) are ignored here
+/// rather than flipping the entire workspace to `Incremental`.
+pub fn incremental_cone(
+    root: &Path,
+    graph: &TargetGraph,
+    pinned: &[String],
+) -> Result<Option<HashSet<Label>>, String> {
+    let mut seeds: HashSet<Label> = HashSet::new();
+    for raw in pinned {
+        let label =
+            Label::parse(raw).map_err(|e| format!("invalid --incremental target {raw:?}: {e}"))?;
+        seeds.insert(label.base());
     }
-    let result = anneal_query::affected(root, graph, &dirty);
-    if result.workspace_wide {
-        return None;
+
+    let git_dirty = anneal_query::changes::dirty(root).ok();
+    if git_dirty.is_none() && seeds.is_empty() {
+        return Ok(None);
     }
-    Some(result.targets.into_iter().collect())
+
+    if let Some(dirty) = git_dirty {
+        let mut dirty_packages: BTreeSet<String> = BTreeSet::new();
+        for path in &dirty {
+            if let Some(pkg) = anneal_query::owner(root, path) {
+                dirty_packages.insert(pkg);
+            }
+        }
+        for target in graph.targets() {
+            if dirty_packages.contains(target.label.package()) {
+                seeds.insert(target.label.clone());
+            }
+        }
+    }
+
+    if seeds.is_empty() {
+        return Ok(Some(HashSet::new()));
+    }
+
+    // Build reverse dependency edges within `graph` and take the upward monotone closure
+    // so no Hermetic target ever depends on an Incremental target.
+    let mut rdeps: std::collections::HashMap<Label, Vec<Label>> = std::collections::HashMap::new();
+    for target in graph.targets() {
+        for dep in &target.deps {
+            rdeps
+                .entry(dep.base())
+                .or_default()
+                .push(target.label.clone());
+        }
+    }
+
+    let mut cone: HashSet<Label> = HashSet::new();
+    let mut queue: Vec<Label> = seeds.into_iter().collect();
+    while let Some(label) = queue.pop() {
+        if !cone.insert(label.clone()) {
+            continue;
+        }
+        if let Some(dependents) = rdeps.get(&label) {
+            for dep in dependents {
+                if !cone.contains(dep) {
+                    queue.push(dep.clone());
+                }
+            }
+        }
+    }
+    Ok(Some(cone))
 }
 
 /// The change set for a ref-keyed query: merge-base (`--base`) or literal (`--since`)
@@ -239,4 +295,55 @@ pub fn change_set(
     changed.sort();
     changed.dedup();
     Ok((base_desc, changed))
+}
+
+/// Whether `spec` is a multi-target wildcard pattern (`//...`, `//pkg/...`, `//pkg:all`, `//pkg:*`).
+pub fn is_target_pattern(spec: &str) -> bool {
+    spec == "//..." || spec.ends_with("/...") || spec.ends_with(":all") || spec.ends_with(":*")
+}
+
+/// Expand a multi-target pattern (`//...`, `//pkg/...`, `//pkg:all`, `//pkg:*`)
+/// against the workspace `TargetGraph`, returning the loaded graph and matched
+/// target labels in deterministic sorted order.
+pub fn resolve_target_pattern(
+    root: &Path,
+    pattern: &str,
+) -> Result<(TargetGraph, Vec<Label>), String> {
+    let Some(rest) = pattern.strip_prefix("//") else {
+        return Err(format!("target pattern must start with `//`: {pattern:?}"));
+    };
+    let registry = builtin_rules();
+    let graph = load_workspace(root, &registry).map_err(|e| e.to_string())?;
+
+    let mut matched: Vec<Label> = if rest == "..." {
+        graph.targets().map(|t| t.label.clone()).collect()
+    } else if let Some(prefix) = rest.strip_suffix("/...") {
+        let prefix_slash = format!("{prefix}/");
+        graph
+            .targets()
+            .filter(|t| {
+                let pkg = t.label.package();
+                pkg == prefix || pkg.starts_with(&prefix_slash)
+            })
+            .map(|t| t.label.clone())
+            .collect()
+    } else if let Some(pkg) = rest
+        .strip_suffix(":all")
+        .or_else(|| rest.strip_suffix(":*"))
+    {
+        graph
+            .targets()
+            .filter(|t| t.label.package() == pkg)
+            .map(|t| t.label.clone())
+            .collect()
+    } else {
+        return Err(format!("unsupported target pattern {pattern:?}"));
+    };
+
+    matched.sort();
+    matched.dedup();
+    if matched.is_empty() {
+        return Err(format!("target pattern {pattern:?} matched no targets"));
+    }
+    Ok((graph, matched))
 }

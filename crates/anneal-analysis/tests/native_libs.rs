@@ -128,10 +128,9 @@ fn native_libs_zlib_links_and_runs_through_the_sandbox() {
         .get("results.txt")
         .unwrap_or_else(|| panic!("{} produced no results.txt", run_action.name()));
     let results_txt = String::from_utf8(exec.cas().get(digest).unwrap().unwrap()).unwrap();
-    assert!(
-        results_txt
-            .lines()
-            .any(|l| l.trim() == "ANNEAL_TEST_EXIT=0"),
+    assert_eq!(
+        run_result.test_exit_code,
+        Some(0),
         "the zlib unit test must pass at runtime; results.txt was:\n{results_txt}"
     );
 }

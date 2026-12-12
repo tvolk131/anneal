@@ -145,6 +145,26 @@ impl Attrs {
             Some(_) => Err(AttrError::wrong_type(name, "label-keyed string dict")),
         }
     }
+
+    /// An optional list-of-labels or label-to-destination dict attribute.
+    /// List entries yield `(label, None)` (natural path); dict entries yield
+    /// `(label, Some(dest))` (remapped path).
+    pub fn label_routing_opt(&self, name: &str) -> Result<Vec<(Label, Option<String>)>, AttrError> {
+        match self.map.get(name) {
+            None => Ok(Vec::new()),
+            Some(AttrValue::LabelList(labels)) => {
+                Ok(labels.iter().cloned().map(|l| (l, None)).collect())
+            }
+            Some(AttrValue::LabelKeyedStringDict(pairs)) => Ok(pairs
+                .iter()
+                .map(|(l, d)| (l.clone(), Some(d.clone())))
+                .collect()),
+            Some(_) => Err(AttrError::wrong_type(
+                name,
+                "list of labels or label-keyed string dict",
+            )),
+        }
+    }
 }
 
 /// Builder for [`Attrs`].

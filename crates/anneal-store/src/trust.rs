@@ -116,4 +116,8 @@ pub struct Provenance {
     pub platform: String,
     pub grade: EnforcementGrade,
     pub tier: CacheTier,
+    /// Whether this result was produced using warm interleaved mutable state
+    /// (`StateAccess::Mutate`). Hermetic runs reject `warm_state == true` hits
+    /// and re-verify cold; incremental runs accept both warm and cold hits.
+    pub warm_state: bool,
 }

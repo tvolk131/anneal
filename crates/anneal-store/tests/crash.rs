@@ -43,6 +43,7 @@ fn crash_helper() {
                     &key,
                     &StoredResult {
                         exit_code: 0,
+                        test_exit_code: None,
                         outputs: BTreeMap::from([("out".to_owned(), Digest::of(b"payload"))]),
                         provenance: None,
                     },
@@ -154,6 +155,7 @@ fn action_insert_crash_leaves_no_entry() {
             &key,
             &StoredResult {
                 exit_code: 0,
+                test_exit_code: None,
                 outputs: BTreeMap::from([("out".to_owned(), out)]),
                 provenance: None,
             },

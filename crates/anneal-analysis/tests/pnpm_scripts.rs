@@ -117,8 +117,9 @@ fn declared_scripts_run_against_the_installed_workspace() {
         results_txt.contains("PNPM_TEST_RAN"),
         "test script did not run; results:\n{results_txt}"
     );
-    assert!(
-        results_txt.contains("ANNEAL_TEST_EXIT=0"),
+    assert_eq!(
+        test.test_exit_code,
+        Some(0),
         "test should have passed (exit 0); results:\n{results_txt}"
     );
 
@@ -289,8 +290,8 @@ fn external_npm_fod_fetch_installs_offline_emits_tree_output_and_caches_determin
     assert!(
         actions
             .iter()
-            .any(|a| a.name() == "pnpm_workspace fetch tiny@1.0.0"),
-        "expected FOD fetch for tiny@1.0.0; got {:?}",
+            .any(|a| a.name() == "pnpm_workspace fetch //app:app tiny@1.0.0"),
+        "expected target-scoped FOD fetch for tiny@1.0.0; got {:?}",
         actions.iter().map(|a| a.name()).collect::<Vec<_>>()
     );
 
@@ -316,7 +317,7 @@ fn external_npm_fod_fetch_installs_offline_emits_tree_output_and_caches_determin
     )
     .unwrap();
     assert!(
-        results_txt.contains("TINY_DEP=42") && results_txt.contains("ANNEAL_TEST_EXIT=0"),
+        results_txt.contains("TINY_DEP=42") && test_res.test_exit_code == Some(0),
         "test script failed to load tiny@1.0.0:\n{results_txt}"
     );
 
@@ -351,4 +352,282 @@ fn external_npm_fod_fetch_installs_offline_emits_tree_output_and_caches_determin
     assert!(demanded_build
         .iter()
         .any(|a| a.name().starts_with("pnpm_workspace install")));
+}
+
+#[test]
+fn multi_package_pnpm_workspace_links_members_and_skips_reinstall_on_source_edit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let web = root.join("web");
+    std::fs::create_dir_all(web.join("packages/client")).unwrap();
+    std::fs::create_dir_all(web.join("packages/app")).unwrap();
+
+    std::fs::write(
+        web.join("pnpm-workspace.yaml"),
+        "packages:\n  - 'packages/*'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        web.join("package.json"),
+        "{\n  \"name\": \"web-root\",\n  \"version\": \"0.0.0\",\n  \"private\": true,\n  \
+         \"scripts\": {\n    \"test\": \"node packages/app/test.js\",\n    \
+         \"build\": \"node packages/app/build.js\"\n  }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        web.join("packages/client/package.json"),
+        "{\n  \"name\": \"@demo/client\",\n  \"version\": \"0.1.0\",\n  \"main\": \"index.js\"\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        web.join("packages/client/index.js"),
+        "exports.greet = (name) => `hello ${name}`;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        web.join("packages/app/package.json"),
+        "{\n  \"name\": \"@demo/app\",\n  \"version\": \"0.1.0\",\n  \
+         \"dependencies\": { \"@demo/client\": \"workspace:*\" }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        web.join("packages/app/test.js"),
+        "const assert = require('node:assert');\n\
+         const { greet } = require('@demo/client');\n\
+         assert.strictEqual(greet('anneal'), 'hello anneal');\n\
+         console.log('WORKSPACE_LINK_OK');\n",
+    )
+    .unwrap();
+    std::fs::write(
+        web.join("packages/app/build.js"),
+        "const fs = require('node:fs');\n\
+         const { greet } = require('@demo/client');\n\
+         fs.mkdirSync('dist', { recursive: true });\n\
+         fs.writeFileSync('dist/greeting.txt', greet('world') + '\\n');\n",
+    )
+    .unwrap();
+    std::fs::write(
+        web.join("BUILD"),
+        "pnpm_workspace(\n    name = \"web\",\n    scripts = {\n        \
+         \"test\": { \"kind\": \"test\" },\n        \
+         \"build\": { \"kind\": \"build\", \"output_dirs\": [\"dist\"], \"deterministic\": True },\n    },\n)\n",
+    )
+    .unwrap();
+
+    let status = std::process::Command::new("pnpm")
+        .args(["install", "--lockfile-only", "--ignore-scripts"])
+        .current_dir(&web)
+        .status()
+        .expect("pnpm available");
+    assert!(status.success(), "pnpm install --lockfile-only failed");
+
+    let registry = builtin_rules();
+    let cfg = debug();
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    let label = Label::parse("//web:web").unwrap();
+
+    let run = |exec: &LocalExecutor| {
+        let graph = load_package(root, "web", &registry).unwrap();
+        let g = Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+            .analyze(&label)
+            .unwrap();
+        let actions: Vec<Action> = g.actions().cloned().collect();
+        let results = exec.execute_graph(&actions).unwrap();
+        (actions, results)
+    };
+
+    let (actions1, res1) = run(&exec);
+    for (a, r) in actions1.iter().zip(&res1) {
+        assert!(
+            r.success(),
+            "action {} failed (exit {}): {:?}",
+            a.name(),
+            r.exit_code,
+            r.failure_output
+        );
+    }
+    let test_txt = String::from_utf8(
+        exec.cas()
+            .get(
+                res1[idx(&actions1, "pnpm_workspace test")]
+                    .outputs
+                    .get("results.txt")
+                    .unwrap(),
+            )
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        test_txt.contains("WORKSPACE_LINK_OK")
+            && res1[idx(&actions1, "pnpm_workspace test")].test_exit_code == Some(0),
+        "workspace:* import failed:\n{test_txt}"
+    );
+    let dist_digest_warm = *res1[idx(&actions1, "pnpm_workspace build")]
+        .outputs
+        .get("dist")
+        .unwrap();
+
+    // Edit a JS source file — install MUST hit cache (manifest-only inputs), while
+    // build misses and reflects the updated greeting.
+    std::fs::write(
+        web.join("packages/client/index.js"),
+        "exports.greet = (name) => `hi ${name}`;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        web.join("packages/app/test.js"),
+        "const assert = require('node:assert');\n\
+         const { greet } = require('@demo/client');\n\
+         assert.strictEqual(greet('anneal'), 'hi anneal');\n\
+         console.log('WORKSPACE_LINK_OK');\n",
+    )
+    .unwrap();
+
+    let (actions2, res2) = run(&exec);
+    assert!(
+        res2[idx(&actions2, "pnpm_workspace install")].cache_hit,
+        "editing JS source must NOT bust pnpm install cache"
+    );
+    assert!(
+        !res2[idx(&actions2, "pnpm_workspace build")].cache_hit,
+        "editing JS source must bust pnpm build cache"
+    );
+    let dist_after_edit_warm = *res2[idx(&actions2, "pnpm_workspace build")]
+        .outputs
+        .get("dist")
+        .unwrap();
+    assert_ne!(dist_digest_warm, dist_after_edit_warm);
+
+    // Cold-vs-warm neutrality: a completely cold executor produces the exact same
+    // deterministic tree digest as the warm snapshot-restored run.
+    let cold_exec = LocalExecutor::new(root.join(".anneal-cold")).unwrap();
+    let (actions_cold, res_cold) = run(&cold_exec);
+    let dist_after_edit_cold = *res_cold[idx(&actions_cold, "pnpm_workspace build")]
+        .outputs
+        .get("dist")
+        .unwrap();
+    assert_eq!(
+        dist_after_edit_warm, dist_after_edit_cold,
+        "pnpm_workspace deterministic build must be bit-identical between cold and warm runs"
+    );
+}
+
+#[test]
+fn two_pnpm_workspaces_sharing_npm_package_do_not_collide_and_share_fod_cache() {
+    let (tgz_bytes, sri) = make_npm_tgz();
+    // Single-request server: if the second workspace tries to hit the network instead of
+    // reusing the shared FOD cache entry, it will fail!
+    let (tarball_url, server) = serve_once(tgz_bytes);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let lock = format!(
+        "lockfileVersion: '9.0'\n\n\
+         importers:\n  .:\n    dependencies:\n      tiny:\n        specifier: 1.0.0\n        version: 1.0.0\n\n\
+         packages:\n\n  tiny@1.0.0:\n    resolution: {{integrity: {sri}, tarball: {tarball_url}}}\n\n\
+         snapshots:\n  tiny@1.0.0: {{}}\n"
+    );
+    for pkg in ["web_a", "web_b"] {
+        let dir = root.join(pkg);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_file = format!("{pkg}.txt");
+        std::fs::write(
+            dir.join("package.json"),
+            format!(
+                "{{\"name\":\"{pkg}\",\"version\":\"0.0.0\",\"private\":true,\
+                 \"dependencies\":{{\"tiny\":\"1.0.0\"}},\
+                 \"scripts\":{{\"build\":\"node -e \\\"require('fs').writeFileSync('{out_file}', '{pkg}=' + require('tiny'))\\\"\"}}}}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("pnpm-lock.yaml"), &lock).unwrap();
+        std::fs::write(
+            dir.join("BUILD"),
+            format!(
+                "pnpm_workspace(\n    name = \"{pkg}\",\n    scripts = {{\n        \
+                 \"build\": {{ \"kind\": \"build\", \"outputs\": [\"{out_file}\"], \"deterministic\": True }},\n    }},\n)\n"
+            ),
+        )
+        .unwrap();
+    }
+    let agg = root.join("all");
+    std::fs::create_dir_all(&agg).unwrap();
+    std::fs::write(
+        agg.join("BUILD"),
+        "genrule(\n    name = \"both\",\n    deps = [\"//web_a:web_a\", \"//web_b:web_b\"],\n    \
+         outs = [\"combined.txt\"],\n    cmd = \"cat web_a.txt web_b.txt > $(OUTS)\",\n    deterministic = True,\n)\n",
+    )
+    .unwrap();
+
+    // Load the whole workspace and analyze `//all:both` (depends on BOTH web_a and web_b in
+    // one ActionGraph), verifying distinct target-scoped fetch action names and shared FOD cache.
+    let registry = builtin_rules();
+    let cfg = debug();
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    let graph = anneal_loader::load_workspace(root, &registry).unwrap();
+
+    let g_both = Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+        .analyze(&Label::parse("//all:both").unwrap())
+        .unwrap();
+    let acts_both: Vec<Action> = g_both.actions().cloned().collect();
+    assert!(acts_both
+        .iter()
+        .any(|a| a.name() == "pnpm_workspace fetch //web_a:web_a tiny@1.0.0"));
+    assert!(acts_both
+        .iter()
+        .any(|a| a.name() == "pnpm_workspace fetch //web_b:web_b tiny@1.0.0"));
+
+    // Execute web_a first (consumes the one-shot HTTP server), then web_b (server is gone;
+    // web_b's fetch MUST hit the shared FOD cache entry!).
+    let g_a = Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+        .analyze(&Label::parse("//web_a:web_a").unwrap())
+        .unwrap();
+    let acts_a: Vec<Action> = g_a.actions().cloned().collect();
+    let res_a = exec.execute_graph(&acts_a).unwrap();
+    server.join().unwrap();
+    assert!(res_a.iter().all(|r| r.success()));
+
+    let g_b = Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+        .analyze(&Label::parse("//web_b:web_b").unwrap())
+        .unwrap();
+    let acts_b: Vec<Action> = g_b.actions().cloned().collect();
+    let res_b = exec.execute_graph(&acts_b).unwrap();
+    assert!(res_b.iter().all(|r| r.success()));
+    assert!(
+        res_b[idx(&acts_b, "pnpm_workspace fetch")].cache_hit,
+        "second pnpm_workspace must hit shared FOD cache for tiny@1.0.0"
+    );
+}
+
+#[test]
+fn build_script_without_outputs_or_output_dirs_is_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let app = root.join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(
+        app.join("package.json"),
+        "{\"name\":\"app\",\"version\":\"0.0.0\",\"private\":true,\"scripts\":{\"build\":\"true\"}}\n",
+    )
+    .unwrap();
+    std::fs::write(app.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+    std::fs::write(
+        app.join("BUILD"),
+        "pnpm_workspace(\n    name = \"app\",\n    scripts = { \"build\": { \"kind\": \"build\" } },\n)\n",
+    )
+    .unwrap();
+
+    let registry = builtin_rules();
+    let cfg = debug();
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    let graph = load_package(root, "app", &registry).unwrap();
+    let err = Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+        .analyze(&Label::parse("//app:app").unwrap())
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("outputs") && msg.contains("output_dirs"),
+        "expected clear error about missing outputs/output_dirs, got: {msg}"
+    );
 }

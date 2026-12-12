@@ -16,8 +16,10 @@
 //! limitation until a JSON-capable path exists.
 
 mod libtest;
+mod tap;
 
 pub use libtest::{parse_libtest, LibtestReport};
+pub use tap::{parse_node_spec, parse_tap, parse_tap_or_node, TapReport};
 
 use anneal_core::{Configuration, Label};
 
@@ -81,6 +83,48 @@ impl TestResult {
             cases: report.cases,
             retry_count: 0,
         }
+    }
+
+    /// Translate TAP v13/v14 or Node `node --test` output into a structured
+    /// result for `test_target`.
+    pub fn from_tap_or_node(
+        test_target: Label,
+        configuration: Configuration,
+        output: &str,
+    ) -> TestResult {
+        let report = parse_tap_or_node(output);
+        let outcome = if report.failed > 0 {
+            TestOutcome::Failed
+        } else if report.runner_exit.is_some_and(|code| code != 0) {
+            TestOutcome::Errored
+        } else {
+            TestOutcome::Passed
+        };
+        TestResult {
+            test_target,
+            configuration,
+            outcome,
+            duration_ms: report.duration_ms,
+            cases: report.cases,
+            retry_count: 0,
+        }
+    }
+
+    /// Auto-detect and parse Rust `libtest`, TAP v13/v14, or Node `node --test` output.
+    pub fn from_output(
+        test_target: Label,
+        configuration: Configuration,
+        output: &str,
+    ) -> TestResult {
+        let libtest = Self::from_libtest(test_target.clone(), configuration.clone(), output);
+        if !libtest.cases.is_empty() {
+            return libtest;
+        }
+        let tap = Self::from_tap_or_node(test_target, configuration, output);
+        if !tap.cases.is_empty() {
+            return tap;
+        }
+        libtest
     }
 
     /// The stable identity of a case: `//target:name#case_name`.

@@ -45,6 +45,10 @@ static SANDBOX_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub struct ActionResult {
     /// Process exit code (`-1` if terminated without one).
     pub exit_code: i32,
+    /// For first-class test actions (`action.is_test()`): the inner test
+    /// command's exit code (`Some(0)` = pass, `Some(non-zero)` = test failure),
+    /// while `exit_code` stays `0` so failing tests are recorded data.
+    pub test_exit_code: Option<i32>,
     /// Declared outputs, by logical name, content-addressed in the CAS.
     pub outputs: BTreeMap<String, Digest>,
     /// Whether this result was served from the action cache (no re-execution).
@@ -77,6 +81,7 @@ impl ActionResult {
     pub(crate) fn skipped(root: String) -> Self {
         ActionResult {
             exit_code: -1,
+            test_exit_code: None,
             outputs: BTreeMap::new(),
             cache_hit: false,
             provenance: None,
@@ -206,10 +211,14 @@ impl LocalExecutor {
     /// enforcement grade this host delivers, and the action's computed tier.
     fn provenance_for(&self, action: &Action) -> Provenance {
         let grade = sandbox::sealed_enforcement_grade();
+        let warm_state = action
+            .state_owner()
+            .is_some_and(|s| s.access == StateAccess::Mutate);
         Provenance {
             platform: trust::host_platform(),
             grade,
             tier: trust::compute_tier(action, grade),
+            warm_state,
         }
     }
 
@@ -386,6 +395,7 @@ impl LocalExecutor {
                 if self.store.cas().has(&expected_digest) {
                     return Ok(ActionResult {
                         exit_code: 0,
+                        test_exit_code: None,
                         outputs: BTreeMap::from([(out_name, expected_digest)]),
                         cache_hit: true,
                         provenance: Some(self.provenance_for(action)),
@@ -398,6 +408,7 @@ impl LocalExecutor {
                         Ok(true) => {
                             return Ok(ActionResult {
                                 exit_code: 0,
+                                test_exit_code: None,
                                 outputs: BTreeMap::from([(out_name, expected_digest)]),
                                 cache_hit: true,
                                 provenance: Some(self.provenance_for(action)),
@@ -424,6 +435,7 @@ impl LocalExecutor {
                     if stored.outputs.contains_key(&out_name) {
                         return Ok(ActionResult {
                             exit_code: stored.exit_code,
+                            test_exit_code: stored.test_exit_code,
                             outputs: stored.outputs,
                             cache_hit: true,
                             provenance: stored.provenance,
@@ -445,6 +457,7 @@ impl LocalExecutor {
                                     self.guard.actions().insert(&key, &stored)?;
                                     return Ok(ActionResult {
                                         exit_code: stored.exit_code,
+                                        test_exit_code: stored.test_exit_code,
                                         outputs: stored.outputs,
                                         cache_hit: true,
                                         provenance: stored.provenance,
@@ -509,6 +522,7 @@ impl LocalExecutor {
                     let d = self.store.cas().put(&bytes)?;
                     let stored = StoredResult {
                         exit_code: 0,
+                        test_exit_code: None,
                         outputs: BTreeMap::from([(out_name.clone(), d)]),
                         provenance: Some(provenance.clone()),
                     };
@@ -528,6 +542,7 @@ impl LocalExecutor {
             };
             return Ok(ActionResult {
                 exit_code: 0,
+                test_exit_code: None,
                 outputs: BTreeMap::from([(out_name, cas_digest)]),
                 cache_hit: false,
                 provenance: Some(provenance),
@@ -574,6 +589,7 @@ impl LocalExecutor {
                 }
                 let stored = StoredResult {
                     exit_code: 0,
+                    test_exit_code: None,
                     outputs: result.outputs.clone(),
                     provenance: result.provenance.clone(),
                 };
@@ -642,25 +658,46 @@ impl LocalExecutor {
             env: action.env(),
         };
         let run_start = Instant::now();
-        let (exit_code, failure_output) = run_command(action, &spec)?;
+        let cmd_out = run_command(action, &spec)?;
         let t_run = run_start.elapsed();
+
+        let (exit_code, test_exit_code, failure_output) = if action.is_test() {
+            (0, Some(cmd_out.exit_code), None)
+        } else {
+            (cmd_out.exit_code, None, cmd_out.failure_output)
+        };
 
         let mut t_capture = Duration::ZERO;
         let mut t_save = Duration::ZERO;
         let outputs = if exit_code == 0 {
             let capture_start = Instant::now();
-            let captured = staging::capture(self.store.cas(), action, &prepared)?;
+            let mut captured = if action.is_test() && cmd_out.exit_code != 0 {
+                BTreeMap::new()
+            } else {
+                staging::capture(self.store.cas(), action, &prepared)?
+            };
+            if action.is_test() {
+                let combined = combine_test_stdio(&cmd_out.stdout, &cmd_out.stderr);
+                let digest = self.store.cas().put(&combined)?;
+                captured.insert(crate::TEST_RESULT_OUTPUT.to_owned(), digest);
+            }
             t_capture = capture_start.elapsed();
             if save_owner {
                 let save_start = Instant::now();
                 if let Some(owner) = action.state_owner() {
+                    let is_produce = owner.access == StateAccess::Produce;
                     for path in &owner.paths {
                         let slot = snapshot_slot_key(&owner.key, path);
-                        self.store.snapshots().save(
+                        let saved = self.store.snapshots().save(
                             self.store.cas(),
                             &slot,
                             &prepared.cwd.join(path),
                         )?;
+                        if !saved && is_produce {
+                            self.store
+                                .snapshots()
+                                .save_absent(self.store.cas(), &slot)?;
+                        }
                     }
                 }
                 t_save = save_start.elapsed();
@@ -693,6 +730,7 @@ impl LocalExecutor {
         let provenance = (exit_code == 0).then(|| self.provenance_for(action));
         Ok(ActionResult {
             exit_code,
+            test_exit_code,
             outputs,
             cache_hit: false,
             provenance,
@@ -750,15 +788,19 @@ impl LocalExecutor {
         // with per-file mtime fidelity.
         let mut desired: BTreeMap<PathBuf, Digest> = BTreeMap::new();
         let mut writable_inputs: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut executable_inputs: BTreeSet<PathBuf> = BTreeSet::new();
         for input in action.inputs().values() {
             let InputSource::Blob(d) = &input.source else {
                 continue;
             };
             match input.kind {
-                ArtifactKind::File => {
+                ArtifactKind::File | ArtifactKind::Executable => {
                     desired.insert(input.path.clone(), *d);
                     if input.writable {
                         writable_inputs.insert(input.path.clone());
+                    }
+                    if input.kind == ArtifactKind::Executable {
+                        executable_inputs.insert(input.path.clone());
                     }
                 }
                 ArtifactKind::Tree => {
@@ -794,12 +836,13 @@ impl LocalExecutor {
             let _ = fs::remove_dir_all(warm_dir.join(".home"));
             let _ = fs::remove_dir_all(warm_dir.join(".tmp"));
             let prepared = staging::layout(action, warm_dir.clone())?;
-            warm::sync(
+            warm::sync_with_executables(
                 self.store.cas(),
                 &prepared.cwd,
                 &old,
                 &desired,
                 &writable_inputs,
+                &executable_inputs,
             )?;
             t_materialize = m.elapsed();
             prepared
@@ -843,24 +886,45 @@ impl LocalExecutor {
             env: action.env(),
         };
         let run_start = Instant::now();
-        let (exit_code, failure_output) = run_command(action, &spec)?;
+        let cmd_out = run_command(action, &spec)?;
         let t_run = run_start.elapsed();
+
+        let (exit_code, test_exit_code, failure_output) = if action.is_test() {
+            (0, Some(cmd_out.exit_code), None)
+        } else {
+            (cmd_out.exit_code, None, cmd_out.failure_output)
+        };
 
         let mut t_capture = Duration::ZERO;
         let mut t_save = Duration::ZERO;
         let outputs = if exit_code == 0 {
             let c = Instant::now();
-            let captured = staging::capture(self.store.cas(), action, &prepared)?;
+            let mut captured = if action.is_test() && cmd_out.exit_code != 0 {
+                BTreeMap::new()
+            } else {
+                staging::capture(self.store.cas(), action, &prepared)?
+            };
+            if action.is_test() {
+                let combined = combine_test_stdio(&cmd_out.stdout, &cmd_out.stderr);
+                let digest = self.store.cas().put(&combined)?;
+                captured.insert(crate::TEST_RESULT_OUTPUT.to_owned(), digest);
+            }
             t_capture = c.elapsed();
             let s = Instant::now();
             if save {
+                let is_produce = owner.access == StateAccess::Produce;
                 for path in &owner.paths {
                     let slot = snapshot_slot_key(&owner.key, path);
-                    self.store.snapshots().save(
+                    let saved = self.store.snapshots().save(
                         self.store.cas(),
                         &slot,
                         &prepared.cwd.join(path),
                     )?;
+                    if !saved && is_produce {
+                        self.store
+                            .snapshots()
+                            .save_absent(self.store.cas(), &slot)?;
+                    }
                 }
             }
             t_save = s.elapsed();
@@ -891,6 +955,7 @@ impl LocalExecutor {
         let provenance = (exit_code == 0).then(|| self.provenance_for(action));
         Ok(ActionResult {
             exit_code,
+            test_exit_code,
             outputs,
             cache_hit: false,
             provenance,
@@ -1001,6 +1066,7 @@ impl LocalExecutor {
             &key,
             &StoredResult {
                 exit_code: 0,
+                test_exit_code: None,
                 outputs: BTreeMap::from([(QUERY_STDOUT.to_owned(), digest)]),
                 provenance: Some(self.provenance_for(action)),
             },
@@ -1092,9 +1158,19 @@ impl Executor for LocalExecutor {
                         .all(|p| self.store.snapshots().has(&snapshot_slot_key(&o.key, p))),
                     _ => true,
                 };
-                if trees_ok && snapshots_ok {
+                let wants_hermetic =
+                    action.config().axes().exec_mode == anneal_core::ExecMode::Hermetic;
+                let provenance_ok = match &stored.provenance {
+                    Some(p) => {
+                        (!wants_hermetic || !p.warm_state)
+                            && (!self.require_enforced || p.tier == trust::CacheTier::Promotable)
+                    }
+                    None => !wants_hermetic && !self.require_enforced,
+                };
+                if trees_ok && snapshots_ok && provenance_ok {
                     return Ok(ActionResult {
                         exit_code: stored.exit_code,
+                        test_exit_code: stored.test_exit_code,
                         outputs: stored.outputs,
                         cache_hit: true,
                         provenance: stored.provenance,
@@ -1114,6 +1190,7 @@ impl Executor for LocalExecutor {
                             self.guard.actions().insert(&key, &stored)?;
                             return Ok(ActionResult {
                                 exit_code: stored.exit_code,
+                                test_exit_code: stored.test_exit_code,
                                 outputs: stored.outputs,
                                 cache_hit: true,
                                 provenance: stored.provenance,
@@ -1143,6 +1220,7 @@ impl Executor for LocalExecutor {
         if result.exit_code == 0 && cacheable {
             let stored = StoredResult {
                 exit_code: result.exit_code,
+                test_exit_code: result.test_exit_code,
                 outputs: result.outputs.clone(),
                 provenance: result.provenance.clone(),
             };
@@ -1158,6 +1236,16 @@ impl Executor for LocalExecutor {
         }
         Ok(result)
     }
+}
+
+fn combine_test_stdio(stdout: &[u8], stderr: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(stdout.len() + stderr.len() + 1);
+    out.extend_from_slice(stdout);
+    if !stdout.is_empty() && !stderr.is_empty() && !stdout.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+    out.extend_from_slice(stderr);
+    out
 }
 
 fn guard_valid(action: &Action) -> Result<(), ExecError> {
