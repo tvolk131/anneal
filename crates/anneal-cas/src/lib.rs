@@ -424,6 +424,13 @@ impl Cas {
         }
         #[cfg(not(unix))]
         let _ = executable;
+        // `clonefile(2)` preserves the CAS blob's original mtime; refresh the
+        // cloned inode's mtime to `now` (metadata-only, keeps CoW extents shared)
+        // so Cargo's `.fingerprint` never treats a freshly cloned `.rlib` as older
+        // than `Cargo.toml` or `build.rs` outputs.
+        if let Ok(file) = fs::OpenOptions::new().write(true).open(dest) {
+            let _ = file.set_modified(SystemTime::now());
+        }
         Ok(kind)
     }
 
@@ -860,8 +867,22 @@ mod tests {
         let dest = dir.path().join("warm/deps/libfoo.rlib");
         fs::create_dir_all(dest.parent().unwrap()).unwrap();
         fs::write(&dest, b"stale-warm-artifact").unwrap();
+        // Backdate the CAS blob's mtime to simulate an old cached crate; the
+        // writable clone must still receive a fresh mtime for Cargo fingerprints.
+        let old_time = SystemTime::now() - std::time::Duration::from_secs(7 * 86_400);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(cas.blob_path(&digest))
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
         let fetch_kind = cas.clone_writable_into(&digest, &dest, true).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"compiled-rlib-payload");
+        let cloned_mtime = fs::metadata(&dest).unwrap().modified().unwrap();
+        assert!(
+            cloned_mtime > old_time + std::time::Duration::from_secs(3600),
+            "clone_writable_into must refresh mtime on the cloned inode"
+        );
 
         // Mutating the writable clone must NOT corrupt the CAS blob.
         fs::write(&dest, b"cargo-overwrote-me").unwrap();

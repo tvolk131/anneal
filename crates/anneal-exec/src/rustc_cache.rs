@@ -34,7 +34,7 @@ use crate::trust;
 
 const PLACEHOLDER_CWD: &str = "__ANNEAL_CWD__";
 const PLACEHOLDER_OUT_DIR: &str = "__ANNEAL_OUT_DIR__";
-const LRU_TOUCH_INTERVAL: Duration = Duration::from_secs(3600);
+const LRU_TOUCH_INTERVAL: Duration = Duration::from_secs(86_400);
 
 static SOCKET_NONCE: AtomicU64 = AtomicU64::new(0);
 
