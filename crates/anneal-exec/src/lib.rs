@@ -54,8 +54,10 @@ mod process;
 /// actions whose output feeds analysis. See the module docs for the sandbox-root
 /// stability contract.
 mod query;
-/// Content-addressed HTTP remote cache client (`docs/proposals/remote-cache.md`).
+/// Content-addressed remote cache client (`docs/proposals/remote-cache.md`).
 mod remote;
+/// Parent-side Unix-socket RPC server for `anneal-rustc-wrapper` (`RUSTC_WRAPPER`).
+mod rustc_cache;
 mod sandbox;
 mod scheduler;
 mod staging;
@@ -73,6 +75,7 @@ pub use executor::{ActionResult, Executor, LocalExecutor, PhaseTimings};
 pub use fetch::FetchError;
 pub use process::{install_signal_handlers, is_cancelled};
 pub use remote::{RemoteCache, RemoteCacheBackend, RemoteCacheConfig, RemoteCacheStats};
+pub use rustc_cache::RustcCacheStats;
 pub use trust::compute_tier;
 pub use verify::{
     prime_snapshot, verify_correctness_neutral, verify_warm_neutral, NeutralityReport,

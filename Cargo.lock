@@ -183,6 +183,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "anneal-rustc-wrapper"
+version = "0.0.0"
+dependencies = [
+ "anneal-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "anneal-snapshot"
 version = "0.0.0"
 dependencies = [

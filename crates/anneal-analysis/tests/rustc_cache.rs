@@ -1,0 +1,626 @@
+//! End-to-end tests for Anneal's CAS- and remote-cache-backed `RUSTC_WRAPPER`
+//! compiler cache (`anneal-rustc-wrapper` + `RustcCacheServer`).
+//!
+//! Proves:
+//! 1. Two completely independent `cargo_workspace` targets (`//svc_a:ws` and
+//!    `//svc_b:ws`) share compiled vendored dependency crates through Anneal's
+//!    CAS in `ExecMode::Hermetic` (private `target/`, zero `.cargo-lock`
+//!    serialization, full parallelism).
+//! 2. Two-level `.d` dep-info keying catches edits to `mod` submodules and
+//!    `include_str!` data files (100% sound invalidation).
+//! 3. Under Linux `Enforced` isolation, compiled crates promote to the remote
+//!    cache and hydrate a brand-new cold executor even when the outer
+//!    `cargo_workspace` action cache misses (e.g. a 1-line leaf edit or a
+//!    different workspace).
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use anneal_analysis::Analyzer;
+use anneal_core::{AxisValues, Configuration, ExecMode, Label, OptLevel, Platform};
+use anneal_exec::{LocalExecutor, RemoteCacheConfig};
+use anneal_loader::load_package;
+use anneal_rules::builtin_rules;
+
+fn hermetic_debug_config() -> Configuration {
+    Configuration::new(
+        Platform::new("host", "host"),
+        AxisValues {
+            opt_level: OptLevel::Debug,
+            exec_mode: ExecMode::Hermetic,
+            ..Default::default()
+        },
+    )
+}
+
+/// Ensure `anneal-rustc-wrapper` exists alongside test executables (in `target/<profile>/`).
+fn wrapper_bin_path() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let mut cur = exe.parent();
+    for _ in 0..5 {
+        if let Some(dir) = cur {
+            let candidate = dir.join("anneal-rustc-wrapper");
+            if candidate.is_file() {
+                return candidate;
+            }
+            cur = dir.parent();
+        }
+    }
+    panic!(
+        "anneal-rustc-wrapper binary missing above `{}` — run `cargo build -p anneal-rustc-wrapper` first",
+        exe.display()
+    );
+}
+
+/// Populate a vendored crates.io package (`shared_math` and `shared_fmt`) inside `ws/vendor/`.
+fn write_vendored_deps(ws: &Path, sub_val: &str, data_val: &str) {
+    let math_src = ws.join("vendor/shared_math/src");
+    fs::create_dir_all(&math_src).unwrap();
+    fs::write(
+        ws.join("vendor/shared_math/Cargo.toml"),
+        "[package]\nname = \"shared_math\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        math_src.join("lib.rs"),
+        "mod sub;\n\
+         const TAG: &str = include_str!(\"data.txt\");\n\
+         pub fn compute(x: i32) -> i32 { x + sub::offset() }\n\
+         pub fn tag() -> &'static str { TAG.trim() }\n",
+    )
+    .unwrap();
+    fs::write(
+        math_src.join("sub.rs"),
+        format!("pub fn offset() -> i32 {{ {sub_val} }}\n"),
+    )
+    .unwrap();
+    fs::write(math_src.join("data.txt"), format!("{data_val}\n")).unwrap();
+    fs::write(
+        ws.join("vendor/shared_math/.cargo-checksum.json"),
+        r#"{"files":{}}"#,
+    )
+    .unwrap();
+
+    let fmt_src = ws.join("vendor/shared_fmt/src");
+    fs::create_dir_all(&fmt_src).unwrap();
+    fs::write(
+        ws.join("vendor/shared_fmt/Cargo.toml"),
+        "[package]\nname = \"shared_fmt\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\nshared_math = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        fmt_src.join("lib.rs"),
+        "pub fn render(label: &str, n: i32) -> String {\n\
+             format!(\"{label}:{}:{}\", shared_math::tag(), shared_math::compute(n))\n\
+         }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("vendor/shared_fmt/.cargo-checksum.json"),
+        r#"{"files":{}}"#,
+    )
+    .unwrap();
+
+    fs::create_dir_all(ws.join(".cargo")).unwrap();
+    fs::write(
+        ws.join(".cargo/config.toml"),
+        "[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n\
+         [source.vendored-sources]\ndirectory = \"vendor\"\n",
+    )
+    .unwrap();
+}
+
+/// Create a standalone vendored Cargo workspace `pkg_name` with binary `bin_name`.
+fn make_vendored_service_workspace(
+    root: &Path,
+    pkg_name: &str,
+    bin_name: &str,
+    sub_val: &str,
+    data_val: &str,
+) {
+    let ws = root.join(pkg_name);
+    fs::create_dir_all(ws.join("src")).unwrap();
+    write_vendored_deps(&ws, sub_val, data_val);
+
+    fs::write(
+        ws.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"{bin_name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\nshared_fmt = \"0.1.0\"\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        ws.join("src/main.rs"),
+        format!(
+            "fn main() {{\n\
+                 println!(\"{{}}\", shared_fmt::render(\"{bin_name}\", 10));\n\
+             }}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(ws.join("BUILD"), "cargo_workspace(name = \"ws\")\n").unwrap();
+
+    let lock = Command::new("cargo")
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(&ws)
+        .output()
+        .expect("cargo generate-lockfile");
+    assert!(
+        lock.status.success(),
+        "cargo generate-lockfile failed:\n{}",
+        String::from_utf8_lossy(&lock.stderr)
+    );
+}
+
+fn build_workspace_bin(
+    exec: &LocalExecutor,
+    root: &Path,
+    pkg: &str,
+    bin_name: &str,
+) -> (anneal_core::Digest, Vec<u8>) {
+    let registry = builtin_rules();
+    let graph = load_package(root, pkg, &registry).unwrap();
+    let cfg = hermetic_debug_config();
+    let label = Label::parse(&format!("//{pkg}:ws")).unwrap();
+    let host_fallback = std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none();
+    let analyzed = Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+        .with_host_toolchains(host_fallback)
+        .analyze(&label)
+        .unwrap();
+    let actions = anneal_analysis::demanded_actions(&analyzed, &label, false);
+    let results = exec.execute_graph(&actions).unwrap();
+    for (a, r) in actions.iter().zip(&results) {
+        assert!(
+            r.success(),
+            "action `{}` failed: {:?}",
+            a.name(),
+            r.failure_output
+        );
+    }
+    let build_idx = actions
+        .iter()
+        .position(|a| a.name().starts_with("cargo_workspace build"))
+        .expect("build action");
+    let out_key = format!("target/debug/{bin_name}");
+    let digest = *results[build_idx]
+        .outputs
+        .get(&out_key)
+        .unwrap_or_else(|| panic!("missing output {out_key}"));
+    let bytes = exec.cas().get(&digest).unwrap().unwrap();
+    (digest, bytes)
+}
+
+fn run_binary_bytes(bytes: &[u8]) -> String {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("bin");
+    fs::write(&bin, bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let out = Command::new(&bin).output().expect("exec built binary");
+    assert!(
+        out.status.success(),
+        "binary failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+#[test]
+fn cross_workspace_vendored_crates_hit_rustc_cache_in_hermetic_mode() {
+    let _ = wrapper_bin_path();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+
+    // Two completely independent Cargo workspaces (`//svc_a:ws` and `//svc_b:ws`)
+    // that happen to share two vendored dependency crates (`shared_math`, `shared_fmt`).
+    make_vendored_service_workspace(root, "svc_a", "service_a", "5", "alpha");
+    make_vendored_service_workspace(root, "svc_b", "service_b", "5", "alpha");
+
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+
+    // 1. Build `//svc_a:ws` cold in Hermetic mode: compiles & stores shared_math + shared_fmt.
+    let (_da, bytes_a) = build_workspace_bin(&exec, root, "svc_a", "service_a");
+    assert_eq!(run_binary_bytes(&bytes_a), "service_a:alpha:15");
+    let after_a = exec.rustc_cache_stats();
+    assert!(
+        after_a.stores >= 2,
+        "expected >= 2 crate compilations stored by svc_a, got {after_a:?}"
+    );
+
+    // 2. Build `//svc_b:ws` cold in Hermetic mode (separate workspace, empty private `target/`):
+    //    `shared_math` and `shared_fmt` MUST hit the rustc cache from `svc_a`!
+    let (_db, bytes_b) = build_workspace_bin(&exec, root, "svc_b", "service_b");
+    assert_eq!(run_binary_bytes(&bytes_b), "service_b:alpha:15");
+    let after_b = exec.rustc_cache_stats();
+    assert!(
+        after_b.hits >= 2,
+        "expected >= 2 cross-workspace rustc cache hits on svc_b, got {after_b:?}"
+    );
+
+    // 3. Correctness check against wrapper-disabled build in a fresh store.
+    let cold_store = tempfile::tempdir().unwrap();
+    let cold_exec = LocalExecutor::new(cold_store.path().join(".anneal"))
+        .unwrap()
+        .rustc_cache(false);
+    let (_db_cold, bytes_b_cold) = build_workspace_bin(&cold_exec, root, "svc_b", "service_b");
+    assert_eq!(run_binary_bytes(&bytes_b_cold), "service_b:alpha:15");
+}
+
+#[test]
+fn dep_info_invalidation_catches_submodule_and_include_str_edits() {
+    let _ = wrapper_bin_path();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+
+    make_vendored_service_workspace(root, "svc", "svc_bin", "5", "v1");
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+
+    let (_, b1) = build_workspace_bin(&exec, root, "svc", "svc_bin");
+    assert_eq!(run_binary_bytes(&b1), "svc_bin:v1:15");
+
+    // Edit ONLY `mod sub` (`sub.rs`), leaving `lib.rs` untouched!
+    fs::write(
+        root.join("svc/vendor/shared_math/src/sub.rs"),
+        "pub fn offset() -> i32 { 100 }\n",
+    )
+    .unwrap();
+    let (_, b2) = build_workspace_bin(&exec, root, "svc", "svc_bin");
+    assert_eq!(
+        run_binary_bytes(&b2),
+        "svc_bin:v1:110",
+        "editing mod submodule must invalidate K2 dep-info cache key"
+    );
+
+    // Edit ONLY `include_str!("data.txt")`, leaving all `.rs` files untouched!
+    fs::write(root.join("svc/vendor/shared_math/src/data.txt"), "v2\n").unwrap();
+    let (_, b3) = build_workspace_bin(&exec, root, "svc", "svc_bin");
+    assert_eq!(
+        run_binary_bytes(&b3),
+        "svc_bin:v2:110",
+        "editing include_str! file must invalidate K2 dep-info cache key"
+    );
+}
+
+#[test]
+fn custom_rustc_env_from_build_script_invalidates_rustc_cache() {
+    let _ = wrapper_bin_path();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+
+    let make_tagged_ws = |pkg: &str, bin: &str, tag: &str| {
+        let ws = root.join(pkg);
+        let dep_dir = ws.join("vendor/tagged_dep");
+        fs::create_dir_all(dep_dir.join("src")).unwrap();
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(ws.join(".cargo")).unwrap();
+        fs::write(
+            dep_dir.join("Cargo.toml"),
+            "[package]\nname = \"tagged_dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dep_dir.join("build.rs"),
+            "fn main() {\n\
+                 println!(\"cargo:rerun-if-changed=build_tag.txt\");\n\
+                 let tag = std::fs::read_to_string(\"build_tag.txt\").unwrap();\n\
+                 println!(\"cargo:rustc-env=CUSTOM_BUILD_TAG={}\", tag.trim());\n\
+             }\n",
+        )
+        .unwrap();
+        fs::write(dep_dir.join("build_tag.txt"), format!("{tag}\n")).unwrap();
+        fs::write(
+            dep_dir.join("src/lib.rs"),
+            "pub fn build_tag() -> &'static str { env!(\"CUSTOM_BUILD_TAG\") }\n",
+        )
+        .unwrap();
+        fs::write(dep_dir.join(".cargo-checksum.json"), r#"{"files":{}}"#).unwrap();
+        fs::write(
+            ws.join(".cargo/config.toml"),
+            "[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n\
+             [source.vendored-sources]\ndirectory = \"vendor\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{bin}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                 [dependencies]\ntagged_dep = \"0.1.0\"\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            ws.join("src/main.rs"),
+            format!("fn main() {{ println!(\"{bin}:{{}}\", tagged_dep::build_tag()); }}\n"),
+        )
+        .unwrap();
+        fs::write(ws.join("BUILD"), "cargo_workspace(name = \"ws\")\n").unwrap();
+        let lock = Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&ws)
+            .output()
+            .expect("cargo generate-lockfile");
+        assert!(
+            lock.status.success(),
+            "cargo generate-lockfile failed:\n{}",
+            String::from_utf8_lossy(&lock.stderr)
+        );
+    };
+
+    make_tagged_ws("svc_a", "app_a", "rev-1");
+    make_tagged_ws("svc_b", "app_b", "rev-1");
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+
+    // 1. Cold build of svc_a stores `tagged_dep` compiled with CUSTOM_BUILD_TAG=rev-1.
+    let (_, b1) = build_workspace_bin(&exec, root, "svc_a", "app_a");
+    assert_eq!(run_binary_bytes(&b1), "app_a:rev-1");
+
+    // 2. Edit ONLY `build_tag.txt` -> `build.rs` emits CUSTOM_BUILD_TAG=rev-2 while
+    //    `lib.rs` and `OUT_DIR` are unchanged. Denylist env keying must bust K1!
+    fs::write(
+        root.join("svc_a/vendor/tagged_dep/build_tag.txt"),
+        "rev-2\n",
+    )
+    .unwrap();
+    let (_, b2) = build_workspace_bin(&exec, root, "svc_a", "app_a");
+    assert_eq!(
+        run_binary_bytes(&b2),
+        "app_a:rev-2",
+        "cargo:rustc-env=CUSTOM_BUILD_TAG change must invalidate rustc cache key"
+    );
+
+    // 3. Independent workspace `svc_b` with CUSTOM_BUILD_TAG=rev-1 still hits the
+    //    earlier cached compilation from step 1!
+    let hits_before = exec.rustc_cache_stats().hits;
+    let (_, b3) = build_workspace_bin(&exec, root, "svc_b", "app_b");
+    assert_eq!(run_binary_bytes(&b3), "app_b:rev-1");
+    let hits_after = exec.rustc_cache_stats().hits;
+    assert!(
+        hits_after > hits_before,
+        "expected cross-workspace hit on tagged_dep for matching CUSTOM_BUILD_TAG (before={hits_before}, after={hits_after})"
+    );
+}
+
+// Minimal loopback HTTP CAS server for testing cross-machine remote rustc cache hits.
+struct LoopbackCache {
+    base_url: String,
+    objects: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl LoopbackCache {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let objects: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let obs = Arc::clone(&objects);
+        let sd = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || {
+            while !sd.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        handle_http(&mut stream, &obs);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        LoopbackCache {
+            base_url: format!("http://{addr}"),
+            objects,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for LoopbackCache {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn handle_http(stream: &mut std::net::TcpStream, objects: &Mutex<HashMap<String, Vec<u8>>>) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("/").to_owned();
+    let mut len = 0usize;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        let t = line.trim();
+        if t.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = t.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                len = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let mut body = vec![0u8; len];
+    if len > 0 {
+        let _ = reader.read_exact(&mut body);
+    }
+    match method {
+        "PUT" => {
+            objects.lock().unwrap().insert(path, body);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+        "HEAD" => {
+            let exists = objects.lock().unwrap().contains_key(&path);
+            let status = if exists { "200 OK" } else { "404 Not Found" };
+            let _ = stream.write_all(
+                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            );
+        }
+        "GET" => match objects.lock().unwrap().get(&path).cloned() {
+            Some(bytes) => {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(&bytes);
+            }
+            None => {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        },
+        _ => {
+            let _ = stream.write_all(
+                b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    }
+    let _ = stream.flush();
+}
+
+#[cfg(target_os = "linux")]
+fn write_linux_non_host_anneal_toml(root: &Path) {
+    // Declare the container's Rust toolchain as an explicit Tier 2 local root so
+    // `is_host_probed()` is false and Linux `bwrap` (`Enforced`) promotes compiled
+    // crates to `CacheTier::Promotable` without requiring Nix inside Docker.
+    let which = |bin: &str| -> PathBuf {
+        let out = Command::new("sh")
+            .args(["-c", &format!("command -v {bin}")])
+            .output()
+            .expect("which");
+        assert!(out.status.success(), "{bin} not found");
+        let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        fs::canonicalize(&p).unwrap_or(p)
+    };
+    let cargo_bin = which("cargo");
+    let rustc_bin = which("rustc");
+    let rust_root = cargo_bin
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or_else(|| Path::new("/usr"))
+        .to_path_buf();
+    let mut env_lines = String::new();
+    for var in ["RUSTUP_HOME", "RUSTUP_TOOLCHAIN"] {
+        if let Ok(v) = std::env::var(var) {
+            if !v.is_empty() {
+                env_lines.push_str(&format!("{var} = {:?}\n", v));
+            }
+        }
+    }
+    let mut ro_roots = vec![
+        "/bin",
+        "/usr/bin",
+        "/lib",
+        "/lib64",
+        "/usr/lib",
+        "/usr/lib64",
+        "/usr/libexec",
+        "/etc/alternatives",
+        "/etc/ld.so.cache",
+    ]
+    .into_iter()
+    .filter(|p| Path::new(p).exists())
+    .map(|p| format!("{p:?}"))
+    .collect::<Vec<_>>();
+    if let Ok(rh) = std::env::var("RUSTUP_HOME") {
+        if Path::new(&rh).exists() {
+            ro_roots.push(format!("{rh:?}"));
+        }
+    }
+    let toml = format!(
+        "[toolchains.rust]\n\
+         root = {:?}\n\
+         host_abi = \"rust-linker\"\n\
+         read_only_roots = [{}]\n\
+         [toolchains.rust.tools]\n\
+         cargo = {:?}\n\
+         rustc = {:?}\n\
+         [toolchains.rust.env]\n\
+         {env_lines}",
+        rust_root,
+        ro_roots.join(", "),
+        cargo_bin,
+        rustc_bin,
+    );
+    fs::write(root.join("anneal.toml"), toml).unwrap();
+}
+
+#[test]
+fn cross_machine_remote_rustc_cache_hydrates_cold_executor_on_different_workspace() {
+    // Under Linux Enforced + non-host toolchain, compiled crates promote to the
+    // remote cache and hydrate a completely cold second executor building a
+    // DIFFERENT Cargo workspace (`svc_b` reusing `svc_a`'s vendored deps!).
+    // On macOS (`LoudBestEffort`), entries stay Local by trust policy.
+    let _ = wrapper_bin_path();
+    let server = LoopbackCache::start();
+    let tmp1 = tempfile::tempdir().unwrap();
+    let tmp2 = tempfile::tempdir().unwrap();
+    make_vendored_service_workspace(tmp1.path(), "svc_a", "service_a", "7", "remote");
+    make_vendored_service_workspace(tmp2.path(), "svc_b", "service_b", "7", "remote");
+
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none() {
+        write_linux_non_host_anneal_toml(tmp1.path());
+        write_linux_non_host_anneal_toml(tmp2.path());
+    }
+
+    let exec1 = LocalExecutor::new(tmp1.path().join(".anneal"))
+        .unwrap()
+        .with_remote_cache(RemoteCacheConfig::new(&server.base_url));
+    let (_, ba) = build_workspace_bin(&exec1, tmp1.path(), "svc_a", "service_a");
+    assert_eq!(run_binary_bytes(&ba), "service_a:remote:17");
+
+    let exec2 = LocalExecutor::new(tmp2.path().join(".anneal"))
+        .unwrap()
+        .with_remote_cache(RemoteCacheConfig::new(&server.base_url));
+    let (_, bb) = build_workspace_bin(&exec2, tmp2.path(), "svc_b", "service_b");
+    assert_eq!(run_binary_bytes(&bb), "service_b:remote:17");
+
+    if cfg!(target_os = "linux") {
+        let s2 = exec2.rustc_cache_stats();
+        assert!(
+            s2.remote_hits >= 2,
+            "expected >= 2 remote rustc cache hits on cold Enforced Linux executor, got {s2:?}"
+        );
+    } else {
+        // Under LoudBestEffort (macOS), trust gate keeps rustc cache entries
+        // strictly local (zero remote uploads).
+        assert_eq!(
+            server.objects.lock().unwrap().len(),
+            0,
+            "non-Enforced rustc cache entries must never upload to remote cache"
+        );
+    }
+}

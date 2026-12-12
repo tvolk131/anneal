@@ -788,6 +788,146 @@ impl RemoteCache {
         }
         Ok(uploaded)
     }
+
+    /// Fetch a generic [`StoredResult`] entry (used by the per-crate `rustc`
+    /// compiler cache) and every blob referenced in `stored.outputs`, verifying
+    /// every blob's SHA-256 before admitting it to `cas`.
+    pub(crate) fn fetch_stored_result(
+        &self,
+        key: &Digest,
+        cas: &Cas,
+        require_enforced: bool,
+    ) -> Result<Option<StoredResult>, String> {
+        let mut resp = match self.config.backend {
+            RemoteCacheBackend::Http => {
+                let url = self.action_url(key);
+                let mut req = self.agent.get(&url);
+                if let Some(tok) = &self.config.bearer_token {
+                    req = req.header("Authorization", &format!("Bearer {tok}"));
+                }
+                match req.call() {
+                    Ok(r) => r,
+                    Err(ureq::Error::StatusCode(404)) => return Ok(None),
+                    Err(e) => {
+                        self.stats.errors.fetch_add(1, Ordering::Relaxed);
+                        return Err(format!("GET {url}: {e}"));
+                    }
+                }
+            }
+            RemoteCacheBackend::GitHubActions => {
+                let gha_key = self.gha_key("action", &key.to_hex());
+                let Some(signed_url) = self.gha_get_download_url(&gha_key).inspect_err(|_| {
+                    self.stats.errors.fetch_add(1, Ordering::Relaxed);
+                })?
+                else {
+                    return Ok(None);
+                };
+                match self.agent.get(&signed_url).call() {
+                    Ok(r) => r,
+                    Err(ureq::Error::StatusCode(404)) => return Ok(None),
+                    Err(e) => {
+                        self.stats.errors.fetch_add(1, Ordering::Relaxed);
+                        return Err(format!("GET GHA signed entry {gha_key}: {e}"));
+                    }
+                }
+            }
+        };
+
+        let bytes = resp
+            .body_mut()
+            .with_config()
+            .limit(MAX_ENTRY_BYTES)
+            .read_to_vec()
+            .map_err(|e| format!("reading remote entry {key}: {e}"))?;
+        self.stats
+            .bytes_downloaded
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+
+        let text =
+            String::from_utf8(bytes).map_err(|e| format!("non-UTF-8 remote entry {key}: {e}"))?;
+        let stored =
+            parse_entry(&text).map_err(|e| format!("malformed remote entry {key}: {e}"))?;
+        if stored.exit_code != 0 {
+            return Ok(None);
+        }
+        if require_enforced {
+            let enforced = stored
+                .provenance
+                .as_ref()
+                .is_some_and(|p| p.grade >= EnforcementGrade::Enforced);
+            if !enforced {
+                return Ok(None);
+            }
+        }
+        let digests: Vec<Digest> = stored
+            .outputs
+            .values()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if !self.transfer_blobs(&digests, true, |d| self.fetch_blob(cas, d))? {
+            return Ok(None);
+        }
+        Ok(Some(stored))
+    }
+
+    /// Upload a generic `CacheTier::Promotable` [`StoredResult`] (blobs first,
+    /// entry pointer last), used by the per-crate `rustc` compiler cache.
+    pub(crate) fn upload_stored_result(
+        &self,
+        key: &Digest,
+        result: &StoredResult,
+        cas: &Cas,
+    ) -> Result<bool, String> {
+        if self.config.read_only || result.exit_code != 0 {
+            return Ok(false);
+        }
+        let promotable = result
+            .provenance
+            .as_ref()
+            .is_some_and(|p| p.tier == CacheTier::Promotable);
+        if !promotable {
+            return Ok(false);
+        }
+        let digests: Vec<Digest> = result
+            .outputs
+            .values()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        self.transfer_blobs(&digests, false, |d| self.upload_blob(cas, d))?;
+
+        let body = serialize_entry(result);
+        match self.config.backend {
+            RemoteCacheBackend::Http => {
+                let url = self.action_url(key);
+                let mut put = self
+                    .agent
+                    .put(&url)
+                    .header("Content-Type", "text/plain; charset=utf-8");
+                if let Some(tok) = &self.config.bearer_token {
+                    put = put.header("Authorization", &format!("Bearer {tok}"));
+                }
+                put.send(body.as_bytes()).map_err(|e| {
+                    self.stats.errors.fetch_add(1, Ordering::Relaxed);
+                    format!("PUT {url}: {e}")
+                })?;
+                self.stats
+                    .bytes_uploaded
+                    .fetch_add(body.len() as u64, Ordering::Relaxed);
+                Ok(true)
+            }
+            RemoteCacheBackend::GitHubActions => {
+                let gha_key = self.gha_key("action", &key.to_hex());
+                self.gha_upload_bytes(&gha_key, body.as_bytes())
+                    .inspect_err(|_| {
+                        self.stats.errors.fetch_add(1, Ordering::Relaxed);
+                    })
+            }
+        }
+    }
 }
 
 fn base64_encode(input: &[u8]) -> String {

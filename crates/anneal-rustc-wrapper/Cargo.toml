@@ -1,0 +1,17 @@
+[package]
+name = "anneal-rustc-wrapper"
+version.workspace = true
+edition.workspace = true
+description = "Lightweight RUSTC_WRAPPER binary for Anneal's CAS- and remote-cache-backed Rust compiler cache."
+
+[[bin]]
+name = "anneal-rustc-wrapper"
+path = "src/main.rs"
+
+[dependencies]
+anneal-core = { path = "../anneal-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

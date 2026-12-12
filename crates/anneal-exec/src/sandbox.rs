@@ -70,6 +70,26 @@ pub(crate) struct SandboxSpec<'a> {
     pub home: &'a Path,
     pub tmp: &'a Path,
     pub env: &'a BTreeMap<String, String>,
+    /// Optional per-action `RUSTC_WRAPPER` compiler-cache session mount.
+    pub rustc_cache: Option<&'a crate::rustc_cache::RustcCacheMount>,
+}
+
+/// Guest working directory as observed inside a sealed sandbox.
+pub(crate) fn guest_cwd_for(root: &Path, cwd: &Path) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        let rel = cwd.strip_prefix(root).unwrap_or_else(|_| Path::new(""));
+        if rel.as_os_str().is_empty() {
+            PathBuf::from(GUEST_ROOT)
+        } else {
+            Path::new(GUEST_ROOT).join(rel)
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = root;
+        std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf())
+    }
 }
 
 struct EnvPaths {
@@ -248,6 +268,10 @@ fn macos_profile(action: &Action, spec: &SandboxSpec) -> String {
         }
     }
 
+    if let Some(rc) = spec.rustc_cache {
+        push_path_and_canonical(&mut read_paths, &rc.wrapper_host_path);
+    }
+
     let mut profile = String::from(
         r#"(version 1)
 (deny default)
@@ -294,6 +318,24 @@ fn macos_profile(action: &Action, spec: &SandboxSpec) -> String {
        (literal "/private/var/run/resolv.conf"))
 "#,
         );
+    }
+
+    if let Some(rc) = spec.rustc_cache {
+        let mut sock_literals = Vec::new();
+        push_path_and_canonical(&mut sock_literals, &rc.socket_host_path);
+        profile.push_str("(allow network-outbound");
+        for p in &sock_literals {
+            profile.push_str("\n       (remote unix-socket (path-literal ");
+            profile.push_str(&sbpl_string(p));
+            profile.push_str("))");
+        }
+        profile.push_str(")\n(allow file-read* file-write*");
+        for p in &sock_literals {
+            profile.push_str("\n       (literal ");
+            profile.push_str(&sbpl_string(p));
+            profile.push(')');
+        }
+        profile.push_str(")\n");
     }
 
     append_path_rule(&mut profile, "file-read*", &read_paths);
@@ -425,6 +467,38 @@ fn wrap(action: &Action, spec: &SandboxSpec) -> Result<Command, SandboxError> {
                 for root in toolchain.read_only_roots() {
                     add_parent_dirs(&mut cmd, root);
                     cmd.arg("--ro-bind").arg(root).arg(root);
+                }
+            }
+
+            if let Some(rc) = spec.rustc_cache {
+                // Mount wrapper binary read-only and the single Unix socket into `/tmp`.
+                cmd.arg("--ro-bind")
+                    .arg(&rc.wrapper_host_path)
+                    .arg(&rc.wrapper_guest_path)
+                    .arg("--bind")
+                    .arg(&rc.socket_host_path)
+                    .arg(&rc.socket_guest_path);
+                // Ensure the dynamic linker can load `anneal-rustc-wrapper` even when
+                // the workspace uses a Nix-only toolchain manifest.
+                let already_mounted = |p: &Path| {
+                    action
+                        .toolchains()
+                        .values()
+                        .flat_map(|t| t.read_only_roots())
+                        .any(|r| r == p)
+                };
+                for sys in [
+                    "/lib",
+                    "/lib64",
+                    "/usr/lib",
+                    "/usr/lib64",
+                    "/etc/ld.so.cache",
+                ] {
+                    let p = Path::new(sys);
+                    if p.exists() && !already_mounted(p) {
+                        add_parent_dirs(&mut cmd, p);
+                        cmd.arg("--ro-bind").arg(p).arg(p);
+                    }
                 }
             }
 
@@ -643,6 +717,13 @@ fn apply_canonical_env(cmd: &mut Command, spec: &SandboxSpec, paths: EnvPaths) {
 
     for (key, value) in spec.env {
         cmd.env(key, value);
+    }
+
+    if let Some(rc) = spec.rustc_cache {
+        cmd.env("RUSTC_WRAPPER", &rc.wrapper_guest_path);
+        cmd.env("ANNEAL_RUSTC_CACHE_SOCK", &rc.socket_guest_path);
+        cmd.env("ANNEAL_RUSTC_SANDBOX_ROOT", &rc.sandbox_root_guest);
+        cmd.env("ANNEAL_RUSTC_IDENTITY", &rc.rustc_identity);
     }
 }
 

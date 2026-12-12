@@ -16,6 +16,7 @@ members = [
     "crates/anneal-query",
     "crates/anneal-cli",
     "crates/anneal-bench",
+    "crates/anneal-rustc-wrapper",
 ]
 
 # Shared package metadata, inherited by members via `field.workspace = true`.

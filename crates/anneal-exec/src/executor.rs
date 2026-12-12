@@ -163,6 +163,11 @@ pub struct LocalExecutor {
     /// is SHA-256 verified before entering the local CAS; remote failures always
     /// fail open to local execution.
     remote: Option<RemoteCache>,
+    /// Per-crate `RUSTC_WRAPPER` compiler cache backed by the local CAS and
+    /// optional remote cache (enabled by default whenever `anneal-rustc-wrapper`
+    /// is available and `ANNEAL_RUSTC_CACHE != "0"`).
+    rustc_cache_enabled: bool,
+    rustc_cache_stats: std::sync::Arc<crate::rustc_cache::RustcCacheStatsInner>,
 }
 
 impl LocalExecutor {
@@ -192,7 +197,23 @@ impl LocalExecutor {
             warm_reuse: true,
             require_enforced: false,
             remote: None,
+            rustc_cache_enabled: true,
+            rustc_cache_stats: std::sync::Arc::new(
+                crate::rustc_cache::RustcCacheStatsInner::default(),
+            ),
         }
+    }
+
+    /// Toggle per-crate `RUSTC_WRAPPER` compiler caching (on by default when
+    /// `anneal-rustc-wrapper` is present).
+    pub fn rustc_cache(mut self, enabled: bool) -> Self {
+        self.rustc_cache_enabled = enabled;
+        self
+    }
+
+    /// Snapshot of per-run `RUSTC_WRAPPER` compiler cache hits, misses, and stores.
+    pub fn rustc_cache_stats(&self) -> crate::RustcCacheStats {
+        self.rustc_cache_stats.snapshot()
     }
 
     /// Attach a content-addressed remote cache (HTTP or GitHub Actions).
@@ -678,6 +699,22 @@ impl LocalExecutor {
         }
         let t_restore = restore_start.elapsed();
 
+        let rustc_session = if self.rustc_cache_enabled {
+            let host_cwd = fs::canonicalize(&prepared.cwd).unwrap_or_else(|_| prepared.cwd.clone());
+            let guest_cwd = sandbox::guest_cwd_for(&prepared.root, &prepared.cwd);
+            crate::rustc_cache::start_session(
+                action,
+                &host_cwd,
+                &guest_cwd,
+                self.store.clone(),
+                self.guard.clone(),
+                self.remote.clone(),
+                self.require_enforced,
+                std::sync::Arc::clone(&self.rustc_cache_stats),
+            )
+        } else {
+            None
+        };
         let spec = SandboxSpec {
             mode: action.execution_mode(),
             root: &prepared.root,
@@ -685,9 +722,11 @@ impl LocalExecutor {
             home: &prepared.home,
             tmp: &prepared.tmp,
             env: action.env(),
+            rustc_cache: rustc_session.as_ref().map(|s| s.mount()),
         };
         let run_start = Instant::now();
         let cmd_out = run_command(action, &spec)?;
+        drop(rustc_session);
         let t_run = run_start.elapsed();
 
         let (exit_code, test_exit_code, failure_output) = if action.is_test() {
@@ -907,6 +946,22 @@ impl LocalExecutor {
             prepared
         };
 
+        let rustc_session = if self.rustc_cache_enabled {
+            let host_cwd = fs::canonicalize(&prepared.cwd).unwrap_or_else(|_| prepared.cwd.clone());
+            let guest_cwd = sandbox::guest_cwd_for(&prepared.root, &prepared.cwd);
+            crate::rustc_cache::start_session(
+                action,
+                &host_cwd,
+                &guest_cwd,
+                self.store.clone(),
+                self.guard.clone(),
+                self.remote.clone(),
+                self.require_enforced,
+                std::sync::Arc::clone(&self.rustc_cache_stats),
+            )
+        } else {
+            None
+        };
         let spec = SandboxSpec {
             mode: action.execution_mode(),
             root: &prepared.root,
@@ -914,9 +969,11 @@ impl LocalExecutor {
             home: &prepared.home,
             tmp: &prepared.tmp,
             env: action.env(),
+            rustc_cache: rustc_session.as_ref().map(|s| s.mount()),
         };
         let run_start = Instant::now();
         let cmd_out = run_command(action, &spec)?;
+        drop(rustc_session);
         let t_run = run_start.elapsed();
 
         let (exit_code, test_exit_code, failure_output) = if action.is_test() {
@@ -1063,6 +1120,7 @@ impl LocalExecutor {
             home: &prepared.home,
             tmp: &prepared.tmp,
             env: action.env(),
+            rustc_cache: None,
         };
         let mut cmd = sandbox::build_command(action, &sandbox_spec).map_err(ExecError::Sandbox)?;
         isolate_process_group(&mut cmd);

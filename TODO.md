@@ -33,8 +33,10 @@
       tool-state directories.
 - [ ] Investigate remaining heavy-workspace warm overhead without relying on trivial
       workspaces as the sole percentage gate.
-- [ ] Design portable ecosystem stores for cross-machine Cargo and pnpm reuse; do not transport
-      `target/` or `node_modules` working snapshots.
+- [ ] Harden and benchmark the `anneal-rustc-wrapper` per-crate CAS/remote compiler cache across
+      heavy real-world Cargo graphs (`build.rs` `-L native` crates, proc-macro heavy workspaces)
+      and design a portable ecosystem store for pnpm; never transport `target/` or `node_modules`
+      working snapshots.
 - [ ] Add native S3/R2 (SigV4) cache backend alongside the built-in `anneal cache serve` HTTP
       server and GitHub Actions Cache v2 (`--remote-cache gha`) backend.
 

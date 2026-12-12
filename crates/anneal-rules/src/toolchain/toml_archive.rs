@@ -300,6 +300,7 @@ pub(crate) fn materialize_toml_toolchain(
         None => entry.tools.keys().cloned().collect(),
     };
 
+    let host_abi = effective_host_abi(name, &entry, is_pinned_archive);
     let mut bin_dirs: Vec<PathBuf> = Vec::new();
     let mut identity_parts: Vec<String> = vec![identity_prefix];
     if is_pinned_archive {
@@ -307,11 +308,28 @@ pub(crate) fn materialize_toml_toolchain(
     }
 
     for tool in &tool_names {
-        let declared = entry.tools.get(tool).ok_or_else(|| {
-            RuleError::Message(format!(
-                "`[toolchains.{name}]` in anneal.toml does not declare required tool `{tool}`"
-            ))
-        })?;
+        let declared_storage: PathBuf;
+        let declared = match entry.tools.get(tool) {
+            Some(p) => p,
+            None if host_abi == Some("rust-linker") && tool == "cc" => {
+                // `host_abi = "rust-linker"` supplies the platform C linker (`cc`)
+                // from `/usr/bin/cc` so pinned Rust tarballs (`cargo`, `rustc`) work
+                // out of the box without manually declaring `cc`.
+                let sys_cc = PathBuf::from("/usr/bin/cc");
+                if !sys_cc.is_file() {
+                    return Err(RuleError::Message(format!(
+                        "`[toolchains.{name}]` uses `host_abi = \"rust-linker\"` but `/usr/bin/cc` was not found"
+                    )));
+                }
+                declared_storage = sys_cc;
+                &declared_storage
+            }
+            None => {
+                return Err(RuleError::Message(format!(
+                    "`[toolchains.{name}]` in anneal.toml does not declare required tool `{tool}`"
+                )));
+            }
+        };
         let full = if declared.is_absolute() {
             declared.clone()
         } else if let Some(root) = &base_root {
@@ -362,7 +380,6 @@ pub(crate) fn materialize_toml_toolchain(
     // Wire optional system ABI integration (e.g. macOS CLT / Linux system linker
     // for pinned Rust toolchains) and Linux dynamic-loader roots for pinned archives.
     let mut env = entry.env.clone();
-    let host_abi = effective_host_abi(name, &entry, is_pinned_archive);
     if let Some(abi) = host_abi {
         identity_parts.push(format!("host_abi={abi}"));
         match abi {

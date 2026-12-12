@@ -1,0 +1,681 @@
+//! Parent-side Unix-socket RPC server for `anneal-rustc-wrapper` (`RUSTC_WRAPPER`).
+//!
+//! Serves per-crate `rustc` compiler cache lookups and stores directly against
+//! Anneal's content-addressed [`Store`] (CAS + `ActionCache`, so `anneal cache gc`
+//! automatically retains every cached `.rlib`/`.rmeta`/`.so`/`.d` blob) and
+//! optional [`RemoteCache`] (HTTP or GitHub Actions Cache v2).
+//!
+//! Zero large `.rlib` bytes cross the Unix socket: the wrapper sends tiny JSON
+//! metadata messages, and this parent server copies blobs directly between the
+//! CAS and the sandbox's `--out-dir` on the host filesystem after strict path
+//! containment checks.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread;
+
+use anneal_action::{Action, ExecutionMode};
+use anneal_core::Digest;
+use anneal_store::{
+    CacheTier, EnforcementGrade, Provenance, Store, StoredResult, Verify, WorkspaceGuard,
+};
+use serde_json::{json, Value};
+
+use crate::remote::RemoteCache;
+use crate::sandbox;
+use crate::trust;
+
+const PLACEHOLDER_CWD: &str = "__ANNEAL_CWD__";
+const PLACEHOLDER_OUT_DIR: &str = "__ANNEAL_OUT_DIR__";
+
+static SOCKET_NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// Per-run statistics for the `anneal-rustc-wrapper` compiler cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RustcCacheStats {
+    pub hits: u64,
+    pub remote_hits: u64,
+    pub misses: u64,
+    pub stores: u64,
+    pub skipped: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct RustcCacheStatsInner {
+    pub hits: AtomicU64,
+    pub remote_hits: AtomicU64,
+    pub misses: AtomicU64,
+    pub stores: AtomicU64,
+    pub skipped: AtomicU64,
+}
+
+impl RustcCacheStatsInner {
+    pub fn snapshot(&self) -> RustcCacheStats {
+        RustcCacheStats {
+            hits: self.hits.load(Ordering::Relaxed),
+            remote_hits: self.remote_hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            stores: self.stores.load(Ordering::Relaxed),
+            skipped: self.skipped.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Sandbox wiring for one active `RUSTC_WRAPPER` session.
+#[derive(Debug, Clone)]
+pub(crate) struct RustcCacheMount {
+    /// Host path to the `anneal-rustc-wrapper` binary.
+    pub wrapper_host_path: PathBuf,
+    /// Path the wrapper sees inside the sandbox (`RUSTC_WRAPPER`).
+    pub wrapper_guest_path: PathBuf,
+    /// Host path to the per-action Unix domain socket.
+    pub socket_host_path: PathBuf,
+    /// Path the wrapper connects to inside the sandbox (`ANNEAL_RUSTC_CACHE_SOCK`).
+    pub socket_guest_path: PathBuf,
+    /// Guest sandbox workspace root (`ANNEAL_RUSTC_SANDBOX_ROOT`).
+    pub sandbox_root_guest: PathBuf,
+    /// Pinned Rust toolchain identity (`ANNEAL_RUSTC_IDENTITY`).
+    pub rustc_identity: String,
+}
+
+/// Active per-action `RUSTC_WRAPPER` Unix socket server. Shuts down and unlinks
+/// the socket automatically when dropped.
+pub(crate) struct RustcCacheSession {
+    mount: RustcCacheMount,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl RustcCacheSession {
+    pub fn mount(&self) -> &RustcCacheMount {
+        &self.mount
+    }
+}
+
+impl Drop for RustcCacheSession {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        // Poke listener to unblock `accept()` immediately.
+        let _ = UnixStream::connect(&self.mount.socket_host_path);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        let _ = fs::remove_file(&self.mount.socket_host_path);
+    }
+}
+
+/// Whether `action` is eligible for `anneal-rustc-wrapper` compiler caching.
+pub(crate) fn is_eligible(action: &Action) -> bool {
+    matches!(action.execution_mode(), ExecutionMode::Sealed)
+        && action.fetch_url().is_none()
+        && action.oci_spec().is_none()
+        && action.toolchains().contains_key("rust")
+        && action.env().get("CARGO_INCREMENTAL").map(String::as_str) == Some("0")
+}
+
+/// Locate the `anneal-rustc-wrapper` binary on disk.
+///
+/// Checks `ANNEAL_RUSTC_WRAPPER`, sibling of `current_exe()`, and parent-of-sibling
+/// (`target/debug/deps/<test>` → `target/debug/anneal-rustc-wrapper`).
+pub(crate) fn resolve_wrapper_binary() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("ANNEAL_RUSTC_WRAPPER") {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Some(fs::canonicalize(&p).unwrap_or(p));
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let mut cur = exe.parent();
+    // Walk up to 5 ancestor directories to handle installed bin dirs, classic
+    // `target/<profile>/deps/<test>`, and Cargo's new `target/<profile>/build/<pkg>/<hash>/out/<test>`.
+    for _ in 0..5 {
+        let Some(dir) = cur else { break };
+        let candidate = dir.join("anneal-rustc-wrapper");
+        if candidate.is_file() {
+            return Some(fs::canonicalize(&candidate).unwrap_or(candidate));
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+/// Start a per-action Unix-socket compiler cache server if `action` is eligible
+/// and `anneal-rustc-wrapper` is available.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_session(
+    action: &Action,
+    host_cwd: &Path,
+    guest_cwd: &Path,
+    store: Store,
+    guard: WorkspaceGuard,
+    remote: Option<RemoteCache>,
+    require_enforced: bool,
+    stats: Arc<RustcCacheStatsInner>,
+) -> Option<RustcCacheSession> {
+    if std::env::var("ANNEAL_RUSTC_CACHE").ok().as_deref() == Some("0") {
+        return None;
+    }
+    if !is_eligible(action) {
+        return None;
+    }
+    let wrapper_host_path = resolve_wrapper_binary()?;
+    let rust_tc = action.toolchains().get("rust")?;
+    let rustc_identity = rust_tc.identity().to_owned();
+    let host_probed = action.toolchains().values().any(|t| t.is_host_probed());
+
+    // Keep socket path short (< 40 bytes) to respect macOS's 104-byte `sun_path` limit.
+    let nonce = SOCKET_NONCE.fetch_add(1, Ordering::Relaxed);
+    let socket_host_path = PathBuf::from(format!("/tmp/an-rc-{}-{nonce}.sock", std::process::id()));
+    let _ = fs::remove_file(&socket_host_path);
+    let listener = UnixListener::bind(&socket_host_path).ok()?;
+
+    let (wrapper_guest_path, socket_guest_path) = if cfg!(target_os = "linux") {
+        (
+            PathBuf::from("/tmp/.anneal-rustc-wrapper"),
+            PathBuf::from("/tmp/.anneal-rustc.sock"),
+        )
+    } else {
+        (wrapper_host_path.clone(), socket_host_path.clone())
+    };
+
+    let grade = sandbox::sealed_enforcement_grade();
+    let tier = if !host_probed && grade == EnforcementGrade::Enforced {
+        CacheTier::Promotable
+    } else {
+        CacheTier::Local
+    };
+    let entry_provenance = Provenance {
+        platform: trust::host_platform(),
+        grade,
+        tier,
+        warm_state: false,
+    };
+
+    let ctx = Arc::new(ServerCtx {
+        host_cwd: host_cwd.to_path_buf(),
+        guest_cwd: guest_cwd.to_path_buf(),
+        store,
+        guard,
+        remote,
+        require_enforced,
+        entry_provenance,
+        stats,
+    });
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let sd = Arc::clone(&shutdown);
+    let handle = thread::spawn(move || {
+        for stream in listener.incoming() {
+            if sd.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(stream) = stream else { continue };
+            let c = Arc::clone(&ctx);
+            thread::spawn(move || {
+                let _ = handle_connection(stream, &c);
+            });
+        }
+    });
+
+    Some(RustcCacheSession {
+        mount: RustcCacheMount {
+            wrapper_host_path,
+            wrapper_guest_path,
+            socket_host_path,
+            socket_guest_path,
+            sandbox_root_guest: guest_cwd.to_path_buf(),
+            rustc_identity,
+        },
+        shutdown,
+        handle: Some(handle),
+    })
+}
+
+struct ServerCtx {
+    host_cwd: PathBuf,
+    guest_cwd: PathBuf,
+    store: Store,
+    guard: WorkspaceGuard,
+    remote: Option<RemoteCache>,
+    require_enforced: bool,
+    entry_provenance: Provenance,
+    stats: Arc<RustcCacheStatsInner>,
+}
+
+fn manifest_cache_key(k1: &str) -> Digest {
+    Digest::of(format!("anneal-rustc-manifest-v1:{k1}").as_bytes())
+}
+
+fn entry_cache_key(k2: &str) -> Digest {
+    Digest::of(format!("anneal-rustc-entry-v1:{k2}").as_bytes())
+}
+
+fn handle_connection(mut stream: UnixStream, ctx: &ServerCtx) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    if reader.read_line(&mut line)? == 0 {
+        return Ok(());
+    }
+    let req: Value = match serde_json::from_str(&line) {
+        Ok(v) => v,
+        Err(_) => return Ok(()),
+    };
+    let op = req.get("op").and_then(Value::as_str).unwrap_or("");
+    let debug = std::env::var("ANNEAL_RUSTC_CACHE_DEBUG").ok().as_deref() == Some("1");
+    let resp = match op {
+        "skipped" => {
+            ctx.stats.skipped.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        "manifest" => handle_manifest(&req, ctx),
+        "fetch" => handle_fetch(&req, ctx),
+        "store" => handle_store(&req, ctx),
+        _ => json!({ "ok": false }),
+    };
+    if debug {
+        eprintln!("[rustc-cache] op={op} req={req} resp={resp}");
+    }
+    let mut bytes = serde_json::to_vec(&resp).unwrap_or_else(|_| b"{\"ok\":false}".to_vec());
+    bytes.push(b'\n');
+    stream.write_all(&bytes)?;
+    stream.flush()
+}
+
+fn handle_manifest(req: &Value, ctx: &ServerCtx) -> Value {
+    let Some(k1) = req.get("k1").and_then(Value::as_str) else {
+        return json!({ "ok": false });
+    };
+    let key = manifest_cache_key(k1);
+
+    // 1. Local lookup.
+    if let Ok(Some(stored)) =
+        ctx.store
+            .actions()
+            .lookup_verified(&key, ctx.store.cas(), Verify::Stats)
+    {
+        if let Some(paths) = decode_manifest_paths(&ctx.store, &stored) {
+            return json!({ "ok": true, "dep_paths": paths });
+        }
+    }
+
+    // 2. Remote lookup (so cold CI runners can discover dep paths for K2!).
+    if let Some(remote) = &ctx.remote {
+        if let Ok(Some(stored)) =
+            remote.fetch_stored_result(&key, ctx.store.cas(), ctx.require_enforced)
+        {
+            if let Some(paths) = decode_manifest_paths(&ctx.store, &stored) {
+                let _ = ctx.guard.actions().insert(&key, &stored);
+                return json!({ "ok": true, "dep_paths": paths });
+            }
+        }
+    }
+
+    ctx.stats.misses.fetch_add(1, Ordering::Relaxed);
+    json!({ "ok": false })
+}
+
+fn decode_manifest_paths(store: &Store, stored: &StoredResult) -> Option<Vec<String>> {
+    let digest = stored.outputs.get("manifest")?;
+    let bytes = store.cas().get(digest).ok()??;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn handle_fetch(req: &Value, ctx: &ServerCtx) -> Value {
+    let Some(k2) = req.get("k2").and_then(Value::as_str) else {
+        return json!({ "ok": false });
+    };
+    let Some(guest_out_dir) = req.get("out_dir").and_then(Value::as_str) else {
+        return json!({ "ok": false });
+    };
+    let Some(guest_cwd) = req.get("cwd").and_then(Value::as_str) else {
+        return json!({ "ok": false });
+    };
+    let Some(host_out_dir) = translate_sandbox_path(guest_out_dir, &ctx.guest_cwd, &ctx.host_cwd)
+    else {
+        return json!({ "ok": false });
+    };
+
+    let key = entry_cache_key(k2);
+    let mut from_remote = false;
+    let stored = match ctx
+        .store
+        .actions()
+        .lookup_verified(&key, ctx.store.cas(), Verify::Stats)
+    {
+        Ok(Some(s)) if provenance_ok(&s, ctx.require_enforced) => Some(s),
+        _ => {
+            if let Some(remote) = &ctx.remote {
+                match remote.fetch_stored_result(&key, ctx.store.cas(), ctx.require_enforced) {
+                    Ok(Some(s)) => {
+                        let _ = ctx.guard.actions().insert(&key, &s);
+                        from_remote = true;
+                        Some(s)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+    };
+
+    let Some(stored) = stored else {
+        ctx.stats.misses.fetch_add(1, Ordering::Relaxed);
+        return json!({ "ok": false });
+    };
+
+    let Some(meta_digest) = stored.outputs.get("__meta__") else {
+        ctx.stats.misses.fetch_add(1, Ordering::Relaxed);
+        return json!({ "ok": false });
+    };
+    let Ok(Some(meta_bytes)) = ctx.store.cas().get(meta_digest) else {
+        ctx.stats.misses.fetch_add(1, Ordering::Relaxed);
+        return json!({ "ok": false });
+    };
+    let Ok(meta): Result<Value, _> = serde_json::from_slice(&meta_bytes) else {
+        ctx.stats.misses.fetch_add(1, Ordering::Relaxed);
+        return json!({ "ok": false });
+    };
+
+    let dep_info_file = meta
+        .get("dep_info_file")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let files: Vec<String> = meta
+        .get("files")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    if files.is_empty() {
+        ctx.stats.misses.fetch_add(1, Ordering::Relaxed);
+        return json!({ "ok": false });
+    }
+
+    if fs::create_dir_all(&host_out_dir).is_err() {
+        return json!({ "ok": false });
+    }
+
+    // Materialize every cached output artifact directly from CAS into `<host_out_dir>`.
+    for fname in &files {
+        if !is_safe_basename(fname) {
+            return json!({ "ok": false });
+        }
+        let Some(blob_digest) = stored.outputs.get(&format!("file:{fname}")) else {
+            ctx.stats.misses.fetch_add(1, Ordering::Relaxed);
+            return json!({ "ok": false });
+        };
+        let dest = host_out_dir.join(fname);
+        if fname == dep_info_file {
+            // Rewrite canonical placeholders in `.d` back to the caller's live paths.
+            let Ok(Some(raw)) = ctx.store.cas().get(blob_digest) else {
+                return json!({ "ok": false });
+            };
+            let text = String::from_utf8_lossy(&raw)
+                .replace(PLACEHOLDER_OUT_DIR, guest_out_dir)
+                .replace(PLACEHOLDER_CWD, guest_cwd);
+            if fs::write(&dest, text.as_bytes()).is_err() {
+                return json!({ "ok": false });
+            }
+        } else {
+            // Copy from CAS (preserving executable bit if stored as executable; CoW on APFS)
+            // so Cargo/rustc can never mutate an immutable CAS blob via hardlink.
+            let Ok(Some(bytes)) = ctx.store.cas().get(blob_digest) else {
+                return json!({ "ok": false });
+            };
+            if fs::write(&dest, &bytes).is_err() {
+                return json!({ "ok": false });
+            }
+            #[cfg(unix)]
+            {
+                let is_exec = meta
+                    .get("executables")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(fname.as_str())));
+                if is_exec {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o755));
+                }
+            }
+        }
+    }
+
+    let stdout = meta
+        .get("stdout")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .replace(PLACEHOLDER_OUT_DIR, guest_out_dir)
+        .replace(PLACEHOLDER_CWD, guest_cwd);
+    let stderr = meta
+        .get("stderr")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .replace(PLACEHOLDER_OUT_DIR, guest_out_dir)
+        .replace(PLACEHOLDER_CWD, guest_cwd);
+
+    ctx.stats.hits.fetch_add(1, Ordering::Relaxed);
+    if from_remote {
+        ctx.stats.remote_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    json!({
+        "ok": true,
+        "stdout": stdout,
+        "stderr": stderr,
+    })
+}
+
+fn handle_store(req: &Value, ctx: &ServerCtx) -> Value {
+    let Some(k1) = req.get("k1").and_then(Value::as_str) else {
+        return json!({ "ok": false });
+    };
+    let Some(k2) = req.get("k2").and_then(Value::as_str) else {
+        return json!({ "ok": false });
+    };
+    let Some(guest_out_dir) = req.get("out_dir").and_then(Value::as_str) else {
+        return json!({ "ok": false });
+    };
+    let Some(guest_cwd) = req.get("cwd").and_then(Value::as_str) else {
+        return json!({ "ok": false });
+    };
+    let Some(dep_info_file) = req.get("dep_info_file").and_then(Value::as_str) else {
+        return json!({ "ok": false });
+    };
+    let Some(host_out_dir) = translate_sandbox_path(guest_out_dir, &ctx.guest_cwd, &ctx.host_cwd)
+    else {
+        return json!({ "ok": false });
+    };
+
+    let files: Vec<String> = req
+        .get("files")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let dep_paths: Vec<String> = req
+        .get("dep_paths")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    if files.is_empty() || dep_paths.is_empty() {
+        return json!({ "ok": false });
+    }
+
+    let mut outputs: BTreeMap<String, Digest> = BTreeMap::new();
+    let mut executables: Vec<String> = Vec::new();
+
+    for fname in &files {
+        if !is_safe_basename(fname) {
+            return json!({ "ok": false });
+        }
+        let full = host_out_dir.join(fname);
+        let Ok(meta) = fs::metadata(&full) else {
+            return json!({ "ok": false });
+        };
+        if !meta.is_file() {
+            return json!({ "ok": false });
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 != 0 {
+                executables.push(fname.clone());
+            }
+        }
+        let digest = if fname == dep_info_file {
+            let Ok(raw) = fs::read_to_string(&full) else {
+                return json!({ "ok": false });
+            };
+            let norm = raw
+                .replace(guest_out_dir, PLACEHOLDER_OUT_DIR)
+                .replace(guest_cwd, PLACEHOLDER_CWD);
+            match ctx.store.cas().put(norm.as_bytes()) {
+                Ok(d) => d,
+                Err(_) => return json!({ "ok": false }),
+            }
+        } else {
+            let Ok(bytes) = fs::read(&full) else {
+                return json!({ "ok": false });
+            };
+            match ctx.store.cas().put(&bytes) {
+                Ok(d) => d,
+                Err(_) => return json!({ "ok": false }),
+            }
+        };
+        outputs.insert(format!("file:{fname}"), digest);
+    }
+
+    let meta_doc = json!({
+        "files": files,
+        "executables": executables,
+        "dep_info_file": dep_info_file,
+        "stdout": req.get("stdout").and_then(Value::as_str).unwrap_or_default(),
+        "stderr": req.get("stderr").and_then(Value::as_str).unwrap_or_default(),
+    });
+    let Ok(meta_bytes) = serde_json::to_vec(&meta_doc) else {
+        return json!({ "ok": false });
+    };
+    let Ok(meta_digest) = ctx.store.cas().put(&meta_bytes) else {
+        return json!({ "ok": false });
+    };
+    outputs.insert("__meta__".to_owned(), meta_digest);
+
+    let entry_result = StoredResult {
+        exit_code: 0,
+        test_exit_code: None,
+        outputs,
+        provenance: Some(ctx.entry_provenance.clone()),
+    };
+    let entry_key = entry_cache_key(k2);
+    if ctx
+        .guard
+        .actions()
+        .insert(&entry_key, &entry_result)
+        .is_err()
+    {
+        return json!({ "ok": false });
+    }
+
+    // Store K1 → dep_paths manifest so future runs (including cold CI runners) can compute K2.
+    let Ok(manifest_bytes) = serde_json::to_vec(&dep_paths) else {
+        return json!({ "ok": false });
+    };
+    let Ok(manifest_digest) = ctx.store.cas().put(&manifest_bytes) else {
+        return json!({ "ok": false });
+    };
+    let manifest_result = StoredResult {
+        exit_code: 0,
+        test_exit_code: None,
+        outputs: BTreeMap::from([("manifest".to_owned(), manifest_digest)]),
+        provenance: Some(ctx.entry_provenance.clone()),
+    };
+    let manifest_key = manifest_cache_key(k1);
+    let _ = ctx.guard.actions().insert(&manifest_key, &manifest_result);
+
+    // Best-effort upload to remote cache (entry first, then manifest) if Promotable.
+    if let Some(remote) = &ctx.remote {
+        let _ = remote.upload_stored_result(&entry_key, &entry_result, ctx.store.cas());
+        let _ = remote.upload_stored_result(&manifest_key, &manifest_result, ctx.store.cas());
+    }
+
+    ctx.stats.stores.fetch_add(1, Ordering::Relaxed);
+    json!({ "ok": true })
+}
+
+fn provenance_ok(stored: &StoredResult, require_enforced: bool) -> bool {
+    if !require_enforced {
+        return true;
+    }
+    stored
+        .provenance
+        .as_ref()
+        .is_some_and(|p| p.grade >= EnforcementGrade::Enforced)
+}
+
+fn is_safe_basename(name: &str) -> bool {
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
+
+/// Translate a sandbox-internal path (`guest_path`) to its real host path under
+/// `host_cwd`, enforcing strict containment so a sandboxed child can never read
+/// or write outside its own sandbox directory.
+fn translate_sandbox_path(guest_path: &str, guest_cwd: &Path, host_cwd: &Path) -> Option<PathBuf> {
+    let p = Path::new(guest_path);
+    let rel = if let Ok(r) = p.strip_prefix(guest_cwd) {
+        r.to_path_buf()
+    } else if let Ok(c) = fs::canonicalize(p) {
+        c.strip_prefix(guest_cwd).ok()?.to_path_buf()
+    } else {
+        return None;
+    };
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(_) | Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(host_cwd.join(rel))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translate_sandbox_path_enforces_containment() {
+        let guest = Path::new("/work");
+        let host = Path::new("/tmp/sbx-1/work");
+        assert_eq!(
+            translate_sandbox_path("/work/target/debug/deps", guest, host),
+            Some(PathBuf::from("/tmp/sbx-1/work/target/debug/deps"))
+        );
+        assert_eq!(translate_sandbox_path("/etc/passwd", guest, host), None);
+        assert_eq!(
+            translate_sandbox_path("/work/target/../../etc", guest, host),
+            None
+        );
+    }
+
+    #[test]
+    fn basename_validator_rejects_traversal() {
+        assert!(is_safe_basename("libserde-1234.rlib"));
+        assert!(!is_safe_basename("../evil"));
+        assert!(!is_safe_basename("sub/file"));
+        assert!(!is_safe_basename(""));
+    }
+}

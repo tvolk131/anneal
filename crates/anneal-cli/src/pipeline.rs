@@ -591,6 +591,18 @@ pub fn print_action_status(action: &Action, result: &ActionResult) {
 }
 
 fn print_remote_telemetry(exec: &LocalExecutor, local_hits: usize, remote_hits: usize) {
+    let rc = exec.rustc_cache_stats();
+    if rc.hits > 0 {
+        let remote_note = if rc.remote_hits > 0 {
+            format!(" ({} remote)", rc.remote_hits)
+        } else {
+            String::new()
+        };
+        println!(
+            "rustc cache: {} crate hit(s){remote_note}, {} miss(es), {} stored",
+            rc.hits, rc.misses, rc.stores
+        );
+    }
     let Some(stats) = exec.remote_cache_stats() else {
         return;
     };
