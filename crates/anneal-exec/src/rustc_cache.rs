@@ -10,7 +10,7 @@
 //! CAS and the sandbox's `--out-dir` on the host filesystem after strict path
 //! containment checks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -85,6 +85,7 @@ pub(crate) struct RustcCacheMount {
     /// Pinned Rust toolchain identity (`ANNEAL_RUSTC_IDENTITY`).
     pub rustc_identity: String,
     pub macro_context: String,
+    pub vendor_macro_context: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -158,6 +159,33 @@ pub(crate) fn resolve_wrapper_binary() -> Option<PathBuf> {
     None
 }
 
+fn macro_context(action: &Action, guest_cwd: &Path, include: impl Fn(&Path) -> bool) -> String {
+    let mut context = DigestHasher::new();
+    if action.has_interleaved_mutation() && action.env().contains_key("ANNEAL_CARGO_BUILD_EPOCH") {
+        context.update(b"anneal-cargo-inputs-v1\0");
+        context.update(crate::executor::warm_dir_key(action).as_bytes());
+        context.update(anneal_action::tool_input_digest(action, include).as_bytes());
+    } else {
+        context.update(anneal_action::action_digest(action).as_bytes());
+    }
+    context.update(guest_cwd.as_os_str().as_encoded_bytes());
+    context.finalize().to_hex()
+}
+
+fn vendor_macro_context(action: &Action, guest_cwd: &Path) -> Option<String> {
+    let inputs: BTreeSet<PathBuf> =
+        serde_json::from_str(action.env().get("ANNEAL_VENDOR_MACRO_INPUTS")?).ok()?;
+    Some(macro_context(action, guest_cwd, |path| {
+        inputs.contains(path)
+            || path.starts_with("vendor")
+            || path.starts_with(".cargo")
+            || matches!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("Cargo.toml" | "Cargo.lock" | "build.rs" | "BUILD")
+            )
+    }))
+}
+
 /// Start a per-action Unix-socket compiler cache server if `action` is eligible
 /// and `anneal-rustc-wrapper` is available.
 #[allow(clippy::too_many_arguments)]
@@ -174,9 +202,6 @@ pub(crate) fn start_session(
     stats: Arc<RustcCacheStatsInner>,
 ) -> Option<RustcCacheSession> {
     let rust_tc = action.toolchains().get("rust")?;
-    let mut context = DigestHasher::new();
-    context.update(anneal_action::action_digest(action).as_bytes());
-    context.update(guest_cwd.as_os_str().as_encoded_bytes());
     let mut session = RustcCacheSession {
         mount: RustcCacheMount {
             wrapper_guest_path: if cfg!(target_os = "linux") {
@@ -188,7 +213,8 @@ pub(crate) fn start_session(
             socket: None,
             sandbox_root_guest: guest_cwd.to_path_buf(),
             rustc_identity: rust_tc.identity().to_owned(),
-            macro_context: context.finalize().to_hex(),
+            macro_context: macro_context(action, guest_cwd, |_| true),
+            vendor_macro_context: vendor_macro_context(action, guest_cwd),
         },
         shutdown: Arc::new(AtomicBool::new(false)),
         handle: None,
@@ -680,6 +706,64 @@ fn translate_sandbox_path(guest_path: &str, guest_cwd: &Path, host_cwd: &Path) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_macro_context_shares_commands_but_tracks_inputs_and_state() {
+        let make = |command: &str, source: &str, tag: &str, state: &str| {
+            let builder = Action::builder(command, ["./cargo", command])
+                .env("ANNEAL_CARGO_BUILD_EPOCH", "3")
+                .env("TAG", tag)
+                .source_input("source", "src/main.rs", Digest::of(source.as_bytes()))
+                .state_read(Digest::of(state.as_bytes()), vec!["vendor".into()])
+                .state_mutate(Digest::of(b"owner"), vec!["target".into()]);
+            if command == "test" {
+                builder.test_action().build()
+            } else {
+                builder.output("app", "target/app").build()
+            }
+        };
+        let context = |action: &Action| macro_context(action, Path::new("/work"), |_| true);
+        let base = make("build", "code", "one", "v1");
+        let tests = make("test", "code", "one", "v1");
+        assert_ne!(
+            anneal_action::action_digest(&base),
+            anneal_action::action_digest(&tests)
+        );
+        assert_eq!(context(&base), context(&tests));
+        assert_ne!(context(&base), context(&make("build", "edit", "one", "v1")));
+        assert_ne!(context(&base), context(&make("build", "code", "two", "v1")));
+        assert_ne!(context(&base), context(&make("build", "code", "one", "v2")));
+        assert_ne!(
+            context(&base),
+            macro_context(&base, Path::new("/other"), |_| true)
+        );
+        assert_eq!(vendor_macro_context(&base, Path::new("/work")), None);
+    }
+
+    #[test]
+    fn restricted_vendor_macro_context_retains_declared_and_cargo_inputs() {
+        let context = |path: &str, contents: &[u8]| {
+            let action = Action::builder("build", ["./cargo", "build"])
+                .env("ANNEAL_CARGO_BUILD_EPOCH", "3")
+                .env("ANNEAL_VENDOR_MACRO_INPUTS", r#"["schema.txt"]"#)
+                .source_input(path, path, Digest::of(contents))
+                .state_mutate(Digest::of(b"owner"), vec!["target".into()])
+                .build();
+            vendor_macro_context(&action, Path::new("/work")).unwrap()
+        };
+        for path in [
+            "schema.txt",
+            "vendor/dep/src/lib.rs",
+            ".cargo/config.toml",
+            "member/Cargo.toml",
+            "Cargo.lock",
+            "build.rs",
+            "BUILD",
+        ] {
+            assert_ne!(context(path, b"old"), context(path, b"new"), "{path}");
+        }
+        assert_eq!(context("notes.md", b"old"), context("notes.md", b"new"));
+    }
 
     #[test]
     fn translate_sandbox_path_enforces_containment() {

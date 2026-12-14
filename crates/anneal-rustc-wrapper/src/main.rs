@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 
 const PROTOCOL_VERSION: &str = "anneal-rustc-cache-v3";
 const MACRO_CONTEXT: &str = "ANNEAL_MACRO_CONTEXT";
+const VENDOR_MACRO_CONTEXT: &str = "ANNEAL_VENDOR_MACRO_CONTEXT";
 const NO_MACROS: &[u8] = b"\n# anneal:no-proc-macro-dependencies\n";
 const PLACEHOLDER_CWD: &str = "__ANNEAL_CWD__";
 const PLACEHOLDER_OUT_DIR: &str = "__ANNEAL_OUT_DIR__";
@@ -174,18 +175,16 @@ fn cargo_dep_info(args: &[String]) -> Option<PathBuf> {
     Some(Path::new(dir).join(format!("{name}{suffix}.d")))
 }
 
-fn record_macro_dependencies(dep_info: &Path, sensitive: bool) -> io::Result<()> {
+fn record_macro_dependencies(dep_info: &Path, context_key: Option<&str>) -> io::Result<()> {
     let mut file = fs::OpenOptions::new().append(true).open(dep_info)?;
-    if !sensitive {
+    let Some(key) = context_key else {
         return file.write_all(NO_MACROS);
-    }
-    let context = env::var(MACRO_CONTEXT)
+    };
+    let context = env::var(key)
         .ok()
         .filter(|value| Digest::from_hex(value).is_ok())
-        .ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "invalid ANNEAL_MACRO_CONTEXT")
-        })?;
-    writeln!(file, "\n# env-dep:{MACRO_CONTEXT}={context}")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("invalid {key}")))?;
+    writeln!(file, "\n# env-dep:{key}={context}")
 }
 
 fn exec_passthrough(rustc: &str, rustc_args: &[String]) -> i32 {
@@ -212,9 +211,10 @@ struct CwdAliases {
 
 impl CwdAliases {
     fn normalize_paths(&self) -> bool {
-        if cfg!(target_os = "linux") && self.sandbox_root == Path::new("/work") {
-            return true;
-        }
+        (cfg!(target_os = "linux") && self.sandbox_root == Path::new("/work")) || self.vendored()
+    }
+
+    fn vendored(&self) -> bool {
         env::var_os("CARGO_MANIFEST_DIR")
             .and_then(|dir| fs::canonicalize(dir).ok())
             .is_some_and(|dir| dir.starts_with(self.sandbox_root.join("vendor")))
@@ -332,8 +332,19 @@ fn compile(
     normalize: bool,
     dep_info: &Path,
 ) -> i32 {
-    let sensitive = flag_values(rustc_args, "--extern").any(may_supply_macros);
-    let cache = cache_invocation(rustc_args, cwd, normalize, sensitive);
+    let context_key = flag_values(rustc_args, "--extern")
+        .any(may_supply_macros)
+        .then(|| {
+            if env::var_os(VENDOR_MACRO_CONTEXT).is_some()
+                && env::var_os("CARGO_PRIMARY_PACKAGE").is_none()
+                && cwd.vendored()
+            {
+                VENDOR_MACRO_CONTEXT
+            } else {
+                MACRO_CONTEXT
+            }
+        });
+    let cache = cache_invocation(rustc_args, cwd, normalize, context_key.is_some());
     if let Some((socket, parsed)) = &cache {
         if let Some(hit) = fetch_compilation(socket, parsed) {
             let _ = io::stdout().write_all(hit.stdout.as_bytes());
@@ -349,7 +360,7 @@ fn compile(
         }
     };
     if output.status.success() {
-        if let Err(error) = record_macro_dependencies(dep_info, sensitive) {
+        if let Err(error) = record_macro_dependencies(dep_info, context_key) {
             eprintln!(
                 "anneal-rustc-wrapper: cannot record macro dependencies in {}: {error}",
                 dep_info.display()
@@ -1049,6 +1060,7 @@ fn is_ignored_env_var(key: &str) -> bool {
             | "ANNEAL_RUSTC_SANDBOX_ROOT"
             | "ANNEAL_RUSTC_IDENTITY"
             | MACRO_CONTEXT
+            | VENDOR_MACRO_CONTEXT
             | "ANNEAL_RUSTC_CACHE_DEBUG"
             | "ANNEAL_RUSTC_CACHE"
             // Cargo jobserver / ephemeral UX & workspace-dir plumbing.

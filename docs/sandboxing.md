@@ -121,15 +121,38 @@ explicit marker that its dependencies were clear. Missing or incomplete evidence
 keeps the dependent crate on the conservative path.
 
 Potential consumers bypass per-crate lookup and storage. Before reporting successful
-artifacts to Cargo, the wrapper adds an `ANNEAL_MACRO_CONTEXT` environment dependency
-to their dep-info. Its value covers the resolved action and sandbox working path.
-An unchanged build can still reuse Cargo fingerprints. Any declared input change can
-recompile the entire affected dependency chain, including crates that never invoke
-the macro. Unaffected crates and the macro provider itself remain eligible for reuse.
+artifacts to Cargo, the wrapper records an environment dependency in their dep-info.
+For a warm Cargo target, `ANNEAL_MACRO_CONTEXT` covers the declared inputs, environment,
+toolchains, configuration, state keys and sandbox working path. Switching between
+build and test commands with those same inputs preserves the fingerprint. Cargo
+still decides which compilation units it needs. The outer action cache continues
+to distinguish commands, test actions and declared outputs.
+
+By default any declared input change can recompile the affected dependency chain,
+including crates that never invoke a macro. If you have audited the macros that
+run **while compiling vendored dependencies**, you can narrow that set.
+
+```python
+cargo_workspace(
+    name = "app",
+    vendor_proc_macro_inputs = ["schema.txt"],
+)
+```
+
+List every extra workspace file those expansions read, using exact package-relative
+paths. Analysis rejects entries that do not match a staged file or routed data path.
+Anneal always includes the vendor tree, Cargo manifests and lockfiles, root `.cargo/`,
+`build.rs`, `BUILD`, and routed `data`. Environment, toolchain, configuration, state
+and path checks remain in force. Workspace crates retain full tracking even when
+they invoke a vendored macro through a re-export.
+
+An empty list explicitly asserts that no extra workspace files are read. **An
+incomplete list can give stale results.** Omit the attribute if reads are dynamic,
+unknown or hard to enumerate. Review it again when dependencies change.
 
 Declare all files and environment values the macro needs. This policy assumes
 deterministic macros and does not track arbitrary host state, clocks, or randomness.
-Leave `ANNEAL_MACRO_CONTEXT` and the wrapper settings to Anneal. Use a matching
+Leave `ANNEAL_MACRO_CONTEXT`, `ANNEAL_VENDOR_MACRO_*` and the wrapper settings to Anneal. Use a matching
 CLI and wrapper. With no wrapper, Anneal skips Cargo target reuse and refuses
 verification that requires a warm target or snapshot.
 

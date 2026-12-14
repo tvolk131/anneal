@@ -242,7 +242,11 @@ fn crates_io_graph_matches_clean_builds_across_edits_revert_and_snapshot_restore
     ] {
         fs::copy(fixture.join(file), workspace.join(file)).unwrap();
     }
-    fs::write(workspace.join("BUILD"), "cargo_workspace(name = \"ws\")\n").unwrap();
+    fs::write(
+        workspace.join("BUILD"),
+        "cargo_workspace(name = \"ws\", vendor_proc_macro_inputs = [])\n",
+    )
+    .unwrap();
     let exec = LocalExecutor::new(root.join(".anneal"))
         .unwrap()
         .record_timings();
@@ -289,6 +293,28 @@ fn crates_io_graph_matches_clean_builds_across_edits_revert_and_snapshot_restore
         primed.stores >= 20,
         "compiler cache did not populate: {primed:?}"
     );
+    let graph = load_package(root, "ws", &registry).unwrap();
+    let analyzed = Analyzer::new(&graph, &registry, &config, root, exec.cas())
+        .analyze(&label)
+        .unwrap();
+    let tests = analyzed
+        .actions()
+        .find(|action| action.name().starts_with("cargo_workspace test-compile"))
+        .unwrap();
+    exec.take_timings();
+    let compiled = exec.run_warm_uncached(tests, false).unwrap();
+    assert!(compiled.success(), "{:?}", compiled.failure_output);
+    let after_tests = exec.rustc_cache_stats();
+    assert!(after_tests.skipped - primed.skipped <= 2);
+    let rebuilt = exec.run_warm_uncached(&initial[build], false).unwrap();
+    assert!(rebuilt.success(), "{:?}", rebuilt.failure_output);
+    assert_eq!(rebuilt.outputs, results[build].outputs);
+    assert_eq!(
+        exec.rustc_cache_stats(),
+        after_tests,
+        "switching back to build recompiled unchanged dependencies"
+    );
+    eprintln!("build to tests and back: {:?}", exec.take_timings());
     let mut states = Vec::new();
     exec.take_timings();
     for (revision, name) in [
@@ -301,6 +327,7 @@ fn crates_io_graph_matches_clean_builds_across_edits_revert_and_snapshot_restore
             .into_iter()
             .find(|action| action.name() == initial[build].name())
             .unwrap();
+        let before = exec.rustc_cache_stats();
         let result = exec.run_warm_uncached(&action, false).unwrap();
         assert!(result.success(), "{:?}", result.failure_output);
         assert_eq!(result.outputs.len(), 2);
@@ -318,6 +345,10 @@ fn crates_io_graph_matches_clean_builds_across_edits_revert_and_snapshot_restore
             "warm {revision}/{name}: {:?}, {:?}",
             exec.rustc_cache_stats(),
             exec.take_timings()
+        );
+        assert!(
+            exec.rustc_cache_stats().skipped - before.skipped <= 2,
+            "an unrelated edit rebuilt vendored macro consumers"
         );
         states.push((action, result.outputs));
     }
@@ -360,6 +391,9 @@ fn crates_io_graph_matches_clean_builds_across_edits_revert_and_snapshot_restore
         );
         assert_eq!(&cold.outputs, outputs);
     }
+    let cold_tests = exec.run_warm_uncached(tests, true).unwrap();
+    assert!(cold_tests.success(), "{:?}", cold_tests.failure_output);
+    assert_eq!(compiled.outputs, cold_tests.outputs);
 }
 
 #[test]
@@ -406,20 +440,25 @@ fn cross_workspace_vendored_crates_hit_rustc_cache_in_hermetic_mode() {
 
 #[test]
 fn proc_macro_direct_reads_follow_edits_and_reverts() {
-    check_macro_reuse(false, true);
+    check_macro_reuse(false, true, "");
 }
 
 #[test]
 fn proc_macro_reexport_reads_follow_edits_and_reverts() {
-    check_macro_reuse(true, true);
+    check_macro_reuse(true, true, "");
 }
 
 #[test]
 fn proc_macro_reexport_warm_fingerprints_without_compiler_cache() {
-    check_macro_reuse(true, false);
+    check_macro_reuse(true, false, "");
 }
 
-fn check_macro_reuse(reexport: bool, compiler_cache: bool) {
+#[test]
+fn proc_macro_vendor_declaration_keeps_local_reexports_fully_tracked() {
+    check_macro_reuse(true, true, ", vendor_proc_macro_inputs = []");
+}
+
+fn check_macro_reuse(reexport: bool, compiler_cache: bool, vendor_policy: &str) {
     let _ = wrapper_bin_path();
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -480,7 +519,7 @@ fn check_macro_reuse(reexport: bool, compiler_cache: bool) {
     let analyze = |value: &str, prefix: &str| {
         fs::write(
             workspace.join("BUILD"),
-            format!("cargo_workspace(name = \"ws\", env = {{\"SCHEMA_PREFIX\": \"{prefix}\"}})\n"),
+            format!("cargo_workspace(name = \"ws\", env = {{\"SCHEMA_PREFIX\": \"{prefix}\"}}{vendor_policy})\n"),
         )
         .unwrap();
         fs::write(workspace.join("schema.txt"), value).unwrap();
@@ -597,26 +636,59 @@ fn proc_macro_vendored_consumer_reads_current_workspace_and_environment() {
             ..Default::default()
         },
     );
-    for value in ["one", "two", "one"] {
+    let analyze = |value: &str, note: &str| {
         fs::write(root.join("one/schema.txt"), value).unwrap();
+        fs::write(root.join("one/note.txt"), note).unwrap();
         let graph = load_package(root, "one", &registry).unwrap();
-        let analyzed = Analyzer::new(&graph, &registry, &config, root, exec.cas())
+        Analyzer::new(&graph, &registry, &config, root, exec.cas())
             .with_host_toolchains(std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none())
             .analyze(&Label::parse("//one:ws").unwrap())
-            .unwrap();
-        let action = analyzed
+            .unwrap()
             .actions()
             .find(|action| action.name().starts_with("cargo_workspace build"))
-            .unwrap();
-        let result = exec.run_warm_uncached(action, false).unwrap();
+            .unwrap()
+            .clone()
+    };
+    let run = |action: &anneal_action::Action, fresh, expected: &str| {
+        let result = exec.run_warm_uncached(action, fresh).unwrap();
         assert!(result.success(), "{:?}", result.failure_output);
         let binary = exec
             .cas()
             .get(&result.outputs["target/debug/one"])
             .unwrap()
             .unwrap();
-        assert_eq!(run_binary_bytes(&binary), value);
+        assert_eq!(run_binary_bytes(&binary), expected);
+        result.outputs
+    };
+    for value in ["one", "two", "one"] {
+        run(&analyze(value, "original"), false, value);
     }
+    fs::write(
+        root.join("one/BUILD"),
+        "cargo_workspace(name = \"ws\", vendor_proc_macro_inputs = [\"schema.txt\"])\n",
+    )
+    .unwrap();
+    let baseline = analyze("one", "original");
+    let unrelated = analyze("one", "changed");
+    let edited = analyze("two", "changed");
+    let original = run(&baseline, false, "one");
+    let before = exec.rustc_cache_stats();
+    assert_eq!(run(&unrelated, false, "one"), original);
+    assert_eq!(
+        exec.rustc_cache_stats().skipped - before.skipped,
+        1,
+        "only the local consumer should recompile"
+    );
+    let updated = run(&edited, false, "two");
+    assert_eq!(run(&baseline, false, "one"), original);
+    assert_eq!(run(&edited, true, "two"), updated);
+    assert_eq!(run(&baseline, true, "one"), original);
+    assert!(prime_snapshot(&exec, &baseline).unwrap().success());
+    assert!(verify_correctness_neutral(&exec, &edited)
+        .unwrap()
+        .is_neutral());
+    fs::write(root.join("one/BUILD"), "cargo_workspace(name = \"ws\")\n").unwrap();
+    run(&analyze("three", "changed"), false, "three");
 }
 
 #[test]

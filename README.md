@@ -108,9 +108,11 @@ nix build .#toolchain-manifest
 
 Keep `anneal-rustc-wrapper` beside `anneal` and rebuild both when upgrading. The
 wrapper tracks potential procedural macro consumers even with `ANNEAL_RUSTC_CACHE=0`.
-Without it, Cargo builds start with an empty `target/` on action misses. See
-[procedural macro inputs](docs/sandboxing.md#procedural-macro-inputs) for the
-invalidation policy and its cost.
+Without it, Cargo builds start with an empty `target/` on action misses.
+Builds and tests can share unchanged dependencies automatically. The optional
+[`vendor_proc_macro_inputs` declaration](docs/sandboxing.md#procedural-macro-inputs)
+can reduce recompilation after edits if you know which workspace files macros
+read while compiling vendored dependencies.
 
 The macOS CI lane also sets `ANNEAL_NETWORK_TESTS=1`. To run the pinned external
 dependency checks after building the wrapper:
@@ -120,8 +122,9 @@ ANNEAL_NETWORK_TESTS=1 cargo test --locked -p anneal-analysis --test rustc_cache
 ```
 
 The Rust test builds a 34-package crates.io graph, runs the executable, and compares
-the executable and library bytes with clean builds after edits, a revert, and snapshot
-restoration. The pnpm test runs a Markdown formatter with 52 locked npm packages and
+the executable, library and unit test binaries with clean builds. It covers switching
+between builds and tests, edits, a revert and snapshot restoration. The pnpm test
+runs a Markdown formatter with 52 locked npm packages and
 compares its output with independent fresh installs after edits, a revert, and a
 dependency downgrade. Tests marked `#[ignore]` still require `--ignored`.
 

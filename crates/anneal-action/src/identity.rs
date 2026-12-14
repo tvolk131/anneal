@@ -383,6 +383,15 @@ pub fn action_digest(action: &Action) -> Digest {
     Digest::of(&ActionIdentity::from_action(action).canonical_bytes())
 }
 
+pub fn tool_input_digest(action: &Action, include: impl Fn(&std::path::Path) -> bool) -> Digest {
+    let mut identity = ActionIdentity::from_action(action);
+    identity.command.clear();
+    identity.outputs.clear();
+    identity.is_test = false;
+    identity.inputs.retain(|(_, path, ..)| include(path));
+    Digest::of(&identity.canonical_bytes())
+}
+
 fn write_count(buf: &mut Vec<u8>, n: usize) {
     buf.extend_from_slice(&(n as u64).to_le_bytes());
 }

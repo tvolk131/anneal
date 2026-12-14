@@ -89,6 +89,7 @@ const FETCH_IGNORED_DIRS: &[&str] = &["target", ".git", ".anneal", ".cargo"];
 
 const SCHEMA: &[AttrSchema] = &[
     AttrSchema::optional("data", AttrType::LabelOrMap),
+    AttrSchema::optional("vendor_proc_macro_inputs", AttrType::StringList),
     AttrSchema::optional("native_libs", AttrType::StringList),
     AttrSchema::optional("features", AttrType::StringList),
     AttrSchema::optional("all_features", AttrType::Bool),
@@ -189,6 +190,8 @@ impl Rule for CargoWorkspace {
             "RUSTFLAGS",
             "ANNEAL_CARGO_BUILD_EPOCH",
             "ANNEAL_MACRO_CONTEXT",
+            "ANNEAL_VENDOR_MACRO_CONTEXT",
+            "ANNEAL_VENDOR_MACRO_INPUTS",
         ] {
             if user_env.contains_key(reserved) {
                 return Err(RuleError::Message(format!(
@@ -212,12 +215,6 @@ impl Rule for CargoWorkspace {
         }
 
         let axis_map = self.axis_flags();
-        let setup = CargoActionEnv {
-            toolchain: &toolchain,
-            runtime: &runtime,
-            native_libs: &native_libs,
-            env: &env,
-        };
 
         let crates = diagnostics::time("cargo_workspace.workspace_crates", || {
             workspace_crates(ctx, &toolchain, &env, &sources)
@@ -258,6 +255,28 @@ impl Rule for CargoWorkspace {
         let data: Vec<Artifact> = diagnostics::time("cargo_workspace.data_deps", || {
             resolve_routed_deps(ctx, "data", "cargo_workspace")
         })?;
+
+        if ctx.attrs().get("vendor_proc_macro_inputs").is_some() {
+            let mut inputs: BTreeSet<_> = data.iter().map(|artifact| &artifact.path).collect();
+            for path in ctx.attrs().string_list("vendor_proc_macro_inputs")? {
+                let artifact = sources.iter().chain(&data)
+                    .find(|artifact| artifact.path.as_os_str() == path.as_str())
+                    .ok_or_else(|| RuleError::Message(format!(
+                        "cargo_workspace: vendor_proc_macro_inputs entry {path:?} must match a staged file or data path"
+                    )))?;
+                inputs.insert(&artifact.path);
+            }
+            let encoded = serde_json::to_string(&inputs).map_err(|error| {
+                RuleError::Message(format!("vendor_proc_macro_inputs: {error}"))
+            })?;
+            env.insert("ANNEAL_VENDOR_MACRO_INPUTS".to_owned(), encoded);
+        }
+        let setup = CargoActionEnv {
+            toolchain: &toolchain,
+            runtime: &runtime,
+            native_libs: &native_libs,
+            env: &env,
+        };
 
         let mut actions = Vec::new();
 

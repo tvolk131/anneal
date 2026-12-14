@@ -27,5 +27,5 @@ pub use action::{
     Action, ActionBuilder, ActionError, ArtifactKind, CachePolicy, ExecutionMode, ExpectedHash,
     Input, InputSource, OciImageSpec, StateAccess, StateAttachment, Toolchain, ZipExtractSpec,
 };
-pub use identity::{action_digest, EXECUTION_CONTRACT_VERSION};
+pub use identity::{action_digest, tool_input_digest, EXECUTION_CONTRACT_VERSION};
 pub use query::{QueryBuilder, QueryError, QueryResult, QueryRunner, QuerySpec};
