@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use anneal_action::{Action, ExecutionMode};
 use anneal_cas::LinkKind;
-use anneal_core::Digest;
+use anneal_core::{Digest, DigestHasher};
 use anneal_store::{
     CacheTier, EnforcementGrade, Provenance, Store, StoredResult, Verify, WorkspaceGuard,
 };
@@ -84,6 +84,7 @@ pub(crate) struct RustcCacheMount {
     pub sandbox_root_guest: PathBuf,
     /// Pinned Rust toolchain identity (`ANNEAL_RUSTC_IDENTITY`).
     pub rustc_identity: String,
+    pub macro_context: String,
 }
 
 #[derive(Debug, Clone)]
@@ -162,6 +163,7 @@ pub(crate) fn resolve_wrapper_binary() -> Option<PathBuf> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_session(
     action: &Action,
+    wrapper_host_path: PathBuf,
     host_cwd: &Path,
     guest_cwd: &Path,
     allow_cache: bool,
@@ -171,8 +173,10 @@ pub(crate) fn start_session(
     require_enforced: bool,
     stats: Arc<RustcCacheStatsInner>,
 ) -> Option<RustcCacheSession> {
-    let wrapper_host_path = resolve_wrapper_binary()?;
     let rust_tc = action.toolchains().get("rust")?;
+    let mut context = DigestHasher::new();
+    context.update(anneal_action::action_digest(action).as_bytes());
+    context.update(guest_cwd.as_os_str().as_encoded_bytes());
     let mut session = RustcCacheSession {
         mount: RustcCacheMount {
             wrapper_guest_path: if cfg!(target_os = "linux") {
@@ -184,6 +188,7 @@ pub(crate) fn start_session(
             socket: None,
             sandbox_root_guest: guest_cwd.to_path_buf(),
             rustc_identity: rust_tc.identity().to_owned(),
+            macro_context: context.finalize().to_hex(),
         },
         shutdown: Arc::new(AtomicBool::new(false)),
         handle: None,

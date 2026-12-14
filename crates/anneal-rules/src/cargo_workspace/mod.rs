@@ -79,7 +79,7 @@ use crate::toolchain::{
 
 /// Directories never treated as build inputs.
 const IGNORED_DIRS: &[&str] = &["target", ".git", ".anneal"];
-const CARGO_BUILD_EPOCH: u32 = 2;
+const CARGO_BUILD_EPOCH: u32 = 3;
 
 /// In fetch mode we exclude `.cargo/` from raw source inputs because the `vendor`
 /// action owns `.cargo/config.toml` (merging any existing repository `.cargo/config.toml`
@@ -184,7 +184,12 @@ impl Rule for CargoWorkspace {
 
         let user_env = ctx.attrs().string_map_opt("env")?;
         crate::rules::validate_user_env("cargo_workspace", &user_env)?;
-        for reserved in ["CARGO_INCREMENTAL", "RUSTFLAGS", "ANNEAL_CARGO_BUILD_EPOCH"] {
+        for reserved in [
+            "CARGO_INCREMENTAL",
+            "RUSTFLAGS",
+            "ANNEAL_CARGO_BUILD_EPOCH",
+            "ANNEAL_MACRO_CONTEXT",
+        ] {
             if user_env.contains_key(reserved) {
                 return Err(RuleError::Message(format!(
                     "cargo_workspace: `env` may not set reserved key `{reserved}`"

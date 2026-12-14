@@ -149,10 +149,13 @@ fn make_vendored_service_workspace(
     )
     .unwrap();
     fs::write(ws.join("BUILD"), "cargo_workspace(name = \"ws\")\n").unwrap();
+    generate_lockfile(&ws);
+}
 
+fn generate_lockfile(workspace: &Path) {
     let lock = Command::new("cargo")
         .args(["generate-lockfile", "--offline"])
-        .current_dir(&ws)
+        .current_dir(workspace)
         .output()
         .expect("cargo generate-lockfile");
     assert!(
@@ -399,6 +402,221 @@ fn cross_workspace_vendored_crates_hit_rustc_cache_in_hermetic_mode() {
     let (_db_cold, bytes_b_cold) = build_workspace_bin(&cold_exec, root, "svc_b", "service_b");
     assert_eq!(cold_exec.rustc_cache_stats(), Default::default());
     assert_eq!(run_binary_bytes(&bytes_b_cold), "service_b:alpha:15");
+}
+
+#[test]
+fn proc_macro_direct_reads_follow_edits_and_reverts() {
+    check_macro_reuse(false, true);
+}
+
+#[test]
+fn proc_macro_reexport_reads_follow_edits_and_reverts() {
+    check_macro_reuse(true, true);
+}
+
+#[test]
+fn proc_macro_reexport_warm_fingerprints_without_compiler_cache() {
+    check_macro_reuse(true, false);
+}
+
+fn check_macro_reuse(reexport: bool, compiler_cache: bool) {
+    let _ = wrapper_bin_path();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let workspace = root.join("app");
+    let macros = workspace.join("macros");
+    fs::create_dir_all(macros.join("src")).unwrap();
+    fs::write(
+        macros.join("Cargo.toml"),
+        "[package]\nname = \"reader\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n",
+    ).unwrap();
+    fs::write(
+        macros.join("src/lib.rs"),
+        r#"
+        use proc_macro::TokenStream;
+        #[proc_macro]
+        pub fn read_schema(_: TokenStream) -> TokenStream {
+            let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+            let value = std::fs::read_to_string(format!("{dir}/schema.txt")).unwrap();
+            let prefix = std::env::var("SCHEMA_PREFIX").unwrap();
+            format!("{:?}", prefix + &value).parse().unwrap()
+        }
+    "#,
+    )
+    .unwrap();
+    let dependency = if reexport {
+        let facade = workspace.join("facade");
+        fs::create_dir_all(facade.join("src")).unwrap();
+        fs::write(facade.join("Cargo.toml"),
+            "[package]\nname = \"facade\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nreader = { path = \"../macros\" }\n",
+        ).unwrap();
+        fs::write(facade.join("src/lib.rs"), "pub use reader::read_schema;").unwrap();
+        "facade"
+    } else {
+        "macros"
+    };
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    let package = if reexport { "facade" } else { "reader" };
+    fs::write(workspace.join("Cargo.toml"), format!(
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\napi = {{ package = \"{package}\", path = \"{dependency}\" }}\n"
+    )).unwrap();
+    fs::write(
+        workspace.join("src/main.rs"),
+        r#"fn main() { println!("{}", api::read_schema!()); }"#,
+    )
+    .unwrap();
+    generate_lockfile(&workspace);
+    let exec = LocalExecutor::new(root.join(".anneal"))
+        .unwrap()
+        .rustc_cache(compiler_cache);
+    let registry = builtin_rules();
+    let config = Configuration::new(
+        Platform::new("host", "host"),
+        AxisValues {
+            opt_level: OptLevel::Debug,
+            ..Default::default()
+        },
+    );
+    let analyze = |value: &str, prefix: &str| {
+        fs::write(
+            workspace.join("BUILD"),
+            format!("cargo_workspace(name = \"ws\", env = {{\"SCHEMA_PREFIX\": \"{prefix}\"}})\n"),
+        )
+        .unwrap();
+        fs::write(workspace.join("schema.txt"), value).unwrap();
+        let graph = load_package(root, "app", &registry).unwrap();
+        Analyzer::new(&graph, &registry, &config, root, exec.cas())
+            .with_host_toolchains(std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none())
+            .analyze(&Label::parse("//app:ws").unwrap())
+            .unwrap()
+            .actions()
+            .find(|action| action.name().starts_with("cargo_workspace build"))
+            .unwrap()
+            .clone()
+    };
+    let old = analyze("old", "");
+    let new = analyze("new", "");
+    let env_edit = analyze("new", "env-");
+    let run = |action, fresh| {
+        let result = exec.run_warm_uncached(action, fresh).unwrap();
+        assert!(result.success(), "{:?}", result.failure_output);
+        let binary = exec
+            .cas()
+            .get(&result.outputs["target/debug/app"])
+            .unwrap()
+            .unwrap();
+        (run_binary_bytes(&binary), result.outputs)
+    };
+    assert_eq!(run(&old, false).0, "old");
+    let initial = exec.rustc_cache_stats();
+    assert_eq!(run(&old, false).0, "old");
+    assert_eq!(
+        exec.rustc_cache_stats(),
+        initial,
+        "unchanged macro consumers rebuilt"
+    );
+    let edited = run(&new, false);
+    assert_eq!(edited.0, "new", "warm edit: {:?}", exec.rustc_cache_stats());
+    if compiler_cache {
+        let stats = exec.rustc_cache_stats();
+        assert!(stats.skipped > initial.skipped);
+        assert_eq!(stats.stores, initial.stores);
+        assert_eq!(stats.hits, initial.hits);
+    }
+    let prefixed = run(&env_edit, false);
+    assert_eq!(prefixed.0, "env-new");
+    let reverted = run(&old, false);
+    assert_eq!(reverted.0, "old");
+    assert_eq!(edited, run(&new, true));
+    assert_eq!(prefixed, run(&env_edit, true));
+    assert_eq!(reverted, run(&old, true));
+    assert!(prime_snapshot(&exec, &old).unwrap().success());
+    let report = verify_correctness_neutral(&exec, &new).unwrap();
+    assert!(report.is_neutral(), "snapshot: {:?}", report.divergences());
+}
+
+#[test]
+fn proc_macro_vendored_consumer_reads_current_workspace_and_environment() {
+    let _ = wrapper_bin_path();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    for (service, value) in [("one", "red"), ("two", "sky")] {
+        make_vendored_service_workspace(root, service, service, "5", "alpha");
+        let workspace = root.join(service);
+        let reader = workspace.join("vendor/reader");
+        fs::create_dir_all(reader.join("src")).unwrap();
+        fs::write(reader.join(".cargo-checksum.json"), r#"{"files":{}}"#).unwrap();
+        fs::write(reader.join("Cargo.toml"),
+            "[package]\nname = \"reader\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n",
+        ).unwrap();
+        fs::write(
+            reader.join("src/lib.rs"),
+            r#"
+            use proc_macro::TokenStream;
+            #[proc_macro]
+            pub fn expand(_: TokenStream) -> TokenStream {
+                let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+                let value = std::fs::read_to_string(format!("{dir}/../../schema.txt")).unwrap();
+                format!("({value:?}, {dir:?})").parse().unwrap()
+            }
+        "#,
+        )
+        .unwrap();
+        fs::write(workspace.join("vendor/shared_fmt/Cargo.toml"),
+            "[package]\nname = \"shared_fmt\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nreader = \"0.1.0\"\n",
+        ).unwrap();
+        fs::write(
+            workspace.join("vendor/shared_fmt/src/lib.rs"),
+            "pub fn expanded() -> (&'static str, &'static str) { reader::expand!() }",
+        )
+        .unwrap();
+        fs::write(
+            workspace.join("src/main.rs"),
+            r#"fn main() {
+            let (value, dir) = shared_fmt::expanded();
+            assert_eq!(dir, concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/shared_fmt"));
+            println!("{value}");
+        }"#,
+        )
+        .unwrap();
+        fs::write(workspace.join("schema.txt"), value).unwrap();
+        generate_lockfile(&workspace);
+        let (_, bytes) = build_workspace_bin(&exec, root, service, service);
+        assert_eq!(run_binary_bytes(&bytes), value);
+    }
+    assert!(
+        exec.rustc_cache_stats().hits > 0,
+        "macro provider should be reusable"
+    );
+    let registry = builtin_rules();
+    let config = Configuration::new(
+        Platform::new("host", "host"),
+        AxisValues {
+            opt_level: OptLevel::Debug,
+            ..Default::default()
+        },
+    );
+    for value in ["one", "two", "one"] {
+        fs::write(root.join("one/schema.txt"), value).unwrap();
+        let graph = load_package(root, "one", &registry).unwrap();
+        let analyzed = Analyzer::new(&graph, &registry, &config, root, exec.cas())
+            .with_host_toolchains(std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none())
+            .analyze(&Label::parse("//one:ws").unwrap())
+            .unwrap();
+        let action = analyzed
+            .actions()
+            .find(|action| action.name().starts_with("cargo_workspace build"))
+            .unwrap();
+        let result = exec.run_warm_uncached(action, false).unwrap();
+        assert!(result.success(), "{:?}", result.failure_output);
+        let binary = exec
+            .cas()
+            .get(&result.outputs["target/debug/one"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(run_binary_bytes(&binary), value);
+    }
 }
 
 #[test]

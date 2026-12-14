@@ -6,11 +6,6 @@
 > [engineering log](docs/archive/engineering-log.md) preserves completed investigations and
 > historical measurements.
 
-## Priority 0 — correctness and trust
-
-- [ ] Bound compiler-cache reuse for procedural macros that read files or environment
-      variables not recorded in rustc dep-info. Verify against independent clean builds.
-
 ## Priority 1 — production operation
 
 - [ ] Add an explicit staged re-analysis workflow for generated manifests needed by native
@@ -23,6 +18,9 @@
 
 ## Performance and CI
 
+- [ ] Measure how much conservative procedural macro invalidation costs on large graphs.
+      Narrow recompilation only with evidence that hidden file and environment reads
+      remain covered across direct uses, re-exports, vendored dependencies and restores.
 - [ ] Replace "incremental must beat native" with measured gates matching the architecture:
       decisive wins when Anneal avoids native work, bounded overhead when it invokes the same
       tool, and correctness-neutral warm reuse.

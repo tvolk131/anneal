@@ -10,7 +10,7 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -175,6 +175,7 @@ pub struct LocalExecutor {
     /// optional remote cache (enabled by default whenever `anneal-rustc-wrapper`
     /// is available and `ANNEAL_RUSTC_CACHE != "0"`).
     rustc_cache_enabled: bool,
+    rustc_wrapper: OnceLock<Option<PathBuf>>,
     rustc_cache_stats: std::sync::Arc<crate::rustc_cache::RustcCacheStatsInner>,
 }
 
@@ -206,6 +207,7 @@ impl LocalExecutor {
             require_enforced: false,
             remote: None,
             rustc_cache_enabled: true,
+            rustc_wrapper: OnceLock::new(),
             rustc_cache_stats: std::sync::Arc::new(
                 crate::rustc_cache::RustcCacheStatsInner::default(),
             ),
@@ -670,6 +672,18 @@ impl LocalExecutor {
         Ok(result)
     }
 
+    fn rustc_wrapper(&self) -> Option<&PathBuf> {
+        self.rustc_wrapper
+            .get_or_init(crate::rustc_cache::resolve_wrapper_binary)
+            .as_ref()
+    }
+
+    fn unguarded_cargo_state(&self, action: &Action) -> bool {
+        action.has_interleaved_mutation()
+            && crate::rustc_cache::is_eligible(action)
+            && self.rustc_wrapper().is_none()
+    }
+
     fn compiler_session(
         &self,
         action: &Action,
@@ -683,6 +697,7 @@ impl LocalExecutor {
         let guest_cwd = sandbox::guest_cwd_for(&prepared.root, &prepared.cwd);
         crate::rustc_cache::start_session(
             action,
+            self.rustc_wrapper()?.clone(),
             &host_cwd,
             &guest_cwd,
             self.rustc_cache_enabled && reuse != Reuse::Cold,
@@ -741,6 +756,17 @@ impl LocalExecutor {
         save_owner: bool,
     ) -> Result<ActionResult, ExecError> {
         let started = Instant::now();
+        let (reuse, save_owner) = if self.unguarded_cargo_state(action) {
+            if matches!(reuse, Reuse::CompilerOnly | Reuse::Required) {
+                return Err(ExecError::VerificationFailed {
+                    action: action.name().to_owned(),
+                    reason: "Cargo state reuse requires anneal-rustc-wrapper for procedural macro tracking".to_owned(),
+                });
+            }
+            (Reuse::Cold, false)
+        } else {
+            (reuse, save_owner)
+        };
         let (prepared, t_materialize) = self.prepare_sandbox(action, root, reuse)?;
         let t_restore = started.elapsed() - t_materialize;
 
@@ -879,6 +905,14 @@ impl LocalExecutor {
         let owner = action
             .state_owner()
             .expect("run_warm is only called for state owners (Produce/Mutate)");
+        if self.unguarded_cargo_state(action) {
+            return self.run_core(
+                action,
+                self.sandbox_root(&action_digest(action)),
+                reuse,
+                false,
+            );
+        }
         let wkey = warm_dir_key(action);
 
         // Same-warm-key owners share one warm dir; serialize on it (different keys run free).

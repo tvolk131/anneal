@@ -98,12 +98,19 @@ cargo test --locked --workspace
 cargo run -p anneal-cli -- --help
 ```
 
-The flake also exports the CLI and toolchain manifest:
+The flake packages the CLI and its matching Rust wrapper together. It also exports
+the toolchain manifest.
 
 ```console
 nix build .#anneal
 nix build .#toolchain-manifest
 ```
+
+Keep `anneal-rustc-wrapper` beside `anneal` and rebuild both when upgrading. The
+wrapper tracks potential procedural macro consumers even with `ANNEAL_RUSTC_CACHE=0`.
+Without it, Cargo builds start with an empty `target/` on action misses. See
+[procedural macro inputs](docs/sandboxing.md#procedural-macro-inputs) for the
+invalidation policy and its cost.
 
 The macOS CI lane also sets `ANNEAL_NETWORK_TESTS=1`. To run the pinned external
 dependency checks after building the wrapper:

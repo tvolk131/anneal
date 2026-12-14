@@ -22,15 +22,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use anneal_core::{Digest, DigestHasher};
 use serde::{Deserialize, Serialize};
 
-const PROTOCOL_VERSION: &str = "anneal-rustc-cache-v2";
+const PROTOCOL_VERSION: &str = "anneal-rustc-cache-v3";
+const MACRO_CONTEXT: &str = "ANNEAL_MACRO_CONTEXT";
+const NO_MACROS: &[u8] = b"\n# anneal:no-proc-macro-dependencies\n";
 const PLACEHOLDER_CWD: &str = "__ANNEAL_CWD__";
 const PLACEHOLDER_OUT_DIR: &str = "__ANNEAL_OUT_DIR__";
 
@@ -105,10 +107,85 @@ fn main() {
                     ),
                 );
             }
-            try_cached_compile(&rustc, &rustc_args, cwd, normalize)
+            let dep_info = cargo_dep_info(&rustc_args)?;
+            Some(compile(&rustc, &rustc_args, cwd, normalize, &dep_info))
         })
         .unwrap_or_else(|| exec_passthrough(&rustc, &rustc_args));
     std::process::exit(code);
+}
+
+fn flag_values<'a>(args: &'a [String], flag: &'a str) -> impl Iterator<Item = &'a str> {
+    args.iter().enumerate().filter_map(move |(index, arg)| {
+        if arg == flag {
+            args.get(index + 1).map(String::as_str)
+        } else {
+            let value = arg.strip_prefix(flag)?;
+            if flag == "-C" {
+                Some(value)
+            } else {
+                value.strip_prefix('=')
+            }
+        }
+    })
+}
+
+fn may_supply_macros(spec: &str) -> bool {
+    let Some((_, file)) = spec.split_once('=') else {
+        return spec != "proc_macro";
+    };
+    let path = Path::new(file);
+    if !matches!(
+        path.extension().and_then(|ext| ext.to_str()),
+        Some("rlib" | "rmeta")
+    ) {
+        return true;
+    }
+    let Some(stem) = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .and_then(|stem| stem.strip_prefix("lib"))
+    else {
+        return true;
+    };
+    let dep_info = path.with_file_name(format!("{stem}.d"));
+    let mut tail = [0; NO_MACROS.len()];
+    fs::File::open(dep_info)
+        .and_then(|mut file| {
+            file.seek(SeekFrom::End(-(NO_MACROS.len() as i64)))?;
+            file.read_exact(&mut tail)
+        })
+        .is_err()
+        || tail != NO_MACROS
+}
+
+fn cargo_dep_info(args: &[String]) -> Option<PathBuf> {
+    if !flag_values(args, "--emit").any(|value| value.split(',').any(|kind| kind == "dep-info")) {
+        return None;
+    }
+    let dir = flag_values(args, "--out-dir").next()?;
+    let name = flag_values(args, "--crate-name").next()?;
+    let suffix = flag_values(args, "-C")
+        .filter_map(|value| value.strip_prefix("extra-filename="))
+        .last()
+        .unwrap_or_default();
+    if name.contains('/') || suffix.contains('/') {
+        return None;
+    }
+    Some(Path::new(dir).join(format!("{name}{suffix}.d")))
+}
+
+fn record_macro_dependencies(dep_info: &Path, sensitive: bool) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new().append(true).open(dep_info)?;
+    if !sensitive {
+        return file.write_all(NO_MACROS);
+    }
+    let context = env::var(MACRO_CONTEXT)
+        .ok()
+        .filter(|value| Digest::from_hex(value).is_ok())
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid ANNEAL_MACRO_CONTEXT")
+        })?;
+    writeln!(file, "\n# env-dep:{MACRO_CONTEXT}={context}")
 }
 
 fn exec_passthrough(rustc: &str, rustc_args: &[String]) -> i32 {
@@ -226,12 +303,12 @@ struct ParsedInvocation {
     dep_info_file: String,
 }
 
-fn try_cached_compile(
-    rustc: &str,
+fn cache_invocation(
     rustc_args: &[String],
     cwd: CwdAliases,
     normalize: bool,
-) -> Option<i32> {
+    sensitive: bool,
+) -> Option<(String, ParsedInvocation)> {
     let sock_path = env::var("ANNEAL_RUSTC_CACHE_SOCK")
         .ok()
         .filter(|s| !s.is_empty())?;
@@ -239,71 +316,83 @@ fn try_cached_compile(
         .ok()
         .filter(|s| !s.is_empty())?;
 
-    let parsed = match parse_invocation(rustc_args, &rustc_identity, cwd, normalize) {
-        Some(p) => p,
-        None => {
-            let _ = send_skipped(&sock_path);
-            return None;
+    if !sensitive {
+        if let Some(parsed) = parse_invocation(rustc_args, &rustc_identity, cwd, normalize) {
+            return Some((sock_path, parsed));
+        }
+    }
+    let _ = send_skipped(&sock_path);
+    None
+}
+
+fn compile(
+    rustc: &str,
+    rustc_args: &[String],
+    cwd: CwdAliases,
+    normalize: bool,
+    dep_info: &Path,
+) -> i32 {
+    let sensitive = flag_values(rustc_args, "--extern").any(may_supply_macros);
+    let cache = cache_invocation(rustc_args, cwd, normalize, sensitive);
+    if let Some((socket, parsed)) = &cache {
+        if let Some(hit) = fetch_compilation(socket, parsed) {
+            let _ = io::stdout().write_all(hit.stdout.as_bytes());
+            let _ = io::stderr().write_all(hit.stderr.as_bytes());
+            return 0;
+        }
+    }
+    let output = match Command::new(rustc).args(rustc_args).output() {
+        Ok(output) => output,
+        Err(error) => {
+            eprintln!("anneal-rustc-wrapper: failed to run `{rustc}`: {error}");
+            return 1;
         }
     };
-
-    // Level 1: look up previously recorded dep-info path list for `k1`.
-    if let Ok(manifest) = rpc_manifest(&sock_path, &parsed.k1) {
-        if manifest.ok && !manifest.dep_paths.is_empty() {
-            if let Some(k2) = compute_k2(
-                &parsed.k1,
-                &manifest.dep_paths,
-                &parsed.cwd.canon,
-                parsed.out_dir_env.as_deref(),
-            ) {
-                if let Ok(hit) = rpc_fetch(
-                    &sock_path,
-                    &k2,
-                    &parsed.out_dir.to_string_lossy(),
-                    &parsed.cwd.canon_str,
-                ) {
-                    if hit.ok {
-                        if !hit.stdout.is_empty() {
-                            let _ = io::stdout().write_all(hit.stdout.as_bytes());
-                        }
-                        if !hit.stderr.is_empty() {
-                            let _ = io::stderr().write_all(hit.stderr.as_bytes());
-                        }
-                        return Some(0);
-                    }
-                }
-            }
+    if output.status.success() {
+        if let Err(error) = record_macro_dependencies(dep_info, sensitive) {
+            eprintln!(
+                "anneal-rustc-wrapper: cannot record macro dependencies in {}: {error}",
+                dep_info.display()
+            );
+            return 1;
         }
     }
-
-    let mut cmd = Command::new(rustc);
-    cmd.args(rustc_args);
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let output = cmd.output().ok()?;
-    let code = output.status.code().unwrap_or(1);
-
-    // Replay rustc stdout/stderr verbatim to Cargo.
-    if !output.stdout.is_empty() {
-        let _ = io::stdout().write_all(&output.stdout);
+    let _ = io::stdout().write_all(&output.stdout);
+    let _ = io::stderr().write_all(&output.stderr);
+    if !output.status.success() {
+        return output.status.code().unwrap_or(1);
     }
-    if !output.stderr.is_empty() {
-        let _ = io::stderr().write_all(&output.stderr);
+    if let Some((socket, parsed)) = cache {
+        let _ = store_compilation(
+            &socket,
+            &parsed,
+            &String::from_utf8_lossy(&output.stdout),
+            &String::from_utf8_lossy(&output.stderr),
+        );
     }
+    0
+}
 
-    if code != 0 {
-        return Some(code);
+fn fetch_compilation(sock_path: &str, parsed: &ParsedInvocation) -> Option<FetchResponse> {
+    // Level 1: look up previously recorded dep-info path list for `k1`.
+    let manifest = rpc_manifest(sock_path, &parsed.k1).ok()?;
+    if !manifest.ok || manifest.dep_paths.is_empty() {
+        return None;
     }
-
-    // Best-effort store into parent CAS + remote cache; any anomaly fails open
-    // without disturbing the already-succeeded compilation.
-    let _ = store_compilation(
-        &sock_path,
-        &parsed,
-        &String::from_utf8_lossy(&output.stdout),
-        &String::from_utf8_lossy(&output.stderr),
-    );
-
-    Some(0)
+    let key = compute_k2(
+        &parsed.k1,
+        &manifest.dep_paths,
+        &parsed.cwd.canon,
+        parsed.out_dir_env.as_deref(),
+    )?;
+    rpc_fetch(
+        sock_path,
+        &key,
+        &parsed.out_dir.to_string_lossy(),
+        &parsed.cwd.canon_str,
+    )
+    .ok()
+    .filter(|hit| hit.ok)
 }
 
 fn parse_invocation(
@@ -959,6 +1048,7 @@ fn is_ignored_env_var(key: &str) -> bool {
             | "ANNEAL_RUSTC_CACHE_SOCK"
             | "ANNEAL_RUSTC_SANDBOX_ROOT"
             | "ANNEAL_RUSTC_IDENTITY"
+            | MACRO_CONTEXT
             | "ANNEAL_RUSTC_CACHE_DEBUG"
             | "ANNEAL_RUSTC_CACHE"
             // Cargo jobserver / ephemeral UX & workspace-dir plumbing.
@@ -978,6 +1068,22 @@ fn is_ignored_env_var(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cargo_macro_flags_support_joined_and_split_values() {
+        for flags in [
+            "--crate-name app --out-dir deps --emit dep-info,link -C extra-filename=-hash --extern alias=libreader.so",
+            "--crate-name=app --out-dir=deps --emit=dep-info,metadata -Cextra-filename=-hash --extern=alias=libreader.dylib",
+        ] {
+            let args: Vec<_> = flags.split_whitespace().map(str::to_owned).collect();
+            assert_eq!(cargo_dep_info(&args), Some(PathBuf::from("deps/app-hash.d")));
+            assert!(flag_values(&args, "--extern").any(may_supply_macros));
+        }
+        assert!(!may_supply_macros("proc_macro"));
+        assert!(may_supply_macros("unknown"));
+        assert!(may_supply_macros("facade=missing/libfacade.rmeta"));
+        assert!(may_supply_macros("facade=missing/libfacade.rlib"));
+    }
 
     #[test]
     fn env_denylist_ignores_ephemeral_vars_and_keeps_custom_rustc_env() {

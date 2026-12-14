@@ -280,7 +280,7 @@
           version = "0.0.0";
           src = self;
           cargoLock.lockFile = ./Cargo.lock;
-          cargoBuildFlags = [ "-p" "anneal-cli" ];
+          cargoBuildFlags = [ "-p" "anneal-cli" "-p" "anneal-rustc-wrapper" ];
           doCheck = false;
         };
 

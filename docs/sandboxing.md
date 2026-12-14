@@ -108,6 +108,31 @@ unchanged local crates on recovery. Ordinary warm builds still refresh only chan
 
 Snapshots are local-only and are never intended for cross-machine transport.
 
+### Procedural macro inputs
+
+A procedural macro can read a file with `std::fs` or inspect an environment variable
+without telling rustc. Cargo can then skip the entire compilation after that input
+changes, even when Anneal's compiler cache is disabled.
+
+For normal Cargo compilations the wrapper checks `--extern` dependencies before
+consulting the compiler cache. A dynamic library may supply a macro. An ordinary
+library can re-export one, so the wrapper checks its sibling `.d` file for an
+explicit marker that its dependencies were clear. Missing or incomplete evidence
+keeps the dependent crate on the conservative path.
+
+Potential consumers bypass per-crate lookup and storage. Before reporting successful
+artifacts to Cargo, the wrapper adds an `ANNEAL_MACRO_CONTEXT` environment dependency
+to their dep-info. Its value covers the resolved action and sandbox working path.
+An unchanged build can still reuse Cargo fingerprints. Any declared input change can
+recompile the entire affected dependency chain, including crates that never invoke
+the macro. Unaffected crates and the macro provider itself remain eligible for reuse.
+
+Declare all files and environment values the macro needs. This policy assumes
+deterministic macros and does not track arbitrary host state, clocks, or randomness.
+Leave `ANNEAL_MACRO_CONTEXT` and the wrapper settings to Anneal. Use a matching
+CLI and wrapper. With no wrapper, Anneal skips Cargo target reuse and refuses
+verification that requires a warm target or snapshot.
+
 ## 7. Warm owner directories
 
 Snapshot owners use stable warm directories by default. Instead of reconstructing and deleting
@@ -164,7 +189,7 @@ Cross-machine reuse belongs in the content-addressed layer:
 
 | Ecosystem | Local working state | Portable direction |
 |---|---|---|
-| Cargo | `target/` | Vendored/registry inputs, ordinary outputs, and a possible future compiler cache |
+| Cargo | `target/` | Vendored/registry inputs, ordinary outputs, and eligible compiler results |
 | pnpm | `node_modules` | Lockfile-pinned package store plus ordinary script outputs |
 
 Shipping `target/` or `node_modules` would entangle path layout, platform behavior, mutable tool

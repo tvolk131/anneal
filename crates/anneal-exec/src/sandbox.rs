@@ -728,6 +728,7 @@ fn apply_canonical_env(cmd: &mut Command, spec: &SandboxSpec, paths: EnvPaths) {
         }
         cmd.env("ANNEAL_RUSTC_SANDBOX_ROOT", &rc.sandbox_root_guest);
         cmd.env("ANNEAL_RUSTC_IDENTITY", &rc.rustc_identity);
+        cmd.env("ANNEAL_MACRO_CONTEXT", &rc.macro_context);
     }
 }
 

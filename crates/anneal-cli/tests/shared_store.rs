@@ -97,6 +97,62 @@ fn make_rust_repo(root: &Path, pkg: &str, bin_name: &str) {
 }
 
 #[test]
+fn standalone_cli_without_wrapper_rebuilds_proc_macro_consumers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cli = tmp.path().join("anneal");
+    fs::copy(env!("CARGO_BIN_EXE_anneal"), &cli).unwrap();
+    let root = tmp.path().join("repo");
+    make_rust_repo(&root, "app", "app");
+    let workspace = root.join("app");
+    let provider = workspace.join("vendor/shared_core");
+    fs::write(provider.join("Cargo.toml"),
+        "[package]\nname = \"shared_core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n",
+    ).unwrap();
+    fs::write(
+        provider.join("src/lib.rs"),
+        r#"
+        #[proc_macro]
+        pub fn schema(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+            let value = std::fs::read_to_string("schema.txt").unwrap();
+            format!("{value:?}").parse().unwrap()
+        }
+    "#,
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("src/main.rs"),
+        r#"fn main() { println!("{}", shared_core::schema!()); }"#,
+    )
+    .unwrap();
+    for value in ["before", "after"] {
+        fs::write(workspace.join("schema.txt"), value).unwrap();
+        let mut command = Command::new(&cli);
+        if std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none() {
+            command.env("ANNEAL_HOST_TOOLCHAINS", "1");
+        }
+        let result = command
+            .env_remove("ANNEAL_RUSTC_WRAPPER")
+            .env("ANNEAL_STORE_DIR", "local")
+            .arg("--workspace-root")
+            .arg(&root)
+            .args(["run", "//app:ws[bin:app]", "--exec-mode", "incremental"])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&result.stdout)
+                .lines()
+                .any(|line| line == value),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
 fn separate_repos_share_rustc_crates_via_cow_and_prune_warm_without_evicting_shared_cas() {
     let _ = wrapper_bin_path();
     let tmp = tempfile::tempdir().unwrap();
