@@ -18,8 +18,6 @@
 
 ## Performance and CI
 
-- [ ] Investigate how to detect incomplete `vendor_proc_macro_inputs` declarations
-      during development and CI by comparing warm results with independent clean builds.
 - [ ] Replace "incremental must beat native" with measured gates matching the architecture:
       decisive wins when Anneal avoids native work, bounded overhead when it invokes the same
       tool, and correctness-neutral warm reuse.

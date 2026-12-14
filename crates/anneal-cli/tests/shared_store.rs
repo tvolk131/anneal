@@ -83,10 +83,13 @@ fn make_rust_repo(root: &Path, pkg: &str, bin_name: &str) {
     )
     .unwrap();
     fs::write(ws.join("BUILD"), "cargo_workspace(name = \"ws\")\n").unwrap();
+    generate_lockfile(&ws);
+}
 
+fn generate_lockfile(ws: &Path) {
     let lock = Command::new("cargo")
         .args(["generate-lockfile", "--offline"])
-        .current_dir(&ws)
+        .current_dir(ws)
         .output()
         .expect("cargo generate-lockfile");
     assert!(
@@ -94,6 +97,149 @@ fn make_rust_repo(root: &Path, pkg: &str, bin_name: &str) {
         "cargo generate-lockfile failed:\n{}",
         String::from_utf8_lossy(&lock.stderr)
     );
+}
+
+#[test]
+fn verify_vendor_macro_inputs_detects_an_omitted_file_before_running_the_binary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    make_rust_repo(root, "app", "app");
+    let workspace = root.join("app");
+    let reader = workspace.join("vendor/reader");
+    fs::create_dir_all(reader.join("src")).unwrap();
+    fs::write(reader.join(".cargo-checksum.json"), r#"{"files":{}}"#).unwrap();
+    fs::write(reader.join("Cargo.toml"),
+        "[package]\nname = \"reader\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n",
+    ).unwrap();
+    fs::write(
+        reader.join("src/lib.rs"),
+        r#"
+        #[proc_macro]
+        pub fn schema(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+            let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+            let value = std::fs::read_to_string(format!("{dir}/../../schema.txt")).unwrap();
+            format!("{value:?}").parse().unwrap()
+        }
+    "#,
+    )
+    .unwrap();
+    fs::write(workspace.join("vendor/shared_core/Cargo.toml"),
+        "[package]\nname = \"shared_core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nreader = \"0.1.0\"\n",
+    ).unwrap();
+    fs::write(
+        workspace.join("vendor/shared_core/src/lib.rs"),
+        "pub fn schema() -> &'static str { reader::schema!() }",
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("src/main.rs"),
+        r#"fn main() { println!("ran-{}", shared_core::schema()); }"#,
+    )
+    .unwrap();
+    generate_lockfile(&workspace);
+    let declare = |files: &str| {
+        fs::write(
+            workspace.join("BUILD"),
+            format!("cargo_workspace(name = \"ws\", vendor_proc_macro_inputs = [{files}])\n"),
+        )
+        .unwrap();
+    };
+    enum Mode {
+        Ci,
+        Flag,
+        Session,
+        Disabled,
+    }
+    let invoke = |subcommand: &str, mode: Mode| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_anneal"));
+        command
+            .env("ANNEAL_STORE_DIR", "local")
+            .env("ANNEAL_RUSTC_WRAPPER", wrapper_bin_path())
+            .env_remove("ANNEAL_VERIFY_MACRO_INPUTS")
+            .env(
+                "CI",
+                if matches!(mode, Mode::Ci | Mode::Disabled) {
+                    "true"
+                } else {
+                    "false"
+                },
+            )
+            .arg("--workspace-root")
+            .arg(root)
+            .arg(subcommand)
+            .arg("//app:ws[bin:app]");
+        if std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none() {
+            command.env("ANNEAL_HOST_TOOLCHAINS", "1");
+        }
+        if matches!(mode, Mode::Flag) {
+            command.arg("--verify-macro-inputs");
+        } else {
+            command.args(["--exec-mode", "incremental"]);
+        }
+        match mode {
+            Mode::Session => {
+                command.env("ANNEAL_VERIFY_MACRO_INPUTS", "1");
+            }
+            Mode::Disabled => {
+                command.env("ANNEAL_VERIFY_MACRO_INPUTS", "0");
+            }
+            _ => {}
+        }
+        command.output().unwrap()
+    };
+    let run = |value: &str, mode: Mode| {
+        fs::write(workspace.join("schema.txt"), value).unwrap();
+        invoke("run", mode)
+    };
+    let expect = |output: Output, value: &str| {
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains(&format!("ran-{value}")),
+            "{output:?}"
+        );
+    };
+    declare("");
+    let baseline = run("old", Mode::Ci);
+    assert!(
+        String::from_utf8_lossy(&baseline.stderr).contains("establishing clean baseline"),
+        "{baseline:?}"
+    );
+    expect(baseline, "old");
+    let failure = run("new", Mode::Ci);
+    assert!(!failure.status.success(), "{failure:?}");
+    let diagnostic = String::from_utf8_lossy(&failure.stderr);
+    for expected in ["vendor_proc_macro_inputs", "schema.txt", "target/debug/app"] {
+        assert!(diagnostic.contains(expected), "{failure:?}");
+    }
+    assert!(!String::from_utf8_lossy(&failure.stdout).contains("ran-"));
+    expect(run("new", Mode::Disabled), "new");
+    fs::write(workspace.join("schema.txt"), "previously-cached").unwrap();
+    let unchecked = invoke("build", Mode::Disabled);
+    assert!(unchecked.status.success(), "{unchecked:?}");
+    let cached = invoke("run", Mode::Session);
+    assert!(!cached.status.success(), "{cached:?}");
+    assert!(
+        String::from_utf8_lossy(&cached.stderr).contains("warm and clean builds differ"),
+        "{cached:?}"
+    );
+    expect(invoke("run", Mode::Disabled), "previously-cached");
+    fs::remove_file(workspace.join("schema.txt")).unwrap();
+    let missing = invoke("run", Mode::Flag);
+    assert!(!missing.status.success(), "{missing:?}");
+    let diagnostic = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        diagnostic.contains("clean build exited") && diagnostic.contains("schema.txt"),
+        "{missing:?}"
+    );
+    assert!(!String::from_utf8_lossy(&missing.stdout).contains("ran-"));
+    declare("\"schema.txt\"");
+    expect(run("fixed", Mode::Flag), "fixed");
+    let fixed = run("changed", Mode::Flag);
+    assert!(
+        String::from_utf8_lossy(&fixed.stderr).contains("warm and clean outputs match"),
+        "{fixed:?}"
+    );
+    expect(fixed, "changed");
 }
 
 #[test]

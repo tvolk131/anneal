@@ -172,18 +172,29 @@ fn macro_context(action: &Action, guest_cwd: &Path, include: impl Fn(&Path) -> b
     context.finalize().to_hex()
 }
 
-fn vendor_macro_context(action: &Action, guest_cwd: &Path) -> Option<String> {
-    let inputs: BTreeSet<PathBuf> =
-        serde_json::from_str(action.env().get("ANNEAL_VENDOR_MACRO_INPUTS")?).ok()?;
-    Some(macro_context(action, guest_cwd, |path| {
-        inputs.contains(path)
+pub(crate) struct VendorMacroInputs(BTreeSet<PathBuf>);
+
+impl VendorMacroInputs {
+    pub(crate) fn from_action(action: &Action) -> Option<Self> {
+        serde_json::from_str(action.env().get("ANNEAL_VENDOR_MACRO_INPUTS")?)
+            .ok()
+            .map(Self)
+    }
+
+    pub(crate) fn covers(&self, path: &Path) -> bool {
+        self.0.contains(path)
             || path.starts_with("vendor")
             || path.starts_with(".cargo")
             || matches!(
                 path.file_name().and_then(|name| name.to_str()),
                 Some("Cargo.toml" | "Cargo.lock" | "build.rs" | "BUILD")
             )
-    }))
+    }
+}
+
+fn vendor_macro_context(action: &Action, guest_cwd: &Path) -> Option<String> {
+    let inputs = VendorMacroInputs::from_action(action)?;
+    Some(macro_context(action, guest_cwd, |path| inputs.covers(path)))
 }
 
 /// Start a per-action Unix-socket compiler cache server if `action` is eligible

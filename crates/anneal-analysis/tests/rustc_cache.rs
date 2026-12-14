@@ -26,7 +26,9 @@ use std::time::Duration;
 
 use anneal_analysis::Analyzer;
 use anneal_core::{AxisValues, Configuration, ExecMode, Label, OptLevel, Platform};
-use anneal_exec::{prime_snapshot, verify_correctness_neutral, LocalExecutor, RemoteCacheConfig};
+use anneal_exec::{
+    prime_snapshot, verify_correctness_neutral, Executor, LocalExecutor, RemoteCacheConfig,
+};
 use anneal_loader::load_package;
 use anneal_rules::builtin_rules;
 
@@ -394,6 +396,12 @@ fn crates_io_graph_matches_clean_builds_across_edits_revert_and_snapshot_restore
     let cold_tests = exec.run_warm_uncached(tests, true).unwrap();
     assert!(cold_tests.success(), "{:?}", cold_tests.failure_output);
     assert_eq!(compiled.outputs, cold_tests.outputs);
+    let verified = exec
+        .verify_macro_inputs(true)
+        .execute(&states[1].0)
+        .unwrap();
+    assert!(!verified.cache_hit);
+    assert_eq!(verified.outputs, states[1].1);
 }
 
 #[test]

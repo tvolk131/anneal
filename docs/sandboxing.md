@@ -156,6 +156,45 @@ Leave `ANNEAL_MACRO_CONTEXT`, `ANNEAL_VENDOR_MACRO_*` and the wrapper settings t
 CLI and wrapper. With no wrapper, Anneal skips Cargo target reuse and refuses
 verification that requires a warm target or snapshot.
 
+### Checking vendor macro inputs
+
+Run the same target twice in the same checkout, with an edit in between. For
+example, run this command before and after changing `schema.txt`.
+
+```console
+anneal build //app:ws --verify-macro-inputs
+```
+
+The flag also works with `run` and `test`. It selects incremental execution
+unless you restrict the incremental targets with `--incremental`. Explicit
+`--exec-mode hermetic` is incompatible with the flag. The CLI enables checking
+automatically for incremental actions when `CI=true` or `CI=1`. This automatic
+setting preserves the usual execution mode selection. In a clean CI checkout,
+use `--exec-mode incremental` for both revisions and keep the local warm directory.
+To enable checking across a local shell session, set `ANNEAL_VERIFY_MACRO_INPUTS=1`.
+Set it to `0` to disable automatic CI checks. An explicit flag takes precedence.
+
+Only Cargo targets with an explicit `vendor_proc_macro_inputs` list participate.
+The first build without a warm tree establishes a clean baseline. With a baseline,
+Anneal bypasses local and remote action hits, builds warm, then rebuilds at the
+same path with an empty `target/` and no compiler cache. Required vendor inputs
+are restored. Anneal compares every declared artifact digest before publishing
+the result or launching the executable. A successful comparison leaves the clean
+build as the new baseline. Budget for one extra clean compilation per comparison.
+Actions that execute Cargo tests directly run once from clean state, since test
+output can vary between runs.
+
+If outputs differ or the clean command fails, Anneal rejects the result, drops
+the current action cache entry and leaves the warm tree uncommitted. It reports
+up to eight changed, added or removed paths outside the declaration. These are
+leads. A difference can also come from nondeterministic code or another cache
+problem. Add any confirmed missing input or remove the attribute, then repeat
+the edit to verify the fix.
+
+The check detects observable differences for the revisions exercised. A single
+cold build, an unchanged input or a read that never affects an output cannot
+establish that the declaration is complete.
+
 ## 7. Warm owner directories
 
 Snapshot owners use stable warm directories by default. Instead of reconstructing and deleting

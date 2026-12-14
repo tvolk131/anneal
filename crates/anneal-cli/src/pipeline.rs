@@ -43,7 +43,9 @@ fn locked_exec(
     if let Some(j) = opts.jobs {
         exec = exec.jobs(j);
     }
-    exec = exec.require_enforced(opts.require_enforced);
+    exec = exec
+        .require_enforced(opts.require_enforced)
+        .verify_macro_inputs(opts.verify_macro_inputs);
     if let Some(remote) = &opts.remote_cache {
         exec = exec.with_remote_cache(remote.clone());
     }

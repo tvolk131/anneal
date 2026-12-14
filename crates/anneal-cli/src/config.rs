@@ -40,6 +40,12 @@ pub struct ConfigArgs {
     /// CI passes `--exec-mode hermetic` (with `--require-enforced`).
     #[arg(long, global = true, value_name = "MODE")]
     pub exec_mode: Option<String>,
+    #[arg(
+        long,
+        global = true,
+        help = "Check incremental vendor_proc_macro_inputs builds against clean outputs (ANNEAL_VERIFY_MACRO_INPUTS=1, automatic with CI=true)"
+    )]
+    pub verify_macro_inputs: bool,
     /// Keep TARGET (and its transitive dependents) in incremental mode with warm
     /// state even when the working tree is clean. Repeatable.
     #[arg(
@@ -92,6 +98,7 @@ pub struct ConfigArgs {
 /// Execution-level runtime options (scheduling, trust floor, toolchains, remote cache).
 #[derive(Clone)]
 pub struct ExecOptions {
+    pub verify_macro_inputs: bool,
     pub jobs: Option<usize>,
     pub require_enforced: bool,
     pub auto_cone: bool,
@@ -103,6 +110,19 @@ pub struct ExecOptions {
 }
 
 pub fn build_exec_options(args: &ConfigArgs) -> Result<ExecOptions, String> {
+    if args.verify_macro_inputs
+        && args.exec_mode.as_deref().map(parse_exec_mode).transpose()? == Some(ExecMode::Hermetic)
+    {
+        return Err("--verify-macro-inputs requires incremental Cargo state".to_owned());
+    }
+    let verify_macro_inputs = args.verify_macro_inputs
+        || match std::env::var("ANNEAL_VERIFY_MACRO_INPUTS").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            Err(std::env::VarError::NotPresent) => std::env::var("CI")
+                .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true")),
+            _ => return Err("ANNEAL_VERIFY_MACRO_INPUTS must be 0 or 1".to_owned()),
+        };
     let url = args
         .remote_cache
         .clone()
@@ -145,9 +165,11 @@ pub fn build_exec_options(args: &ConfigArgs) -> Result<ExecOptions, String> {
         None => None,
     };
     Ok(ExecOptions {
+        verify_macro_inputs,
         jobs: args.jobs,
         require_enforced: args.require_enforced,
-        auto_cone: args.exec_mode.is_none(),
+        auto_cone: args.exec_mode.is_none()
+            && (!args.verify_macro_inputs || !args.incremental_targets.is_empty()),
         incremental_targets: args.incremental_targets.clone(),
         host_toolchains: args.host_toolchains,
         verbose: args.verbose,

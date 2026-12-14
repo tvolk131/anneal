@@ -112,7 +112,9 @@ Without it, Cargo builds start with an empty `target/` on action misses.
 Builds and tests can share unchanged dependencies automatically. The optional
 [`vendor_proc_macro_inputs` declaration](docs/sandboxing.md#procedural-macro-inputs)
 can reduce recompilation after edits if you know which workspace files macros
-read while compiling vendored dependencies.
+read while compiling vendored dependencies. To check a declaration, run
+`anneal build //app:ws --verify-macro-inputs` before and after editing a suspected
+input. Anneal [checks incremental builds automatically in CI](docs/sandboxing.md#checking-vendor-macro-inputs).
 
 The macOS CI lane also sets `ANNEAL_NETWORK_TESTS=1`. To run the pinned external
 dependency checks after building the wrapper:

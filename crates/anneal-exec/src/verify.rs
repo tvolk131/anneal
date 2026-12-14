@@ -14,11 +14,14 @@
 //! release blocker, not a warning (§22).
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use anneal_core::Digest;
+use anneal_store::WarmManifest;
 
 use crate::error::ExecError;
 use crate::executor::{warm_dir_key, ActionResult, LocalExecutor, Reuse};
+use crate::rustc_cache::VendorMacroInputs;
 use anneal_action::Action;
 
 /// The shared sandbox the verifier (and snapshot priming) run in. Priming and both
@@ -52,6 +55,66 @@ impl NeutralityReport {
             .filter(|name| self.cold.get(name) != self.warm.get(name))
             .collect()
     }
+}
+
+pub(crate) fn check_macro_outputs(
+    action: &Action,
+    baseline: &WarmManifest,
+    desired: &BTreeMap<PathBuf, Digest>,
+    warm: &BTreeMap<String, Digest>,
+    cold: Result<BTreeMap<String, Digest>, String>,
+) -> Result<(), ExecError> {
+    let difference = match cold {
+        Ok(outputs) if outputs.is_empty() => {
+            "clean build produced no outputs to compare".to_owned()
+        }
+        Ok(outputs) if &outputs == warm => return Ok(()),
+        Ok(outputs) => {
+            let report = NeutralityReport {
+                cold: outputs,
+                warm: warm.clone(),
+            };
+            format!(
+                "warm and clean builds differ for {}",
+                report.divergences().join(", ")
+            )
+        }
+        Err(reason) => reason,
+    };
+    let policy = VendorMacroInputs::from_action(action);
+    let changed = desired
+        .iter()
+        .filter(|(path, digest)| baseline.entry(path).map(|old| old.digest) != Some(**digest))
+        .map(|(path, _)| path)
+        .chain(
+            baseline
+                .iter()
+                .map(|(path, _)| path)
+                .filter(|path| !desired.contains_key(*path)),
+        );
+    let mut candidates = changed
+        .filter(|path| {
+            !policy
+                .as_ref()
+                .is_some_and(|inputs| path.ancestors().any(|part| inputs.covers(part)))
+        })
+        .map(|path| format!("{path:?}"));
+    let mut paths: Vec<_> = candidates.by_ref().take(8).collect();
+    if candidates.next().is_some() {
+        paths.push("…".to_owned());
+    }
+    let hint = if paths.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Changed files outside the declaration include {}.",
+            paths.join(", ")
+        )
+    };
+    Err(ExecError::VerificationFailed {
+        action: action.name().to_owned(),
+        reason: format!("{difference}.{hint} Check vendor_proc_macro_inputs for missing files or remove the declaration to restore full tracking."),
+    })
 }
 
 fn checked(action: &Action, phase: &str, result: ActionResult) -> Result<ActionResult, ExecError> {

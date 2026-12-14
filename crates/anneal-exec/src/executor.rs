@@ -175,6 +175,7 @@ pub struct LocalExecutor {
     /// optional remote cache (enabled by default whenever `anneal-rustc-wrapper`
     /// is available and `ANNEAL_RUSTC_CACHE != "0"`).
     rustc_cache_enabled: bool,
+    verify_macro_inputs: bool,
     rustc_wrapper: OnceLock<Option<PathBuf>>,
     rustc_cache_stats: std::sync::Arc<crate::rustc_cache::RustcCacheStatsInner>,
 }
@@ -207,6 +208,7 @@ impl LocalExecutor {
             require_enforced: false,
             remote: None,
             rustc_cache_enabled: true,
+            verify_macro_inputs: false,
             rustc_wrapper: OnceLock::new(),
             rustc_cache_stats: std::sync::Arc::new(
                 crate::rustc_cache::RustcCacheStatsInner::default(),
@@ -219,6 +221,18 @@ impl LocalExecutor {
     pub fn rustc_cache(mut self, enabled: bool) -> Self {
         self.rustc_cache_enabled = enabled;
         self
+    }
+
+    pub fn verify_macro_inputs(mut self, enabled: bool) -> Self {
+        self.verify_macro_inputs = enabled;
+        self
+    }
+
+    fn checks_macro_inputs(&self, action: &Action) -> bool {
+        self.verify_macro_inputs
+            && action.has_interleaved_mutation()
+            && crate::rustc_cache::is_eligible(action)
+            && action.env().contains_key("ANNEAL_VENDOR_MACRO_INPUTS")
     }
 
     /// Snapshot of per-run `RUSTC_WRAPPER` compiler cache hits, misses, and stores.
@@ -748,6 +762,27 @@ impl LocalExecutor {
         Ok((prepared, t_materialize))
     }
 
+    fn run_prepared(
+        &self,
+        action: &Action,
+        prepared: &staging::PreparedSandbox,
+        reuse: Reuse,
+    ) -> Result<crate::process::CommandOutput, ExecError> {
+        let session = self.compiler_session(action, prepared, reuse);
+        run_command(
+            action,
+            &SandboxSpec {
+                mode: action.execution_mode(),
+                root: &prepared.root,
+                cwd: &prepared.cwd,
+                home: &prepared.home,
+                tmp: &prepared.tmp,
+                env: action.env(),
+                rustc_cache: session.as_ref().map(|session| session.mount()),
+            },
+        )
+    }
+
     fn run_core(
         &self,
         action: &Action,
@@ -770,19 +805,8 @@ impl LocalExecutor {
         let (prepared, t_materialize) = self.prepare_sandbox(action, root, reuse)?;
         let t_restore = started.elapsed() - t_materialize;
 
-        let rustc_session = self.compiler_session(action, &prepared, reuse);
-        let spec = SandboxSpec {
-            mode: action.execution_mode(),
-            root: &prepared.root,
-            cwd: &prepared.cwd,
-            home: &prepared.home,
-            tmp: &prepared.tmp,
-            env: action.env(),
-            rustc_cache: rustc_session.as_ref().map(|s| s.mount()),
-        };
         let run_start = Instant::now();
-        let cmd_out = run_command(action, &spec)?;
-        drop(rustc_session);
+        let cmd_out = self.run_prepared(action, &prepared, reuse)?;
         let t_run = run_start.elapsed();
 
         let (exit_code, test_exit_code, failure_output) = if action.is_test() {
@@ -905,7 +929,15 @@ impl LocalExecutor {
         let owner = action
             .state_owner()
             .expect("run_warm is only called for state owners (Produce/Mutate)");
+        let verify = self.checks_macro_inputs(action) && reuse == Reuse::IfAvailable;
         if self.unguarded_cargo_state(action) {
+            if verify {
+                return Err(ExecError::VerificationFailed {
+                    action: action.name().to_owned(),
+                    reason: "checking vendor_proc_macro_inputs requires anneal-rustc-wrapper"
+                        .to_owned(),
+                });
+            }
             return self.run_core(
                 action,
                 self.sandbox_root(&action_digest(action)),
@@ -972,12 +1004,21 @@ impl LocalExecutor {
                 _ => None,
             },
         };
+        let reuse = if verify && baseline.is_none() {
+            eprintln!(
+                "macro inputs: establishing clean baseline for {}",
+                action.name()
+            );
+            Reuse::Cold
+        } else {
+            reuse
+        };
         // BEGIN the transaction: clear the commit record before mutating.
         txn.begin()?;
 
         let t_materialize;
         let mut t_restore = Duration::ZERO;
-        let prepared = if let Some(old) = baseline {
+        let prepared = if let Some(old) = &baseline {
             // Reuse: keep state dirs and unchanged sources in place; refresh only scratch.
             let m = Instant::now();
             let _ = fs::remove_dir_all(warm_dir.join(".home"));
@@ -986,7 +1027,7 @@ impl LocalExecutor {
             warm::sync_with_executables(
                 self.store.cas(),
                 &prepared.cwd,
-                &old,
+                old,
                 &desired,
                 &writable_inputs,
                 &executable_inputs,
@@ -1002,20 +1043,9 @@ impl LocalExecutor {
             prepared
         };
 
-        let rustc_session = self.compiler_session(action, &prepared, reuse);
-        let spec = SandboxSpec {
-            mode: action.execution_mode(),
-            root: &prepared.root,
-            cwd: &prepared.cwd,
-            home: &prepared.home,
-            tmp: &prepared.tmp,
-            env: action.env(),
-            rustc_cache: rustc_session.as_ref().map(|s| s.mount()),
-        };
         let run_start = Instant::now();
-        let cmd_out = run_command(action, &spec)?;
-        drop(rustc_session);
-        let t_run = run_start.elapsed();
+        let cmd_out = self.run_prepared(action, &prepared, reuse)?;
+        let mut t_run = run_start.elapsed();
 
         let (exit_code, test_exit_code, failure_output) = if action.is_test() {
             (0, Some(cmd_out.exit_code), None)
@@ -1038,6 +1068,32 @@ impl LocalExecutor {
                 captured.insert(crate::TEST_RESULT_OUTPUT.to_owned(), digest);
             }
             t_capture = c.elapsed();
+            if let Some(old) = baseline.as_ref().filter(|_| verify && !action.is_test()) {
+                let started_check = Instant::now();
+                let (clean, _) =
+                    self.prepare_sandbox(action, prepared.root.clone(), Reuse::Cold)?;
+                let output = self.run_prepared(action, &clean, Reuse::Cold)?;
+                let cold = if output.exit_code == 0 {
+                    Ok(staging::capture(self.store.cas(), action, &clean)?)
+                } else {
+                    Err(format!(
+                        "clean build exited with {}: {}",
+                        output.exit_code,
+                        output.failure_output.unwrap_or_default()
+                    ))
+                };
+                if let Err(error) =
+                    crate::verify::check_macro_outputs(action, old, &desired, &captured, cold)
+                {
+                    self.guard.actions().remove_entry(&action_digest(action))?;
+                    return Err(error);
+                }
+                eprintln!(
+                    "macro inputs: warm and clean outputs match for {}",
+                    action.name()
+                );
+                t_run += started_check.elapsed();
+            }
             let s = Instant::now();
             if save {
                 let is_produce = owner.access == StateAccess::Produce;
@@ -1286,7 +1342,8 @@ impl Executor for LocalExecutor {
         let cacheable = action.cache_policy() == CachePolicy::Deterministic
             && matches!(action.execution_mode(), ExecutionMode::Sealed);
 
-        if cacheable {
+        let verify_macros = self.checks_macro_inputs(action);
+        if cacheable && !verify_macros {
             if let Some(stored) =
                 self.store
                     .actions()
@@ -1422,6 +1479,8 @@ impl Executor for LocalExecutor {
                     failure_output: Some(msg),
                 },
             }
+        } else if verify_macros && (!warm_eligible || action.is_test()) {
+            self.run_core(action, self.sandbox_root(&key), Reuse::Cold, false)?
         } else if warm_eligible {
             self.run_warm(action, save_owner, Reuse::IfAvailable)?
         } else {
