@@ -23,8 +23,7 @@
 //!   never a shared-inode hardlink/clone carrying a (possibly stale) CAS-blob mtime.
 //!   The mtime experiment proved cargo's freshness check is mtime-based and
 //!   content-blind, so a stale mtime on changed content is *silently missed* → a
-//!   correctness bug. A plain `fs::write` of a fresh file sets mtime to now, which
-//!   is exactly what we need.
+//!   correctness bug.
 //!
 //! Only declared input paths are touched — never `target/` (the warm snapshot).
 
@@ -113,11 +112,8 @@ pub(crate) fn sync_with_executables(
     Ok(stats)
 }
 
-/// Place `digest`'s content at `dest` as a **fresh** file: a distinct inode (a copy,
-/// never a shared-inode hardlink/clone) with mtime = now. Any existing file is removed
-/// first — it may be read-only and/or a shared-inode clone, and a plain overwrite would
-/// either fail or carry a stale mtime. `fs::write` of a new file stamps mtime = now,
-/// which is the freshness cargo's mtime-based check requires (§5.5).
+/// Place `digest`'s content at `dest` as a **fresh** file with a distinct inode and
+/// mtime = now, which is the freshness cargo's mtime-based check requires (§5.5).
 fn place_fresh(
     cas: &Cas,
     dest: &Path,
@@ -130,18 +126,8 @@ fn place_fresh(
     // already gone (BEGIN), so the next run cold-populates rather than trust
     // this tree.
     anneal_core::crash_point("warm-input-place");
-    let bytes = cas.get(digest)?.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("CAS blob {digest} not present"),
-        )
-    })?;
-    remove(dest)?;
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(dest, &bytes)?;
-    set_mode(dest, writable, executable)
+    cas.clone_private_into(digest, dest, writable, executable)?;
+    Ok(())
 }
 
 /// Remove a file if present (idempotent). Works on a read-only file — removal needs write
@@ -152,23 +138,6 @@ fn remove(dest: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
-}
-
-#[cfg(unix)]
-fn set_mode(path: &Path, writable: bool, executable: bool) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = match (writable, executable) {
-        (true, true) => 0o755,
-        (true, false) => 0o644,
-        (false, true) => 0o555,
-        (false, false) => 0o444,
-    };
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
-}
-
-#[cfg(not(unix))]
-fn set_mode(_path: &Path, _writable: bool, _executable: bool) -> io::Result<()> {
-    Ok(())
 }
 
 #[cfg(test)]

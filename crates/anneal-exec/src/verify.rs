@@ -5,7 +5,7 @@
 //! checks it. Given a snapshot-based action whose snapshot was populated by an
 //! earlier build, it runs the action two ways and compares the declared outputs:
 //!
-//! 1. **cold** — a fresh sandbox with no snapshot restored (a clean build);
+//! 1. **cold** — a fresh sandbox with no owner state or compiler-cache access;
 //! 2. **warm** — the same sandbox with the snapshot restored (an incremental build
 //!    on top of the prior state).
 //!
@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use anneal_core::Digest;
 
 use crate::error::ExecError;
-use crate::executor::{ActionResult, LocalExecutor};
+use crate::executor::{warm_dir_key, ActionResult, LocalExecutor, Reuse};
 use anneal_action::Action;
 
 /// The shared sandbox the verifier (and snapshot priming) run in. Priming and both
@@ -54,15 +54,41 @@ impl NeutralityReport {
     }
 }
 
+fn checked(action: &Action, phase: &str, result: ActionResult) -> Result<ActionResult, ExecError> {
+    if !result.success() || result.test_exit_code.is_some_and(|code| code != 0) {
+        return Err(ExecError::VerificationFailed {
+            action: action.name().to_owned(),
+            reason: format!(
+                "{phase} exited with {}: {}",
+                result.test_exit_code.unwrap_or(result.exit_code),
+                result.failure_output.as_deref().unwrap_or_default()
+            ),
+        });
+    }
+    if result.outputs.is_empty() {
+        return Err(ExecError::VerificationFailed {
+            action: action.name().to_owned(),
+            reason: format!("{phase} produced no outputs to compare"),
+        });
+    }
+    Ok(result)
+}
+
 /// Run `action` cold and snapshot-warm in an identical sandbox and compare outputs.
 ///
-/// A snapshot for `action`'s key must already exist (populated by an earlier build);
-/// otherwise the warm run is also a cold start and the check is vacuously neutral.
+/// Owned snapshots must already exist. Required read-only inputs are restored on
+/// both runs. The cold run never uses the per-crate compiler cache.
 /// Neither run reads or writes the action cache, and neither saves a new snapshot.
 pub fn verify_correctness_neutral(
     exec: &LocalExecutor,
     action: &Action,
 ) -> Result<NeutralityReport, ExecError> {
+    if action.state_owner().is_none() {
+        return Err(ExecError::VerificationFailed {
+            action: action.name().to_owned(),
+            reason: "no owned snapshot to verify; compare read-only consumers against a fresh producer run".to_owned(),
+        });
+    }
     // Same sandbox path for both runs ⇒ embedded paths match ⇒ outputs comparable.
     let cold = exec.run_uncached(
         action,
@@ -70,6 +96,7 @@ pub fn verify_correctness_neutral(
         /*restore*/ false,
         /*save*/ false,
     )?;
+    let cold = checked(action, "cold build", cold)?;
     let warm = exec.run_uncached(
         action,
         VERIFY_SANDBOX,
@@ -78,7 +105,7 @@ pub fn verify_correctness_neutral(
     )?;
     Ok(NeutralityReport {
         cold: cold.outputs,
-        warm: warm.outputs,
+        warm: checked(action, "snapshot build", warm)?.outputs,
     })
 }
 
@@ -114,11 +141,22 @@ pub fn verify_warm_neutral(
     baseline: &Action,
     edited: &Action,
 ) -> Result<NeutralityReport, ExecError> {
-    exec.run_warm_uncached(baseline, /*fresh*/ true)?; // populate the warm dir at baseline
-    let warm = exec.run_warm_uncached(edited, /*fresh*/ false)?; // reuse + sync baseline→edited
-    let cold = exec.run_warm_uncached(edited, /*fresh*/ true)?; // same path, clean build of edited
+    if baseline.state_owner().is_none()
+        || edited.state_owner().is_none()
+        || warm_dir_key(baseline) != warm_dir_key(edited)
+    {
+        return Err(ExecError::VerificationFailed {
+            action: edited.name().to_owned(),
+            reason: "baseline and edited actions must share a warm directory".to_owned(),
+        });
+    }
+    let prime = exec.run_warm_for_verification(baseline, Reuse::CompilerOnly)?;
+    checked(baseline, "baseline build", prime)?;
+    let warm = exec.run_warm_for_verification(edited, Reuse::Required)?;
+    let warm = checked(edited, "warm build", warm)?;
+    let cold = exec.run_warm_uncached(edited, true)?;
     Ok(NeutralityReport {
-        cold: cold.outputs,
+        cold: checked(edited, "cold build", cold)?.outputs,
         warm: warm.outputs,
     })
 }

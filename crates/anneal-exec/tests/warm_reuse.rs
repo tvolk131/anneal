@@ -11,7 +11,10 @@ use std::path::PathBuf;
 
 use anneal_action::Action;
 use anneal_core::Digest;
-use anneal_exec::{Executor, LocalExecutor};
+use anneal_exec::{
+    prime_snapshot, verify_correctness_neutral, verify_warm_neutral, ExecError, Executor,
+    LocalExecutor,
+};
 
 mod support;
 
@@ -161,4 +164,73 @@ fn warm_and_cold_paths_agree() {
         run(false),
         "warm reuse must be output-identical to the cold path"
     );
+}
+
+#[test]
+fn cold_reference_cannot_restore_the_owners_saved_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let exec = LocalExecutor::new(tmp.path()).unwrap();
+    let action = support::shell_action(
+        "state-sensitive",
+        "mkdir -p cache; if test -f cache/marker; then echo stale; else echo clean; fi > out; echo present > cache/marker",
+    )
+    .output("out", "out")
+    .state_mutate(Digest::of(b"owner"), vec!["cache".into()])
+    .build();
+
+    assert!(matches!(
+        verify_correctness_neutral(&exec, &action),
+        Err(ExecError::VerificationFailed { .. })
+    ));
+    assert!(prime_snapshot(&exec, &action).unwrap().success());
+    for report in [
+        verify_correctness_neutral(&exec, &action).unwrap(),
+        verify_warm_neutral(&exec, &action, &action).unwrap(),
+    ] {
+        assert_eq!(report.cold["out"], Digest::of(b"clean\n"));
+        assert_eq!(report.warm["out"], Digest::of(b"stale\n"));
+        assert_eq!(report.divergences(), ["out"]);
+    }
+}
+
+#[test]
+fn neutrality_rejects_failed_builds_and_unrelated_warm_trees() {
+    let tmp = tempfile::tempdir().unwrap();
+    let exec = LocalExecutor::new(tmp.path()).unwrap();
+    let action = |script: &str, key: &[u8]| {
+        support::shell_action("verification", script)
+            .output("out", "out")
+            .state_mutate(Digest::of(key), vec!["cache".into()])
+            .build()
+    };
+    let good = action("echo ok > out", b"first");
+    let failed = action("exit 7", b"first");
+    let unrelated = action("echo ok > out", b"other");
+    let empty = support::shell_action("empty", "mkdir -p cache")
+        .state_produce(Digest::of(b"empty"), vec!["cache".into()])
+        .build();
+    let failed_test = support::shell_action("failed test", "exit 1")
+        .state_mutate(Digest::of(b"test"), vec!["cache".into()])
+        .test_action()
+        .build();
+    let reader = support::shell_action("reader", "echo ok > out")
+        .output("out", "out")
+        .state_read(Digest::of(b"empty"), vec!["cache".into()])
+        .build();
+    assert!(prime_snapshot(&exec, &empty).unwrap().success());
+    assert!(exec.run_warm_uncached(&unrelated, true).unwrap().success());
+    for result in [
+        verify_correctness_neutral(&exec, &reader),
+        verify_correctness_neutral(&exec, &empty),
+        verify_warm_neutral(&exec, &failed_test, &failed_test),
+        verify_correctness_neutral(&exec, &failed),
+        verify_warm_neutral(&exec, &failed, &good),
+        verify_warm_neutral(&exec, &good, &failed),
+        verify_warm_neutral(&exec, &good, &unrelated),
+    ] {
+        assert!(
+            matches!(result, Err(ExecError::VerificationFailed { .. })),
+            "{result:?}"
+        );
+    }
 }

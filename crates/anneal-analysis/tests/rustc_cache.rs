@@ -7,7 +7,7 @@
 //!    CAS in `ExecMode::Hermetic` (private `target/`, zero `.cargo-lock`
 //!    serialization, full parallelism).
 //! 2. Two-level `.d` dep-info keying catches edits to `mod` submodules and
-//!    `include_str!` data files (100% sound invalidation).
+//!    `include_str!` data files.
 //! 3. Under Linux `Enforced` isolation, compiled crates promote to the remote
 //!    cache and hydrate a brand-new cold executor even when the outer
 //!    `cargo_workspace` action cache misses (e.g. a 1-line leaf edit or a
@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use anneal_analysis::Analyzer;
 use anneal_core::{AxisValues, Configuration, ExecMode, Label, OptLevel, Platform};
-use anneal_exec::{LocalExecutor, RemoteCacheConfig};
+use anneal_exec::{prime_snapshot, verify_correctness_neutral, LocalExecutor, RemoteCacheConfig};
 use anneal_loader::load_package;
 use anneal_rules::builtin_rules;
 
@@ -219,6 +219,147 @@ fn run_binary_bytes(bytes: &[u8]) -> String {
 }
 
 #[test]
+fn crates_io_graph_matches_clean_builds_across_edits_revert_and_snapshot_restore() {
+    if std::env::var("ANNEAL_NETWORK_TESTS").as_deref() != Ok("1") {
+        eprintln!("skipping: set ANNEAL_NETWORK_TESTS=1 to fetch the pinned crates.io graph");
+        return;
+    }
+    let _ = wrapper_bin_path();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let workspace = root.join("ws");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cargo-external");
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    for file in [
+        "Cargo.toml",
+        "Cargo.lock",
+        "build.rs",
+        "src/lib.rs",
+        "src/main.rs",
+    ] {
+        fs::copy(fixture.join(file), workspace.join(file)).unwrap();
+    }
+    fs::write(workspace.join("BUILD"), "cargo_workspace(name = \"ws\")\n").unwrap();
+    let exec = LocalExecutor::new(root.join(".anneal"))
+        .unwrap()
+        .record_timings();
+    let registry = builtin_rules();
+    let label = Label::parse("//ws:ws").unwrap();
+    let config = Configuration::new(
+        Platform::new("host", "host"),
+        AxisValues {
+            opt_level: OptLevel::Debug,
+            ..Default::default()
+        },
+    );
+    let analyze = |revision: &str, name: &str| {
+        fs::write(workspace.join("revision.txt"), revision).unwrap();
+        fs::write(workspace.join("entry.toml"), format!("name = \"{name}\"\n")).unwrap();
+        let graph = load_package(root, "ws", &registry).unwrap();
+        let analyzed = Analyzer::new(&graph, &registry, &config, root, exec.cas())
+            .analyze(&label)
+            .unwrap();
+        anneal_analysis::demanded_actions(&analyzed, &label, false)
+    };
+    let initial = analyze("1", "alpha");
+    let build = initial
+        .iter()
+        .position(|action| action.name().starts_with("cargo_workspace build"))
+        .unwrap();
+    let fetches = initial
+        .iter()
+        .filter(|action| action.fetch_url().is_some())
+        .count();
+    assert_eq!(fetches, 34);
+    let results = exec.execute_graph(&initial).unwrap();
+    for (action, result) in initial.iter().zip(&results) {
+        assert!(
+            result.success(),
+            "{}: {:?}",
+            action.name(),
+            result.failure_output
+        );
+    }
+    let primed = exec.rustc_cache_stats();
+    eprintln!("{fetches} crates.io packages, populated: {primed:?}");
+    assert!(
+        primed.stores >= 20,
+        "compiler cache did not populate: {primed:?}"
+    );
+    let mut states = Vec::new();
+    exec.take_timings();
+    for (revision, name) in [
+        ("1", "alpha"),
+        ("2", "alpha"),
+        ("2", "bravo"),
+        ("1", "alpha"),
+    ] {
+        let action = analyze(revision, name)
+            .into_iter()
+            .find(|action| action.name() == initial[build].name())
+            .unwrap();
+        let result = exec.run_warm_uncached(&action, false).unwrap();
+        assert!(result.success(), "{:?}", result.failure_output);
+        assert_eq!(result.outputs.len(), 2);
+        let binary = exec
+            .cas()
+            .get(&result.outputs["target/debug/report"])
+            .unwrap()
+            .unwrap();
+        let digest = anneal_core::Digest::of(name.as_bytes()).to_hex();
+        assert_eq!(
+            run_binary_bytes(&binary),
+            format!("{revision}:{{\"name\":\"{name}\"}}:{digest}")
+        );
+        eprintln!(
+            "warm {revision}/{name}: {:?}, {:?}",
+            exec.rustc_cache_stats(),
+            exec.take_timings()
+        );
+        states.push((action, result.outputs));
+    }
+    assert_eq!(states[0].1, results[build].outputs);
+    assert_eq!(states[0].1, states[3].1);
+    let before = exec.rustc_cache_stats();
+    let snapshot = prime_snapshot(&exec, &states[0].0).unwrap();
+    assert!(snapshot.success(), "{:?}", snapshot.failure_output);
+    let hits = exec.rustc_cache_stats().hits - before.hits;
+    eprintln!("cross-sandbox hits: {hits}");
+    assert!(
+        hits >= 20,
+        "expected cross-sandbox dependency reuse, got {hits} hits"
+    );
+    let report = verify_correctness_neutral(&exec, &states[1].0).unwrap();
+    for outputs in [&report.cold, &report.warm] {
+        let binary = exec
+            .cas()
+            .get(&outputs["target/debug/report"])
+            .unwrap()
+            .unwrap();
+        assert!(
+            run_binary_bytes(&binary).starts_with("2:"),
+            "stale generated revision after snapshot restore"
+        );
+    }
+    assert!(
+        report.is_neutral(),
+        "snapshot mismatch: {:?}",
+        report.divergences()
+    );
+    for (action, outputs) in &states[..3] {
+        let before = exec.rustc_cache_stats();
+        let cold = exec.run_warm_uncached(action, true).unwrap();
+        assert!(cold.success(), "{:?}", cold.failure_output);
+        assert_eq!(
+            exec.rustc_cache_stats(),
+            before,
+            "cold build used the compiler cache"
+        );
+        assert_eq!(&cold.outputs, outputs);
+    }
+}
+
+#[test]
 fn cross_workspace_vendored_crates_hit_rustc_cache_in_hermetic_mode() {
     let _ = wrapper_bin_path();
     let tmp = tempfile::tempdir().unwrap();
@@ -250,13 +391,93 @@ fn cross_workspace_vendored_crates_hit_rustc_cache_in_hermetic_mode() {
         "expected >= 2 cross-workspace rustc cache hits on svc_b, got {after_b:?}"
     );
 
-    // 3. Correctness check against wrapper-disabled build in a fresh store.
+    // 3. Correctness check against cache-disabled build in a fresh store.
     let cold_store = tempfile::tempdir().unwrap();
     let cold_exec = LocalExecutor::new(cold_store.path().join(".anneal"))
         .unwrap()
         .rustc_cache(false);
     let (_db_cold, bytes_b_cold) = build_workspace_bin(&cold_exec, root, "svc_b", "service_b");
+    assert_eq!(cold_exec.rustc_cache_stats(), Default::default());
     assert_eq!(run_binary_bytes(&bytes_b_cold), "service_b:alpha:15");
+}
+
+#[test]
+fn vendored_env_macro_never_replays_another_sandbox_path() {
+    let _ = wrapper_bin_path();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    for service in ["first", "second"] {
+        make_vendored_service_workspace(root, service, service, "5", "alpha");
+        let workspace = root.join(service);
+        fs::write(
+            workspace.join("vendor/shared_fmt/src/lib.rs"),
+            r#"pub fn manifest() -> &'static str { env!("CARGO_MANIFEST_DIR") }"#,
+        )
+        .unwrap();
+        fs::write(
+            workspace.join("src/main.rs"),
+            r#"fn main() {
+                let expected = concat!(env!("CARGO_MANIFEST_DIR"), "/vendor/shared_fmt");
+                assert_eq!(shared_fmt::manifest(), expected);
+                println!("current");
+            }"#,
+        )
+        .unwrap();
+        let (_, binary) = build_workspace_bin(&exec, root, service, service);
+        assert_eq!(run_binary_bytes(&binary), "current");
+    }
+    assert!(exec.rustc_cache_stats().hits > 0);
+}
+
+#[test]
+fn unqualified_link_search_never_reuses_a_changed_native_archive() {
+    let _ = wrapper_bin_path();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    for (service, offset) in [("first", 3), ("second", 9)] {
+        make_vendored_service_workspace(root, service, service, "5", "alpha");
+        let dep = root.join(service).join("vendor/shared_math");
+        fs::write(dep.join("build.rs"), r#"fn main() {
+            println!("cargo:rustc-link-search={}/native", std::env::var("CARGO_MANIFEST_DIR").unwrap());
+            println!("cargo:rustc-link-lib=static=offset");
+        }"#).unwrap();
+        fs::write(
+            dep.join("src/lib.rs"),
+            r#"
+            extern "C" { fn offset() -> i32; }
+            pub fn compute(value: i32) -> i32 { value + unsafe { offset() } }
+            pub fn tag() -> &'static str { "native" }
+        "#,
+        )
+        .unwrap();
+        fs::create_dir(dep.join("native")).unwrap();
+        fs::write(
+            root.join("offset.c"),
+            format!("int offset(void) {{ return {offset}; }}"),
+        )
+        .unwrap();
+        assert!(Command::new("cc")
+            .current_dir(root)
+            .args(["-c", "offset.c", "-o", "offset.o"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("ar")
+            .current_dir(root)
+            .arg("rcs")
+            .arg(dep.join("native/liboffset.a"))
+            .arg("offset.o")
+            .status()
+            .unwrap()
+            .success());
+        let (_, binary) = build_workspace_bin(&exec, root, service, service);
+        assert_eq!(
+            run_binary_bytes(&binary),
+            format!("{service}:native:{}", 10 + offset)
+        );
+    }
 }
 
 #[test]

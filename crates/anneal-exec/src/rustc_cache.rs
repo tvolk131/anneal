@@ -79,14 +79,17 @@ pub(crate) struct RustcCacheMount {
     pub wrapper_host_path: PathBuf,
     /// Path the wrapper sees inside the sandbox (`RUSTC_WRAPPER`).
     pub wrapper_guest_path: PathBuf,
-    /// Host path to the per-action Unix domain socket.
-    pub socket_host_path: PathBuf,
-    /// Path the wrapper connects to inside the sandbox (`ANNEAL_RUSTC_CACHE_SOCK`).
-    pub socket_guest_path: PathBuf,
+    pub socket: Option<SocketPaths>,
     /// Guest sandbox workspace root (`ANNEAL_RUSTC_SANDBOX_ROOT`).
     pub sandbox_root_guest: PathBuf,
     /// Pinned Rust toolchain identity (`ANNEAL_RUSTC_IDENTITY`).
     pub rustc_identity: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SocketPaths {
+    pub host: PathBuf,
+    pub guest: PathBuf,
 }
 
 /// Active per-action `RUSTC_WRAPPER` Unix socket server. Shuts down and unlinks
@@ -105,13 +108,16 @@ impl RustcCacheSession {
 
 impl Drop for RustcCacheSession {
     fn drop(&mut self) {
+        let Some(socket) = &self.mount.socket else {
+            return;
+        };
         self.shutdown.store(true, Ordering::SeqCst);
         // Poke listener to unblock `accept()` immediately.
-        let _ = UnixStream::connect(&self.mount.socket_host_path);
+        let _ = UnixStream::connect(&socket.host);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
-        let _ = fs::remove_file(&self.mount.socket_host_path);
+        let _ = fs::remove_file(&socket.host);
     }
 }
 
@@ -158,37 +164,50 @@ pub(crate) fn start_session(
     action: &Action,
     host_cwd: &Path,
     guest_cwd: &Path,
+    allow_cache: bool,
     store: Store,
     guard: WorkspaceGuard,
     remote: Option<RemoteCache>,
     require_enforced: bool,
     stats: Arc<RustcCacheStatsInner>,
 ) -> Option<RustcCacheSession> {
-    if std::env::var("ANNEAL_RUSTC_CACHE").ok().as_deref() == Some("0") {
-        return None;
-    }
-    if !is_eligible(action) {
-        return None;
-    }
     let wrapper_host_path = resolve_wrapper_binary()?;
     let rust_tc = action.toolchains().get("rust")?;
-    let rustc_identity = rust_tc.identity().to_owned();
+    let mut session = RustcCacheSession {
+        mount: RustcCacheMount {
+            wrapper_guest_path: if cfg!(target_os = "linux") {
+                PathBuf::from("/tmp/.anneal-rustc-wrapper")
+            } else {
+                wrapper_host_path.clone()
+            },
+            wrapper_host_path,
+            socket: None,
+            sandbox_root_guest: guest_cwd.to_path_buf(),
+            rustc_identity: rust_tc.identity().to_owned(),
+        },
+        shutdown: Arc::new(AtomicBool::new(false)),
+        handle: None,
+    };
+    if !allow_cache || std::env::var("ANNEAL_RUSTC_CACHE").ok().as_deref() == Some("0") {
+        return Some(session);
+    }
     let host_probed = action.toolchains().values().any(|t| t.is_host_probed());
 
     // Keep socket path short (< 40 bytes) to respect macOS's 104-byte `sun_path` limit.
     let nonce = SOCKET_NONCE.fetch_add(1, Ordering::Relaxed);
     let socket_host_path = PathBuf::from(format!("/tmp/an-rc-{}-{nonce}.sock", std::process::id()));
     let _ = fs::remove_file(&socket_host_path);
-    let listener = UnixListener::bind(&socket_host_path).ok()?;
-
-    let (wrapper_guest_path, socket_guest_path) = if cfg!(target_os = "linux") {
-        (
-            PathBuf::from("/tmp/.anneal-rustc-wrapper"),
-            PathBuf::from("/tmp/.anneal-rustc.sock"),
-        )
-    } else {
-        (wrapper_host_path.clone(), socket_host_path.clone())
+    let Ok(listener) = UnixListener::bind(&socket_host_path) else {
+        return Some(session);
     };
+    session.mount.socket = Some(SocketPaths {
+        guest: if cfg!(target_os = "linux") {
+            PathBuf::from("/tmp/.anneal-rustc.sock")
+        } else {
+            socket_host_path.clone()
+        },
+        host: socket_host_path,
+    });
 
     let grade = sandbox::sealed_enforcement_grade();
     let tier = if !host_probed && grade == EnforcementGrade::Enforced {
@@ -213,8 +232,7 @@ pub(crate) fn start_session(
         entry_provenance,
         stats,
     });
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let sd = Arc::clone(&shutdown);
+    let sd = Arc::clone(&session.shutdown);
     let handle = thread::spawn(move || {
         for stream in listener.incoming() {
             if sd.load(Ordering::SeqCst) {
@@ -228,18 +246,8 @@ pub(crate) fn start_session(
         }
     });
 
-    Some(RustcCacheSession {
-        mount: RustcCacheMount {
-            wrapper_host_path,
-            wrapper_guest_path,
-            socket_host_path,
-            socket_guest_path,
-            sandbox_root_guest: guest_cwd.to_path_buf(),
-            rustc_identity,
-        },
-        shutdown,
-        handle: Some(handle),
-    })
+    session.handle = Some(handle);
+    Some(session)
 }
 
 struct ServerCtx {

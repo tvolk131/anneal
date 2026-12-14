@@ -2,9 +2,7 @@
 //! must produce byte-identical outputs to a cold (clean) build.
 //!
 //! Uses a two-crate workspace (`applib` depends on `corelib`). We prime a snapshot at
-//! source state v1, then edit only `applib`. The warm build therefore **reuses**
-//! `corelib`'s artifact from the snapshot while recompiling `applib` — exactly the
-//! incremental path whose correctness the invariant governs.
+//! source state v1, then edit only `applib` using bytes already present in the CAS.
 
 use anneal_action::Action;
 use anneal_analysis::Analyzer;
@@ -88,6 +86,9 @@ fn snapshot_restored_build_is_correctness_neutral() {
             .clone()
     };
 
+    let previous = "pub fn answer() -> i32 { corelib::base() + 100 }\n";
+    exec.cas().put(previous.as_bytes()).unwrap();
+
     // v1: prime the snapshot (clean build of both crates, snapshot saved).
     let v1 = build_action(&exec);
     let primed = prime_snapshot(&exec, &v1).unwrap();
@@ -98,16 +99,17 @@ fn snapshot_restored_build_is_correctness_neutral() {
     );
     assert_eq!(primed.outputs.len(), 2, "two library rlibs expected");
 
-    // Edit ONLY applib → v2. corelib is unchanged, so the warm build reuses it.
-    std::fs::write(
-        root.join("ws/applib/src/lib.rs"),
-        "pub fn answer() -> i32 { corelib::base() + 100 }\n",
-    )
-    .unwrap();
+    // Edit ONLY applib → v2.
+    std::fs::write(root.join("ws/applib/src/lib.rs"), previous).unwrap();
 
     // The gate: cold (clean) vs warm (snapshot-restored, incremental) must match.
     let v2 = build_action(&exec);
     let report = verify_correctness_neutral(&exec, &v2).unwrap();
+    assert_ne!(primed.outputs, report.cold);
+    let recovered = exec.run_warm_uncached(&v2, false).unwrap();
+    let fresh = exec.run_warm_uncached(&v2, true).unwrap();
+    assert!(recovered.success() && fresh.success());
+    assert_eq!(recovered.outputs, fresh.outputs);
 
     assert!(
         !report.cold.is_empty(),
@@ -390,9 +392,7 @@ fn cargo_feature_toggle_warm_vs_cold_is_correctness_neutral() {
 }
 
 #[test]
-fn pnpm_workspace_warm_vs_cold_is_neutral_across_edits_reverts_and_interrupted_commits() {
-    // Verify `pnpm_workspace` build-script outputs are byte-identical between warm
-    // and cold runs across source edits, content reverts, and interrupted warm commits.
+fn pnpm_workspace_warm_vs_cold_is_neutral_across_edits_and_reverts() {
     let has_node = std::process::Command::new("sh")
         .args([
             "-c",
@@ -457,52 +457,40 @@ fs.writeFileSync('dist/bundle.txt', `built:${msg}\n`);
     let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
     let label = Label::parse("//web:web").unwrap();
 
-    let analyze_actions = |exec: &LocalExecutor| -> Vec<Action> {
+    let build = |exec: &LocalExecutor, expect_install_hit: bool| {
         let graph = load_package(root, "web", &registry).unwrap();
-        Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+        let actions: Vec<_> = Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
             .with_host_toolchains(host_fallback)
             .analyze(&label)
             .unwrap()
             .actions()
             .cloned()
-            .collect()
+            .collect();
+        let results = exec.execute_graph(&actions).unwrap();
+        assert!(results.iter().all(|result| result.success()));
+        let result = |prefix: &str| {
+            &results[actions
+                .iter()
+                .position(|action| action.name().starts_with(prefix))
+                .unwrap()]
+        };
+        assert_eq!(
+            result("pnpm_workspace install").cache_hit,
+            expect_install_hit
+        );
+        let script = result("pnpm_workspace build");
+        assert!(!script.cache_hit);
+        script.outputs.clone()
     };
-
-    // Prime phase-separated install snapshot (`Produce`) once.
-    let v1_actions = analyze_actions(&exec);
-    let r_v1 = exec.execute_graph(&v1_actions).unwrap();
-    assert!(r_v1.iter().all(|r| r.success()));
-
-    let build_v1 = v1_actions
-        .iter()
-        .find(|a| a.name().starts_with("pnpm_workspace build"))
-        .expect("pnpm build action")
-        .clone();
-
-    // Edit source → v2
-    std::fs::write(ws.join("src/msg.txt"), "version-two\n").unwrap();
-    let v2_actions = analyze_actions(&exec);
-    let build_v2 = v2_actions
-        .iter()
-        .find(|a| a.name().starts_with("pnpm_workspace build"))
-        .expect("pnpm build action")
-        .clone();
-
-    // Verify cold vs snapshot-restored on edit (v2) AND revert (v1).
-    let rep_edit = verify_correctness_neutral(&exec, &build_v2).unwrap();
-    assert!(
-        rep_edit.is_neutral(),
-        "pnpm build edit diverged cold vs warm: {:?}",
-        rep_edit.divergences()
-    );
-    let rep_revert = verify_correctness_neutral(&exec, &build_v1).unwrap();
-    assert!(
-        rep_revert.is_neutral(),
-        "pnpm build revert diverged cold vs warm: {:?}",
-        rep_revert.divergences()
-    );
-    assert_ne!(
-        rep_edit.cold, rep_revert.cold,
-        "v1 and v2 outputs must be distinct"
-    );
+    let compare = |message: &str| {
+        std::fs::write(ws.join("src/msg.txt"), message).unwrap();
+        let warm = build(&exec, true);
+        let store = tempfile::tempdir().unwrap();
+        let cold = LocalExecutor::new(store.path()).unwrap();
+        assert_eq!(warm, build(&cold, false));
+        warm
+    };
+    let initial = build(&exec, false);
+    assert_ne!(initial, compare("version-two\n"));
+    assert_eq!(initial, compare("version-one\n"));
 }

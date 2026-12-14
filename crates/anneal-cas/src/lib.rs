@@ -398,6 +398,16 @@ impl Cas {
         dest: &Path,
         executable: bool,
     ) -> io::Result<LinkKind> {
+        self.clone_private_into(digest, dest, true, executable)
+    }
+
+    pub fn clone_private_into(
+        &self,
+        digest: &Digest,
+        dest: &Path,
+        writable: bool,
+        executable: bool,
+    ) -> io::Result<LinkKind> {
         let src = self.blob_path(digest);
         if !src.exists() {
             return Err(io::Error::new(
@@ -419,18 +429,21 @@ impl Cas {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = if executable { 0o755 } else { 0o644 };
+            let mode = match (writable, executable) {
+                (true, true) => 0o755,
+                (true, false) => 0o644,
+                (false, true) => 0o555,
+                (false, false) => 0o444,
+            };
             fs::set_permissions(dest, fs::Permissions::from_mode(mode))?;
         }
         #[cfg(not(unix))]
-        let _ = executable;
+        let _ = (writable, executable);
         // `clonefile(2)` preserves the CAS blob's original mtime; refresh the
         // cloned inode's mtime to `now` (metadata-only, keeps CoW extents shared)
         // so Cargo's `.fingerprint` never treats a freshly cloned `.rlib` as older
         // than `Cargo.toml` or `build.rs` outputs.
-        if let Ok(file) = fs::OpenOptions::new().write(true).open(dest) {
-            let _ = file.set_modified(SystemTime::now());
-        }
+        fs::File::open(dest)?.set_modified(SystemTime::now())?;
         Ok(kind)
     }
 
@@ -796,20 +809,18 @@ fn cow_clone_or_copy(src: &Path, dest: &Path) -> io::Result<LinkKind> {
 fn cow_clone_or_copy(src: &Path, dest: &Path) -> io::Result<LinkKind> {
     use std::os::unix::io::AsRawFd;
 
-    // Linux `_IOW(0x94, 9, int)` = `FICLONE` (Btrfs / XFS / bcachefs).
-    const FICLONE: libc::Ioctl = 0x4004_9409;
-
     let src_file = fs::File::open(src)?;
     let dst_file = fs::File::create(dest)?;
     // SAFETY: both fds are open valid descriptors for the duration of the ioctl.
-    let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
+    let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), libc::FICLONE, src_file.as_raw_fd()) };
     if rc == 0 {
         return Ok(LinkKind::Cloned);
     }
-    drop(dst_file);
     let err = io::Error::last_os_error();
+    drop(dst_file);
     match err.raw_os_error() {
         Some(libc::EOPNOTSUPP)
+        | Some(libc::ENOTTY)
         | Some(libc::EXDEV)
         | Some(libc::EINVAL)
         | Some(libc::ENOSYS)

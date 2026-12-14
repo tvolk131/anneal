@@ -40,6 +40,14 @@ use crate::warm;
 /// Disambiguates per-run sandbox directories for normal (non-snapshot) actions.
 static SANDBOX_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reuse {
+    Cold,
+    CompilerOnly,
+    IfAvailable,
+    Required,
+}
+
 /// The outcome of executing an action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionResult {
@@ -382,7 +390,7 @@ fn snapshot_slot_key(state_key: &Digest, path: &std::path::Path) -> Digest {
 /// Derive the warm-directory key for an action with a state owner (`Produce` or `Mutate`).
 /// Includes any `Read` phase-separated state keys so a change to a read state (e.g.,
 /// `cargo-vendor`) cold-populates a fresh warm dir with the new read state.
-fn warm_dir_key(action: &Action) -> Digest {
+pub(crate) fn warm_dir_key(action: &Action) -> Digest {
     let owner = action
         .state_owner()
         .expect("warm_dir_key requires a state owner (Produce or Mutate)");
@@ -606,7 +614,7 @@ impl LocalExecutor {
         }
 
         // Miss, command form: fetch in a sandbox (network permitted by capability).
-        let result = self.run_core(action, self.sandbox_root(&key), false, false)?;
+        let result = self.run_core(action, self.sandbox_root(&key), Reuse::Cold, false)?;
         if result.exit_code != 0 {
             return Ok(result);
         }
@@ -662,63 +670,81 @@ impl LocalExecutor {
         Ok(result)
     }
 
+    fn compiler_session(
+        &self,
+        action: &Action,
+        prepared: &staging::PreparedSandbox,
+        reuse: Reuse,
+    ) -> Option<crate::rustc_cache::RustcCacheSession> {
+        if !crate::rustc_cache::is_eligible(action) {
+            return None;
+        }
+        let host_cwd = fs::canonicalize(&prepared.cwd).unwrap_or_else(|_| prepared.cwd.clone());
+        let guest_cwd = sandbox::guest_cwd_for(&prepared.root, &prepared.cwd);
+        crate::rustc_cache::start_session(
+            action,
+            &host_cwd,
+            &guest_cwd,
+            self.rustc_cache_enabled && reuse != Reuse::Cold,
+            self.store.clone(),
+            self.guard.clone(),
+            self.remote.clone(),
+            self.require_enforced,
+            std::sync::Arc::clone(&self.rustc_cache_stats),
+        )
+    }
+
+    fn prepare_sandbox(
+        &self,
+        action: &Action,
+        root: PathBuf,
+        reuse: Reuse,
+    ) -> Result<(staging::PreparedSandbox, Duration), ExecError> {
+        let started = Instant::now();
+        if root.exists() {
+            fs::remove_dir_all(&root)?;
+        }
+        let snapshots = self.store.snapshots();
+        let owner = action.state_owner().filter(|owner| match reuse {
+            Reuse::Cold | Reuse::CompilerOnly => false,
+            Reuse::Required => true,
+            Reuse::IfAvailable => owner
+                .paths
+                .iter()
+                .any(|path| snapshots.has(&snapshot_slot_key(&owner.key, path))),
+        });
+        let fresh_inputs = owner.is_some_and(|state| state.access == StateAccess::Mutate);
+        let prepared = staging::prepare_at(self.store.cas(), action, root, fresh_inputs)?;
+        let t_materialize = started.elapsed();
+
+        for state in action.read_states().chain(owner) {
+            for path in &state.paths {
+                let slot = snapshot_slot_key(&state.key, path);
+                let restored =
+                    snapshots.restore(self.store.cas(), &slot, &prepared.cwd.join(path))?;
+                if !restored && reuse != Reuse::IfAvailable {
+                    return Err(ExecError::VerificationFailed {
+                        action: action.name().to_owned(),
+                        reason: format!("missing snapshot for {}", path.display()),
+                    });
+                }
+            }
+        }
+        Ok((prepared, t_materialize))
+    }
+
     fn run_core(
         &self,
         action: &Action,
         root: PathBuf,
-        restore_owner: bool,
+        reuse: Reuse,
         save_owner: bool,
     ) -> Result<ActionResult, ExecError> {
         let started = Instant::now();
-        if root.exists() {
-            let _ = fs::remove_dir_all(&root);
-        }
-        let prepared = staging::prepare_at(self.store.cas(), action, root)?;
-        let t_materialize = started.elapsed();
+        let (prepared, t_materialize) = self.prepare_sandbox(action, root, reuse)?;
+        let t_restore = started.elapsed() - t_materialize;
 
-        let restore_start = Instant::now();
-        // Phase-separated `Read` states are required inputs — always restore them.
-        for state in action.read_states() {
-            for path in &state.paths {
-                let slot = snapshot_slot_key(&state.key, path);
-                self.store.snapshots().restore(
-                    self.store.cas(),
-                    &slot,
-                    &prepared.cwd.join(path),
-                )?;
-            }
-        }
-        // Owned state (`Produce` or `Mutate`): restore when requested.
-        if restore_owner {
-            if let Some(owner) = action.state_owner() {
-                for path in &owner.paths {
-                    let slot = snapshot_slot_key(&owner.key, path);
-                    self.store.snapshots().restore(
-                        self.store.cas(),
-                        &slot,
-                        &prepared.cwd.join(path),
-                    )?;
-                }
-            }
-        }
-        let t_restore = restore_start.elapsed();
-
-        let rustc_session = if self.rustc_cache_enabled {
-            let host_cwd = fs::canonicalize(&prepared.cwd).unwrap_or_else(|_| prepared.cwd.clone());
-            let guest_cwd = sandbox::guest_cwd_for(&prepared.root, &prepared.cwd);
-            crate::rustc_cache::start_session(
-                action,
-                &host_cwd,
-                &guest_cwd,
-                self.store.clone(),
-                self.guard.clone(),
-                self.remote.clone(),
-                self.require_enforced,
-                std::sync::Arc::clone(&self.rustc_cache_stats),
-            )
-        } else {
-            None
-        };
+        let rustc_session = self.compiler_session(action, &prepared, reuse);
         let spec = SandboxSpec {
             mode: action.execution_mode(),
             root: &prepared.root,
@@ -843,7 +869,12 @@ impl LocalExecutor {
     /// and other machines can restore it; a *private* snapshot skips the per-build save and
     /// lives only in the warm dir. Same-key owners serialize on the store's per-key
     /// transaction handle (`anneal-store::WorkspaceGuard::warm`).
-    fn run_warm(&self, action: &Action, save: bool) -> Result<ActionResult, ExecError> {
+    fn run_warm(
+        &self,
+        action: &Action,
+        save: bool,
+        reuse: Reuse,
+    ) -> Result<ActionResult, ExecError> {
         let started = Instant::now();
         let owner = action
             .state_owner()
@@ -890,13 +921,22 @@ impl LocalExecutor {
         }
 
         // Reuse iff a committed manifest exists AND the working tree is present.
-        let baseline = match self.store.load_warm_manifest(&wkey)? {
-            Recovered::Clean(old) if warm_dir.exists() => Some(old),
-            Recovered::Degraded { value: old, note } if warm_dir.exists() => {
-                eprintln!("note: warm tree {wkey} recovered degraded: {note}");
-                Some(old)
-            }
-            _ => None,
+        let baseline = match reuse {
+            Reuse::Cold | Reuse::CompilerOnly => None,
+            _ => match self.store.load_warm_manifest(&wkey)? {
+                Recovered::Clean(old) if warm_dir.is_dir() => Some(old),
+                Recovered::Degraded { value: old, note } if warm_dir.is_dir() => {
+                    eprintln!("note: warm tree {wkey} recovered degraded: {note}");
+                    Some(old)
+                }
+                _ if reuse == Reuse::Required => {
+                    return Err(ExecError::VerificationFailed {
+                        action: action.name().to_owned(),
+                        reason: "no committed warm tree for this action".to_owned(),
+                    })
+                }
+                _ => None,
+            },
         };
         // BEGIN the transaction: clear the commit record before mutating.
         txn.begin()?;
@@ -922,50 +962,13 @@ impl LocalExecutor {
         } else {
             // Cold-populate: wipe, materialize all inputs, restore Read states + owner state.
             let m = Instant::now();
-            if warm_dir.exists() {
-                let _ = fs::remove_dir_all(&warm_dir);
-            }
-            let prepared = staging::prepare_at(self.store.cas(), action, warm_dir.clone())?;
-            t_materialize = m.elapsed();
-            let r = Instant::now();
-            for state in action.read_states() {
-                for path in &state.paths {
-                    let slot = snapshot_slot_key(&state.key, path);
-                    self.store.snapshots().restore(
-                        self.store.cas(),
-                        &slot,
-                        &prepared.cwd.join(path),
-                    )?;
-                }
-            }
-            for path in &owner.paths {
-                let slot = snapshot_slot_key(&owner.key, path);
-                self.store.snapshots().restore(
-                    self.store.cas(),
-                    &slot,
-                    &prepared.cwd.join(path),
-                )?;
-            }
-            t_restore = r.elapsed();
+            let (prepared, materialize) = self.prepare_sandbox(action, warm_dir, reuse)?;
+            t_materialize = materialize;
+            t_restore = m.elapsed() - materialize;
             prepared
         };
 
-        let rustc_session = if self.rustc_cache_enabled {
-            let host_cwd = fs::canonicalize(&prepared.cwd).unwrap_or_else(|_| prepared.cwd.clone());
-            let guest_cwd = sandbox::guest_cwd_for(&prepared.root, &prepared.cwd);
-            crate::rustc_cache::start_session(
-                action,
-                &host_cwd,
-                &guest_cwd,
-                self.store.clone(),
-                self.guard.clone(),
-                self.remote.clone(),
-                self.require_enforced,
-                std::sync::Arc::clone(&self.rustc_cache_stats),
-            )
-        } else {
-            None
-        };
+        let rustc_session = self.compiler_session(action, &prepared, reuse);
         let spec = SandboxSpec {
             mode: action.execution_mode(),
             root: &prepared.root,
@@ -1057,8 +1060,8 @@ impl LocalExecutor {
     }
 
     /// Run an action **outside the action cache**, in a caller-named sandbox, with
-    /// explicit snapshot restore/save. This is the primitive the correctness-neutral
-    /// verification harness uses to run an action cold vs. snapshot-warm and compare.
+    /// explicit snapshot restore/save. With both off, bypass the compiler cache as
+    /// well. A restore-only verification run requires its owner snapshot to exist.
     pub fn run_uncached(
         &self,
         action: &Action,
@@ -1069,7 +1072,13 @@ impl LocalExecutor {
         guard_valid(action)?;
         guard_resolved(action)?;
         let root = self.store.sandboxes_root().join(sandbox_name);
-        self.run_core(action, root, restore, save)
+        let reuse = match (restore, save) {
+            (false, false) => Reuse::Cold,
+            (false, true) => Reuse::CompilerOnly,
+            (true, false) => Reuse::Required,
+            (true, true) => Reuse::IfAvailable,
+        };
+        self.run_core(action, root, reuse, save)
     }
 
     /// Run (or cache-hit) a tool query: a sealed, network-denied, output-less action
@@ -1115,7 +1124,7 @@ impl LocalExecutor {
         if root.exists() {
             fs::remove_dir_all(&root)?;
         }
-        let prepared = staging::prepare_at(self.store.cas(), action, root)?;
+        let prepared = staging::prepare_at(self.store.cas(), action, root, false)?;
 
         let sandbox_spec = SandboxSpec {
             mode: action.execution_mode(),
@@ -1171,8 +1180,8 @@ impl LocalExecutor {
     }
 
     /// Run the **warm-reuse** path for `action` **outside the action cache**, for the
-    /// correctness-neutral verifier. `fresh = true` forces a cold-populate (clears the
-    /// committed manifest so the per-key warm dir is rebuilt from scratch); `fresh = false`
+    /// correctness-neutral verifier. `fresh = true` rebuilds from scratch without the
+    /// owner snapshot or compiler cache, retaining required read states; `fresh = false`
     /// reuses the existing warm dir (in-place sync of changed inputs). Both build at the
     /// *same* per-key warm path, so a cold-vs-warm output comparison isolates the sync —
     /// the backstop for the mtime-based under-rebuild hazard (`docs/sandboxing.md` §5.5).
@@ -1183,14 +1192,28 @@ impl LocalExecutor {
         action: &Action,
         fresh: bool,
     ) -> Result<ActionResult, ExecError> {
+        let reuse = if fresh {
+            Reuse::Cold
+        } else {
+            Reuse::IfAvailable
+        };
+        self.run_warm_for_verification(action, reuse)
+    }
+
+    pub(crate) fn run_warm_for_verification(
+        &self,
+        action: &Action,
+        reuse: Reuse,
+    ) -> Result<ActionResult, ExecError> {
         guard_valid(action)?;
         guard_resolved(action)?;
-        let wkey = warm_dir_key(action);
-        if fresh {
-            // Discard the commit record so the next run cold-populates.
-            self.guard.warm(&wkey).lock().discard_record();
+        if action.state_owner().is_none() {
+            return Err(ExecError::VerificationFailed {
+                action: action.name().to_owned(),
+                reason: "warm reuse requires a state owner".to_owned(),
+            });
         }
-        self.run_warm(action, /*save*/ false)
+        self.run_warm(action, false, reuse)
     }
 }
 
@@ -1221,7 +1244,6 @@ impl Executor for LocalExecutor {
         let key = action_digest(action);
         let owner = action.state_owner();
         let is_produce = matches!(owner.map(|s| s.access), Some(StateAccess::Produce));
-        let restore_owner = owner.is_some();
         let warm_eligible = self.warm_reuse && owner.is_some();
         // Save phase-separated `Produce` snapshots to the CAS for downstream `Read`
         // consumers; private `Mutate` state skips per-build save when warm reuse keeps
@@ -1367,10 +1389,10 @@ impl Executor for LocalExecutor {
                 },
             }
         } else if warm_eligible {
-            self.run_warm(action, save_owner)?
+            self.run_warm(action, save_owner, Reuse::IfAvailable)?
         } else {
             let root = self.sandbox_root(&key);
-            self.run_core(action, root, restore_owner, save_owner)?
+            self.run_core(action, root, Reuse::IfAvailable, save_owner)?
         };
 
         if result.exit_code == 0 && cacheable {

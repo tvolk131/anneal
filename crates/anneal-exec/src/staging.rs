@@ -12,8 +12,6 @@
 //! [`Cas::link_into`]: anneal_cas::Cas::link_into
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 
 use anneal_cas::Cas;
@@ -41,9 +39,10 @@ pub(crate) fn prepare_at(
     cas: &Cas,
     action: &Action,
     root: PathBuf,
+    fresh_inputs: bool,
 ) -> Result<PreparedSandbox, ExecError> {
     let prepared = layout(action, root)?;
-    materialize_inputs(cas, action, &prepared.cwd)?;
+    materialize_inputs(cas, action, &prepared.cwd, fresh_inputs)?;
     Ok(prepared)
 }
 
@@ -83,7 +82,12 @@ pub(crate) fn layout(action: &Action, root: PathBuf) -> Result<PreparedSandbox, 
 }
 
 /// Materialize all declared inputs of `action` into `cwd` (hardlink/clone from the CAS).
-fn materialize_inputs(cas: &Cas, action: &Action, cwd: &Path) -> Result<(), ExecError> {
+fn materialize_inputs(
+    cas: &Cas,
+    action: &Action,
+    cwd: &Path,
+    fresh_inputs: bool,
+) -> Result<(), ExecError> {
     for input in action.inputs().values() {
         // Inputs must be resolved to blobs before reaching the materializer; the
         // graph executor guarantees this. An unresolved Output is a caller error.
@@ -98,52 +102,28 @@ fn materialize_inputs(cas: &Cas, action: &Action, cwd: &Path) -> Result<(), Exec
         };
         let dest = cwd.join(&input.path);
         match input.kind {
-            ArtifactKind::File => {
-                if input.writable {
-                    copy_input_with_mode(cas, digest, &dest, 0o644).map_err(ExecError::Io)?;
-                } else {
-                    cas.link_into(digest, &dest).map_err(ExecError::Io)?;
-                }
+            ArtifactKind::File if !input.writable && !fresh_inputs => {
+                cas.link_into(digest, &dest)?;
             }
-            ArtifactKind::Executable => {
-                // Stage as a private copy with `+x` so CAS hardlinks stay `0444`
-                // while consumers can execute the artifact directly without `cp` + `chmod`.
-                let mode = if input.writable { 0o755 } else { 0o555 };
-                copy_input_with_mode(cas, digest, &dest, mode).map_err(ExecError::Io)?;
+            ArtifactKind::File | ArtifactKind::Executable => {
+                cas.clone_private_into(
+                    digest,
+                    &dest,
+                    input.writable,
+                    input.kind == ArtifactKind::Executable,
+                )?;
             }
             ArtifactKind::Tree => {
-                anneal_snapshot::tree::materialize(cas, digest, &dest, input.writable)
-                    .map_err(ExecError::Io)?;
+                anneal_snapshot::tree::materialize_with_freshness(
+                    cas,
+                    digest,
+                    &dest,
+                    input.writable,
+                    fresh_inputs,
+                )?;
             }
         }
     }
-    Ok(())
-}
-
-/// Materialize an input as a private copy with an explicit Unix permission mode
-/// instead of a shared-inode `0444` CAS hardlink.
-fn copy_input_with_mode(cas: &Cas, digest: &Digest, dest: &Path, mode: u32) -> io::Result<()> {
-    let bytes = cas.get(digest)?.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("CAS blob {digest} not present"),
-        )
-    })?;
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(dest, &bytes)?;
-    set_mode(dest, mode)
-}
-
-#[cfg(unix)]
-fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
-}
-
-#[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32) -> io::Result<()> {
     Ok(())
 }
 

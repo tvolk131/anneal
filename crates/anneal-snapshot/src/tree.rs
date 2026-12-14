@@ -7,7 +7,7 @@
 //! trees), so two runs emitting identical directory contents always hash to the exact
 //! same [`Digest`].
 
-use std::fs::{self, Permissions};
+use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
@@ -92,6 +92,16 @@ pub fn referenced_blobs(bytes: &[u8]) -> Option<Vec<Digest>> {
 /// executable files are written as private copies so CAS blob permissions are never
 /// mutated.
 pub fn materialize(cas: &Cas, digest: &Digest, dest: &Path, writable: bool) -> io::Result<()> {
+    materialize_with_freshness(cas, digest, dest, writable, false)
+}
+
+pub fn materialize_with_freshness(
+    cas: &Cas,
+    digest: &Digest,
+    dest: &Path,
+    writable: bool,
+    fresh_inputs: bool,
+) -> io::Result<()> {
     let entries = decode_manifest(cas, digest)?;
     fs::create_dir_all(dest)?;
     for entry in &entries {
@@ -114,23 +124,10 @@ pub fn materialize(cas: &Cas, digest: &Digest, dest: &Path, writable: bool) -> i
                 if let Some(parent) = path.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                if !writable && !*executable {
+                if !writable && !*executable && !fresh_inputs {
                     cas.link_into(file_digest, &path)?;
                 } else {
-                    let bytes = cas.get(file_digest)?.ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::NotFound,
-                            format!("tree file blob {file_digest} not present in CAS"),
-                        )
-                    })?;
-                    fs::write(&path, &bytes)?;
-                    let mode = match (writable, *executable) {
-                        (true, true) => 0o755,
-                        (true, false) => 0o644,
-                        (false, true) => 0o555,
-                        (false, false) => 0o444,
-                    };
-                    fs::set_permissions(&path, Permissions::from_mode(mode))?;
+                    cas.clone_private_into(file_digest, &path, writable, *executable)?;
                 }
             }
         }
@@ -367,7 +364,7 @@ impl Cursor<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs::OpenOptions;
+    use std::fs::{OpenOptions, Permissions};
     use std::time::{Duration, UNIX_EPOCH};
 
     #[test]

@@ -143,11 +143,11 @@ impl Rule for PnpmWorkspace {
 
         // --- fixed-output fetch actions for external npm tarballs (SHA-512 SRI pinned) ---
         // Scoped by `label` so two `pnpm_workspace` targets sharing a package never collide
-        // on action name in the scheduler; the constant output path keeps their FOD cache
-        // keys identical so the downloaded tarball is shared across targets.
+        // on action name in the scheduler.
         for dep in &npm_deps {
+            let package_key = Digest::of(dep.pkg_id.as_bytes()).to_hex();
             let fetch = Action::builder(fetch_action_name(&label, dep), Vec::<String>::new())
-                .output("tgz", PathBuf::from(".anneal/fetch/npm.tgz"))
+                .output("tgz", format!(".anneal/fetch/npm-{package_key}.tgz"))
                 .platform_independent()
                 .fetch_sha512(dep.url.clone(), dep.integrity)
                 .try_build()?;

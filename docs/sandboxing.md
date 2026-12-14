@@ -93,6 +93,19 @@ Two policy shapes use snapshots:
 Snapshot correctness is neutral: deleting the snapshot may make the next build slower but may
 not change its declared result. Anneal samples that invariant with cold-versus-warm verification.
 
+The cold reference rebuilds at the same sandbox path without action hits, a previous owner
+tree, or compiler-cache access. Required read-only inputs such as the Cargo vendor tree are
+still restored. When installed, the Rust wrapper applies the same source-path remapping on
+both runs, but the cold run has no compiler-cache socket. Failed commands, missing comparison
+state, and empty output sets are errors, not successful comparisons. For pnpm, `node_modules`
+is a required input to a script, so the external graph test also repeats the entire install
+and script in an empty store.
+
+When restoring a Cargo `target/` snapshot without a committed input manifest, Anneal gives
+every declared source a private inode and a fresh modification time. An old CAS timestamp
+could otherwise make Cargo skip an edited file or `build.rs` input. This can recompile
+unchanged local crates on recovery. Ordinary warm builds still refresh only changed inputs.
+
 Snapshots are local-only and are never intended for cross-machine transport.
 
 ## 7. Warm owner directories

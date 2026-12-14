@@ -93,7 +93,8 @@ The supported contributor and current adopter environment is Nix:
 
 ```console
 nix develop
-cargo test --workspace
+cargo build --locked -p anneal-rustc-wrapper
+cargo test --locked --workspace
 cargo run -p anneal-cli -- --help
 ```
 
@@ -104,9 +105,18 @@ nix build .#anneal
 nix build .#toolchain-manifest
 ```
 
-Some real ecosystem tests are gated by `ANNEAL_NETWORK_TESTS=1`; the macOS CI lane
-runs the gated fetch and native-library paths. The heavier transitive crates.io fetch
-test remains explicitly ignored and is run manually when needed.
+The macOS CI lane also sets `ANNEAL_NETWORK_TESTS=1`. To run the pinned external
+dependency checks after building the wrapper:
+
+```console
+ANNEAL_NETWORK_TESTS=1 cargo test --locked -p anneal-analysis --test rustc_cache --test pnpm_external_neutrality -- --nocapture
+```
+
+The Rust test builds a 34-package crates.io graph, runs the executable, and compares
+the executable and library bytes with clean builds after edits, a revert, and snapshot
+restoration. The pnpm test runs a Markdown formatter with 52 locked npm packages and
+compares its output with independent fresh installs after edits, a revert, and a
+dependency downgrade. Tests marked `#[ignore]` still require `--ignored`.
 
 ## Documentation map
 

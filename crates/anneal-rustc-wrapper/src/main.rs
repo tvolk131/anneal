@@ -9,7 +9,7 @@
 //! ## Soundness & Fail-Open Rules
 //!
 //! - Any probe (`-vV`, `--print`), incremental (`CARGO_INCREMENTAL=1`), stdin,
-//!   exotic `--emit`, in-cwd `-L native=` link, or transport error fails open
+//!   exotic `--emit`, untracked library search paths, or transport error fails open
 //!   to direct `rustc` execution.
 //! - Two-level keying (`K1` primary invocation + `--extern` content hashes →
 //!   manifest of `.d` dep-info paths → `K2` hashing every file `rustc` actually
@@ -30,7 +30,7 @@ use std::process::{Command, Stdio};
 use anneal_core::{Digest, DigestHasher};
 use serde::{Deserialize, Serialize};
 
-const PROTOCOL_VERSION: &str = "anneal-rustc-cache-v1";
+const PROTOCOL_VERSION: &str = "anneal-rustc-cache-v2";
 const PLACEHOLDER_CWD: &str = "__ANNEAL_CWD__";
 const PLACEHOLDER_OUT_DIR: &str = "__ANNEAL_OUT_DIR__";
 
@@ -82,18 +82,32 @@ struct StoreResponse {
 }
 
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() {
+    let mut args = env::args().skip(1);
+    let Some(rustc) = args.next() else {
         eprintln!("anneal-rustc-wrapper: expected <rustc> [args...]");
         std::process::exit(2);
-    }
-    let rustc = &args[0];
-    let rustc_args = &args[1..];
-
-    let code = match try_cached_compile(rustc, rustc_args) {
-        Some(code) => code,
-        None => exec_passthrough(rustc, rustc_args),
     };
+    let mut rustc_args: Vec<_> = args.collect();
+    let code = env::var_os("ANNEAL_RUSTC_SANDBOX_ROOT")
+        .and_then(|_| CwdAliases::detect())
+        .and_then(|cwd| {
+            let normalize = cwd.normalize_paths();
+            if normalize
+                && rustc_args
+                    .iter()
+                    .any(|arg| arg == "--emit" || arg.starts_with("--emit="))
+            {
+                rustc_args.insert(
+                    0,
+                    format!(
+                        "--remap-path-prefix={}=/anneal-work",
+                        cwd.sandbox_root.display()
+                    ),
+                );
+            }
+            try_cached_compile(&rustc, &rustc_args, cwd, normalize)
+        })
+        .unwrap_or_else(|| exec_passthrough(&rustc, &rustc_args));
     std::process::exit(code);
 }
 
@@ -120,6 +134,15 @@ struct CwdAliases {
 }
 
 impl CwdAliases {
+    fn normalize_paths(&self) -> bool {
+        if cfg!(target_os = "linux") && self.sandbox_root == Path::new("/work") {
+            return true;
+        }
+        env::var_os("CARGO_MANIFEST_DIR")
+            .and_then(|dir| fs::canonicalize(dir).ok())
+            .is_some_and(|dir| dir.starts_with(self.sandbox_root.join("vendor")))
+    }
+
     fn detect() -> Option<Self> {
         let canon = env::current_dir().ok()?;
         let canon = fs::canonicalize(&canon).unwrap_or(canon);
@@ -201,11 +224,14 @@ struct ParsedInvocation {
     k1: String,
     expected_files: Vec<String>,
     dep_info_file: String,
-    has_remap_cwd: bool,
-    normalize_cwd_paths: bool,
 }
 
-fn try_cached_compile(rustc: &str, rustc_args: &[String]) -> Option<i32> {
+fn try_cached_compile(
+    rustc: &str,
+    rustc_args: &[String],
+    cwd: CwdAliases,
+    normalize: bool,
+) -> Option<i32> {
     let sock_path = env::var("ANNEAL_RUSTC_CACHE_SOCK")
         .ok()
         .filter(|s| !s.is_empty())?;
@@ -213,7 +239,7 @@ fn try_cached_compile(rustc: &str, rustc_args: &[String]) -> Option<i32> {
         .ok()
         .filter(|s| !s.is_empty())?;
 
-    let parsed = match parse_invocation(rustc_args, &rustc_identity) {
+    let parsed = match parse_invocation(rustc_args, &rustc_identity, cwd, normalize) {
         Some(p) => p,
         None => {
             let _ = send_skipped(&sock_path);
@@ -250,22 +276,8 @@ fn try_cached_compile(rustc: &str, rustc_args: &[String]) -> Option<i32> {
         }
     }
 
-    // Cache miss: run real `rustc` (adding `--remap-path-prefix` for relocatable
-    // vendored/Linux artifacts when safe and not already remapped).
     let mut cmd = Command::new(rustc);
     cmd.args(rustc_args);
-    if parsed.normalize_cwd_paths && !parsed.has_remap_cwd {
-        cmd.arg(format!(
-            "--remap-path-prefix={}=/anneal-work",
-            parsed.cwd.sandbox_root.display()
-        ));
-        if parsed.cwd.canon != parsed.cwd.sandbox_root {
-            cmd.arg(format!(
-                "--remap-path-prefix={}=/anneal-crate",
-                parsed.cwd.canon.display()
-            ));
-        }
-    }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let output = cmd.output().ok()?;
     let code = output.status.code().unwrap_or(1);
@@ -294,32 +306,20 @@ fn try_cached_compile(rustc: &str, rustc_args: &[String]) -> Option<i32> {
     Some(0)
 }
 
-fn parse_invocation(args: &[String], rustc_identity: &str) -> Option<ParsedInvocation> {
+fn parse_invocation(
+    args: &[String],
+    rustc_identity: &str,
+    cwd: CwdAliases,
+    normalize_cwd_paths: bool,
+) -> Option<ParsedInvocation> {
     if env::var("CARGO_INCREMENTAL").ok().as_deref() == Some("1") {
         return None;
     }
 
-    let cwd = CwdAliases::detect()?;
     let out_dir_env = env::var_os("OUT_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    let manifest_dir = env::var("CARGO_MANIFEST_DIR").ok();
-
-    // Determine whether cwd paths are safe to normalize across workspaces:
-    // - Always true on Linux bwrap (fixed `/work` guest cwd)
-    // - True on macOS for vendored crates (`CARGO_MANIFEST_DIR` under `<cwd>/vendor/`)
-    // - False for non-vendored workspace crates on macOS (preserves real
-    //   `env!("CARGO_MANIFEST_DIR")` for tests/macros reading workspace fixtures).
-    let is_vendored = manifest_dir.as_deref().is_some_and(|m| {
-        let mp = Path::new(m);
-        let canon_m = fs::canonicalize(mp).unwrap_or_else(|_| mp.to_path_buf());
-        canon_m
-            .strip_prefix(&cwd.sandbox_root)
-            .is_ok_and(|rel| rel.starts_with("vendor"))
-            || m.contains("/vendor/")
-    });
     let fixed_guest_root = cfg!(target_os = "linux") && cwd.sandbox_root == Path::new("/work");
-    let normalize_cwd_paths = fixed_guest_root || is_vendored;
 
     let mut crate_name: Option<String> = None;
     let mut extra_filename = String::new();
@@ -329,7 +329,6 @@ fn parse_invocation(args: &[String], rustc_identity: &str) -> Option<ParsedInvoc
     let mut out_dir: Option<PathBuf> = None;
     let mut source_files: Vec<(String, Digest)> = Vec::new();
     let mut norm_args: Vec<String> = Vec::new();
-    let mut has_remap_cwd = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -432,11 +431,6 @@ fn parse_invocation(args: &[String], rustc_identity: &str) -> Option<ParsedInvoc
             }
             "--remap-path-prefix" => {
                 let val = args.get(i + 1)?;
-                if val.starts_with(&cwd.canon_str)
-                    || cwd.pwd_str.as_deref().is_some_and(|p| val.starts_with(p))
-                {
-                    has_remap_cwd = true;
-                }
                 norm_args.push(format!(
                     "--remap-path-prefix={}",
                     normalize_arg_str(val, &cwd, normalize_cwd_paths)
@@ -445,11 +439,6 @@ fn parse_invocation(args: &[String], rustc_identity: &str) -> Option<ParsedInvoc
             }
             s if s.starts_with("--remap-path-prefix=") => {
                 let val = s.strip_prefix("--remap-path-prefix=")?;
-                if val.starts_with(&cwd.canon_str)
-                    || cwd.pwd_str.as_deref().is_some_and(|p| val.starts_with(p))
-                {
-                    has_remap_cwd = true;
-                }
                 norm_args.push(format!(
                     "--remap-path-prefix={}",
                     normalize_arg_str(val, &cwd, normalize_cwd_paths)
@@ -537,6 +526,14 @@ fn parse_invocation(args: &[String], rustc_identity: &str) -> Option<ParsedInvoc
     let mut hasher = DigestHasher::new();
     hasher.update(PROTOCOL_VERSION.as_bytes());
     hasher.update(b"\0");
+    hasher.update(
+        cwd.canon
+            .strip_prefix(&cwd.sandbox_root)
+            .ok()?
+            .as_os_str()
+            .as_encoded_bytes(),
+    );
+    hasher.update(b"\0");
     hasher.update(rustc_identity.as_bytes());
     hasher.update(b"\0");
     hasher.update(format!("{}-{}", env::consts::OS, env::consts::ARCH).as_bytes());
@@ -604,8 +601,6 @@ fn parse_invocation(args: &[String], rustc_identity: &str) -> Option<ParsedInvoc
         k1: hasher.finalize().to_hex(),
         expected_files,
         dep_info_file,
-        has_remap_cwd,
-        normalize_cwd_paths,
     })
 }
 
@@ -648,29 +643,17 @@ fn handle_lib_search_arg(
     normalize_cwd: bool,
     norm_args: &mut Vec<String>,
 ) -> Option<()> {
-    let (kind, dir_str) = match val.split_once('=') {
-        Some((k, d)) => (Some(k), d),
-        None => (None, val),
+    let (kind, path) = match val.split_once('=') {
+        Some((kind @ ("dependency" | "native" | "framework" | "crate" | "all"), path)) => {
+            (kind, path)
+        }
+        _ => ("all", val),
     };
-    let dir = Path::new(dir_str);
-    let in_cwd = cwd.in_sandbox(dir) || !dir.is_absolute();
-    if in_cwd {
-        // Soundness guard: if a build.rs produced native C libraries inside the
-        // sandbox (`-L native=...`), pass through so linked `.a`/`.so` bytes
-        // can never be missed.
-        if kind == Some("native") {
-            return None;
-        }
-        let kind_label = kind.unwrap_or("all");
-        if normalize_cwd {
-            norm_args.push(format!("-L{kind_label}=<IN_CWD>"));
-        } else {
-            norm_args.push(format!("-L{val}"));
-        }
-    } else {
-        // External toolchain / native_lib root (e.g. `/nix/store/...-zlib/lib`).
-        norm_args.push(format!("-L{val}"));
+    let dir = Path::new(path);
+    if kind != "dependency" && (!dir.is_absolute() || cwd.in_sandbox(dir)) {
+        return None;
     }
+    norm_args.push(format!("-L{}", normalize_arg_str(val, cwd, normalize_cwd)));
     Some(())
 }
 
@@ -750,7 +733,7 @@ fn store_compilation(
 }
 
 /// Parse all prerequisite file paths from a rustc `.d` dep-info file, returning
-/// canonicalized path descriptors (`cwd:<rel>` or `out_dir:<rel>`). Returns `None`
+/// canonicalized paths and compiler-observed `env:<name>` dependencies. Returns `None`
 /// if any read file escapes both `cwd` and `out_dir_env` (soundness fail-safe).
 fn parse_dep_info_paths(
     dep_text: &str,
@@ -759,6 +742,14 @@ fn parse_dep_info_paths(
 ) -> Option<Vec<String>> {
     let mut paths = BTreeSet::new();
     for line in dep_text.lines() {
+        if let Some(dependency) = line.strip_prefix("# env-dep:") {
+            let name = dependency.split('=').next()?;
+            if name.is_empty() || name.contains(['\\', '\0']) {
+                return None;
+            }
+            paths.insert(format!("env:{name}"));
+            continue;
+        }
         let Some((_, rhs)) = line.split_once(": ") else {
             continue;
         };
@@ -827,10 +818,24 @@ fn compute_k2(
     out_dir_env: Option<&Path>,
 ) -> Option<String> {
     let mut hasher = DigestHasher::new();
-    hasher.update(b"anneal-rustc-k2-v1\0");
+    hasher.update(b"anneal-rustc-k2-v2\0");
     hasher.update(k1.as_bytes());
     hasher.update(b"\0");
     for desc in dep_paths {
+        hasher.update(desc.as_bytes());
+        hasher.update(b"=");
+        if let Some(name) = desc.strip_prefix("env:") {
+            if name.is_empty() || name.contains(['=', '\0']) {
+                return None;
+            }
+            if let Some(value) = env::var_os(name) {
+                hasher.update(Digest::of(value.as_encoded_bytes()).as_bytes());
+            } else {
+                hasher.update(b"unset");
+            }
+            hasher.update(b"\0");
+            continue;
+        }
         let full = if let Some(rel) = desc.strip_prefix("cwd:") {
             cwd.join(rel)
         } else {
@@ -838,8 +843,6 @@ fn compute_k2(
             out_dir_env?.join(rel)
         };
         let d = hash_file(&full).ok()?;
-        hasher.update(desc.as_bytes());
-        hasher.update(b"=");
         hasher.update(d.as_bytes());
         hasher.update(b"\0");
     }
@@ -1002,13 +1005,19 @@ mod tests {
             sandbox_root_str: "/work".to_owned(),
         };
         let text = "/work/target/debug/deps/libfoo-123.rlib: /work/vendor/foo/src/lib.rs /work/vendor/foo/src/my\\ file.rs\n\
-                    /work/vendor/foo/src/lib.rs:\n";
+                    /work/vendor/foo/src/lib.rs:\n\
+                    # env-dep:CARGO_MANIFEST_DIR=/work/vendor/foo\n\
+                    # env-dep:OPTIONAL\n\
+                    # env-dep:VALUE=hello: world=1\n";
         let paths = parse_dep_info_paths(text, &cwd, None).unwrap();
         assert_eq!(
             paths,
             vec![
                 "cwd:vendor/foo/src/lib.rs".to_owned(),
                 "cwd:vendor/foo/src/my file.rs".to_owned(),
+                "env:CARGO_MANIFEST_DIR".to_owned(),
+                "env:OPTIONAL".to_owned(),
+                "env:VALUE".to_owned(),
             ]
         );
     }

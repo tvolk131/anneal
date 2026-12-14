@@ -79,6 +79,7 @@ use crate::toolchain::{
 
 /// Directories never treated as build inputs.
 const IGNORED_DIRS: &[&str] = &["target", ".git", ".anneal"];
+const CARGO_BUILD_EPOCH: u32 = 2;
 
 /// In fetch mode we exclude `.cargo/` from raw source inputs because the `vendor`
 /// action owns `.cargo/config.toml` (merging any existing repository `.cargo/config.toml`
@@ -183,7 +184,7 @@ impl Rule for CargoWorkspace {
 
         let user_env = ctx.attrs().string_map_opt("env")?;
         crate::rules::validate_user_env("cargo_workspace", &user_env)?;
-        for reserved in ["CARGO_INCREMENTAL", "RUSTFLAGS"] {
+        for reserved in ["CARGO_INCREMENTAL", "RUSTFLAGS", "ANNEAL_CARGO_BUILD_EPOCH"] {
             if user_env.contains_key(reserved) {
                 return Err(RuleError::Message(format!(
                     "cargo_workspace: `env` may not set reserved key `{reserved}`"
@@ -237,7 +238,7 @@ impl Rule for CargoWorkspace {
                 kind: StateKind::Interleaved {
                     concurrency: Concurrency::Exclusive,
                     attestation: Attestation {
-                        epoch: 1,
+                        epoch: CARGO_BUILD_EPOCH,
                         rationale: "cargo fingerprint reuse is sound under --locked, a \
                                 pinned toolchain, CARGO_INCREMENTAL=0, and warm-reuse \
                                 content sync; epoch bumped on cargo soundness-class \
@@ -720,7 +721,7 @@ fn cargo_builder(name: String, command: Vec<String>, setup: &CargoActionEnv) -> 
     for (key, value) in setup.env {
         builder = builder.env(key, value);
     }
-    builder
+    builder.env("ANNEAL_CARGO_BUILD_EPOCH", CARGO_BUILD_EPOCH.to_string())
 }
 
 fn merge_toolchain_env(

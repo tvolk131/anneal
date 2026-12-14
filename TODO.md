@@ -8,10 +8,8 @@
 
 ## Priority 0 — correctness and trust
 
-- [ ] Expand cold-versus-warm correctness-neutrality verification to large external npm and
-      multi-crate crates.io dependency graphs (single-workspace Cargo edits, reverts, feature
-      toggles, interrupted/corrupt warm manifests, and pnpm edit/revert neutrality are verified in
-      `crates/anneal-analysis/tests/snapshot_neutrality.rs`).
+- [ ] Bound compiler-cache reuse for procedural macros that read files or environment
+      variables not recorded in rustc dep-info. Verify against independent clean builds.
 
 ## Priority 1 — production operation
 
@@ -33,10 +31,9 @@
       tool-state directories.
 - [ ] Investigate remaining heavy-workspace warm overhead without relying on trivial
       workspaces as the sole percentage gate.
-- [ ] Harden and benchmark the `anneal-rustc-wrapper` per-crate CAS/remote compiler cache across
-      heavy real-world Cargo graphs (`build.rs` `-L native` crates, proc-macro heavy workspaces)
-      and design a portable ecosystem store for pnpm; never transport `target/` or `node_modules`
-      working snapshots.
+- [ ] Benchmark local and remote compiler reuse on large native-library and proc-macro
+      workspaces. Measure the cost of passing untracked linker inputs through to rustc;
+      never transport `target/` or `node_modules` working snapshots.
 - [ ] Add native S3/R2 (SigV4) cache backend alongside the built-in `anneal cache serve` HTTP
       server and GitHub Actions Cache v2 (`--remote-cache gha`) backend.
 
@@ -61,7 +58,6 @@ Current benchmark methodology and indicative measurements live in
       policy alongside the built-in TAP v13/v14 and `node --test` parsers.
 - [ ] Add generated-package name-resolution routing after its dependency and tree-artifact
       requirements are explicit.
-- [ ] Expand snapshot-restore neutrality verification to large external npm dependency graphs.
 
 ### Generic rules
 

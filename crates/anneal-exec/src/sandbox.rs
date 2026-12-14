@@ -320,9 +320,9 @@ fn macos_profile(action: &Action, spec: &SandboxSpec) -> String {
         );
     }
 
-    if let Some(rc) = spec.rustc_cache {
+    if let Some(socket) = spec.rustc_cache.and_then(|mount| mount.socket.as_ref()) {
         let mut sock_literals = Vec::new();
-        push_path_and_canonical(&mut sock_literals, &rc.socket_host_path);
+        push_path_and_canonical(&mut sock_literals, &socket.host);
         profile.push_str("(allow network-outbound");
         for p in &sock_literals {
             profile.push_str("\n       (remote unix-socket (path-literal ");
@@ -474,10 +474,10 @@ fn wrap(action: &Action, spec: &SandboxSpec) -> Result<Command, SandboxError> {
                 // Mount wrapper binary read-only and the single Unix socket into `/tmp`.
                 cmd.arg("--ro-bind")
                     .arg(&rc.wrapper_host_path)
-                    .arg(&rc.wrapper_guest_path)
-                    .arg("--bind")
-                    .arg(&rc.socket_host_path)
-                    .arg(&rc.socket_guest_path);
+                    .arg(&rc.wrapper_guest_path);
+                if let Some(socket) = &rc.socket {
+                    cmd.arg("--bind").arg(&socket.host).arg(&socket.guest);
+                }
                 // Ensure the dynamic linker can load `anneal-rustc-wrapper` even when
                 // the workspace uses a Nix-only toolchain manifest.
                 let already_mounted = |p: &Path| {
@@ -721,7 +721,11 @@ fn apply_canonical_env(cmd: &mut Command, spec: &SandboxSpec, paths: EnvPaths) {
 
     if let Some(rc) = spec.rustc_cache {
         cmd.env("RUSTC_WRAPPER", &rc.wrapper_guest_path);
-        cmd.env("ANNEAL_RUSTC_CACHE_SOCK", &rc.socket_guest_path);
+        if let Some(socket) = &rc.socket {
+            cmd.env("ANNEAL_RUSTC_CACHE_SOCK", &socket.guest);
+        } else {
+            cmd.env_remove("ANNEAL_RUSTC_CACHE_SOCK");
+        }
         cmd.env("ANNEAL_RUSTC_SANDBOX_ROOT", &rc.sandbox_root_guest);
         cmd.env("ANNEAL_RUSTC_IDENTITY", &rc.rustc_identity);
     }

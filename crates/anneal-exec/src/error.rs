@@ -26,18 +26,30 @@ pub enum ExecError {
     Spawn(io::Error),
     /// A declared output was not produced.
     MissingOutput(String),
+    VerificationFailed {
+        action: String,
+        reason: String,
+    },
     /// An input referenced an action output that has not been produced (the producer
     /// did not run before this action, or the reference is dangling).
-    UnresolvedInput { action: String, output: String },
+    UnresolvedInput {
+        action: String,
+        output: String,
+    },
     /// The action exceeded its timeout and was killed.
-    Timeout { timeout_ms: u64 },
+    Timeout {
+        timeout_ms: u64,
+    },
     /// Execution was interrupted by a termination signal (`SIGINT`/`SIGTERM`).
     Cancelled,
     /// The action graph contains a dependency cycle, so no execution order exists.
     DependencyCycle,
     /// A fixed-output (FOD) action declared other than exactly one output. The pin is a
     /// single digest, so it pins a single artifact.
-    FixedOutputArity { action: String, outputs: usize },
+    FixedOutputArity {
+        action: String,
+        outputs: usize,
+    },
     /// A fixed-output (FOD) action produced content whose digest did not match its pin —
     /// a corrupt download, a compromised mirror, or a moved artifact. Fails closed.
     FixedOutputMismatch {
@@ -56,9 +68,13 @@ pub enum ExecError {
     },
     /// The `require_enforced` floor is set and this platform's sealed sandbox
     /// delivers a weaker grade — fail loudly rather than degrade silently (§2.8).
-    EnforcementBelowFloor { grade: EnforcementGrade },
+    EnforcementBelowFloor {
+        grade: EnforcementGrade,
+    },
     /// The `require_enforced` floor is set, which forbids host-probed toolchains.
-    HostToolchainUnderEnforcementFloor { toolchain: String },
+    HostToolchainUnderEnforcementFloor {
+        toolchain: String,
+    },
 }
 
 impl fmt::Display for ExecError {
@@ -72,6 +88,9 @@ impl fmt::Display for ExecError {
             ExecError::Spawn(e) => write!(f, "failed to spawn command: {e}"),
             ExecError::MissingOutput(name) => {
                 write!(f, "action did not produce declared output {name:?}")
+            }
+            ExecError::VerificationFailed { action, reason } => {
+                write!(f, "cannot verify {action:?}: {reason}")
             }
             ExecError::UnresolvedInput { action, output } => {
                 write!(

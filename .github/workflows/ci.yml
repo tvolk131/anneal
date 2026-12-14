@@ -48,7 +48,9 @@ jobs:
         if: matrix.os == 'macos-15'
         env:
           ANNEAL_NETWORK_TESTS: "1"
-        run: nix develop --command cargo test
+        run: |
+          nix develop --command cargo build --locked -p anneal-rustc-wrapper
+          nix develop --command cargo test --locked
 
       - name: Dogfood Anneal self-build (macOS host)
         if: matrix.os == 'macos-15'
@@ -78,7 +80,7 @@ jobs:
         env:
           ANNEAL_TOOLCHAIN_MANIFEST: ${{ steps.toolchain_manifest.outputs.path }}
           ANNEAL_LINUX_TEST_PATH: ${{ steps.nix_dev_path.outputs.path }}
-          ANNEAL_LINUX_SANDBOX_COMMAND: cargo test
+          ANNEAL_LINUX_SANDBOX_COMMAND: cargo build --locked -p anneal-rustc-wrapper && cargo test --locked
         run: ./scripts/test-linux-sandbox-docker.sh
 
   linux-sandbox-docker:
