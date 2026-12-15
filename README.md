@@ -137,6 +137,9 @@ For repeated edits to a selected Rust test binary, try
 It keeps rustc work between edits and can skip relinking when switching cases.
 On Linux without reflinks, this also [reduces repeated writes](docs/benchmarks/edit-agents.md#private-compiler-artifacts)
 by keeping verified dependency files in the checkout's test checkpoint.
+For many worktrees on the same Linux filesystem, experimental
+[`--shared-test-artifacts true`](docs/cargo-check.md#sharing-compiled-dependencies-on-linux)
+can reduce the space these files occupy.
 See [edit benchmarks](docs/benchmarks/edit-agents.md) for warm Cargo comparisons,
 vendored dependency reuse and the optional `--performance-profile agents` budget.
 The optional

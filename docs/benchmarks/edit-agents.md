@@ -179,3 +179,54 @@ for n in 3 5; do
     --require-vendor-hits --require-private-reuse
 done
 ```
+
+## Shared compiler artifacts
+
+The [optional shared view](../cargo-check.md#sharing-compiled-dependencies-on-linux)
+removed the retained dependency copies in this fixture. The private default
+finished sooner. Choose sharing for worktrees where disk space matters
+more than edit latency.
+
+| Worktrees | Mode | Retained dependency files | Output per batch | Wall per batch |
+| ---: | --- | ---: | ---: | ---: |
+| 3 | Private | 433.81 MiB | 24.34 MiB | 2.100 s |
+| 3 | Shared | 0 MiB | 18.14 MiB | 3.780 s |
+| 5 | Private | 723.02 MiB | 29.98 MiB | 2.795 s |
+| 5 | Shared | 0 MiB | 30.23 MiB | 5.662 s |
+
+Each cell is the median of [three warm batches](shared-artifacts.csv) on
+eight-CPU Linux Docker with bubblewrap 0.11.2, no reflinks, Rust 1.95.0
+and debug Anneal binaries. We primed each mode separately and reversed
+the order at five worktrees. Some host validation overlapped the runs.
+These timings describe this fixture and machine.
+
+`checkpoint_artifact_bytes` sums file lengths in the worktrees' private
+`warm/*/artifacts/` directories after each batch. Zero here still leaves
+one common store and each checkout's rustc incremental state. Output uses
+Linux process block accounting and excludes some temporary writes. It
+cannot establish physical disk traffic.
+
+Each job executed the changed test. Typical compiler hits increased from
+44 to 59 per job. Shared files keep their original timestamps, so Cargo
+can request an artifact again in the test phase. The wrapper hashes the
+contents visible to that test before accepting a repeat. This extra work
+is one cost of sharing. The counters do not isolate its share of elapsed
+time.
+
+To reproduce on a Linux filesystem without reflinks, use matching debug
+binaries and a bubblewrap installation supporting `--tmp-overlay`.
+The shared gate enables the option and requires each timed job to share
+more bytes than it privately moves and copies combined.
+
+```sh
+cargo build --locked -p anneal-cli -p anneal-rustc-wrapper
+bench() {
+  python3 scripts/bench-edit-agents.py target/debug/anneal --tools anneal \
+    --machine-jobs 3 --declared --require-vendor-hits --sample-rss \
+    --rounds 3 --agents "$1" "$2"
+}
+bench 3 --require-private-reuse
+bench 3 --require-shared-artifacts
+bench 5 --require-shared-artifacts
+bench 5 --require-private-reuse
+```

@@ -57,6 +57,8 @@ pub struct RustcCacheStats {
     pub copied_bytes: u64,
     /// Logical bytes restored from verified private files on compiler hits.
     pub reused_bytes: u64,
+    /// Logical bytes served from the shared read-only compiler view.
+    pub shared_bytes: u64,
     /// Byte-identical macro consumer outputs replaced after compilation.
     pub shared_artifacts: u64,
 }
@@ -73,6 +75,7 @@ pub(crate) struct RustcCacheStatsInner {
     pub cow_clones: AtomicU64,
     pub copied_bytes: AtomicU64,
     pub reused_bytes: AtomicU64,
+    pub shared_bytes: AtomicU64,
     pub shared_artifacts: AtomicU64,
 }
 
@@ -89,6 +92,7 @@ impl RustcCacheStatsInner {
             cow_clones: self.cow_clones.load(Ordering::Relaxed),
             copied_bytes: self.copied_bytes.load(Ordering::Relaxed),
             reused_bytes: self.reused_bytes.load(Ordering::Relaxed),
+            shared_bytes: self.shared_bytes.load(Ordering::Relaxed),
             shared_artifacts: self.shared_artifacts.load(Ordering::Relaxed),
         }
     }
@@ -696,14 +700,26 @@ fn handle_fetch(req: &Value, ctx: &ServerCtx, claim: &mut Option<ProducerClaim>)
                 return json!({ "ok": false });
             }
         } else {
-            // Writable CoW clone from CAS (`clonefile(2)` on macOS/APFS, `FICLONE`
-            // on Linux Btrfs/XFS, copy fallback) — shares physical disk blocks with
-            // the CAS blob without ever hardlinking.
+            // A shared test view exposes only read-only aliases to the CAS.
+            // Writable files in the sandbox are always clones or copies.
             let is_exec = meta
                 .get("executables")
                 .and_then(Value::as_array)
                 .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(fname.as_str())));
             if let Some(files) = &ctx.artifacts {
+                if req
+                    .get("shared")
+                    .and_then(|s| s.get(fname))
+                    .filter(|s| s[1].as_u64() == Some(if is_exec { 0o755 } else { 0o644 }))
+                    .and_then(|s| s[0].as_str())
+                    .is_some_and(|guest| files.repeat(&dest, *blob_digest, is_exec, guest))
+                {
+                    continue;
+                }
+                if let Some(bytes) = files.share(ctx.store.cas(), &dest, *blob_digest, is_exec) {
+                    ctx.stats.shared_bytes.fetch_add(bytes, Ordering::Relaxed);
+                    continue;
+                }
                 if let Some(bytes) = files.restore(&dest, *blob_digest, is_exec) {
                     ctx.stats.reused_bytes.fetch_add(bytes, Ordering::Relaxed);
                     files.remember(&dest, *blob_digest);

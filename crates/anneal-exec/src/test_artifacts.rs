@@ -16,7 +16,21 @@ use std::time::SystemTime;
 use anneal_core::Digest;
 
 #[derive(Clone)]
-pub(crate) struct Artifacts(Arc<Mutex<Option<Batch>>>);
+pub(crate) struct Artifacts {
+    batch: Arc<Mutex<Option<Batch>>>,
+    // Outside the sandbox. Only the compiler cache can add names to this
+    // directory, and the guest never gets a writable mount of the source.
+    view: Option<Arc<tempfile::TempDir>>,
+    published: Option<Arc<BTreeMap<PathBuf, Digest>>>,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) enum Mount<'a> {
+    Compile(&'a Path),
+    Test(&'a Path),
+}
+
+pub(crate) const GUEST_VIEW: &str = "/.anneal-test-deps";
 
 // Small files cost more metadata operations than they save in writes.
 const MIN_BYTES: u64 = 16 * 1024;
@@ -25,6 +39,7 @@ struct Batch {
     previous: Option<PathBuf>,
     deps: PathBuf,
     files: Candidates,
+    published: BTreeMap<PathBuf, Digest>,
 }
 
 impl Batch {
@@ -69,25 +84,108 @@ impl Artifacts {
     pub fn new(cwd: &Path, slot: &Path, consumed: bool) -> Option<Self> {
         let deps = cwd.canonicalize().ok()?.join("target/debug/deps");
         let previous = consumed.then(|| slot.join("artifacts"));
-        Some(Self(Arc::new(Mutex::new(Some(Batch {
-            previous,
-            deps,
-            files: Candidates::default(),
-        })))))
+        Some(Self {
+            batch: Arc::new(Mutex::new(Some(Batch {
+                previous,
+                deps,
+                files: Candidates::default(),
+                published: BTreeMap::new(),
+            }))),
+            view: None,
+            published: None,
+        })
+    }
+
+    pub fn with_view(mut self, view: Option<tempfile::TempDir>) -> Self {
+        self.view = view.map(Arc::new);
+        self
+    }
+
+    pub fn mount(&self) -> Option<Mount<'_>> {
+        let path = self.view.as_ref()?.path();
+        Some(if self.published.is_none() {
+            Mount::Compile(path)
+        } else {
+            Mount::Test(path)
+        })
+    }
+
+    // No changes to the mounted lower layer after compilation. The guest
+    // must independently confirm the overlay contents on any repeat hit.
+    pub fn repeat(&self, path: &Path, digest: Digest, executable: bool, guest: &str) -> bool {
+        let (Some(hits), Some(view), Some(name), Some(parent)) =
+            (&self.published, &self.view, path.file_name(), path.parent())
+        else {
+            return false;
+        };
+        if hits.get(path) != Some(&digest)
+            || !parent.canonicalize().is_ok_and(|p| p == parent)
+            || guest != digest.to_hex()
+            || !view.path().join(name).symlink_metadata().is_ok_and(|m| {
+                m.is_file() && (m.mode() & 0o7777 == if executable { 0o755 } else { 0o644 })
+            })
+        {
+            return false;
+        }
+        let expected = Path::new(GUEST_VIEW).join(name);
+        path.read_link().is_ok_and(|p| p == expected)
+            || std::os::unix::fs::symlink(expected, path).is_ok()
+    }
+
+    // Publish only a hit for this invocation. A fresh view starts empty,
+    // including after checkout, dependency or compiler changes. Never point
+    // a symlink at the host store or expose a whole object shard.
+    pub fn share(
+        &self,
+        cas: &anneal_cas::Cas,
+        path: &Path,
+        digest: Digest,
+        executable: bool,
+    ) -> Option<u64> {
+        let view = self.view.as_ref()?;
+        let mut lock = self.batch.lock().unwrap();
+        let batch = lock.as_mut()?;
+        if !batch.eligible(path) || batch.deps.canonicalize().ok()? != batch.deps {
+            return None;
+        }
+        let name = path.file_name()?;
+        let source = view.path().join(name);
+        let meta = cas.open_blob(&digest).ok()??.metadata().ok()?;
+        let mode = if executable { 0o755 } else { 0o644 };
+        if !meta.is_file()
+            || meta.mode() & 0o7777 != mode
+            || meta.dev() != view.path().metadata().ok()?.dev()
+        {
+            return None;
+        }
+        let kind = cas.link_into(&digest, &source).ok()?;
+        if kind != anneal_cas::LinkKind::Hardlinked
+            || !source
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && m.ino() == meta.ino() && m.dev() == meta.dev())
+            || std::os::unix::fs::symlink(Path::new(GUEST_VIEW).join(name), path).is_err()
+        {
+            let _ = fs::remove_file(source);
+            return None;
+        }
+        batch.published.insert(path.to_owned(), digest);
+        Some(meta.len())
     }
 
     /// Close admission before the test starts, including for any late RPCs.
-    pub fn finish(self) -> Candidates {
-        self.0
-            .lock()
-            .unwrap()
-            .take()
-            .map(|b| b.files)
-            .unwrap_or_default()
+    pub fn finish(mut self) -> (Candidates, Option<Self>) {
+        let Some(batch) = self.batch.lock().unwrap().take() else {
+            return Default::default();
+        };
+        if batch.published.is_empty() {
+            return (batch.files, None);
+        }
+        self.published = Some(Arc::new(batch.published));
+        (batch.files, Some(self))
     }
 
     pub fn remember(&self, path: &Path, digest: Digest) {
-        let mut lock = self.0.lock().unwrap();
+        let mut lock = self.batch.lock().unwrap();
         let Some(batch) = lock.as_mut() else { return };
         if batch.eligible(path) {
             if let Some(id) = identity(path) {
@@ -99,7 +197,7 @@ impl Artifacts {
     /// The old checkpoint has already been invalidated. On any mismatch
     /// the caller materializes a fresh private copy from the ordinary CAS.
     pub fn restore(&self, path: &Path, digest: Digest, executable: bool) -> Option<u64> {
-        let lock = self.0.lock().unwrap();
+        let lock = self.batch.lock().unwrap();
         let batch = lock.as_ref()?;
         if !batch.eligible(path) || batch.deps.canonicalize().ok()? != batch.deps {
             return None;
@@ -169,6 +267,61 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn views_share_one_blob_and_only_publish_requested_hits() {
+        let root = tempfile::tempdir().unwrap();
+        let cas = anneal_cas::Cas::open(root.path()).unwrap();
+        let blob = root.path().join("lib.rlib");
+        write(&blob);
+        let (digest, _) = cas.put_file_cow(&blob).unwrap();
+        let other = cas.put(b"unrelated").unwrap();
+        let meta = cas.open_blob(&digest).unwrap().unwrap().metadata().unwrap();
+        let mut views = Vec::new();
+        for _ in 0..2 {
+            let (tmp, _, dir, batch) = setup();
+            let view = tempfile::tempdir_in(root.path()).unwrap();
+            let path = dir.join("libfoo.rlib");
+            let published = view.path().join("libfoo.rlib");
+            let batch = batch.with_view(Some(view));
+            assert!(matches!(batch.mount(), Some(Mount::Compile(_))));
+            assert_eq!(batch.share(&cas, &path, digest, true), None);
+            assert_eq!(batch.share(&cas, &dir.join("file.d"), other, false), None);
+            assert_eq!(batch.share(&cas, &path, digest, false), Some(meta.len()));
+            assert_eq!(published.metadata().unwrap().ino(), meta.ino());
+            assert_eq!(published.parent().unwrap().read_dir().unwrap().count(), 1);
+            assert_eq!(
+                path.read_link().unwrap(),
+                Path::new(GUEST_VIEW).join("libfoo.rlib")
+            );
+            let late = batch.clone();
+            let (files, test) = batch.finish();
+            assert!(files.is_empty());
+            let test = test.unwrap();
+            assert!(matches!(test.mount(), Some(Mount::Test(_))));
+            assert_eq!(
+                late.share(&cas, &dir.join("late.rlib"), digest, false),
+                None
+            );
+            assert!(!test.repeat(&path, digest, false, &other.to_hex()));
+            assert!(!test.repeat(&path, other, false, &other.to_hex()));
+            fs::remove_file(&path).unwrap();
+            assert!(test.repeat(&path, digest, false, &digest.to_hex()));
+            views.push((tmp, test));
+        }
+        let links = || {
+            cas.open_blob(&digest)
+                .unwrap()
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .nlink()
+        };
+        assert_eq!(links(), meta.nlink() + 2);
+        drop(views);
+        assert_eq!(links(), meta.nlink());
+    }
+
     #[test]
     fn private_file_is_moved_only_for_matching_digest_and_mode() {
         let (tmp, slot, dir, batch) = setup();
@@ -178,7 +331,7 @@ mod tests {
         let digest = Digest::of(DATA);
         batch.remember(&path, digest);
         let late = batch.clone();
-        batch.finish().retain(&slot).unwrap();
+        batch.finish().0.retain(&slot).unwrap();
         assert!(!path.exists());
         assert_eq!(late.restore(&path, digest, false), None);
         let next = Artifacts::new(tmp.path(), &slot, true).unwrap();
@@ -207,7 +360,7 @@ mod tests {
             write(&path);
             batch.remember(&path, digest);
         }
-        let files = batch.finish();
+        let (files, _) = batch.finish();
         fs::write(dir.join("changed.rlib"), b"edited").unwrap();
         write(&dir.join("other"));
         fs::rename(dir.join("other"), dir.join("replaced.rlib")).unwrap();
@@ -238,7 +391,7 @@ mod tests {
         write(&path);
         batch.remember(&path, digest);
         fs::remove_dir_all(slot.join("artifacts")).unwrap();
-        batch.finish().retain(&slot).unwrap();
+        batch.finish().0.retain(&slot).unwrap();
         assert!(path.exists());
     }
 }

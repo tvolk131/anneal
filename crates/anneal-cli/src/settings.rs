@@ -20,6 +20,9 @@ pub struct Flags {
     /// Use rustc incremental state for selected debug tests.
     #[arg(long, global = true, action = clap::ArgAction::Set)]
     incremental_tests: Option<bool>,
+    /// Share read-only dependency artifacts across Linux incremental tests.
+    #[arg(long, global = true, action = clap::ArgAction::Set)]
+    shared_test_artifacts: Option<bool>,
     /// Reuse read-only dependency trees for macOS Cargo tests.
     #[arg(long, global = true, action = clap::ArgAction::Set)]
     reuse_vendor: Option<bool>,
@@ -47,6 +50,7 @@ struct Cargo {
     incremental_tests: Option<bool>,
     reuse_vendor: Option<bool>,
     seed_test_target: Option<bool>,
+    shared_test_artifacts: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
@@ -126,6 +130,7 @@ pub struct Resolved {
     incremental: Setting<bool>,
     vendor: Setting<bool>,
     seed: Setting<bool>,
+    shared_artifacts: Setting<bool>,
     jobs: Setting<usize>,
     machine: Setting<NonZeroUsize>,
     bytes: Setting<String>,
@@ -141,6 +146,7 @@ impl Resolved {
         self.incremental.apply(c.incremental_tests, source);
         self.vendor.apply(c.reuse_vendor.or(c.warm_tests), source);
         self.seed.apply(c.seed_test_target.or(c.warm_tests), source);
+        self.shared_artifacts.apply(c.shared_test_artifacts, source);
         self.jobs
             .apply(layer.execution.jobs.map(NonZeroUsize::get), source);
         self.machine.apply(layer.execution.machine_jobs, source);
@@ -177,6 +183,7 @@ impl Resolved {
             incremental_tests: self.incremental.value,
             reuse_vendor: self.vendor.value,
             seed_test_target: self.seed.value,
+            shared_test_artifacts: self.shared_artifacts.value.unwrap_or(false),
         }
     }
 
@@ -240,6 +247,11 @@ impl Resolved {
             };
             add(key, json!(setting.value.unwrap_or(false)), source);
         }
+        add(
+            "cargo.shared_test_artifacts",
+            json!(self.shared_artifacts.value.unwrap_or(false)),
+            &self.shared_artifacts.source,
+        );
         add("execution.jobs", json!(self.jobs.value), &self.jobs.source);
         add(
             "execution.machine_jobs",
@@ -351,6 +363,7 @@ pub fn resolve(root: &Path, args: &ConfigArgs, config: &Configuration) -> Result
         (&mut out.vendor, "ANNEAL_REUSE_VENDOR"),
         (&mut out.seed, "ANNEAL_SEED_TEST_TARGET"),
         (&mut out.incremental, "ANNEAL_INCREMENTAL_TESTS"),
+        (&mut out.shared_artifacts, "ANNEAL_SHARED_TEST_ARTIFACTS"),
     ] {
         setting.apply(boolean(name)?, name);
     }
@@ -385,6 +398,8 @@ pub fn resolve(root: &Path, args: &ConfigArgs, config: &Configuration) -> Result
     out.seed.apply(flags.seed_test_target, "--seed-test-target");
     out.incremental
         .apply(flags.incremental_tests, "--incremental-tests");
+    out.shared_artifacts
+        .apply(flags.shared_test_artifacts, "--shared-test-artifacts");
     out.machine.apply(args.machine_jobs, "--machine-jobs");
     out.jobs.apply(args.jobs, "--jobs");
     out.test_bytes.apply(
@@ -414,6 +429,7 @@ pub fn resolve(root: &Path, args: &ConfigArgs, config: &Configuration) -> Result
         (&mut out.incremental, policy.allow_incremental_tests),
         (&mut out.vendor, policy.allow_reuse_vendor),
         (&mut out.seed, policy.allow_seed_test_target),
+        (&mut out.shared_artifacts, policy.allow_incremental_tests),
     ] {
         if allowed == Some(false) {
             setting.apply(Some(false), "anneal.toml policy");
@@ -424,6 +440,31 @@ pub fn resolve(root: &Path, args: &ConfigArgs, config: &Configuration) -> Result
     }
     if config.axes().opt_level != OptLevel::Debug {
         out.incremental.apply(Some(false), "release profile");
+        out.shared_artifacts.apply(Some(false), "release profile");
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cargo_tests_forwards_shared_test_artifacts_default_off() {
+        let mut resolved = Resolved::default();
+        assert!(!resolved.cargo_tests().shared_test_artifacts);
+
+        let layer: Layer = toml::from_str("[cargo]\nshared_test_artifacts = true\n").unwrap();
+        resolved.merge(layer, "test");
+        let opts = resolved.cargo_tests();
+        assert!(opts.shared_test_artifacts);
+        assert_eq!(opts.incremental_tests, None);
+        assert_eq!(opts.reuse_vendor, None);
+        assert_eq!(opts.seed_test_target, None);
+
+        let warm_layer: Layer = toml::from_str("[cargo]\nwarm_tests = true\n").unwrap();
+        let mut warm = Resolved::default();
+        warm.merge(warm_layer, "test");
+        assert!(!warm.cargo_tests().shared_test_artifacts);
+    }
 }

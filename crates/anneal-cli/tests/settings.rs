@@ -230,6 +230,7 @@ fn auto_fills_only_unset_choices_respects_ci_and_never_enables_seeding() {
     assert_eq!(val(&doc, "cargo.incremental_tests"), false);
     assert_eq!(val(&doc, "cargo.reuse_vendor"), false);
     assert_eq!(val(&doc, "cargo.seed_test_target"), false);
+    assert_eq!(val(&doc, "cargo.shared_test_artifacts"), false);
     assert!(doc["settings"]["execution.jobs"]["source"]
         .as_str()
         .unwrap()
@@ -290,4 +291,78 @@ fn agents_profile_keeps_explicit_choices_and_workspace_policy() {
     assert_eq!(val(&doc, "execution.machine_jobs"), 8);
     assert_eq!(val(&doc, "execution.jobs"), 7);
     assert_eq!(val(&doc, "performance.profile"), "agents");
+}
+
+#[test]
+fn shared_test_artifacts_precedence_profiles_and_disallows() {
+    let e = Env::new();
+    let key = "cargo.shared_test_artifacts";
+    let setting = |args: &[&str], envs: &[(&str, &str)]| -> Value {
+        let out = e.run(args, envs);
+        assert!(out.status.success(), "{args:?} failed: {out:?}");
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        doc["settings"][key].clone()
+    };
+
+    assert_eq!(
+        setting(&[], &[]),
+        json!({"value":false, "source":"default"})
+    );
+    for profile in ["auto", "agents"] {
+        assert_eq!(
+            setting(
+                &["--warm-tests", "true", "--performance-profile", profile],
+                &[]
+            )["value"],
+            false
+        );
+    }
+
+    for (file, expected) in [
+        ("ws/anneal.toml", true),
+        ("xdg-cfg/anneal/config.toml", false),
+        ("ws/.anneal/config.toml", true),
+    ] {
+        e.write(
+            file,
+            &format!("[cargo]\nshared_test_artifacts = {expected}\n"),
+        );
+        assert_eq!(setting(&[], &[])["value"], expected);
+    }
+    let var = "ANNEAL_SHARED_TEST_ARTIFACTS";
+    let flag = "--shared-test-artifacts";
+    assert_eq!(
+        setting(&[], &[(var, "0")]),
+        json!({"value":false,"source":var})
+    );
+    for (cli, env) in [("true", "0"), ("false", "1")] {
+        assert_eq!(
+            setting(&[flag, cli], &[(var, env)]),
+            json!({"value":cli=="true","source":flag})
+        );
+    }
+    assert!(!e.run(&[], &[(var, "yes")]).status.success());
+
+    for (option, value, source) in [
+        ("--exec-mode", "hermetic", "hermetic execution"),
+        ("--opt-level", "release", "release profile"),
+    ] {
+        assert_eq!(
+            setting(&[option, value, flag, "true"], &[]),
+            json!({"value":false,"source":source})
+        );
+    }
+    e.write(
+        "ws/anneal.toml",
+        "[policy]\nallow_incremental_tests = false\n",
+    );
+    assert_eq!(
+        setting(&[flag, "true"], &[]),
+        json!({"value":false,"source":"anneal.toml policy"})
+    );
+    e.write(
+        "xdg-cfg/anneal/config.toml",
+        "[cargo]\nshared_test_artifacts = 'yes'\n",
+    );
+    assert!(!e.run(&[], &[]).status.success());
 }

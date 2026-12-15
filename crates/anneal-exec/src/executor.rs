@@ -874,7 +874,7 @@ impl LocalExecutor {
         reuse: Reuse,
         artifacts: Option<crate::test_artifacts::Artifacts>,
     ) -> Result<crate::process::CommandOutput, ExecError> {
-        let session = self.compiler_session(action, prepared, reuse, artifacts);
+        let session = self.compiler_session(action, prepared, reuse, artifacts.clone());
         if self.machine_jobs.is_some()
             && crate::rustc_cache::is_eligible(action)
             && session
@@ -897,6 +897,7 @@ impl LocalExecutor {
                 tmp: &prepared.tmp,
                 env: action.env(),
                 rustc_cache: session.as_ref().map(|session| session.mount()),
+                artifact_mount: artifacts.as_ref().and_then(|a| a.mount()),
             },
         )?;
         // Cargo test reports both compiler and test failures as nonzero.
@@ -1499,6 +1500,7 @@ impl LocalExecutor {
             tmp: &prepared.tmp,
             env: action.env(),
             rustc_cache: None,
+            artifact_mount: None,
         };
         let sandbox::PreparedCommand { mut cmd, _accounts } =
             sandbox::build_command(action, &sandbox_spec).map_err(ExecError::Sandbox)?;

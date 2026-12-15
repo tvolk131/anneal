@@ -193,6 +193,7 @@ impl Rule for CargoWorkspace {
             "ANNEAL_TEST_VENDOR_LIBS",
             "ANNEAL_TEST_SEED",
             "ANNEAL_INCREMENTAL_TEST",
+            "ANNEAL_SHARED_TEST_ARTIFACTS",
             "ANNEAL_MACRO_CONTEXT",
             "ANNEAL_VENDOR_MACRO_CONTEXT",
             "ANNEAL_VENDOR_MACRO_INPUTS",
@@ -389,14 +390,19 @@ impl Rule for CargoWorkspace {
                         } else {
                             builder
                         };
-                    if incremental_test {
-                        builder
+                    let builder = if incremental_test {
+                        let builder = builder
                             .env("CARGO_INCREMENTAL", "1")
-                            .env("ANNEAL_INCREMENTAL_TEST", "1")
+                            .env("ANNEAL_INCREMENTAL_TEST", "1");
+                        if cfg!(target_os = "linux") && options.shared_test_artifacts {
+                            builder.env("ANNEAL_SHARED_TEST_ARTIFACTS", "1")
+                        } else {
+                            builder
+                        }
                     } else {
                         builder
-                    }
-                    .test_action()
+                    };
+                    builder.test_action()
                 })
         };
         let compile_action =
@@ -1043,8 +1049,13 @@ fn target_state_shard(
 #[cfg(test)]
 mod tests {
     use super::{merge_toolchain_env, CargoWorkspace};
-    use crate::Rule;
-    use anneal_core::{Axis, AxisValues, Coverage, DebugInfo, Lto, Sanitizer};
+    use crate::{AttrValue, Attrs, CargoTestOptions, Rule, TestContext};
+    use anneal_action::action_digest;
+    use anneal_cas::Cas;
+    use anneal_core::{
+        Axis, AxisValues, Configuration, Coverage, DebugInfo, ExecMode, Label, Lto, OptLevel,
+        Platform, Sanitizer,
+    };
     use std::collections::BTreeMap;
 
     fn rustflags(axes: &AxisValues) -> String {
@@ -1143,5 +1154,121 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(rustflags(&axes), "-Zsanitizer=address");
+    }
+
+    #[test]
+    fn shared_test_artifacts_env_and_action_key_follow_eligibility_and_platform() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(ws.join("tests")).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("src/lib.rs"), "#[test]\nfn ok() {}\n").unwrap();
+        std::fs::write(ws.join("tests/it.rs"), "#[test]\nfn it() {}\n").unwrap();
+
+        let cas = Cas::open(tmp.path().join("cas")).unwrap();
+        let label = Label::parse("//:ws").unwrap();
+
+        let analyze = |exec_mode: ExecMode,
+                       opt_level: OptLevel,
+                       attrs: &Attrs,
+                       subtarget: Option<&str>,
+                       options: CargoTestOptions| {
+            let config = Configuration::new(
+                Platform::new("host", "host"),
+                AxisValues {
+                    opt_level,
+                    exec_mode,
+                    ..Default::default()
+                },
+            );
+            let tc = TestContext::new().host_toolchains(true);
+            let ctx = tc
+                .context(label.clone(), attrs, &config, &ws, &cas, &[])
+                .with_requested_subtarget(subtarget)
+                .with_cargo_tests(options);
+            CargoWorkspace.analyze(&ctx)
+        };
+
+        let attrs = Attrs::builder()
+            .value("incremental_tests", AttrValue::Bool(true))
+            .build();
+        let selected = Some("test:unit:app");
+        for (mode, profile, selector, preference, eligible) in [
+            (ExecMode::Incremental, OptLevel::Debug, selected, None, true),
+            (
+                ExecMode::Incremental,
+                OptLevel::Debug,
+                selected,
+                Some(true),
+                true,
+            ),
+            (
+                ExecMode::Incremental,
+                OptLevel::Debug,
+                selected,
+                Some(false),
+                false,
+            ),
+            (ExecMode::Hermetic, OptLevel::Debug, selected, None, false),
+            (
+                ExecMode::Incremental,
+                OptLevel::Release,
+                selected,
+                None,
+                false,
+            ),
+            (ExecMode::Incremental, OptLevel::Debug, None, None, false),
+        ] {
+            let run = |shared_test_artifacts| {
+                analyze(
+                    mode,
+                    profile,
+                    &attrs,
+                    selector,
+                    CargoTestOptions {
+                        incremental_tests: preference,
+                        shared_test_artifacts,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+            };
+            let (off, on) = (run(false), run(true));
+            assert_eq!(off.actions.len(), on.actions.len());
+            assert!(on.actions.iter().any(|a| a.is_test()));
+            for (a, b) in off.actions.iter().zip(&on.actions) {
+                let shared = eligible && cfg!(target_os = "linux") && b.is_test();
+                assert!(!a.env().contains_key("ANNEAL_SHARED_TEST_ARTIFACTS"));
+                assert_eq!(b.env().contains_key("ANNEAL_SHARED_TEST_ARTIFACTS"), shared);
+                assert_eq!(action_digest(a) != action_digest(b), shared);
+            }
+        }
+
+        let forged_env = Attrs::builder()
+            .value(
+                "env",
+                AttrValue::Dict(BTreeMap::from([(
+                    "ANNEAL_SHARED_TEST_ARTIFACTS".to_owned(),
+                    AttrValue::String("1".to_owned()),
+                )])),
+            )
+            .build();
+        let err = analyze(
+            ExecMode::Incremental,
+            OptLevel::Debug,
+            &forged_env,
+            Some("test:unit:app"),
+            CargoTestOptions::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("ANNEAL_SHARED_TEST_ARTIFACTS"),
+            "expected reserved env error, got: {err}"
+        );
     }
 }

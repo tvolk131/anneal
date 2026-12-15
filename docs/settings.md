@@ -19,10 +19,11 @@ profile = "auto"
 Use `anneal config show --explain` to see each choice and its source.
 Add `--json` for a versioned `settings` map with `value` and `source` per key.
 This command reads settings without opening a store, loading targets, probing
-the network or resolving remote credentials. An unset Cargo preference shows
-the default of false and a BUILD fallback. A particular target may still opt
-in through its existing attributes. An unset job count or retention limit is
-shown as null.
+the network or resolving remote credentials. Unset `incremental_tests`,
+`reuse_vendor` and `seed_test_target` settings show the default of false and a
+BUILD fallback, because a particular target may still opt in through its
+existing attributes. `cargo.shared_test_artifacts` defaults to false with no
+BUILD attribute. An unset job count or retention limit is shown as null.
 
 ## Precedence
 
@@ -56,17 +57,23 @@ seed_test_target = false
 | `execution.jobs` | `ANNEAL_JOBS` | `--jobs N` |
 | `execution.machine_jobs` | `ANNEAL_MACHINE_JOBS` | `--machine-jobs N` |
 | `cargo.incremental_tests` | `ANNEAL_INCREMENTAL_TESTS` | `--incremental-tests true` |
+| `cargo.shared_test_artifacts` | `ANNEAL_SHARED_TEST_ARTIFACTS` | `--shared-test-artifacts true` |
 | `cargo.reuse_vendor` | `ANNEAL_REUSE_VENDOR` | `--reuse-vendor true` |
 | `cargo.seed_test_target` | `ANNEAL_SEED_TEST_TARGET` | `--seed-test-target true` |
 | `cargo.warm_tests` | `ANNEAL_WARM_TESTS` | `--warm-tests true` |
 
 Boolean flags accept true or false. The environment also accepts 1 or 0.
-`warm_tests` sets both platform-specific options. The individual keys take
-priority within the same layer. Settings files reject unknown preference
-keys. The workspace file can also contain unrelated tables such as toolchains.
+`warm_tests` sets both platform-specific options (`reuse_vendor` and
+`seed_test_target`). The individual keys take priority within the same layer.
+`cargo.shared_test_artifacts` opts into [Linux dependency sharing](cargo-check.md#sharing-compiled-dependencies-on-linux)
+for selected debug incremental Cargo tests and gives those tests separate
+action keys. Settings files
+reject unknown preference keys. The workspace file can also contain unrelated
+tables such as toolchains.
 
 Only the workspace `anneal.toml` can prohibit an optimization. Each veto wins
-over all developer overrides, including CLI flags.
+over all developer overrides, including CLI flags. Setting
+`allow_incremental_tests = false` also disallows `cargo.shared_test_artifacts`.
 
 ```toml
 [policy]
@@ -75,11 +82,12 @@ allow_seed_test_target = false
 # allow_incremental_tests = false
 ```
 
-Hermetic actions always skip all three optimizations. Selected test checkpoints
-require debug mode. The normal automatic choice of hermetic or incremental
-execution per target still applies. Use `--exec-mode incremental` to force the
-development path. Scheduling changes leave action keys alone. Test behavior
-that affects declared inputs or the visible environment partitions verdicts.
+Hermetic actions always skip all Cargo test optimizations. Selected test
+checkpoints and shared test artifacts require debug mode. The normal automatic
+choice of hermetic or incremental execution per target still applies. Use
+`--exec-mode incremental` to force the development path. Scheduling changes
+leave action keys alone. Test behavior that affects declared inputs or the
+visible environment partitions verdicts.
 
 ## Automatic profiles
 
@@ -102,8 +110,9 @@ left unset in the files, environment and CLI. These are conservative heuristics.
 - At 8 GiB RAM and 10 GiB free checkout space or more, enable selected
   incremental tests with a wrapper and vendor reuse on macOS. Unknown
   capacity and `CI=true` or `CI=1` disable these automatic choices.
-- Linux target seeding remains an explicit choice. Neither profile enables
-  eviction or changes the Rust profile, linker, sandbox or trust rules.
+- Linux target seeding and shared test artifacts remain explicit choices.
+  Neither profile enables eviction or changes the Rust profile, linker, sandbox
+  or trust rules.
 
 ## Personal retention
 

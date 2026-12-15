@@ -196,6 +196,7 @@ def run_batch(
         "rustc_hits": sum(j.get("hits", 0) for j in jobs) if tool == "anneal" else None,
         "rustc_misses": sum(j.get("misses", 0) for j in jobs) if tool == "anneal" else None,
         "copied_bytes": sum(j.get("copied_bytes", 0) for j in jobs) if tool == "anneal" else None,
+        "shared_bytes": sum(j.get("shared_bytes", 0) for j in jobs) if tool == "anneal" else None,
         "reused_bytes": sum(j.get("reused_bytes", 0) for j in jobs) if tool == "anneal" else None,
         "jobs": jobs,
     }
@@ -229,6 +230,10 @@ def main() -> None:
         "--require-private-reuse", action="store_true",
         help="Require more compiler bytes moved than copied per edit (Linux without CoW)",
     )
+    parser.add_argument(
+        "--require-shared-artifacts", action="store_true",
+        help="Enable Linux sharing and require more shared bytes than private copies and moves",
+    )
     parser.add_argument("--sample-rss", action="store_true", help="Sample summed process RSS")
     args = parser.parse_args()
     if args.rounds < 1:
@@ -241,6 +246,9 @@ def main() -> None:
 
     if args.require_private_reuse and "anneal" not in args.tools:
         parser.error("--require-private-reuse requires the anneal tool")
+
+    if args.require_shared_artifacts and ("anneal" not in args.tools or args.require_private_reuse):
+        parser.error("--require-shared-artifacts needs anneal without --require-private-reuse")
 
     binary = args.binary.resolve()
     if "anneal" in args.tools:
@@ -280,6 +288,8 @@ def main() -> None:
         "--reuse-vendor",
         "true",
     ]
+    if args.require_shared_artifacts:
+        anneal_cmd.extend(["--shared-test-artifacts", "true"])
     limits = args.machine_jobs or [None]
     if len(set(limits)) != len(limits):
         parser.error("duplicate machine limit")
@@ -348,6 +358,17 @@ def main() -> None:
                 metrics = run_batch(
                     tool, trees, cmds[tool] + limit_args(limit), envs[tool], args.sample_rss
                 )
+                if tool == "anneal":
+                    metrics["checkpoint_artifact_bytes"] = sum(
+                        f.stat().st_size
+                        for tree in trees
+                        for f in (tree / ".anneal/local/warm").glob("*/artifacts/*")
+                    )
+                    if args.require_shared_artifacts:
+                        for job in metrics["jobs"]:
+                            private = job.get("copied_bytes", 0) + job.get("reused_bytes", 0)
+                            if job.get("shared_bytes", 0) <= private:
+                                raise RuntimeError(f"expected shared bytes to exceed private in {job}")
                 if tool == "anneal" and args.require_private_reuse:
                     for job in metrics["jobs"]:
                         if job.get("reused_bytes", 0) <= job.get("copied_bytes", 0):

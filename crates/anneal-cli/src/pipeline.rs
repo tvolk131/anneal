@@ -852,9 +852,10 @@ fn print_remote_telemetry(exec: &LocalExecutor, local_hits: usize, remote_hits: 
         } else {
             String::new()
         };
-        let private_note = if rc.reused_bytes > 0 {
+        let private_note = if rc.reused_bytes > 0 || rc.shared_bytes > 0 {
             format!(
-                ", {} privately reused, {} copied",
+                ", {} shared, {} privately reused, {} copied",
+                format_bytes(rc.shared_bytes),
                 format_bytes(rc.reused_bytes),
                 format_bytes(rc.copied_bytes)
             )
@@ -1105,7 +1106,7 @@ fn json_results(
         })),
         "rustc": {
             "hits": rc.hits, "vendor_test_hits": rc.vendor_test_hits, "remote_hits": rc.remote_hits, "misses": rc.misses, "stores": rc.stores,
-            "copied_bytes":rc.copied_bytes, "reused_bytes":rc.reused_bytes,
+            "shared_bytes":rc.shared_bytes, "copied_bytes":rc.copied_bytes, "reused_bytes":rc.reused_bytes,
             "peer_reuses": rc.peer_reuses, "shared_artifacts": rc.shared_artifacts,
         },
     });

@@ -87,13 +87,15 @@ impl SourcePathRecorder {
     }
 }
 
-/// Per-invocation Cargo test preferences. Absent values preserve the
-/// historical BUILD attributes. Resolved behavior enters the action spec.
+/// Per-invocation Cargo test preferences. Absent `Option<bool>` values preserve
+/// the historical BUILD attributes; `shared_test_artifacts` defaults off with
+/// no BUILD attribute. Resolved behavior enters the action spec.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CargoTestOptions {
     pub incremental_tests: Option<bool>,
     pub reuse_vendor: Option<bool>,
     pub seed_test_target: Option<bool>,
+    pub shared_test_artifacts: bool,
 }
 
 /// Everything a rule may see while analyzing one configured target.

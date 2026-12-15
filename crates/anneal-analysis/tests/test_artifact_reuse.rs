@@ -75,6 +75,8 @@ fn write_app_lib(
             assert!(len >= 256 * 1024, "expected large rlib, got {len}");
             let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
             std::io::Write::write_all(&mut file, &vec![0xAAu8; len]).unwrap();
+            drop(file);
+            assert!(std::fs::read(&path).unwrap().iter().all(|b| *b == 0xAA));
             mutated += 1;
         }
     }
@@ -115,6 +117,16 @@ fn generate_lockfile(workspace: &Path) {
 
 #[test]
 fn selected_incremental_unit_test_artifact_reuse_isolates_rlib_mutation() {
+    exercise_artifacts(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn shared_cache_hits_remain_writable_and_isolated() {
+    exercise_artifacts(true);
+}
+
+fn exercise_artifacts(shared: bool) {
     assert!(
         resolve_wrapper_binary().is_some(),
         "anneal-rustc-wrapper missing — run `cargo build -p anneal-rustc-wrapper` first"
@@ -164,6 +176,10 @@ fn selected_incremental_unit_test_artifact_reuse_isolates_rlib_mutation() {
     let analyze = |executor: &LocalExecutor| -> Action {
         let graph = load_package(root, "app", &registry).unwrap();
         let analyzed = Analyzer::new(&graph, &registry, &config, root, executor.cas())
+            .with_cargo_tests(anneal_rules::CargoTestOptions {
+                shared_test_artifacts: shared,
+                ..Default::default()
+            })
             .with_host_toolchains(host_fallback)
             .analyze(&label)
             .unwrap();
@@ -197,6 +213,10 @@ fn selected_incremental_unit_test_artifact_reuse_isolates_rlib_mutation() {
     };
 
     let baseline = analyze(&exec);
+    assert_eq!(
+        baseline.env().contains_key("ANNEAL_SHARED_TEST_ARTIFACTS"),
+        shared
+    );
     assert!(baseline.is_test() && baseline.env().contains_key("ANNEAL_INCREMENTAL_TEST"));
     let (res, out) = run(&exec, &baseline);
     assert_eq!(res.test_exit_code, Some(0), "{out}");
@@ -205,7 +225,16 @@ fn selected_incremental_unit_test_artifact_reuse_isolates_rlib_mutation() {
 
     let first = edit(&exec, "v2", false);
     let second = edit(&exec, "v3", false);
-    if non_cow_linux {
+    let mounted = first.shared_bytes > 0;
+    if shared && non_cow_linux && std::env::var_os("ANNEAL_REQUIRE_TEST_OVERLAY").is_some() {
+        assert!(mounted, "{first:?}");
+    }
+    if mounted {
+        assert!(shared && non_cow_linux);
+        assert!(second.shared_bytes >= first.shared_bytes + BLOB_LEN as u64);
+        assert_eq!(second.reused_bytes, 0);
+        assert_eq!(second.copied_bytes, 0);
+    } else if non_cow_linux {
         assert!(
             second.reused_bytes >= first.reused_bytes + BLOB_LEN as u64,
             "{second:?}"
@@ -217,7 +246,11 @@ fn selected_incremental_unit_test_artifact_reuse_isolates_rlib_mutation() {
     // The test overwrites an entire rlib in place without changing its length.
     let dirty = edit(&exec, "v4", true);
     let clean = edit(&exec, "v5", false);
-    if non_cow_linux {
+    if mounted {
+        assert!(clean.shared_bytes >= dirty.shared_bytes + BLOB_LEN as u64);
+        assert_eq!(clean.copied_bytes, 0);
+        assert_eq!(clean.reused_bytes, 0);
+    } else if non_cow_linux {
         assert!(
             clean.copied_bytes >= dirty.copied_bytes + BLOB_LEN as u64,
             "expected a fresh CAS copy: {dirty:?} -> {clean:?}"
@@ -229,6 +262,7 @@ fn selected_incremental_unit_test_artifact_reuse_isolates_rlib_mutation() {
     let fresh = edit(&reader, "v6", false);
     assert_eq!(fresh.stores, 0);
     assert_eq!(fresh.reused_bytes, 0);
+    assert_eq!(fresh.shared_bytes, 0);
 
     // A changed dependency must immediately fail the old assertion.
     let sum_v2 = write_vendored_dep(&ws, "dep-v2", 2);

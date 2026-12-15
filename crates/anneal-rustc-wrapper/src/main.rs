@@ -45,6 +45,8 @@ enum Request {
         k1: String,
     },
     Fetch {
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        shared: BTreeMap<String, (String, u32)>,
         k2: String,
         out_dir: String,
         cwd: String,
@@ -477,6 +479,7 @@ fn fetch_compilation(sock_path: &str, parsed: &ParsedInvocation) -> Option<Looku
         &key,
         &parsed.out_dir.to_string_lossy(),
         &parsed.cwd.canon_str,
+        &parsed.expected_files,
     )
     .ok()?;
     Some(if hit.ok {
@@ -1104,10 +1107,33 @@ fn rpc_fetch(
     k2: &str,
     out_dir: &str,
     cwd: &str,
+    expected_files: &[String],
 ) -> io::Result<(FetchResponse, UnixStream)> {
+    // Cargo can ask for a previously restored output twice because the
+    // shared inode retains its original mtime. Only the guest can see
+    // whether its private overlay still contains the expected bytes.
+    let mut shared = BTreeMap::new();
+    if cfg!(target_os = "linux") && env::var("ANNEAL_SHARED_TEST_ARTIFACTS").as_deref() == Ok("1") {
+        for name in expected_files {
+            let path = Path::new("/.anneal-test-deps").join(name);
+            use std::os::unix::fs::PermissionsExt;
+            let Ok(meta) = path.symlink_metadata() else {
+                continue;
+            };
+            if meta.is_file() {
+                if let Ok(digest) = hash_file(&path) {
+                    shared.insert(
+                        name.clone(),
+                        (digest.to_hex(), meta.permissions().mode() & 0o7777),
+                    );
+                }
+            }
+        }
+    }
     send_rpc(
         sock_path,
         &Request::Fetch {
+            shared,
             k2: k2.to_owned(),
             out_dir: out_dir.to_owned(),
             cwd: cwd.to_owned(),

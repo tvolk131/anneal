@@ -318,12 +318,18 @@ pub(crate) fn run(
     let cases = test.command().iter().any(|arg| arg == "--");
     let sharing = (cases || cfg!(target_os = "linux")) && guard.store().cas().supports_sharing(cwd);
     let artifacts = if cfg!(target_os = "linux") && !sharing {
-        crate::test_artifacts::Artifacts::new(cwd, &slot, consumed)
+        let view = (compile
+            .env()
+            .get("ANNEAL_SHARED_TEST_ARTIFACTS")
+            .is_some_and(|s| s == "1"))
+        .then(|| crate::sandbox::test_artifact_view(&guard.store().sandboxes_root()))
+        .flatten();
+        crate::test_artifacts::Artifacts::new(cwd, &slot, consumed).map(|a| a.with_view(view))
     } else {
         None
     };
     let output = execute(compile, artifacts.clone())?;
-    let files = artifacts.map(|a| a.finish()).unwrap_or_default();
+    let (files, test_view) = artifacts.map(|a| a.finish()).unwrap_or_default();
     let status = if clean.is_some() {
         "incremental"
     } else {
@@ -338,7 +344,7 @@ pub(crate) fn run(
     let saved = (consumed || txn.begin().is_ok())
         && (!slot.try_exists().unwrap_or(true) || fs::remove_dir_all(&slot).is_ok())
         && save(txn, compile, cwd, linked, prior.as_ref()).is_ok();
-    let result = execute(test, None)?;
+    let result = execute(test, test_view)?;
     // Preserve the pre-test commit through cancellation. Only after the test
     // exits, attach unmodified private artifacts to the same retention budget.
     let saved = saved

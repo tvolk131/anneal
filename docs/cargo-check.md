@@ -149,7 +149,7 @@ files into the checkpoint. Each new sandbox starts without those libraries.
 Only an ordinary compiler-cache hit can request one. Anneal checks the mode
 and SHA-256 digest, refreshes the timestamp and moves the private file back.
 An unavailable or invalid file falls back to the ordinary cache copy.
-No dependency files are hardlinked to the shared store.
+The private files never alias the shared store.
 
 In `anneal test --json`, `rustc.reused_bytes` counts logical bytes moved
 from private storage and `rustc.copied_bytes` counts fallback file copies
@@ -168,6 +168,52 @@ Incremental outputs can differ byte-for-byte from clean compilations. The
 checkpoint stays local and Anneal caps the test verdict at the local cache
 tier. Use hermetic tests for clean verification. See the
 [measurements](benchmarks/test-seed.md#incremental-compilation-and-case-switching).
+
+### Sharing compiled dependencies on Linux
+
+For multiple worktrees on a Linux filesystem without reflinks, try the
+following in your personal settings or in `.anneal/config.toml`.
+
+```toml
+[cargo]
+incremental_tests = true
+shared_test_artifacts = true
+```
+
+For a single run, use `--incremental-tests true --shared-test-artifacts true`
+with a selected debug test in incremental mode. Sharing is experimental and
+off by default. It changes the visible filesystem and has a separate action
+key. The automatic profiles leave it off.
+
+Each compilation starts with an empty directory outside the sandbox.
+After a compiler-cache hit, Anneal can hardlink the exact cached library
+into that directory and create a symlink in `target/debug/deps`. The
+compiler sees the directory as a read-only mount at `/.anneal-test-deps`.
+Only the requested files are present. Once compilation finishes, Anneal
+stops adding links and mounts the directory under a private writable
+OverlayFS layer for the test. Writing through a symlink copies the file
+into that test's temporary layer. The layer and links are discarded on
+exit. Other worktrees can read the same underlying store file throughout.
+
+Use the private default if build scripts write to compiled dependencies,
+or if your project depends on library paths being regular files, link
+counts or particular timestamps. A write to a large shared file during
+testing can consume temporary memory. Cargo sometimes requests the same
+library again because the original timestamp is preserved. The wrapper
+checks the guest-visible bytes against the requested digest on those
+repeat hits. Extra checks and Cargo work can increase latency.
+
+Sharing needs a common local store, hardlink-compatible storage for the
+store and sandbox, and bubblewrap with working `--tmp-overlay` support.
+Anneal probes the mount before use. Unsupported systems keep using private
+files, and filesystems with reflinks keep using clones. Cold compilations
+and ineligible files can still leave private files in the checkpoint.
+The rustc incremental directory remains private in every mode.
+
+`anneal test --json` reports the logical size of newly shared compiler hits
+in `rustc.shared_bytes`. A second lookup of the same mounted file adds a
+hit without counting those bytes twice. See the
+[worktree storage measurements](benchmarks/edit-agents.md#shared-compiler-artifacts).
 
 ## Opting into reuse for tests
 

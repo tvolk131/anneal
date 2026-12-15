@@ -31,6 +31,7 @@ The command sees these guest paths:
 | `/work` | The prepared action working tree. Writable except for ordinary declared inputs, which are overmounted read-only. Inputs explicitly declared as writable are private copies and may be mutated without changing the CAS blob. `PWD` points here or to a subdirectory under it. |
 | `/home/anneal` | Private writable `HOME`. |
 | `/tmp` | Private writable `TMPDIR`. |
+| `/.anneal-test-deps` | Optional [Linux test dependency view](cargo-check.md#sharing-compiled-dependencies-on-linux). Read-only during compilation and privately writable through OverlayFS during testing. |
 | `/dev/shm` | Private writable tmpfs. |
 | `/etc/passwd`, `/etc/group` | Synthetic Anneal-owned account files for UID/GID `1000`; not host `/etc`. |
 | declared toolchain roots | Mounted read-only at their declared absolute paths. |

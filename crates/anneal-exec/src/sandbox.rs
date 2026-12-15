@@ -95,6 +95,8 @@ pub(crate) struct SandboxSpec<'a> {
     pub env: &'a BTreeMap<String, String>,
     /// Optional per-action `RUSTC_WRAPPER` compiler-cache session mount.
     pub rustc_cache: Option<&'a crate::rustc_cache::RustcCacheMount>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub artifact_mount: Option<crate::test_artifacts::Mount<'a>>,
 }
 
 /// Guest working directory as observed inside a sealed sandbox.
@@ -537,6 +539,20 @@ fn wrap(
                 }
             }
 
+            use crate::test_artifacts::{Mount, GUEST_VIEW};
+            match spec.artifact_mount {
+                Some(Mount::Compile(dir)) => {
+                    cmd.arg("--ro-bind").arg(dir).arg(GUEST_VIEW);
+                }
+                Some(Mount::Test(dir)) => {
+                    cmd.arg("--overlay-src")
+                        .arg(dir)
+                        .arg("--tmp-overlay")
+                        .arg(GUEST_VIEW);
+                }
+                None => {}
+            }
+
             if let Some(rc) = spec.rustc_cache {
                 // Mount wrapper binary read-only and the single Unix socket into `/tmp`.
                 cmd.arg("--ro-bind")
@@ -671,6 +687,47 @@ fn ensure_bwrap_works(program: &Path, network_allowed: bool) -> Result<(), Sandb
     probe
         .get_or_init(|| probe_bwrap(program, network_allowed))
         .clone()
+}
+
+/// Check the actual backing filesystem and bubblewrap installation before
+/// committing to guest symlinks. Older kernels and bubblewrap builds simply
+/// keep using the existing private checkpoint implementation.
+pub(crate) fn test_artifact_view(root: &Path) -> Option<tempfile::TempDir> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = root;
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let dir = tempfile::Builder::new()
+            .prefix("compiler-view-")
+            .tempdir_in(root)
+            .ok()?;
+        let program = bwrap_program().ok()?;
+        let output = Command::new(&program)
+            .args([
+                "--die-with-parent",
+                "--unshare-user",
+                "--uid",
+                SANDBOX_UID,
+                "--gid",
+                SANDBOX_GID,
+                "--cap-drop",
+                "ALL",
+                "--ro-bind",
+                "/",
+                "/",
+                "--overlay-src",
+            ])
+            .arg(dir.path())
+            .args(["--tmp-overlay", "/tmp", "--"])
+            .arg(&program)
+            .arg("--version")
+            .output()
+            .ok()?;
+        output.status.success().then_some(dir)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -811,6 +868,69 @@ fn apply_canonical_env(cmd: &mut Command, spec: &SandboxSpec, paths: EnvPaths) {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn shared_library_is_read_only_for_compilation_and_private_for_each_test() {
+        use crate::test_artifacts::Mount;
+        let tmp = tempfile::tempdir().unwrap();
+        let Some(view) = test_artifact_view(tmp.path()) else {
+            assert!(std::env::var_os("ANNEAL_REQUIRE_TEST_OVERLAY").is_none());
+            return;
+        };
+        if !Path::new("/usr/bin/sh").is_file() {
+            return;
+        }
+        let library = view.path().join("lib.rlib");
+        std::fs::write(&library, "original\n").unwrap();
+        let run = |mount, script: &str| {
+            let roots = ["/usr", "/lib", "/lib64"]
+                .map(PathBuf::from)
+                .into_iter()
+                .filter(|p| p.exists())
+                .collect();
+            let runtime =
+                anneal_action::Toolchain::new("sh", "system", vec!["/usr/bin".into()], roots)
+                    .unwrap();
+            let action = Action::builder("view", ["/usr/bin/sh", "-ec", script])
+                .toolchain(runtime)
+                .build();
+            let work = tempfile::tempdir_in(tmp.path()).unwrap();
+            let spec = SandboxSpec {
+                mode: ExecutionMode::Sealed,
+                root: work.path(),
+                cwd: work.path(),
+                home: work.path(),
+                tmp: work.path(),
+                env: action.env(),
+                tree_mounts: &BTreeMap::new(),
+                rustc_cache: None,
+                artifact_mount: Some(mount),
+            };
+            let output = crate::process::run_command(&action, &spec).unwrap();
+            assert_eq!(output.exit_code, 0, "{:?}", output.failure_output);
+            assert_eq!(std::fs::read_to_string(&library).unwrap(), "original\n");
+        };
+        run(
+            Mount::Compile(view.path()),
+            r#"
+            read value < /.anneal-test-deps/lib.rlib
+            test "$value" = original
+            if (echo changed > /.anneal-test-deps/lib.rlib); then exit 1; fi
+        "#,
+        );
+        for _ in 0..2 {
+            run(
+                Mount::Test(view.path()),
+                r#"
+                read value < /.anneal-test-deps/lib.rlib
+                test "$value" = original
+                echo changed > /.anneal-test-deps/lib.rlib
+                read value < /.anneal-test-deps/lib.rlib
+                test "$value" = changed
+            "#,
+            );
+        }
+    }
 
     #[test]
     fn bwrap_resolver_requires_an_executable_on_path() {
