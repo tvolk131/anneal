@@ -42,15 +42,22 @@ const INCREMENTAL: &str = "target/debug/incremental";
 
 /// Bind the filesystem inventory and saved revision to the current compiler
 /// inputs. Only Rust sources may change across an incremental compilation.
-/// rustc owns invalidation within the query graph, never Cargo fingerprints.
-fn stamp(compile: &Action, revision: Digest) -> DigestHasher {
+/// Workspace Cargo fingerprints never cross edits. The optional registry
+/// seed additionally binds the stable path and every declared hidden read.
+fn stamp(compile: &Action, revision: Digest, cwd: &Path) -> DigestHasher {
     let mut hash = DigestHasher::new();
     hash.update(revision.as_bytes());
+    let audited = dependency_inputs(compile);
+    if audited.is_some() {
+        hash.update(cwd.as_os_str().as_encoded_bytes());
+        hash.update(&[0]);
+    }
     hash.update(
         tool_input_digest(compile, |path| {
             path.extension().is_none_or(|ext| ext != "rs")
                 || path.ends_with("build.rs")
                 || path.starts_with("vendor")
+                || audited.as_ref().is_some_and(|inputs| inputs.covers(path))
         })
         .as_bytes(),
     );
@@ -59,6 +66,12 @@ fn stamp(compile: &Action, revision: Digest) -> DigestHasher {
         hash.update(&[0]);
     }
     hash
+}
+
+fn dependency_inputs(compile: &Action) -> Option<crate::rustc_cache::MacroInputs> {
+    compile.env().get("ANNEAL_TEST_DEPENDENCIES")?;
+    compile.env().get("ANNEAL_VENDOR_MACRO_INPUTS")?;
+    crate::rustc_cache::MacroInputs::from_action(compile)
 }
 
 fn restore_linked(compile: &Action, old: &WarmManifest, slot: &Path, cwd: &Path) -> io::Result<()> {
@@ -77,7 +90,12 @@ fn restore_linked(compile: &Action, old: &WarmManifest, slot: &Path, cwd: &Path)
             return Err(io::ErrorKind::InvalidData.into());
         }
         let nanos = u64::try_from(entry.mtime_nanos).map_err(|_| io::ErrorKind::InvalidData)?;
-        fs::File::open(cwd.join(path))?.set_modified(UNIX_EPOCH + Duration::from_nanos(nanos))?;
+        let path = cwd.join(path);
+        let desired = UNIX_EPOCH + Duration::from_nanos(nanos);
+        // Setting even the same mtime invalidates the source inventory's ctime.
+        if path.metadata()?.modified()? != desired {
+            fs::File::open(path)?.set_modified(desired)?;
+        }
     }
     Ok(())
 }
@@ -243,7 +261,7 @@ fn publish(
     let slot = txn.warm_dir();
     let revision = action_digest(compile);
     let (inventory, _) = WarmManifest::private_inventory(&slot)?;
-    let mut hash = stamp(compile, revision);
+    let mut hash = stamp(compile, revision, cwd);
     hash.update(inventory.as_bytes());
     entries.insert(PathBuf::from("target"), hash.finalize());
     entries.insert(PathBuf::from("target/debug"), inventory);
@@ -257,6 +275,7 @@ pub(crate) fn run(
     compile: &Action,
     test: &Action,
     cwd: &Path,
+    native_launch: bool,
     mut execute: impl FnMut(
         &Action,
         Option<crate::test_artifacts::Artifacts>,
@@ -267,7 +286,7 @@ pub(crate) fn run(
     let clean = match &previous {
         Ok(Recovered::Clean(old)) => old.entry(Path::new(INCREMENTAL)).and_then(|revision| {
             let expected = old.entry(Path::new("target"))?;
-            let mut hash = stamp(compile, revision.digest);
+            let mut hash = stamp(compile, revision.digest, cwd);
             if let Some(inventory) = old.entry(Path::new("target/debug")) {
                 let (actual, _) = WarmManifest::private_inventory(&slot).ok()?;
                 if inventory.digest != actual {
@@ -294,6 +313,19 @@ pub(crate) fn run(
             fs::remove_dir_all(cwd.join("target"))?;
         }
     }
+    let cases = test.command().iter().any(|arg| arg == "--");
+    // Custom runners, config includes and alternate target layouts are outside
+    // the registry seed contract. Keep their existing compilation behavior.
+    let audited = native_launch && dependency_inputs(compile).is_some();
+    let sharing = (cases || audited || cfg!(target_os = "linux"))
+        && guard.store().cas().supports_sharing(cwd);
+    let mut dependencies = false;
+    if audited && sharing && clean.is_some() && slot.join("target").is_dir() {
+        dependencies = crate::test_dependencies::restore(&slot, cwd).is_ok();
+        if !dependencies && cwd.join("target").try_exists()? {
+            fs::remove_dir_all(cwd.join("target"))?;
+        }
+    }
     // A broken edit must not poison a previous successful compilation.
     // Clone into the fresh sandbox when cheap. Otherwise consume the old
     // checkpoint transactionally, without copying hundreds of MiB.
@@ -315,8 +347,6 @@ pub(crate) fn run(
     }
     let inc = cwd.join(INCREMENTAL);
     let prior = clean.and_then(|_| sessions(&inc).ok());
-    let cases = test.command().iter().any(|arg| arg == "--");
-    let sharing = (cases || cfg!(target_os = "linux")) && guard.store().cas().supports_sharing(cwd);
     let artifacts = if cfg!(target_os = "linux") && !sharing {
         let view = (compile
             .env()
@@ -330,7 +360,9 @@ pub(crate) fn run(
     };
     let output = execute(compile, artifacts.clone())?;
     let (files, test_view) = artifacts.map(|a| a.finish()).unwrap_or_default();
-    let status = if clean.is_some() {
+    let status = if dependencies {
+        "dependencies"
+    } else if clean.is_some() {
         "incremental"
     } else {
         "cold"
@@ -338,7 +370,7 @@ pub(crate) fn run(
     if output.exit_code != 0 {
         return Ok((output, status));
     }
-    let linked = cases && sharing;
+    let linked = (cases || audited) && sharing;
     // Failure to checkpoint is a missed optimization. The original compiled
     // outputs are still in place and no test output is ever saved.
     let saved = (consumed || txn.begin().is_ok())
@@ -445,23 +477,31 @@ mod tests {
             let warm = guard.warm(&key(&compile));
             let txn = warm.lock();
             let file = cwd.join("target/debug/deps/libapp.rlib");
-            let (_, status) = run(&guard, &txn, &compile, &test, &cwd, |step, artifacts| {
-                if step.command().ends_with(&["--no-run".into()]) {
-                    fs::create_dir_all(cwd.join(INCREMENTAL))?;
-                    fs::create_dir_all(file.parent().unwrap())?;
-                    let bytes = vec![1; 64 * 1024];
-                    fs::write(&file, &bytes)?;
-                    artifacts.unwrap().remember(&file, Digest::of(&bytes));
-                } else {
-                    assert!(file.is_file() && artifacts.is_none());
-                }
-                Ok(CommandOutput {
-                    exit_code: 0,
-                    stdout: vec![],
-                    stderr: vec![],
-                    failure_output: None,
-                })
-            })
+            let (_, status) = run(
+                &guard,
+                &txn,
+                &compile,
+                &test,
+                &cwd,
+                true,
+                |step, artifacts| {
+                    if step.command().ends_with(&["--no-run".into()]) {
+                        fs::create_dir_all(cwd.join(INCREMENTAL))?;
+                        fs::create_dir_all(file.parent().unwrap())?;
+                        let bytes = vec![1; 64 * 1024];
+                        fs::write(&file, &bytes)?;
+                        artifacts.unwrap().remember(&file, Digest::of(&bytes));
+                    } else {
+                        assert!(file.is_file() && artifacts.is_none());
+                    }
+                    Ok(CommandOutput {
+                        exit_code: 0,
+                        stdout: vec![],
+                        stderr: vec![],
+                        failure_output: None,
+                    })
+                },
+            )
             .unwrap();
             assert_eq!(status, "cold");
             assert!(!file.exists());
@@ -511,7 +551,7 @@ mod tests {
             fs::remove_dir_all(&target).unwrap();
             let mut commands = Vec::new();
             let compile = test.without_run_arguments("--no-run");
-            let (out, status) = run(&guard, &txn, &compile, &test, &cwd, |step, _| {
+            let (out, status) = run(&guard, &txn, &compile, &test, &cwd, true, |step, _| {
                 let building = step.command().ends_with(&["--no-run".into()]);
                 commands.push(building);
                 if building {

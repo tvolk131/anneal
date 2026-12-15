@@ -42,6 +42,7 @@ cargo_workspace(
                 ("git_sources", "Default empty. Maps Cargo.lock git+...#<commit> keys to {url, sha256} pins."),
                 ("proc_macro_inputs", "Default unset. Staged paths for all proc-macros; excl. vendor_proc_macro_inputs."),
                 ("vendor_proc_macro_inputs", "Default unset. Staged paths for vendored proc-macros; excl. proc_macro_inputs."),
+                ("reuse_test_dependencies", "Default false. Reuse private registry builds on incremental test edits with filesystem clones. Requires vendor_proc_macro_inputs covering build script reads too."),
                 ("native_libs", "Default []. Native-lib toolchain keys mounted on compile and unit test-run."),
                 ("features", "Default []. Cargo --features names; cannot combine with all_features = True."),
                 ("all_features", "Default False. Passes --all-features; cannot combine with features/no_default_features."),

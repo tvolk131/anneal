@@ -236,7 +236,10 @@ dependency digests, exact sandbox paths, declared inputs, non-Rust files,
 toolchains and environment. It verifies stored content hashes before reuse.
 These entries and their lookup manifests stay off remote caches. Workspace
 consumers, test executables and build scripts are outside this optimization.
-Build scripts still run with fresh Cargo fingerprints on source edits.
+By default build scripts still run with fresh Cargo fingerprints on source
+edits. The separate [`reuse_test_dependencies` option](cargo-check.md#reusing-registry-builds-between-edits)
+extends the audit to registry build scripts and allows Cargo to reuse
+their outputs. Workspace fingerprints still start fresh on edits.
 Omitting the declaration or using the broader `proc_macro_inputs` keeps
 full macro tracking for selected tests. An explicit verification run bypasses
 both the saved verdict and compiler state and runs the test once from clean

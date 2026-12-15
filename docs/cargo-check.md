@@ -96,8 +96,10 @@ anneal test -v '//:rust[test:unit:api-server]' --case tests::rejects_empty_reque
 Check that the test actually ran. A fully cached invocation only reports
 front-end time. For an executed test, `materialize` includes preparing
 dependencies, `run` includes compilation and the test itself, and `teardown`
-includes removing the sandbox. Actions may overlap. The normal JSON report
-and `--write-timings` sharding format stay unchanged.
+includes removing the sandbox. Actions may overlap. Use `-v --json` to get
+`actions[].cargo_test` on executed incremental selectors, including the state,
+direct-launch flag and phase durations in milliseconds. The normal JSON
+report and `--write-timings` sharding format stay unchanged.
 
 ## Incremental compilation for selected tests
 
@@ -160,12 +162,13 @@ A test result cache hit skips the entire execution and contributes no compiler h
 | --- | --- |
 | `cold` | No previous compilation. An edit to a manifest, lockfile, build script, non-Rust fixture, toolchain or configuration starts here. |
 | `incremental` | Rustc's query and code generation cache. Cargo starts with fresh fingerprints and relinks changed code. |
+| `dependencies` | A private copy of audited registry dependencies alongside rustc's incremental state. Cargo starts with fresh workspace fingerprints. |
 | `linked` | A private copy of the compiled target after an exact match on all compiler inputs. Cargo still checks freshness and runs the requested case. |
 | `checkpoint skipped` | Anneal could not store the compiler state. The test still runs. |
 
 Case switching benefits most on clone-capable filesystems. When running
 `--case` there, Anneal also saves a private copy of the linked target.
-Changing even one source file rules out reuse of that linked copy. With
+Changing even one source file rules out reuse of that test executable. With
 `reuse_vendor`, macOS can reuse the vendor tree independently. On Linux the
 selected compiler checkpoint takes precedence over importing a build target.
 
@@ -196,6 +199,44 @@ Incremental outputs can differ byte-for-byte from clean compilations. The
 checkpoint stays local and Anneal caps the test verdict at the local cache
 tier. Use hermetic tests for clean verification. See the
 [measurements](benchmarks/test-seed.md#incremental-compilation-and-case-switching).
+
+### Reusing registry builds between edits
+
+For repeated edits to a selected debug test, an audited project can opt in
+to keeping Cargo's registry dependencies in the private checkpoint. This
+requires a filesystem with copy-on-write clones and the native test runner.
+The setting defaults to false.
+
+```python
+cargo_workspace(
+    name = "rust",
+    incremental_tests = True,
+    vendor_proc_macro_inputs = [],
+    reuse_test_dependencies = True,
+)
+```
+
+**Audit the extra inputs first.** With this option, the list must cover
+every additional workspace file read while building registry dependencies,
+including reads by build scripts and procedural macros. An empty list
+asserts that there are none. Missing inputs can produce stale results.
+Leave the option off if those reads cannot be enumerated. For a clean run
+use `--exec-mode hermetic`.
+
+Anneal checks the private pre-test inventory, sandbox path, command,
+toolchains, environment, vendor tree, manifests, lockfile, non-Rust files,
+`build.rs` files and declared inputs. On an ordinary Rust edit it clones
+the target and discards workspace fingerprints, build outputs and the test
+executable before invoking Cargo. Cargo still checks dependency freshness.
+The edited workspace recompiles even if a file keeps its size and timestamp.
+The test runs in a writable sandbox after checkpoint publication.
+
+The optimization supports crates.io packages supplied by Anneal or a
+committed vendor directory. Git sources, ambiguous package names, registry
+dependencies on path packages, unsupported layouts and failed clones fall
+back to normal compilation. A saved target costs additional disk space per
+selected binary, including runs without `--case`. Use
+[`cache.test_max_size`](retention.md) to bound it.
 
 ### Source directories between edits
 

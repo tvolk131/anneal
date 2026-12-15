@@ -4,8 +4,8 @@ On a busy 14-core Mac, native Cargo finished the small warm edit workload
 faster at all three concurrency levels. At ten worktrees, the median time
 to finish a batch was **1.80 s for Cargo and 5.18 s for Anneal** at its
 fastest tested setting. Anneal still hit 44 of 45 compiler requests per
-worker. The next performance question is where the time goes between
-a source edit and the start of the selected test.
+worker. The [warm edit follow-up](warm-edits.md) measures the cost of
+those hits and compares two ways to reduce repeated work.
 
 The [90 records](concurrent-edits.jsonl) include six initial builds, 60 warm
 batches and 24 mixed-verdict batches. The workload used isolated Git worktrees

@@ -2,6 +2,7 @@
 
 The December 15 studies cover [native verification on FastAPI and ipywidgets](native-checks.md),
 [Cargo and Anneal test edits](concurrent-edits.md),
+[warm selected-test optimizations](warm-edits.md),
 [concurrent polyglot releases](polyglot-agents.md) and
 [cancellation, retention and recovery](concurrent-recovery.md).
 

@@ -189,24 +189,31 @@ fn cargo_workspace_builds_hermetically_and_caches() {
 }
 
 #[test]
-fn vendor_macro_inputs_must_name_staged_files() {
-    let tmp = cargo_fixture_build(
-        r#"cargo_workspace(name = "ws", vendor_proc_macro_inputs = ["scheam.txt"])"#,
-    );
-    let root = tmp.path();
-    let registry = builtin_rules();
-    let graph = load_package(root, "ws", &registry).unwrap();
-    let cfg = config(OptLevel::Debug);
-    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
-    let error = Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
-        .with_host_toolchains(std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none())
-        .analyze(&anneal_core::Label::parse("//ws:ws").unwrap())
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("vendor_proc_macro_inputs") && error.contains("scheam.txt"),
-        "{error}"
-    );
+fn vendor_reuse_requires_an_explicit_audit_of_staged_files() {
+    for (attrs, expected) in [
+        (r#"vendor_proc_macro_inputs = ["scheam.txt"]"#, "scheam.txt"),
+        ("reuse_test_dependencies = True", "reuse_test_dependencies"),
+        (
+            "reuse_test_dependencies = True, proc_macro_inputs = []",
+            "reuse_test_dependencies",
+        ),
+    ] {
+        let tmp = cargo_fixture_build(&format!(r#"cargo_workspace(name = "ws", {attrs})"#));
+        let root = tmp.path();
+        let registry = builtin_rules();
+        let graph = load_package(root, "ws", &registry).unwrap();
+        let cfg = config(OptLevel::Debug);
+        let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+        let error = Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+            .with_host_toolchains(std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none())
+            .analyze(&anneal_core::Label::parse("//ws:ws").unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("vendor_proc_macro_inputs") && error.contains(expected),
+            "{error}"
+        );
+    }
 }
 
 #[test]

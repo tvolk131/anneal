@@ -44,7 +44,7 @@ pub(crate) fn locked_exec(
         .lock()
         .map_err(|e| format!("acquiring workspace lock: {e}"))?;
     let mut exec = LocalExecutor::with_store_guard(store.clone(), guard.clone());
-    if opts.test.write_timings.is_some() || (opts.verbose && !opts.json) {
+    if opts.test.write_timings.is_some() || opts.verbose {
         exec = exec.record_timings();
     }
     if let Some(j) = opts.machine_jobs {
@@ -246,7 +246,14 @@ pub fn build(
         );
     }
     if opts.json {
-        return Ok(json_results(&pipeline.exec, &actions, &results, false, &[]));
+        return Ok(json_results(
+            &pipeline.exec,
+            &actions,
+            &results,
+            false,
+            &[],
+            &[],
+        ));
     }
     if opts.verbose {
         print_phase_timings(&pipeline.exec.take_timings(), frontend);
@@ -410,7 +417,7 @@ fn build_pattern(
     observer.flush();
     products.record(&store, &actions, &results);
     if opts.json {
-        return Ok(json_results(&exec, &actions, &results, false, &[]));
+        return Ok(json_results(&exec, &actions, &results, false, &[], &[]));
     }
     if opts.verbose {
         print_phase_timings(&exec.take_timings(), frontend);
@@ -615,6 +622,7 @@ pub fn test(
             &results,
             true,
             &pipeline.warnings,
+            if opts.verbose { &timings } else { &[] },
         ));
     }
     print_warnings(&pipeline.warnings);
@@ -820,7 +828,14 @@ fn test_targets(
     let timings = exec.take_timings();
     opts.test.write(&timings, &actions)?;
     if opts.json {
-        return Ok(json_results(&exec, &actions, &results, true, &warnings));
+        return Ok(json_results(
+            &exec,
+            &actions,
+            &results,
+            true,
+            &warnings,
+            if opts.verbose { &timings } else { &[] },
+        ));
     }
     print_warnings(&warnings);
     if opts.verbose {
@@ -1178,10 +1193,32 @@ fn json_results(
     results: &[ActionResult],
     tests: bool,
     warnings: &[serde_json::Value],
+    timings: &[PhaseTimings],
 ) -> i32 {
     let mut report = results_report(exec, actions, results, tests);
     if tests {
         report["warnings"] = serde_json::json!(warnings);
+    }
+    if !timings.is_empty() {
+        let by_action: BTreeMap<_, _> = timings
+            .iter()
+            .filter(|t| t.test_compile.is_some())
+            .map(|t| (t.action.as_str(), t))
+            .collect();
+        for row in report["actions"].as_array_mut().unwrap() {
+            if let Some(t) = row["action"].as_str().and_then(|name| by_action.get(name)) {
+                row["cargo_test"] = serde_json::json!({
+                    "state": t.test_compile,
+                    "direct": t.direct_test,
+                    "materialize_ms": t.materialize.as_millis(),
+                    "compile_ms": t.cargo_compile.as_millis(),
+                    "checkpoint_ms": t.run.saturating_sub(t.cargo_compile + t.cargo_test).as_millis(),
+                    "test_ms": t.cargo_test.as_millis(),
+                    "teardown_ms": t.teardown.as_millis(),
+                    "total_ms": t.total.as_millis(),
+                });
+            }
+        }
     }
     println!("{report}");
     i32::from(report["ok"] != true)

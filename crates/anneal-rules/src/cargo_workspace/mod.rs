@@ -85,6 +85,7 @@ const FETCH_IGNORED_DIRS: &[&str] = &["target", ".git", ".anneal", ".cargo"];
 const SCHEMA: &[AttrSchema] = &[
     AttrSchema::optional("warm_tests", AttrType::Bool),
     AttrSchema::optional("incremental_tests", AttrType::Bool),
+    AttrSchema::optional("reuse_test_dependencies", AttrType::Bool),
     AttrSchema::optional("data", AttrType::LabelOrMap),
     AttrSchema::optional("git_sources", AttrType::Dict),
     AttrSchema::optional("proc_macro_inputs", AttrType::StringList),
@@ -189,6 +190,7 @@ impl Rule for CargoWorkspace {
             "ANNEAL_CARGO_BUILD_EPOCH",
             "ANNEAL_TEST_VENDOR",
             "ANNEAL_TEST_VENDOR_LIBS",
+            "ANNEAL_TEST_DEPENDENCIES",
             "ANNEAL_TEST_SEED",
             "ANNEAL_INCREMENTAL_TEST",
             "ANNEAL_TEST_LAUNCH_VERSION",
@@ -291,6 +293,15 @@ impl Rule for CargoWorkspace {
                 .map_err(|error| RuleError::Message(format!("{attr}: {error}")))?;
             env.insert(key.to_owned(), encoded);
         }
+        let reuse_dependencies = ctx
+            .attrs()
+            .bool_opt("reuse_test_dependencies")?
+            .unwrap_or(false);
+        if reuse_dependencies && !env.contains_key("ANNEAL_VENDOR_MACRO_INPUTS") {
+            return Err(RuleError::Message(
+                "cargo_workspace: reuse_test_dependencies requires vendor_proc_macro_inputs covering all additional workspace files read by registry dependencies, including build scripts".into(),
+            ));
+        }
         // Dependencies have separate graph edges and cache keys. The merged
         // config belongs to this workspace and never enters an unpack key.
         let mut actions = Vec::new();
@@ -367,6 +378,8 @@ impl Rule for CargoWorkspace {
             && options.reuse_vendor.unwrap_or(warm_tests)
             && cfg!(target_os = "macos")
             && !vendor.is_empty();
+        let reuse_dependencies = reuse_dependencies
+            && (!vendor.is_empty() || sources.iter().any(|a| a.path.starts_with("vendor")));
         let test_action = |name, command| {
             workspace_action(name, command)
                 .mutate_state_opt(target_state.as_ref().filter(|_| seed_tests))
@@ -390,10 +403,13 @@ impl Rule for CargoWorkspace {
                             builder
                         };
                     let builder = if incremental_test {
-                        let builder = builder
+                        let mut builder = builder
                             .env("CARGO_INCREMENTAL", "1")
                             .env("ANNEAL_INCREMENTAL_TEST", "1")
                             .env("ANNEAL_TEST_LAUNCH_VERSION", "1");
+                        if reuse_dependencies {
+                            builder = builder.env("ANNEAL_TEST_DEPENDENCIES", "1");
+                        }
                         if cfg!(target_os = "linux") && options.shared_test_artifacts {
                             builder.env("ANNEAL_SHARED_TEST_ARTIFACTS", "1")
                         } else {

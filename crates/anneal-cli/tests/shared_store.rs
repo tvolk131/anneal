@@ -659,3 +659,96 @@ fn mach_o_debug_results_stay_in_their_checkout_while_portable_builds_share() {
         fs::read(b.join("app")).unwrap()
     );
 }
+
+#[test]
+fn selected_test_reuses_only_audited_registry_dependencies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let store = tmp.path().join("store");
+    make_rust_repo(&root, "app", "app");
+    let app = root.join("app");
+    fs::write(
+        app.join("BUILD"),
+        r#"cargo_workspace(name="ws", incremental_tests=True,
+        vendor_proc_macro_inputs=["hidden.rs"], reuse_test_dependencies=True)"#,
+    )
+    .unwrap();
+    // Neither script tells Cargo about its extra input. Only the registry
+    // script needs a declaration: workspace scripts must run on every edit.
+    for (dir, input) in [("", "value.rs"), ("vendor/shared_core", "../../hidden.rs")] {
+        fs::write(
+            app.join(dir).join("build.rs"),
+            format!(
+                r#"fn main() {{
+            println!("cargo:rerun-if-changed=build.rs");
+            println!("cargo:rustc-env=VALUE={{}}", std::fs::read_to_string("{input}").unwrap());
+        }}"#
+            ),
+        )
+        .unwrap();
+    }
+    fs::write(
+        app.join("vendor/shared_core/src/lib.rs"),
+        r#"pub const READ: &str = env!("VALUE");"#,
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/main.rs"),
+        r#"
+        fn main() {}
+        #[test] fn edited() {
+            assert_eq!(env!("VALUE"), "1", "workspace script");
+            assert_eq!(shared_core::READ, "A", "registry script");
+            for entry in std::fs::read_dir("target/debug/deps").unwrap().flatten() {
+                if entry.file_name().to_string_lossy().starts_with("libshared_core-") {
+                    std::fs::write(entry.path(), "test mutation").unwrap();
+                }
+            }
+        }
+    "#,
+    )
+    .unwrap();
+    let invoke = |value: &str, hidden: &str, case: bool, failure: Option<&str>| {
+        fs::write(app.join("value.rs"), value).unwrap();
+        fs::write(app.join("hidden.rs"), hidden).unwrap();
+        let mut args = vec![
+            "test",
+            "//app:ws[test:bin:app:app]",
+            "--exec-mode",
+            "incremental",
+            "--json",
+            "-v",
+        ];
+        if case {
+            args.extend(["--case", "edited"]);
+        }
+        let output = anneal_with_shared_store(&root, &store, &args);
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(failure.is_some())),
+            "{output:?}"
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let test = &report["actions"][0];
+        assert_eq!(test["cache"], "none", "{report}");
+        if let Some(needle) = failure {
+            assert!(
+                test["message"].as_str().unwrap().contains(needle),
+                "{report}"
+            );
+        }
+        test["cargo_test"]["state"].as_str().unwrap().to_owned()
+    };
+    let cloned =
+        cow_core::probe_cow_support(tmp.path(), tmp.path()).unwrap() == cow_core::CloneKind::Cloned;
+    let edited = if cloned {
+        "dependencies"
+    } else {
+        "incremental"
+    };
+    assert_eq!(invoke("1", "A", false, None), "cold");
+    assert_eq!(invoke("2", "A", true, Some("workspace script")), edited);
+    // Revert the bytes and switch the case filter to avoid a verdict hit.
+    assert_eq!(invoke("1", "A", true, None), edited);
+    assert_eq!(invoke("1", "B", true, Some("registry script")), "cold");
+}

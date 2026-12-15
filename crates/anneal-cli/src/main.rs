@@ -635,8 +635,9 @@ fn run(cli: Cli) -> Result<i32, String> {
     opts.json = cli.command.json();
     if let Command::Test { selection, .. } = &cli.command {
         opts.test = selection.clone();
-    }
-    if opts.json {
+        // Verbose test JSON includes structured phase timings. The progress
+        // observer independently suppresses human-readable output in JSON.
+    } else if opts.json {
         opts.verbose = false;
     }
     match cli.command {

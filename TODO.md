@@ -10,8 +10,9 @@
 
 - [ ] Repeat the [3–10 worker edit study](docs/benchmarks/concurrent-edits.md)
       on a dedicated host with disk queue telemetry and matched cold-start order.
-- [ ] Profile warm selected-test overhead at ten workers. Separate sandbox setup,
-      compiler wrapper and cache lookup costs from native execution.
+- [ ] Extend the [warm edit profile](docs/benchmarks/warm-edits.md) to large Cargo
+      workspaces. Split sandbox and Cargo startup, workspace build scripts, linking
+      and private checkpoint walks. Compare clone-capable and copying filesystems.
 - [ ] Extend the [multi-worktree recovery tests](docs/benchmarks/concurrent-recovery.md)
       to sustained Cargo builds, compiler slot cancellation and warm tree retention.
 - [ ] Investigate cold-start contention at ten workers in the

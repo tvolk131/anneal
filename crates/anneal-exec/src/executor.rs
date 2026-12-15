@@ -1089,6 +1089,7 @@ impl LocalExecutor {
                 compile,
                 action,
                 &prepared.cwd,
+                launch.is_some(),
                 |step, artifacts| {
                     let start = Instant::now();
                     let compiling = std::ptr::eq(step, compile);

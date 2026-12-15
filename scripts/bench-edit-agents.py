@@ -344,6 +344,8 @@ def verify_and_parse(
     row = dict(report.get("rustc") or {})
     if not row or row.get("hits") is None:
         raise RuntimeError(f"missing compiler telemetry in {tree}")
+    if "cargo_test" in tests[0]:
+        row["cargo_test"] = tests[0]["cargo_test"]
     row["executed"] = sum(a.get("cache") == "none" for a in actions)
     row["action_local_hits"] = int(
         summary.get("local_hits", sum(a.get("cache") == "local" for a in actions))
@@ -846,6 +848,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Declare the fixture's empty vendor macro input list",
     )
     parser.add_argument(
+        "--reuse-test-dependencies",
+        action="store_true",
+        help="Opt into audited registry checkpoints and require them on every timed Anneal edit",
+    )
+    parser.add_argument(
         "--require-vendor-hits",
         action="store_true",
         help="Fail if any timed Anneal edit misses all vendor macro consumer libraries",
@@ -914,6 +921,11 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.require_vendor_hits and (not args.declared or "anneal" not in args.tools):
         parser.error("--require-vendor-hits requires --declared and the anneal tool")
+    if args.reuse_test_dependencies and (
+        not args.declared or "anneal" not in args.tools
+        or args.require_vendor_hits or args.require_private_reuse or args.require_shared_artifacts
+    ):
+        parser.error("--reuse-test-dependencies needs --declared and anneal without compiler-hit requirements")
 
     if args.require_private_reuse and "anneal" not in args.tools:
         parser.error("--require-private-reuse requires the anneal tool")
@@ -961,6 +973,7 @@ def main(argv: list[str] | None = None) -> None:
         "--case",
         "changed",
         "--json",
+        "-v",
         "--exec-mode",
         "incremental",
         "--incremental-tests",
@@ -993,6 +1006,8 @@ def main(argv: list[str] | None = None) -> None:
             out_fh = stack.enter_context(out_path.open("w", encoding="utf-8"))
 
         def emit(record: dict) -> None:
+            if record["tool"] == "anneal" and args.reuse_test_dependencies:
+                record["reuse_test_dependencies"] = True
             line = json.dumps(record)
             if out_fh is not None:
                 out_fh.write(line + "\n")
@@ -1032,6 +1047,10 @@ def main(argv: list[str] | None = None) -> None:
             trees_by_tool[tool] = trees
             base_lib[tool] = (trees[0] / "src/lib.rs").read_text(encoding="utf-8")
             for tree in trees:
+                if tool == "anneal" and args.reuse_test_dependencies:
+                    (tree / "BUILD").write_text(
+                        'cargo_workspace(name="ws", vendor_proc_macro_inputs=[], reuse_test_dependencies=True)\n'
+                    )
                 apply_edit(tree, base_lib[tool], f"prime-{tree.name}")
             seed_info = seed_cargo_home(
                 trees[0] / "Cargo.lock", source_cargo_home, tmp / f"{tool}-cargo-home"
@@ -1191,6 +1210,10 @@ def main(argv: list[str] | None = None) -> None:
                     for job in metrics["jobs"]:
                         if not job.get("vendor_test_hits"):
                             raise RuntimeError(f"no vendor library reuse in {job}")
+                if tool == "anneal" and args.reuse_test_dependencies:
+                    for job in metrics["jobs"]:
+                        if job.get("cargo_test", {}).get("state") != "dependencies":
+                            raise RuntimeError(f"missing registry checkpoint in {job}")
                 emit(
                     {
                         "schema_version": SCHEMA_VERSION,

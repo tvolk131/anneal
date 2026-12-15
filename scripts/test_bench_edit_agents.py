@@ -354,6 +354,14 @@ class OfflineSeedingTests(unittest.TestCase):
 
 
 class VerificationAndConflictTests(unittest.TestCase):
+    def test_registry_seed_can_skip_all_compiler_lookups(self):
+        report = json.loads(_anneal_pass_json(hits=0, misses=0, vendor_hits=0))
+        phases = {"state": "dependencies", "direct": True, "checkpoint_ms": 42}
+        report["actions"][1]["cargo_test"] = phases
+        job = bench.verify_and_parse("anneal", Path("alpha"), json.dumps(report), "")
+        self.assertEqual(job["cargo_test"], phases)
+        self.assertIsNone(bench.aggregate_cache_telemetry("anneal", [job])["rustc_hit_rate"])
+
     def test_verify_cargo_pass_and_conflict_fail(self):
         tree = Path("/tmp/alpha")
         pass_row = bench.verify_and_parse(
@@ -623,6 +631,31 @@ class CliCompatibilityTests(unittest.TestCase):
 
 
 class SavedConcurrentEditsJsonlTests(unittest.TestCase):
+    def test_saved_warm_edits_executed_and_flipped_each_test(self):
+        path = ROOT / "docs" / "benchmarks" / "warm-edits.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        self.assertEqual(len(rows), 70)
+        flips = {}
+        for row in rows:
+            self.assertEqual(len(row["jobs"]), row["agents"])
+            for job in row["jobs"]:
+                self.assertTrue(job["result_verified"])
+                if row["phase"] == "conflict_verify":
+                    key = row["variant"], row["tool"], row["agents"], job["agent"]
+                    flips.setdefault(key, []).append(job["observed_outcome"])
+                    if job["observed_outcome"] == "fail":
+                        self.assertEqual(len(job["verified_tokens"]), 2)
+                if row["tool"] == "anneal":
+                    self.assertEqual(job["executed"], 1)
+                    if row["variant"] == "registry":
+                        self.assertEqual(job["cargo_test"]["state"], "dependencies")
+                        self.assertEqual((row["rustc_hits"], row["rustc_misses"]), (0, 0))
+                    else:
+                        self.assertGreater(job["vendor_test_hits"], 0)
+        self.assertEqual(len(flips), 65)
+        for outcomes in flips.values():
+            self.assertEqual(sorted(outcomes), ["fail", "pass"])
+
     def test_saved_concurrent_edits_jsonl_schema_and_invariants(self):
         jsonl_path = ROOT / "docs" / "benchmarks" / "concurrent-edits.jsonl"
         self.assertTrue(jsonl_path.is_file(), f"missing {jsonl_path}")

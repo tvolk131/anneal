@@ -30,7 +30,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
-#[cfg(test)]
+#[cfg(any(test, target_os = "macos"))]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -41,13 +41,54 @@ use anneal_store::WarmManifest;
 /// Copy a Cargo target without sharing writable inodes or following links.
 /// Preserve fingerprint mtimes even on filesystems without reflinks.
 pub(crate) fn copy_private(source: &Path, dest: &Path) -> io::Result<()> {
-    copy_tree(source, dest, true)
+    private_tree(source, dest, true)
 }
 
 /// Preserve the last successful checkpoint only when every file can be
 /// cloned. Falling back to copying a large rustc query graph is too costly.
 pub(crate) fn clone_private(source: &Path, dest: &Path) -> io::Result<()> {
-    copy_tree(source, dest, false)
+    private_tree(source, dest, false)
+}
+
+fn private_tree(source: &Path, dest: &Path, allow_copy: bool) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    if source.symlink_metadata()?.is_dir() && clone_directory(source, dest)? {
+        return validate_clone(source, dest, 0);
+    }
+    copy_tree(source, dest, allow_copy)
+}
+
+// APFS can clone a complete Cargo target in one syscall. A failed clone
+// leaves the destination absent, so other volumes can use the file path.
+#[cfg(target_os = "macos")]
+fn clone_directory(source: &Path, dest: &Path) -> io::Result<bool> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let src = CString::new(source.as_os_str().as_bytes())?;
+    let dst = CString::new(dest.as_os_str().as_bytes())?;
+    const CLONE_NOFOLLOW: u32 = 1;
+    // SAFETY: both NUL-terminated paths live through this synchronous call.
+    Ok(unsafe { libc::clonefile(src.as_ptr(), dst.as_ptr(), CLONE_NOFOLLOW) } == 0)
+}
+
+// clonefile copies symlinks as links and changes nonempty directory mtimes.
+// Reject anything the portable copy would reject before exposing the clone.
+#[cfg(target_os = "macos")]
+fn validate_clone(source: &Path, dest: &Path, depth: usize) -> io::Result<()> {
+    if depth > 128 || !dest.symlink_metadata()?.is_dir() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    for entry in fs::read_dir(dest)? {
+        let entry = entry?;
+        let meta = entry.metadata()?;
+        if meta.is_dir() {
+            validate_clone(&source.join(entry.file_name()), &entry.path(), depth + 1)?;
+        } else if !meta.is_file() || meta.nlink() != 1 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+    }
+    fs::File::open(dest)?.set_modified(source.symlink_metadata()?.modified()?)
 }
 
 fn copy_tree(source: &Path, dest: &Path, allow_copy: bool) -> io::Result<()> {
@@ -209,6 +250,32 @@ mod tests {
 
     fn mtime(p: &Path) -> SystemTime {
         fs::metadata(p).unwrap().modified().unwrap()
+    }
+
+    #[test]
+    fn private_tree_preserves_times_and_breaks_aliases_without_following_links() {
+        let (_tmp, _, cwd) = setup();
+        let src = cwd.join("source");
+        let dest = cwd.join("dest");
+        fs::create_dir_all(src.join("deps")).unwrap();
+        let file = src.join("deps/file");
+        fs::write(&file, b"original").unwrap();
+        fs::hard_link(&file, src.join("alias")).unwrap();
+        for path in [&file, &src.join("deps"), &src] {
+            fs::File::open(path)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(100))
+                .unwrap();
+        }
+        copy_private(&src, &dest).unwrap();
+        for path in ["", "deps", "deps/file"] {
+            assert_eq!(mtime(&src.join(path)), mtime(&dest.join(path)));
+        }
+        fs::write(dest.join("deps/file"), b"changed").unwrap();
+        assert_eq!(fs::read(file).unwrap(), b"original");
+        assert_eq!(fs::read(dest.join("alias")).unwrap(), b"original");
+        std::os::unix::fs::symlink(&dest, src.join("deps/link")).unwrap();
+        assert!(copy_private(&src, &cwd.join("bad")).is_err());
     }
 
     fn inode(p: &Path) -> u64 {

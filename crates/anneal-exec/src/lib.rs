@@ -64,6 +64,7 @@ mod scheduler;
 mod staging;
 mod test_artifacts;
 mod test_compile;
+mod test_dependencies;
 mod test_launch;
 mod test_sources;
 mod test_vendor;
