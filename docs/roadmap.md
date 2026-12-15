@@ -4,62 +4,49 @@
 > The [README feature matrix](../README.md#current-implementation-status) is the authoritative
 > account of what works today.
 
-Anneal's roadmap is organized by confidence boundary rather than version number. A capability
-moves forward when its prerequisites and correctness tests exist, not merely when its design is
-written down.
-
 ## Now — the current product
 
-Anneal currently provides a usable pre-1.0 polyglot build system:
+Anneal provides a pre-1.0 polyglot build system with these capabilities.
 
-- an explicit target and action graph across Cargo, pnpm, Nickel, and generic rules, composable
-  through Starlark `.bzl` macros (`load()`);
-- generated file and directory-tree (`out_dirs` / `output_dirs`) routing between native-tool
-  boundaries;
-- explicit worktree materialization (`anneal materialize`) for generated inputs needed by IDEs
-  or unwrapped tools;
-- sandboxed actions with Linux `Enforced` (`bwrap`) and macOS `LoudBestEffort` (Seatbelt)
-  grades, plus process-group signal cancellation and actionable sandbox-denial hints;
-- a crash-safe local store (`anneal-store`) with `anneal cache stats` and pointer-first
-  mark-and-sweep `anneal cache gc`;
-- a trust-enforced HTTP remote cache (`--remote-cache`, `Promotable`-only upload, SHA-256
-  verify-before-admit, `--require-enforced` provenance floor, fail-open);
-- immutable Cargo package trees, private warm `target/` directories and phase-separated pnpm `node_modules` state;
-- focus-cone execution based on local Git status;
-- `anneal run`, `anneal test --base`, `anneal affected --base --explain --format json`, and
-  `anneal why [--all]`;
-- three-tier toolchains: Nix manifest, workspace `anneal.toml` SHA-256 pinned archives/local
-  roots, and explicit local-only `--host-toolchains`, plus native SHA-256/SHA-512 fixed-output
-  downloads.
+- Native Cargo, pnpm, Python and Nickel tools run inside a shared target and
+  action graph. Starlark macros compose rules, including the
+  [Protobuf and gRPC example](protobuf.md).
+- Generated files and directories flow between rules. `anneal materialize`
+  exports inputs for IDEs and native tools. [Staging](stage.md) makes
+  generated manifests and lockfiles available to the next analysis.
+- Worktrees share verified Cargo packages, [pinned Git archives](cargo-git.md),
+  [pnpm packages](pnpm-sharing.md) and eligible compiler outputs. Each keeps
+  its own writable state. [Shared budgets](agents-and-ci.md) and
+  [automatic retention](retention.md) are opt-in.
+- [First-run setup](onboarding.md), [verification plans](plan.md),
+  [targeted Cargo tests](cargo-check.md), [sharding](sharding.md), `check`, `doctor`
+  and [build explanations](explain.md) support local and CI workflows.
+- Linux uses Bubblewrap and macOS uses Seatbelt with different enforcement
+  grades. The local store supports crash recovery, inspection and garbage
+  collection. HTTP and GitHub Actions caches verify digests before admission.
+- Toolchains come from the Nix manifest, pinned workspace toolchains, or
+  explicit local-only host discovery.
 
-The current product is pre-1.0. Remaining hardening, benchmark, and ecosystem-completeness work
-is tracked in [`TODO.md`](../TODO.md). Ordinary builds execute the demanded action subgraph.
+The [backlog](../TODO.md) tracks remaining hardening and ecosystem work.
 
 ## Next — production confidence
 
-The next stage is about making the existing promise boring and dependable, not expanding the
-surface area.
-
 ### Cache and state correctness
 
-- Complete action identity, including declared output mappings.
-- File-digest memoization robust to same-size/same-mtime replacement.
-- Explicit generic-action cacheability policy.
-- Collision-resistant persistent-state owner identity.
-- Broader warm-versus-cold neutrality verification.
+- Broaden comparisons of cold builds and warm builds after dependency edits.
+- Exercise conflicting worktree inputs and interrupted producers at scale.
+- Verify additional compiler and linker configurations against native builds.
 
 ### Operational completeness
 
-- Store inspection, retention, and garbage collection.
-- Demand-driven action pruning.
-- Process-level interruption and concurrency tests.
-- Stable, actionable diagnostics.
-- Complete subprocess coverage for generated-file materialization.
+- Measure peak memory, disk pressure and scheduling fairness across agents.
+- Exercise retention over long-running workloads and many short-lived worktrees.
+- Expand structured diagnostics for native tool and sandbox failures.
 
 ### Adoption
 
 - A toolchain story that does not require adopters to understand the internal Nix manifest.
-- Honest onboarding based on configuration Anneal can produce and execute today.
+- Extend project detection to deeper layouts and more dependency sources.
 - Better current-rule reference documentation and examples.
 
 ### Performance contract
@@ -81,8 +68,7 @@ These capabilities are plausible extensions, but are not required to validate th
 
 The baseline content-addressed HTTP remote cache (`--remote-cache`, `Promotable`-only upload,
 SHA-256 verification before local CAS admission, enforcement-floor gating, and fail-open
-resilience) is implemented. Additional transports (S3-compatible / GitHub Actions cache) and
-portable ecosystem stores remain future extensions.
+resilience) is implemented. GitHub Actions Cache v2 is available. S3-compatible transports and portable ecosystem stores remain future extensions.
 
 See [`proposals/remote-cache.md`](proposals/remote-cache.md).
 
@@ -103,7 +89,7 @@ See [`proposals/linux-vm.md`](proposals/linux-vm.md).
 
 ### Additional graph capabilities
 
-- Staged analysis for generated manifests that shape the target graph.
+- Automatic re-analysis of generated manifests within one command.
 - Dynamic tree artifacts.
 - Portable Cargo and pnpm ecosystem stores.
 - Additional first-party rules, including the

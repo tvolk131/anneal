@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "proto-gen"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "proto-gen"
+test = false
+
+[dependencies]
+protox = "0.10"
+tonic-prost-build = { version = "0.14", default-features = false }

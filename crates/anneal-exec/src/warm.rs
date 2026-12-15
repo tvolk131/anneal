@@ -36,6 +36,24 @@ use anneal_cas::Cas;
 use anneal_core::Digest;
 use anneal_store::WarmManifest;
 
+/// Copy a Cargo target without sharing writable inodes or following links.
+/// Preserve fingerprint mtimes even on filesystems without reflinks.
+pub(crate) fn copy_private(source: &Path, dest: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(source)?;
+    if meta.is_dir() {
+        fs::create_dir(dest)?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            copy_private(&entry.path(), &dest.join(entry.file_name()))?;
+        }
+    } else if meta.is_file() {
+        fs::copy(source, dest)?;
+    } else {
+        return Err(io::Error::other("unsupported Cargo target entry"));
+    }
+    fs::File::open(dest)?.set_modified(meta.modified()?)
+}
+
 /// Per-sync outcome counts (observability and tests).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct SyncStats {

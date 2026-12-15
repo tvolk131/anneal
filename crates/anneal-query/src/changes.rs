@@ -43,6 +43,7 @@ impl std::error::Error for ChangesError {}
 
 fn git(root: &Path, args: &[&str]) -> Result<String, ChangesError> {
     let out = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .args(args)
         .current_dir(root)
         .output()
@@ -54,11 +55,15 @@ fn git(root: &Path, args: &[&str]) -> Result<String, ChangesError> {
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    String::from_utf8(out.stdout).map_err(|_| {
+        ChangesError(
+            "Git returned a non-UTF-8 path, cannot determine affected targets reliably".into(),
+        )
+    })
 }
 
-fn lines(text: &str) -> Vec<PathBuf> {
-    text.lines()
+fn paths(text: &str) -> Vec<PathBuf> {
+    text.split('\0')
         .filter(|l| !l.is_empty())
         .map(PathBuf::from)
         .collect()
@@ -68,7 +73,7 @@ fn lines(text: &str) -> Vec<PathBuf> {
 /// when `root` *is* the git repository root.
 fn workspace_prefix(root: &Path) -> Result<Option<PathBuf>, ChangesError> {
     let raw = git(root, &["rev-parse", "--show-prefix"])?;
-    let trimmed = raw.trim().trim_end_matches('/');
+    let trimmed = raw.strip_suffix('\n').unwrap_or(&raw).trim_end_matches('/');
     if trimmed.is_empty() {
         Ok(None)
     } else {
@@ -93,7 +98,20 @@ fn rebase_to_workspace(paths: Vec<PathBuf>, prefix: Option<&Path>) -> Vec<PathBu
 /// tree's never-committed files matter.
 pub fn changed_since(root: &Path, git_ref: &str) -> Result<Vec<PathBuf>, ChangesError> {
     let prefix = workspace_prefix(root)?;
-    let raw = lines(&git(root, &["diff", "--name-only", git_ref])?);
+    // A rename across package boundaries invalidates both packages.
+    // NUL records preserve whitespace, newlines and literal arrows.
+    let raw = paths(&git(
+        root,
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            "--end-of-options",
+            git_ref,
+            "--",
+        ],
+    )?);
     Ok(rebase_to_workspace(raw, prefix.as_deref()))
 }
 
@@ -132,12 +150,13 @@ pub fn changed_base(root: &Path, git_ref: &str) -> Result<ChangedBase, ChangesEr
 /// gitignored it yet would otherwise flip every change query workspace-wide
 /// after its first build.
 pub fn untracked(root: &Path) -> Result<Vec<PathBuf>, ChangesError> {
-    Ok(
-        lines(&git(root, &["ls-files", "--others", "--exclude-standard"])?)
-            .into_iter()
-            .filter(|p| !is_anneal_store(p))
-            .collect(),
-    )
+    Ok(paths(&git(
+        root,
+        &["ls-files", "-z", "--others", "--exclude-standard"],
+    )?)
+    .into_iter()
+    .filter(|p| !is_anneal_store(p))
+    .collect())
 }
 
 /// Whether a path is inside anneal's store directory (`.anneal/…`).
@@ -153,7 +172,16 @@ fn is_anneal_store(path: &Path) -> bool {
 /// by the removal, the new path's by the addition.
 pub fn dirty(root: &Path) -> Result<Vec<PathBuf>, ChangesError> {
     let prefix = workspace_prefix(root)?;
-    let text = git(root, &["status", "--porcelain"])?;
+    let text = git(
+        root,
+        &[
+            "status",
+            "--porcelain",
+            "--no-renames",
+            "-z",
+            "--untracked-files=normal",
+        ],
+    )?;
     Ok(
         rebase_to_workspace(parse_porcelain(&text), prefix.as_deref())
             .into_iter()
@@ -162,51 +190,67 @@ pub fn dirty(root: &Path) -> Result<Vec<PathBuf>, ChangesError> {
     )
 }
 
-/// Parse `git status --porcelain` output into paths.
+/// With rename detection off, each porcelain record is XY, space, path.
 fn parse_porcelain(text: &str) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    for line in text.lines() {
-        if line.len() < 4 {
-            continue;
-        }
-        let rest = &line[3..];
-        match rest.split_once(" -> ") {
-            Some((old, new)) => {
-                paths.push(PathBuf::from(old.trim()));
-                paths.push(PathBuf::from(new.trim()));
-            }
-            None => paths.push(PathBuf::from(rest.trim())),
-        }
-    }
-    paths
+    text.split_terminator('\0')
+        .filter_map(|line| line.get(3..))
+        .map(PathBuf::from)
+        .collect()
 }
 
-/// The subset of `paths` tracked by git (empty when not a git repo — then
-/// nothing is tracked and callers proceed without the guard).
-pub fn tracked<'p>(root: &Path, paths: impl Iterator<Item = &'p Path>) -> Vec<PathBuf> {
-    let mut cmd = Command::new("git");
-    cmd.args(["ls-files", "-z", "--"]).current_dir(root);
-    let mut any = false;
-    for path in paths {
-        cmd.arg(path);
-        any = true;
+// A workspace can be nested in a checkout, and linked worktrees have a .git
+// file. Treat even broken markers as grounds to require a successful lookup.
+fn has_git_worktree(root: &Path) -> Result<bool, ChangesError> {
+    if std::env::var_os("GIT_DIR").is_some() || std::env::var_os("GIT_WORK_TREE").is_some() {
+        return Ok(true);
     }
-    if !any {
-        return Vec::new();
+    let root = root
+        .canonicalize()
+        .map_err(|e| ChangesError(format!("resolving {}: {e}", root.display())))?;
+    for dir in root.ancestors() {
+        let marker = dir.join(".git");
+        match marker.symlink_metadata() {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(ChangesError(format!("checking {}: {e}", marker.display()))),
+        }
     }
-    match cmd.output() {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
-            .split('\0')
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .collect(),
-        _ => Vec::new(),
-    }
+    Ok(false)
 }
 
-/// Whether git's ignore rules cover `path` (true = ignored). False when not a
-/// git repo or on any git failure — the same "no answer means not ignored"
-/// posture as [`tracked`].
+/// The subset of `paths` tracked by git. Outside a checkout nothing is
+/// tracked. Inside one, a failed lookup must never authorize a write.
+pub fn tracked<'p>(
+    root: &Path,
+    paths: impl Iterator<Item = &'p Path>,
+) -> Result<Vec<PathBuf>, ChangesError> {
+    let mut paths = paths.peekable();
+    if paths.peek().is_none() || !has_git_worktree(root)? {
+        return Ok(Vec::new());
+    }
+    let out = Command::new("git")
+        .current_dir(root)
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .args(["ls-files", "-z", "--"])
+        .args(paths)
+        .output()
+        .map_err(|e| ChangesError(format!("running git ls-files: {e}")))?;
+    if !out.status.success() {
+        return Err(ChangesError(format!(
+            "git ls-files failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect())
+}
+
+/// Whether git's ignore rules cover `path` (true = ignored). This advisory
+/// check returns false outside a repository or on any git failure.
 pub fn ignored(root: &Path, path: &Path) -> bool {
     Command::new("git")
         .args(["check-ignore", "-q", "--"])
@@ -342,16 +386,22 @@ mod tests {
     }
 
     #[test]
-    fn porcelain_renames_contribute_both_sides() {
-        let parsed = parse_porcelain("R  old/name.rs -> new/name.rs\n?? added\n");
-        assert_eq!(
-            parsed,
-            vec![
-                PathBuf::from("old/name.rs"),
-                PathBuf::from("new/name.rs"),
-                PathBuf::from("added"),
-            ]
-        );
+    fn moves_keep_both_owners_and_git_path_characters() {
+        let r = repo();
+        let new = "other/file -> one\ntwo.txt";
+        fs::create_dir(r.root.join("other")).unwrap();
+        git_ok(&r.root, &["mv", "base.txt", new]);
+        for files in [
+            dirty(&r.root).unwrap(),
+            changed_since(&r.root, "HEAD").unwrap(),
+        ] {
+            assert!(files.contains(&PathBuf::from("base.txt")), "{files:?}");
+            assert!(files.contains(&PathBuf::from(new)), "{files:?}");
+        }
+        fs::write(r.root.join("new\nspace "), "x").unwrap();
+        assert!(untracked(&r.root)
+            .unwrap()
+            .contains(&PathBuf::from("new\nspace ")));
     }
 
     #[test]
@@ -361,7 +411,8 @@ mod tests {
         let tracked = tracked(
             &r.root,
             [Path::new("base.txt"), Path::new("untracked.txt")].into_iter(),
-        );
+        )
+        .unwrap();
         assert_eq!(tracked, vec![PathBuf::from("base.txt")]);
         assert!(!ignored(&r.root, Path::new("base.txt")));
     }
@@ -383,6 +434,10 @@ mod tests {
         fs::write(r.root.join("sibling/other.txt"), "s1\n").unwrap();
         git_ok(&r.root, &["add", "."]);
         git_ok(&r.root, &["commit", "-q", "-m", "initial nested"]);
+        assert_eq!(
+            tracked(&ws, std::iter::once(Path::new("pkg/lib.rs"))).unwrap(),
+            vec![PathBuf::from("pkg/lib.rs")]
+        );
 
         // Edit both a file inside the nested workspace and a sibling outside it.
         fs::write(ws.join("pkg/lib.rs"), "v2\n").unwrap();

@@ -461,6 +461,11 @@ impl Action {
         &self.command
     }
 
+    /// Add literal argv entries before computing the action identity.
+    pub fn append_arguments(&mut self, args: &[&str]) {
+        self.command.extend(args.iter().map(|s| (*s).to_owned()));
+    }
+
     pub fn execution_mode(&self) -> ExecutionMode {
         self.execution_mode
     }

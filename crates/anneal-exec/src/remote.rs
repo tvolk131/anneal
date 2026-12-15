@@ -652,7 +652,7 @@ impl RemoteCache {
         let stored =
             parse_entry(&text).map_err(|e| format!("malformed remote action entry {key}: {e}"))?;
 
-        if stored.exit_code != 0 {
+        if !crate::executor::complete_result(action, &stored) {
             self.stats.action_misses.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         }
@@ -663,14 +663,6 @@ impl RemoteCache {
                 .as_ref()
                 .is_some_and(|p| p.grade >= EnforcementGrade::Enforced);
             if !enforced {
-                self.stats.action_misses.fetch_add(1, Ordering::Relaxed);
-                return Ok(None);
-            }
-        }
-
-        // Every declared output of `action` must be present in the remote entry.
-        for name in action.outputs().keys() {
-            if !stored.outputs.contains_key(name) {
                 self.stats.action_misses.fetch_add(1, Ordering::Relaxed);
                 return Ok(None);
             }

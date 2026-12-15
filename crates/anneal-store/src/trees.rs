@@ -4,11 +4,15 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anneal_core::{Digest, DigestHasher};
 
+use crate::gc::{store_digest, sweep_entries};
 use crate::WorkspaceGuard;
+
+const STAGE_PREFIX: &str = ".tmp-";
+const STAGE_SUFFIX_LEN: usize = 6;
 
 impl WorkspaceGuard {
     /// Return a mount source for a **read-only** bind, valid while the store
@@ -92,7 +96,8 @@ impl WorkspaceGuard {
 
         fs::create_dir_all(&views)?;
         let tmp = tempfile::Builder::new()
-            .prefix(".tmp-")
+            .prefix(STAGE_PREFIX)
+            .rand_bytes(STAGE_SUFFIX_LEN)
             .tempdir_in(&views)?;
         let stage = tmp.path().join("view");
         populate(&stage)?;
@@ -115,10 +120,8 @@ impl WorkspaceGuard {
     /// Called only by exclusive GC, so even abandoned staging dirs are idle.
     pub(crate) fn sweep_tree_mounts(&self, live: impl Fn(&Digest) -> bool) -> io::Result<()> {
         let views = self.store().store_root().join("trees");
-        let entries = match fs::read_dir(views) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
+        let Some(entries) = sweep_entries(&views)? else {
+            return Ok(());
         };
         for entry in entries {
             let entry = entry?;
@@ -127,26 +130,68 @@ impl WorkspaceGuard {
             if !entry.file_type()?.is_dir() {
                 continue;
             }
-            let stale = if name
-                .strip_prefix("set-")
-                .is_some_and(|key| Digest::from_hex(key).is_ok())
+            let path = entry.path();
+            if let Some(suffix) = name.strip_prefix(STAGE_PREFIX) {
+                if suffix.len() == STAGE_SUFFIX_LEN
+                    && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+                {
+                    let stage = path.join("view");
+                    if view_layout(&stage)?.is_some() {
+                        fs::remove_dir_all(stage)?;
+                        let _ = fs::remove_dir(path);
+                    }
+                }
+            } else if let Some(digest) = store_digest(name) {
+                if !live(&digest) && view_layout(&path)? == Some(View::Single) {
+                    fs::remove_dir_all(path)?;
+                }
+            } else if name.strip_prefix("set-").and_then(store_digest).is_some()
+                && view_layout(&path)? == Some(View::Set)
             {
-                // A set is disposable as soon as any member loses its last
-                // root. The index lives outside the directory we bind.
-                !fs::read_to_string(entry.path().join("members")).is_ok_and(|members| {
-                    members
-                        .lines()
-                        .all(|line| Digest::from_hex(line).is_ok_and(|d| live(&d)))
-                })
-            } else {
-                name.starts_with(".tmp-") || Digest::from_hex(name).is_ok_and(|d| !live(&d))
-            };
-            if stale {
-                fs::remove_dir_all(entry.path())?;
+                // Missing or malformed indexes don't establish ownership.
+                // Validate all members before acting on a dead one.
+                let Ok(members) = fs::read_to_string(path.join("members")) else {
+                    continue;
+                };
+                let Some(digests) = members
+                    .lines()
+                    .map(store_digest)
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    continue;
+                };
+                if digests.iter().any(|d| !live(d)) {
+                    fs::remove_dir_all(path)?;
+                }
             }
         }
         Ok(())
     }
+}
+
+#[derive(PartialEq, Eq)]
+enum View {
+    Single,
+    Set,
+}
+
+/// Only a real root directory and an optional regular members index belong
+/// in a view envelope. A digest or temporary name alone isn't sufficient.
+fn view_layout(path: &Path) -> io::Result<Option<View>> {
+    let Some(entries) = sweep_entries(path)? else {
+        return Ok(None);
+    };
+    let mut root = false;
+    let mut view = View::Single;
+    for entry in entries {
+        let entry = entry?;
+        match entry.file_name().to_str() {
+            Some("root") if entry.file_type()?.is_dir() => root = true,
+            Some("members") if entry.file_type()?.is_file() => view = View::Set,
+            _ => return Ok(None),
+        }
+    }
+    Ok(root.then_some(view))
 }
 
 #[cfg(test)]

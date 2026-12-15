@@ -213,13 +213,21 @@ Anneal always includes the vendor tree, Cargo manifests and lockfiles, root `.ca
 and path checks remain in force. Workspace crates retain full tracking even when
 they invoke a vendored macro through a re-export.
 
+If you have also audited all workspace consumers, including re-exports,
+use `proc_macro_inputs` in place of `vendor_proc_macro_inputs`. This one
+list covers **all** consumers, including vendored crates. Include every
+additional file that any macro expansion reads outside its ordinary compiler
+inputs. Both forms retain the automatically included inputs listed above.
+The whole action still sees all declared sources and a changed source still
+changes the action key. Only Cargo's macro fingerprint is narrowed.
+
 An empty list explicitly asserts that no extra workspace files are read. **An
 incomplete list can give stale results.** Omit the attribute if reads are dynamic,
 unknown or hard to enumerate. Review it again when dependencies change.
 
 Declare all files and environment values the macro needs. This policy assumes
 deterministic macros and does not track arbitrary host state, clocks, or randomness.
-Leave `ANNEAL_MACRO_CONTEXT`, `ANNEAL_VENDOR_MACRO_*` and the wrapper settings to Anneal. Use a matching
+Leave `ANNEAL_MACRO_CONTEXT`, `ANNEAL_PROC_MACRO_INPUTS`, `ANNEAL_VENDOR_MACRO_*` and the wrapper settings to Anneal. Use a matching
 CLI and wrapper. With no wrapper, Anneal skips Cargo target reuse and refuses
 verification that requires a warm target or snapshot.
 
@@ -241,7 +249,8 @@ use `--exec-mode incremental` for both revisions and keep the local warm directo
 To enable checking across a local shell session, set `ANNEAL_VERIFY_MACRO_INPUTS=1`.
 Set it to `0` to disable automatic CI checks. An explicit flag takes precedence.
 
-Only Cargo targets with an explicit `vendor_proc_macro_inputs` list participate.
+Only Cargo targets with an explicit `vendor_proc_macro_inputs` or
+`proc_macro_inputs` list participate.
 The first build without a warm tree establishes a clean baseline. With a baseline,
 Anneal bypasses local and remote action hits, builds warm, then rebuilds at the
 same path with an empty `target/` and no compiler cache. Required vendor inputs

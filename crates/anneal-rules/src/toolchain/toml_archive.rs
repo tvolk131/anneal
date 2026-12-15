@@ -17,7 +17,7 @@ use serde::Deserialize;
 use crate::rule::RuleError;
 
 use super::host::{host_developer_dir, linux_system_lib_roots};
-use super::push_unique;
+use super::{push_unique, ResolvedToolchain};
 
 /// Serialize archive provisioning within a process.
 static PROVISION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -243,12 +243,12 @@ pub(crate) fn resolved_toolchain_env(
     env
 }
 
-pub(crate) fn materialize_toml_toolchain(
+pub(super) fn materialize_toml_toolchain(
     ws_root: &Path,
     name: &str,
     raw: &TomlToolchainEntry,
     required_tools: Option<&[&str]>,
-) -> Result<(Toolchain, BTreeMap<String, String>), RuleError> {
+) -> Result<ResolvedToolchain, RuleError> {
     let entry = apply_platform_override(raw);
     let is_pinned_archive = entry.url.is_some() || !entry.components.is_empty();
 
@@ -301,6 +301,7 @@ pub(crate) fn materialize_toml_toolchain(
     };
 
     let host_abi = effective_host_abi(name, &entry, is_pinned_archive);
+    let mut executables = BTreeMap::new();
     let mut bin_dirs: Vec<PathBuf> = Vec::new();
     let mut identity_parts: Vec<String> = vec![identity_prefix];
     if is_pinned_archive {
@@ -351,16 +352,15 @@ pub(crate) fn materialize_toml_toolchain(
                 full.display()
             )));
         }
-        let bin_dir = full
-            .parent()
-            .ok_or_else(|| {
-                RuleError::Message(format!(
-                    "`[toolchains.{name}]` tool `{tool}` path `{}` has no parent directory",
-                    full.display()
-                ))
-            })?
-            .to_path_buf();
-        let canon_bin = fs::canonicalize(&bin_dir).unwrap_or(bin_dir);
+        let (bin_dir, filename) = full.parent().zip(full.file_name()).ok_or_else(|| {
+            RuleError::Message(format!(
+                "`[toolchains.{name}]` invalid tool `{tool}` path `{}`",
+                full.display()
+            ))
+        })?;
+        let canon_bin = fs::canonicalize(bin_dir).unwrap_or_else(|_| bin_dir.to_path_buf());
+        // Preserve symlink names used by launchers while resolving a relative root.
+        executables.insert(tool.clone(), canon_bin.join(filename));
         let canon_tool = fs::canonicalize(&full).unwrap_or(full);
         push_unique(&mut bin_dirs, canon_bin.clone());
         if !roots.iter().any(|r| canon_bin.starts_with(r)) {
@@ -428,7 +428,11 @@ pub(crate) fn materialize_toml_toolchain(
 
     let tc = Toolchain::new(name, identity_parts.join(";"), bin_dirs, roots)
         .map_err(|e| RuleError::Message(format!("invalid `[toolchains.{name}]`: {e}")))?;
-    Ok((tc, env))
+    Ok(ResolvedToolchain {
+        toolchain: tc,
+        executables,
+        env,
+    })
 }
 
 /// Resolve the content-addressed unpacked toolchain cache directory.

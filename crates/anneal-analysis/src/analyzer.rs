@@ -109,6 +109,10 @@ impl ActionGraph {
 /// `include_tests`. Source-backed providers need no work. An alias label
 /// works for providers (they forward) but contributes no test terminals of
 /// its own — callers resolve alias chains first.
+///
+/// For a test subtarget, analyze the same full label first. Rules can specialize
+/// the root's tests at analysis time to avoid duplicating whole-workspace inputs
+/// for every selectable test binary.
 pub fn demanded_actions(graph: &ActionGraph, label: &Label, include_tests: bool) -> Vec<Action> {
     let mut terminals: Vec<anneal_exec::Terminal> = graph
         .providers_for(label)
@@ -266,6 +270,7 @@ impl<'a> Analyzer<'a> {
         let base = root.base();
         self.visit(
             &base,
+            root.subtarget(),
             &mut targets,
             &mut order,
             &mut in_progress,
@@ -289,6 +294,7 @@ impl<'a> Analyzer<'a> {
     fn visit(
         &self,
         label: &Label,
+        requested_subtarget: Option<&str>,
         targets: &mut HashMap<Label, AnalyzedTarget>,
         order: &mut Vec<Label>,
         in_progress: &mut HashSet<Label>,
@@ -310,7 +316,7 @@ impl<'a> Analyzer<'a> {
         for dep in &decl.deps {
             let dep_base = dep.base();
             self.assert_monotone(label, &dep_base)?;
-            self.visit(&dep_base, targets, order, in_progress, source_paths)?;
+            self.visit(&dep_base, None, targets, order, in_progress, source_paths)?;
         }
 
         // Thread each dependency's providers into this target's context, narrowing
@@ -366,7 +372,8 @@ impl<'a> Analyzer<'a> {
             &self.states,
             &self.materialized,
         )
-        .with_host_toolchains(self.host_toolchains);
+        .with_host_toolchains(self.host_toolchains)
+        .with_requested_subtarget(requested_subtarget);
         let ctx = match self.executor {
             Some(executor) => ctx.with_executor(executor),
             None => ctx,

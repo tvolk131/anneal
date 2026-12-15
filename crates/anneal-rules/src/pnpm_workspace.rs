@@ -1,39 +1,13 @@
-//! The `pnpm_workspace` rule — wraps a pnpm workspace as a coarse outer target
-//! (§13.4). Like `cargo_workspace`, pnpm remains the **opaque inner engine** (§3.2).
-//! Full design and the decisions behind this rule live in `docs/pnpm-workspace.md`.
+//! The `pnpm_workspace` rule keeps pnpm as the opaque package manager and script runner.
 //!
-//! # Two layers
+//! SHA-512-pinned tarballs feed an offline pnpm fetch. Only the resulting package store
+//! tree enters the shared extraction cache. Each install gets its own writable copy.
+//! The install snapshots only root and member node_modules for that checkout and target.
+//! Application edits rerun scripts without reinstalling. See `docs/pnpm-sharing.md`.
 //!
-//! pnpm is a *package manager + script runner*, not a toolchain, so the rule splits
-//! into a layer it **infers** and a layer the user **declares** (`docs/rules.md` §3):
-//!
-//! * **`install`** — the deterministic, inferred core: `pnpm install --offline
-//!   --frozen-lockfile --ignore-scripts`, **sealed**, **`SnapshotBased`** (it owns and
-//!   saves the `node_modules` + store snapshot, keyed `(platform, toolchain, lockfile)`;
-//!   Node version deliberately absent — §6 of the doc). Declares only the manifests and
-//!   lockfile as inputs, so editing application source does not reinstall.
-//!
-//! * **per-script actions** — the open-ended layer the user declares via the `scripts`
-//!   attribute: `scripts = { "test": { "kind": "test" }, "build": { "kind": "build",
-//!   "outputs": ["dist"] } }`. The rule *discovers* nothing automatically — the user
-//!   names which scripts become actions and of what `kind` (explicit; no name
-//!   convention). Each script action is **`SnapshotConsuming`**: it shares `install`'s
-//!   snapshot key to **restore `node_modules` read-only** so the script can run, but is
-//!   **never action-cached** (an opaque script's output is not trusted reproducible —
-//!   `docs/rules.md` §4–5). There is **no `cacheable` knob**: graduation to a real cache
-//!   is a system action after verification, never a consumer assertion.
-//!
-//! Two `kind`s:
-//! * **`test`** — captures the run to `results.txt` and **always exits 0**, so a test
-//!   *failure* is recorded data, not a lost action (the `cargo_workspace` test-run idiom).
-//! * **`build`** — runs the script, declares its `outputs`, and exposes them as a
-//!   provider for downstream consumers.
-//!
-//! Deferred (see `docs/pnpm-workspace.md` §8): the `data` routing (plain-path for M1 — a
-//! generated file as a direct relative-path input to the consumer; name-resolution is a
-//! gated enhancement, §4); the axis mapping (scripts consume no axes yet); a script's *own*
-//! build-incremental snapshot (`.tsbuildinfo`, a second snapshot under a different key — one
-//! `snapshot_key` per action today); the sealed+reproducibility-gated cache opt-in.
+//! The user declares scripts with kind `test` (first-class test capture) or `build`
+//! (file/tree outputs). Scripts consume the install snapshot and are non-cacheable
+//! unless explicitly marked deterministic. Named build groups support demand pruning.
 
 use std::path::{Path, PathBuf};
 
@@ -59,12 +33,12 @@ const SCHEMA: &[AttrSchema] = &[
     AttrSchema::optional("data", AttrType::LabelOrMap),
 ];
 
-/// The sandbox-relative pnpm store directory, kept inside the sandbox (rather than a
-/// scrubbed `$HOME`) so the install is hermetic and the store can be snapshotted.
+/// The seed is a read-only input. pnpm only ever opens a private working store.
+const SEED_DIR: &str = ".anneal-pnpm-seed";
 const STORE_DIR: &str = ".pnpm-store";
 
 /// Directories never treated as build inputs.
-const IGNORED_DIRS: &[&str] = &["node_modules", STORE_DIR, ".git", ".anneal"];
+const IGNORED_DIRS: &[&str] = &["node_modules", STORE_DIR, SEED_DIR, ".git", ".anneal"];
 
 pub struct PnpmWorkspace;
 
@@ -98,7 +72,7 @@ impl Rule for PnpmWorkspace {
             })?;
         let package_json = ctx.source_artifact(Path::new("package.json"))?;
         let mut install_manifests = vec![package_json];
-        let mut state_paths = vec![PathBuf::from("node_modules"), PathBuf::from(STORE_DIR)];
+        let mut state_paths = vec![PathBuf::from("node_modules")];
         if ctx.package_file_exists(Path::new("pnpm-workspace.yaml")) {
             install_manifests.push(ctx.source_artifact(Path::new("pnpm-workspace.yaml"))?);
             let member_manifests =
@@ -123,9 +97,7 @@ impl Rule for PnpmWorkspace {
         let npm_deps = parse_pnpm_lock_packages(&lockfile_text)?;
 
         let label = ctx.label().clone();
-        // node_modules (+ member node_modules) + store is **phase-separated** state:
-        // produced by exactly one action (install), consumed read-only by every
-        // script.
+        // Never restore the install's working store into a script sandbox.
         let modules_state = ctx.declare_state(PersistentStateDecl {
             namespace: "pnpm-node-modules",
             shard: modules_state_shard(
@@ -134,9 +106,9 @@ impl Rule for PnpmWorkspace {
                 source_digest(&lockfile),
                 &install_manifests,
                 ctx,
-            ),
+            )?,
             kind: StateKind::PhaseSeparated,
-            paths: state_paths.clone(),
+            paths: state_paths,
         })?;
 
         let mut actions = Vec::new();
@@ -154,27 +126,51 @@ impl Rule for PnpmWorkspace {
             actions.push(fetch);
         }
 
-        // --- install action: produces the phase-separated node_modules + store state ---
-        let install_cmd = install_command(&npm_deps);
         let mut install = with_env(
-            Action::builder(format!("pnpm_workspace install {label}"), install_cmd),
+            Action::builder(
+                format!("pnpm_workspace install {label}"),
+                install_command(!npm_deps.is_empty()),
+            ),
             &toolchain,
             &runtime,
         );
-        for (idx, dep) in npm_deps.iter().enumerate() {
-            install = install.dependency_input(
-                format!("npm:{idx}"),
-                format!(".anneal-npm/{idx}.tgz"),
-                fetch_action_name(&label, dep),
-                "tgz",
+        if !npm_deps.is_empty() {
+            // The scheduler resolves fetch references to blob digests before keying
+            // this extraction, so labels can differ. Workspace config can affect
+            // platform/optional dependency selection during fetch.
+            let seed_id = format!("pnpm_workspace store-seed {label}");
+            let mut seed = with_env(
+                Action::builder(seed_id.clone(), seed_command(&npm_deps)),
+                &toolchain,
+                &runtime,
             );
+            for (idx, dep) in npm_deps.iter().enumerate() {
+                seed = seed.dependency_input(
+                    format!("npm:{idx}"),
+                    format!(".anneal-npm/{idx}.tgz"),
+                    fetch_action_name(&label, dep),
+                    "tgz",
+                );
+            }
+            if let Some(workspace) = install_manifests
+                .iter()
+                .find(|a| a.path == Path::new("pnpm-workspace.yaml"))
+            {
+                seed = add_source(seed, workspace);
+            }
+            actions.push(
+                add_writable_source(seed, &lockfile)
+                    .configured(ctx.config().clone(), Vec::new())
+                    .output_tree("store", STORE_DIR)
+                    .local_extraction()
+                    .try_build()?,
+            );
+            install = install.dependency_tree_input("store", SEED_DIR, seed_id, "store");
         }
         for manifest in &install_manifests {
             install = add_source(install, manifest);
         }
-        // pnpm may atomically refresh the lockfile (and in fetch mode we rewrite the
-        // sandbox copy to point `tarball` at the fetched local `.tgz` blobs). Give it a
-        // private writable copy while keeping the lockfile digest in the action key.
+        // pnpm may atomically refresh the lockfile. Only fetch rewrites tarball URLs.
         let install = add_writable_source(install, &lockfile)
             .configured(ctx.config().clone(), Vec::new())
             .produce_state(&modules_state)?
@@ -266,23 +262,28 @@ impl Rule for PnpmWorkspace {
                                 })?
                                 .to_vec(),
                         };
-                        if outs.is_empty() && out_dirs.is_empty() {
+                        let stamp_only = outs.is_empty() && out_dirs.is_empty();
+                        if stamp_only && !matches!(name.as_str(), "check" | "typecheck") {
                             return Err(RuleError::Message(format!(
                                 "pnpm_workspace: scripts[{name:?}] with kind \"build\" must declare \
                                  at least one entry in `outputs` or `output_dirs`"
                             )));
                         }
                         let action_id = format!("pnpm_workspace build {label} {name}");
+                        // An outputless type checker still needs a terminal for the
+                        // demand walk. A failed check must propagate its exit status.
+                        let stamp = format!(".anneal/{name}.ok");
+                        let command = if stamp_only {
+                            format!("node \"$(command -v pnpm)\" run {name} && : > {stamp}")
+                        } else {
+                            format!("exec node \"$(command -v pnpm)\" run {name}")
+                        };
                         let mut builder = route_data_inputs(
                             with_sources(
                                 with_env(
                                     Action::builder(
                                         action_id.clone(),
-                                        vec![
-                                            "sh".to_owned(),
-                                            "-c".to_owned(),
-                                            format!("exec node \"$(command -v pnpm)\" run {name}"),
-                                        ],
+                                        vec!["sh".to_owned(), "-c".to_owned(), command],
                                     ),
                                     &toolchain,
                                     &runtime,
@@ -292,6 +293,17 @@ impl Rule for PnpmWorkspace {
                             &routed,
                         );
                         let mut script_provided = Vec::new();
+                        if stamp_only {
+                            builder = builder.output("stamp", &stamp);
+                            script_provided.push(Artifact {
+                                path: stamp.into(),
+                                source: ArtifactSource::Output {
+                                    action: action_id.clone(),
+                                    name: "stamp".to_owned(),
+                                },
+                                kind: ArtifactKind::File,
+                            });
+                        }
                         for out in &outs {
                             builder = builder.output(out.clone(), PathBuf::from(out));
                             let art = Artifact {
@@ -318,14 +330,12 @@ impl Rule for PnpmWorkspace {
                             script_provided.push(art.clone());
                             provided.push(art);
                         }
-                        if !script_provided.is_empty() {
-                            groups.insert(
-                                name.clone(),
-                                FileSet {
-                                    files: script_provided,
-                                },
-                            );
-                        }
+                        groups.insert(
+                            name.clone(),
+                            FileSet {
+                                files: script_provided,
+                            },
+                        );
                         let action = builder
                             .configured(ctx.config().clone(), Vec::new())
                             .read_state(&modules_state)?
@@ -343,6 +353,9 @@ impl Rule for PnpmWorkspace {
             }
         }
 
+        if let Some(typecheck) = groups.get("typecheck").cloned() {
+            groups.entry("check".to_owned()).or_insert(typecheck);
+        }
         let providers = if provided.is_empty() && groups.is_empty() {
             ProviderSet::default()
         } else {
@@ -407,19 +420,28 @@ fn source_digest(artifact: &Artifact) -> Digest {
     }
 }
 
-/// The `pnpm-node-modules` state shard — `(toolchain, runtime, pnpm-lock.yaml,
-/// install manifests, platform)` (§6 of the pnpm doc). The toolchain term is the
-/// canonical `/nix/store/...` identity for pnpm/node. **Node version is intentionally
-/// not a separate term**: with `--ignore-scripts` there is no install-time native
-/// compilation, so `node_modules` content does not depend on it.
+/// pnpm records absolute sandbox paths in node_modules/.modules.yaml. Even
+/// identically named targets in different checkouts need separate snapshot slots.
+/// The rule context also namespaces this state by target label.
 fn modules_state_shard(
     toolchain: &Toolchain,
     runtime: &Toolchain,
     lockfile: Digest,
     install_manifests: &[Artifact],
     ctx: &RuleContext,
-) -> Vec<String> {
+) -> Result<Vec<String>, RuleError> {
+    // A relative --workspace-root such as "." can refer to a different
+    // checkout in each process sharing the same store.
+    let root = ctx.workspace_root();
+    let checkout = root.canonicalize().map_err(|e| {
+        RuleError::Message(format!(
+            "pnpm_workspace: resolving workspace root `{}`: {e}",
+            root.display()
+        ))
+    })?;
     let mut shard = vec![
+        "private-install-v1".to_owned(),
+        Digest::of(checkout.as_os_str().as_encoded_bytes()).to_hex(),
         toolchain.identity().to_owned(),
         runtime.identity().to_owned(),
         lockfile.to_hex(),
@@ -432,7 +454,7 @@ fn modules_state_shard(
             source_digest(manifest).to_hex()
         ));
     }
-    shard
+    Ok(shard)
 }
 
 fn fetch_action_name(label: &anneal_core::Label, dep: &NpmDep) -> String {
@@ -450,25 +472,36 @@ struct NpmDep {
     integrity: Sha512Digest,
 }
 
-/// Build the `pnpm install` command. When external npm tarballs were fetched via FOD,
-/// rewrites the sandbox's private writable `pnpm-lock.yaml` to point each package's
-/// `resolution.tarball` at its fetched `.anneal-npm/<idx>.tgz` file before running
-/// `pnpm install --offline --frozen-lockfile --ignore-scripts`.
-fn install_command(deps: &[NpmDep]) -> Vec<String> {
-    // Run pnpm through the toolchain's own `node` binary (instead of whatever Node
-    // version the pnpm package's shebang points at) so execution uses the declared
-    // Node toolchain deterministically.
-    let base_install = format!(
-        "node \"$(command -v pnpm)\" install --offline --frozen-lockfile \
-         --ignore-scripts --store-dir={STORE_DIR}"
-    );
-    if deps.is_empty() {
-        return vec![
-            "sh".to_owned(),
-            "-c".to_owned(),
-            format!("exec {base_install}"),
-        ];
-    }
+fn install_command(seeded: bool) -> Vec<String> {
+    // A warm sandbox can already contain a working store. Always start from the
+    // published seed. Copy-on-write is an optimization, never use hardlinks here.
+    let prepare = if seeded {
+        format!(
+            r#"node - <<'ANNEAL_COPY_EOF'
+const fs = require('node:fs');
+fs.rmSync('{STORE_DIR}', {{ recursive: true, force: true }});
+fs.cpSync('{SEED_DIR}', '{STORE_DIR}', {{ recursive: true, mode: fs.constants.COPYFILE_FICLONE }});
+ANNEAL_COPY_EOF
+chmod -R u+w {STORE_DIR}
+"#
+        )
+    } else {
+        String::new()
+    };
+    vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        format!(
+            "set -eu\n{prepare}exec node \"$(command -v pnpm)\" install --offline \
+             --frozen-lockfile --ignore-scripts --store-dir={STORE_DIR}"
+        ),
+    ]
+}
+
+/// Redirect registry resolutions to the verified local .tgz inputs in a private
+/// lockfile. pnpm fetch ignores package manifests and builds a disposable virtual
+/// store alongside the package store. Only the latter is a declared tree output.
+fn seed_command(deps: &[NpmDep]) -> Vec<String> {
     let mapping: std::collections::BTreeMap<&str, String> = deps
         .iter()
         .enumerate()
@@ -550,7 +583,7 @@ fn install_command(deps: &[NpmDep]) -> Vec<String> {
          }}\n\
          fs.writeFileSync('pnpm-lock.yaml', out.join('\\n'));\n\
          ANNEAL_REWRITE_EOF\n\
-         {base_install}\n"
+         exec node \"$(command -v pnpm)\" fetch --offline --ignore-scripts --store-dir={STORE_DIR}\n"
     );
     vec!["sh".to_owned(), "-c".to_owned(), script]
 }

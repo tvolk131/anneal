@@ -13,8 +13,12 @@ const LOCK: &str = include_str!("fixtures/pnpm-external/pnpm-lock.yaml");
 const PACKAGES: usize = 52;
 
 fn analyze(root: &Path, exec: &LocalExecutor) -> Vec<Action> {
+    analyze_for(root, exec, "host")
+}
+
+fn analyze_for(root: &Path, exec: &LocalExecutor, triple: &str) -> Vec<Action> {
     let registry = builtin_rules();
-    let config = Configuration::new(Platform::new("host", "host"), Default::default());
+    let config = Configuration::new(Platform::new("host", triple), Default::default());
     let graph = load_package(root, "web", &registry).unwrap();
     Analyzer::new(&graph, &registry, &config, root, exec.cas())
         .with_host_toolchains(std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none())
@@ -23,6 +27,31 @@ fn analyze(root: &Path, exec: &LocalExecutor) -> Vec<Action> {
         .actions()
         .cloned()
         .collect()
+}
+
+#[test]
+fn store_seed_tracks_workspace_config_platform_and_tools() {
+    let tmp = fixture();
+    let exec = LocalExecutor::new(tmp.path().join(".anneal")).unwrap();
+    let key = |triple| {
+        let seed = analyze_for(tmp.path(), &exec, triple)
+            .into_iter()
+            .find(|a| a.name().starts_with("pnpm_workspace store-seed"))
+            .unwrap();
+        assert!(seed.toolchains().contains_key("node"));
+        assert!(seed.toolchains().contains_key("posix-runtime"));
+        assert!(!seed.inputs().contains_key("package.json"));
+        assert!(seed.inputs()["pnpm-lock.yaml"].writable);
+        anneal_action::action_digest(&seed)
+    };
+    let host = key("host");
+    assert_ne!(host, key("other-target"));
+    fs::write(
+        tmp.path().join("web/pnpm-workspace.yaml"),
+        "packages: ['.']\n",
+    )
+    .unwrap();
+    assert_ne!(host, key("host"));
 }
 
 fn fixture() -> tempfile::TempDir {
@@ -48,6 +77,42 @@ fn fixture() -> tempfile::TempDir {
     .unwrap();
 
     tmp
+}
+
+#[test]
+fn relative_workspace_root_scopes_install_to_the_checkout() {
+    let install_key = |root: &Path| {
+        let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+        analyze(root, &exec)
+            .iter()
+            .find_map(|a| a.state_owner())
+            .unwrap()
+            .key
+            .to_hex()
+    };
+    if let Ok(expected) = std::env::var("ANNEAL_TEST_INSTALL_KEY") {
+        assert_eq!(install_key(Path::new(".")), expected);
+        return;
+    }
+
+    // Run from each checkout without changing the test runner's working directory.
+    let first = fixture();
+    let second = fixture();
+    let keys = [first.path(), second.path()].map(|root| {
+        let key = install_key(root);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "relative_workspace_root_scopes_install_to_the_checkout",
+            ])
+            .current_dir(root)
+            .env("ANNEAL_TEST_INSTALL_KEY", &key)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        key
+    });
+    assert_ne!(keys[0], keys[1]);
 }
 
 #[test]
@@ -96,9 +161,11 @@ fn restored_external_node_modules_match_fresh_installs_across_edits_and_reverts(
                 .find(|(action, _)| action.name().starts_with(prefix))
                 .unwrap()
         };
+        let (_, seeded) = find("pnpm_workspace store-seed");
         let (install, installed) = find("pnpm_workspace install");
         let (build, built) = find("pnpm_workspace build");
         assert_eq!(installed.cache_hit, install_hit, "install reuse");
+        assert_eq!(seeded.cache_hit, install_hit, "seed reuse");
         assert_eq!(
             build.read_states().next().unwrap().key,
             install.state_owner().unwrap().key

@@ -221,7 +221,7 @@ It chooses a middle tradeoff:
 | Hidden inputs | Denied by the declared sandbox boundary, subject to platform grade |
 | Reuse | Exact local action results plus selected warm native state |
 | Generated files | Build artifacts with optional explicit worktree materialization |
-| Distribution | Content-addressed HTTP remote cache (verify-before-admit, `Promotable`-only upload, fail-open); no remote execution |
+| Distribution | HTTP and GitHub Actions caches with digest verification and `Promotable`-only uploads |
 | Toolchains | Nix manifest (closure-complete), workspace `anneal.toml` SHA-256 pinned archives/local roots, or explicit local-only `--host-toolchains` |
 
 The bet is that teams can accept conservative over-rebuilding during adoption more readily than
@@ -232,25 +232,20 @@ silent stale reuse or a wholesale ecosystem conversion.
 Anneal should not yet be presented as a production-complete replacement for an established
 organization-wide build platform.
 
-Important current boundaries include:
+The [agent and CI guide](agents-and-ci.md) covers shared storage,
+`anneal doctor`, targeted tests and trust reporting with `anneal explain --trust`.
+Current boundaries include the following.
 
-- no remote execution (HTTP remote cache is available; S3/GHA transports remain planned);
-- no automatic `anneal init` onboarding wizard;
-- no general input-sensing (`anneal sense`) or trust-explanation (`--explain-trust`) command;
-- no Linux VM execution path on macOS;
-- coarse first-party rule granularity and incomplete ecosystem coverage (e.g. non-crates.io git
-  dependencies in Cargo fetch mode, JS lifecycle/native scripts in pnpm);
-- remaining correctness-neutrality and diagnostics work tracked in [`TODO.md`](../TODO.md).
+- Execution is local. HTTP and GitHub Actions caches are available. S3 remains planned.
+- Input sensing and Linux VM execution on macOS remain proposals.
+- Cargo [Git archive support](cargo-git.md) requires a single root package per source.
+- pnpm lifecycle scripts and native dependency builds remain unsupported.
+- [Generated manifests](stage.md) require an explicit staging command before the build.
 
-Those limits do not erase the implemented vertical slice. They define the boundary within
-which Anneal's current claims can be evaluated honestly.
+See the [backlog](../TODO.md) for remaining correctness and diagnostics work.
 
 ## Direction
 
-The next stage prioritizes correctness hardening, operational lifecycle, diagnostics, and
-adoption over adding more speculative surface area. Shared caching, input sensing, a Linux VM,
-and staged analysis remain possible later stages with explicit prerequisites.
-
-See the [roadmap](roadmap.md) for that sequencing and the
-[proposal index](proposals/README.md) for designs that are intentionally not current product
-promises.
+The next stage prioritizes correctness, operational reliability, diagnostics
+and adoption. The [roadmap](roadmap.md) describes the sequence. The
+[proposal index](proposals/README.md) collects designs under consideration.

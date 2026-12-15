@@ -1,0 +1,637 @@
+//! End-to-end tests for read-only `anneal plan` through the real CLI.
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use serde_json::Value;
+
+fn anneal(root: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_anneal"))
+        .env("ANNEAL_STORE_DIR", "local")
+        .env_remove("ANNEAL_REMOTE_CACHE")
+        .arg("--workspace-root")
+        .arg(root)
+        .args(args)
+        .output()
+        .expect("run anneal")
+}
+
+fn ok(root: &Path, args: &[&str]) -> String {
+    let out = anneal(root, args);
+    assert!(
+        out.status.success(),
+        "{args:?} failed (code {:?}):\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn ok_json(root: &Path, args: &[&str]) -> Value {
+    let raw = ok(root, args);
+    serde_json::from_str(&raw).unwrap_or_else(|e| panic!("invalid JSON ({e}):\n{raw}"))
+}
+
+fn git_ok(root: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args([
+            "-c",
+            "user.email=test@anneal.dev",
+            "-c",
+            "user.name=Anneal Test",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .current_dir(root)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {} failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn init_repo() -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    git_ok(tmp.path(), &["init", "-q", "-b", "main"]);
+    tmp
+}
+
+fn write_file(root: &Path, rel: &str, contents: &str) {
+    let path = root.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, contents).unwrap();
+}
+
+fn strings(val: &Value) -> Vec<String> {
+    val.as_array()
+        .expect("expected JSON array")
+        .iter()
+        .map(|v| v.as_str().expect("expected JSON string").to_owned())
+        .collect()
+}
+
+#[test]
+fn no_changes_reports_empty_plan_for_dirty_base_and_since() {
+    let repo = init_repo();
+    let root = repo.path();
+    write_file(
+        root,
+        "lib/BUILD",
+        "genrule(name = \"lib\", outs = [\"out.txt\"], cmd = \"true\")\n",
+    );
+    write_file(
+        root,
+        "app/BUILD",
+        "cargo_workspace(name = \"app\", data = [\"//lib:lib\"])\n",
+    );
+    git_ok(root, &["add", "."]);
+    git_ok(root, &["commit", "-q", "-m", "initial"]);
+
+    for (args, expected_mode) in [
+        (&["plan", "--json"][..], "dirty"),
+        (&["plan", "--base", "main", "--json"][..], "base"),
+        (&["plan", "--since", "HEAD", "--json"][..], "since"),
+    ] {
+        let report = ok_json(root, args);
+        assert_eq!(report["version"], 1);
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["mode"], expected_mode);
+        assert_eq!(report["workspace_wide"], false);
+        assert!(strings(&report["changed_files"]).is_empty());
+        assert!(strings(&report["unowned"]).is_empty());
+        assert!(strings(&report["targets"]).is_empty());
+        assert!(report["affected"].as_array().unwrap().is_empty());
+        assert!(report["suggestions"].as_array().unwrap().is_empty());
+    }
+
+    let human = ok(root, &["plan"]);
+    assert!(human.contains("no changes"), "{human}");
+    assert!(!root.join(".anneal").exists());
+}
+
+#[test]
+fn dirty_mode_reports_modified_and_untracked_changes_without_writing_workspace() {
+    let repo = init_repo();
+    let root = repo.path();
+    write_file(
+        root,
+        "proto/BUILD",
+        "genrule(name = \"gen\", srcs = [\"api.proto\"], outs = [\"api.rs\"], cmd = \"true\")\n",
+    );
+    write_file(root, "proto/api.proto", "syntax = \"proto3\";\n");
+    write_file(
+        root,
+        "api/BUILD",
+        "cargo_workspace(name = \"api\", data = [\"//proto:gen\"])\n",
+    );
+    write_file(
+        root,
+        "smoke/BUILD",
+        "command_test(name = \"smoke\", deps = [\"//api:api\"], cmd = \"true\")\n",
+    );
+    write_file(
+        root,
+        "other/BUILD",
+        "genrule(name = \"other\", outs = [\"o\"], cmd = \"true\")\n",
+    );
+    git_ok(root, &["add", "."]);
+    git_ok(root, &["commit", "-q", "-m", "initial"]);
+
+    // Unstaged modification in `proto/`.
+    write_file(root, "proto/api.proto", "syntax = \"proto3\"; // edited\n");
+    let before_status = git_ok(root, &["status", "--porcelain"]);
+
+    let report = ok_json(root, &["plan", "--json"]);
+    assert_eq!(report["version"], 1);
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["mode"], "dirty");
+    assert_eq!(report["base"], "working tree");
+    assert_eq!(report["workspace_wide"], false);
+    assert_eq!(strings(&report["changed_files"]), vec!["proto/api.proto"]);
+    assert_eq!(
+        strings(&report["targets"]),
+        vec!["//api:api", "//proto:gen", "//smoke:smoke"]
+    );
+
+    // Add a brand-new untracked file in `other/`.
+    write_file(root, "other/new.txt", "untracked\n");
+    let with_untracked = ok_json(root, &["plan", "--json"]);
+    assert_eq!(
+        strings(&with_untracked["changed_files"]),
+        vec!["other/new.txt", "proto/api.proto"]
+    );
+    assert_eq!(
+        strings(&with_untracked["targets"]),
+        vec!["//api:api", "//other:other", "//proto:gen", "//smoke:smoke"]
+    );
+
+    // Read-only: no `.anneal/` created and working tree untouched (aside from our test edit).
+    assert!(!root.join(".anneal").exists());
+    fs::remove_file(root.join("other/new.txt")).unwrap();
+    assert_eq!(git_ok(root, &["status", "--porcelain"]), before_status);
+}
+
+#[test]
+fn git_base_uses_merge_base_and_since_uses_literal_ref() {
+    let repo = init_repo();
+    let root = repo.path();
+    write_file(
+        root,
+        "lib/BUILD",
+        "genrule(name = \"lib\", srcs = [\"lib.txt\"], outs = [\"l\"], cmd = \"true\")\n",
+    );
+    write_file(root, "lib/lib.txt", "v1\n");
+    write_file(
+        root,
+        "app/BUILD",
+        "cargo_workspace(name = \"app\", data = [\"//lib:lib\"])\n",
+    );
+    write_file(
+        root,
+        "unrelated/BUILD",
+        "genrule(name = \"unrelated\", srcs = [\"u.txt\"], outs = [\"u\"], cmd = \"true\")\n",
+    );
+    write_file(root, "unrelated/u.txt", "v1\n");
+    git_ok(root, &["add", "."]);
+    git_ok(root, &["commit", "-q", "-m", "initial"]);
+
+    // Feature branch edits `lib/lib.txt`.
+    git_ok(root, &["checkout", "-q", "-b", "feature"]);
+    write_file(root, "lib/lib.txt", "v2\n");
+    git_ok(root, &["add", "."]);
+    git_ok(root, &["commit", "-q", "-m", "feature change"]);
+
+    // Main advances independently in `unrelated/u.txt`.
+    git_ok(root, &["checkout", "-q", "main"]);
+    write_file(root, "unrelated/u.txt", "upstream\n");
+    git_ok(root, &["add", "."]);
+    git_ok(root, &["commit", "-q", "-m", "main advances"]);
+
+    // Back on feature: `--base main` diffs from merge-base and ignores main's unrelated commit.
+    git_ok(root, &["checkout", "-q", "feature"]);
+    let base_report = ok_json(root, &["plan", "--base", "main", "--json"]);
+    assert_eq!(base_report["mode"], "base");
+    assert!(
+        base_report["base"]
+            .as_str()
+            .unwrap()
+            .starts_with("main (merge-base "),
+        "{base_report}"
+    );
+    assert_eq!(strings(&base_report["changed_files"]), vec!["lib/lib.txt"]);
+    assert_eq!(
+        strings(&base_report["targets"]),
+        vec!["//app:app", "//lib:lib"]
+    );
+
+    // `--since main` diffs literally against `main` tip and includes `unrelated/u.txt`.
+    let since_report = ok_json(root, &["plan", "--since", "main", "--json"]);
+    assert_eq!(since_report["mode"], "since");
+    assert_eq!(since_report["base"], "main");
+    assert_eq!(
+        strings(&since_report["changed_files"]),
+        vec!["lib/lib.txt", "unrelated/u.txt"]
+    );
+    assert_eq!(
+        strings(&since_report["targets"]),
+        vec!["//app:app", "//lib:lib", "//unrelated:unrelated"]
+    );
+
+    // `--base` and `--since` conflict.
+    let conflict = anneal(root, &["plan", "--base", "main", "--since", "HEAD"]);
+    assert!(!conflict.status.success());
+    assert!(!root.join(".anneal").exists());
+}
+
+#[test]
+fn dependency_chains_and_prioritized_suggestions_follow_supported_rules_and_attrs() {
+    let repo = init_repo();
+    let root = repo.path();
+
+    write_file(
+        root,
+        "assets/BUILD",
+        "filegroup(name = \"files\", srcs = [\"data.txt\"])\n",
+    );
+    write_file(root, "assets/data.txt", "v1\n");
+    write_file(
+        root,
+        "proto/BUILD",
+        "genrule(name = \"gen\", deps = [\"//assets:files\"], outs = [\"api.rs\"], cmd = \"true\")\n",
+    );
+    write_file(
+        root,
+        "api/BUILD",
+        r#"
+cargo_workspace(name = "api", data = ["//proto:gen"])
+alias(name = "api_alias", actual = "//api:api")
+"#,
+    );
+    write_file(
+        root,
+        "web/BUILD",
+        r#"
+pnpm_workspace(
+    name = "web",
+    data = ["//proto:gen"],
+    scripts = {
+        "typecheck": {"kind": "build"},
+        "unit": {"kind": "test"},
+        "bundle": {"kind": "build", "output_dirs": ["dist"]},
+    },
+)
+"#,
+    );
+    write_file(
+        root,
+        "web_test/BUILD",
+        r#"
+pnpm_workspace(
+    name = "web_test",
+    data = ["//proto:gen"],
+    scripts = {"unit": {"kind": "test"}},
+)
+"#,
+    );
+    write_file(
+        root,
+        "py/BUILD",
+        r#"
+python_workspace(
+    name = "py",
+    srcs = ["app.py"],
+    deps = ["//proto:gen"],
+    test = ["-m", "unittest"],
+)
+"#,
+    );
+    write_file(
+        root,
+        "smoke/BUILD",
+        "command_test(name = \"smoke\", deps = [\"//api:api\"], cmd = \"true\")\n",
+    );
+    write_file(
+        root,
+        "pkg/BUILD",
+        "tar_pkg(name = \"bundle\", deps = [\"//api:api\"])\n",
+    );
+
+    git_ok(root, &["add", "."]);
+    git_ok(root, &["commit", "-q", "-m", "initial"]);
+
+    git_ok(root, &["checkout", "-q", "-b", "work"]);
+    write_file(root, "assets/data.txt", "v2\n");
+    git_ok(root, &["add", "."]);
+    git_ok(root, &["commit", "-q", "-m", "edit assets"]);
+
+    let raw_first = ok(root, &["plan", "--base", "main", "--json"]);
+    let raw_second = ok(root, &["plan", "--base", "main", "--json"]);
+    assert_eq!(raw_first, raw_second, "JSON output must be deterministic");
+
+    let report: Value = serde_json::from_str(&raw_first).unwrap();
+    assert_eq!(report["version"], 1);
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["workspace_wide"], false);
+    assert_eq!(
+        strings(&report["targets"]),
+        vec![
+            "//api:api",
+            "//api:api_alias",
+            "//assets:files",
+            "//pkg:bundle",
+            "//proto:gen",
+            "//py:py",
+            "//smoke:smoke",
+            "//web:web",
+            "//web_test:web_test",
+        ]
+    );
+
+    let find_affected = |label: &str| -> &Value {
+        report["affected"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["target"] == label)
+            .unwrap_or_else(|| panic!("missing affected target {label}"))
+    };
+
+    let assets = find_affected("//assets:files");
+    assert_eq!(assets["kind"], "filegroup");
+    assert_eq!(assets["reason"], "direct");
+    assert_eq!(strings(&assets["path"]), vec!["//assets:files"]);
+    assert_eq!(strings(&assets["files"]), vec!["assets/data.txt"]);
+    assert!(strings(&assets["supports"]).is_empty());
+
+    let smoke = find_affected("//smoke:smoke");
+    assert_eq!(smoke["kind"], "command_test");
+    assert_eq!(smoke["reason"], "dependency");
+    assert_eq!(
+        strings(&smoke["path"]),
+        vec![
+            "//smoke:smoke",
+            "//api:api",
+            "//proto:gen",
+            "//assets:files"
+        ]
+    );
+    assert_eq!(strings(&smoke["files"]), vec!["assets/data.txt"]);
+    assert_eq!(strings(&smoke["supports"]), vec!["test"]);
+
+    assert_eq!(
+        strings(&find_affected("//api:api")["supports"]),
+        vec!["check", "test", "build"]
+    );
+    assert_eq!(
+        strings(&find_affected("//web:web")["supports"]),
+        vec!["check", "test", "build"]
+    );
+    assert_eq!(
+        strings(&find_affected("//web_test:web_test")["supports"]),
+        vec!["test"]
+    );
+    assert_eq!(
+        strings(&find_affected("//py:py")["supports"]),
+        vec!["check", "test"]
+    );
+    assert_eq!(
+        strings(&find_affected("//proto:gen")["supports"]),
+        vec!["build"]
+    );
+    assert_eq!(
+        strings(&find_affected("//pkg:bundle")["supports"]),
+        vec!["build"]
+    );
+
+    let suggestions = report["suggestions"].as_array().unwrap();
+    let commands: Vec<&str> = suggestions
+        .iter()
+        .map(|s| s["command"].as_str().unwrap())
+        .collect();
+    let kinds: Vec<&str> = suggestions
+        .iter()
+        .map(|s| s["kind"].as_str().unwrap())
+        .collect();
+
+    // Priority ranks are 1..=N and phases are strictly ordered check -> test -> build.
+    for (idx, s) in suggestions.iter().enumerate() {
+        assert_eq!(s["priority"], (idx + 1) as u64);
+    }
+    let rank = |k: &str| match k {
+        "check" => 0,
+        "test" => 1,
+        "build" => 2,
+        other => panic!("unexpected command kind {other}"),
+    };
+    for pair in kinds.windows(2) {
+        assert!(rank(pair[0]) <= rank(pair[1]), "out of order: {kinds:?}");
+    }
+
+    // Aggregate `--base` test command appears before per-target tests.
+    let base_test_pos = commands
+        .iter()
+        .position(|c| *c == "anneal test --base main")
+        .expect("expected `anneal test --base main` suggestion");
+    let first_single_test_pos = suggestions
+        .iter()
+        .position(|s| s["kind"] == "test" && s.get("target").is_some())
+        .unwrap();
+    assert!(base_test_pos < first_single_test_pos);
+
+    // Unsupported commands and duplicate alias commands are omitted.
+    assert!(!commands.contains(&"anneal check //assets:files"));
+    assert!(!commands.contains(&"anneal build //assets:files"));
+    assert!(!commands.contains(&"anneal check //proto:gen"));
+    assert!(!commands.contains(&"anneal test //proto:gen"));
+    assert!(!commands.contains(&"anneal check //smoke:smoke"));
+    assert!(!commands.contains(&"anneal build //smoke:smoke"));
+    assert!(!commands.contains(&"anneal check //web_test:web_test"));
+    assert!(!commands.contains(&"anneal build //web_test:web_test"));
+    assert!(!commands.contains(&"anneal build //py:py"));
+    assert!(!commands.contains(&"anneal check //api:api_alias"));
+    assert!(!commands.contains(&"anneal test //api:api_alias"));
+    assert!(!commands.contains(&"anneal build //api:api_alias"));
+
+    // Build-only targets (`//proto:gen` nearer than `//pkg:bundle`) come before
+    // build suggestions for targets already covered by check/test.
+    let proto_build = commands
+        .iter()
+        .position(|c| *c == "anneal build //proto:gen")
+        .unwrap();
+    let pkg_build = commands
+        .iter()
+        .position(|c| *c == "anneal build //pkg:bundle")
+        .unwrap();
+    let api_build = commands
+        .iter()
+        .position(|c| *c == "anneal build //api:api")
+        .unwrap();
+    assert!(
+        proto_build < pkg_build && pkg_build < api_build,
+        "{commands:?}"
+    );
+
+    // Human output includes changes, dependency chain arrow, and prioritized commands.
+    let human = ok(root, &["plan", "--base", "main"]);
+    assert!(human.contains("assets/data.txt"), "{human}");
+    assert!(
+        human.contains("//smoke:smoke → //api:api → //proto:gen → //assets:files"),
+        "{human}"
+    );
+    assert!(human.contains("anneal check //api:api"), "{human}");
+    assert!(human.contains("anneal test --base main"), "{human}");
+    assert!(human.contains("anneal build //proto:gen"), "{human}");
+    assert!(!root.join(".anneal").exists());
+}
+
+#[test]
+fn unowned_change_triggers_workspace_wide_fallback() {
+    let repo = init_repo();
+    let root = repo.path();
+
+    // No root BUILD file, so root-level files are unowned.
+    write_file(root, "flake.nix", "{ description = \"v1\"; }\n");
+    write_file(root, "api/BUILD", "cargo_workspace(name = \"api\")\n");
+    write_file(
+        root,
+        "py/BUILD",
+        "python_workspace(name = \"py\", srcs = [\"app.py\"], wheel = \"py-0.1.0-py3-none-any.whl\")\n",
+    );
+    write_file(
+        root,
+        "smoke/BUILD",
+        "command_test(name = \"smoke\", cmd = \"true\")\n",
+    );
+    write_file(
+        root,
+        "cfg/BUILD",
+        "nickel_eval(name = \"cfg\", src = \"config.ncl\")\n",
+    );
+    git_ok(root, &["add", "."]);
+    git_ok(root, &["commit", "-q", "-m", "initial"]);
+
+    write_file(root, "flake.nix", "{ description = \"v2\"; }\n");
+
+    let report = ok_json(root, &["plan", "--json"]);
+    assert_eq!(report["version"], 1);
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["workspace_wide"], true);
+    assert_eq!(strings(&report["unowned"]), vec!["flake.nix"]);
+    assert_eq!(
+        strings(&report["targets"]),
+        vec!["//api:api", "//cfg:cfg", "//py:py", "//smoke:smoke"]
+    );
+
+    for row in report["affected"].as_array().unwrap() {
+        assert_eq!(row["reason"], "workspace_wide");
+        assert!(strings(&row["path"]).is_empty());
+        assert_eq!(strings(&row["files"]), vec!["flake.nix"]);
+    }
+
+    let commands: Vec<&str> = report["suggestions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["command"].as_str().unwrap())
+        .collect();
+    assert!(commands.contains(&"anneal check //..."), "{commands:?}");
+    assert!(commands.contains(&"anneal test //..."), "{commands:?}");
+    assert!(commands.contains(&"anneal build //..."), "{commands:?}");
+    assert!(commands.contains(&"anneal build //py:py"), "{commands:?}");
+    assert!(!commands.contains(&"anneal test //py:py"), "{commands:?}");
+    assert!(commands.contains(&"anneal build //cfg:cfg"), "{commands:?}");
+
+    let human = ok(root, &["plan"]);
+    assert!(human.contains("workspace-wide fallback"), "{human}");
+    assert!(human.contains("flake.nix"), "{human}");
+    assert!(!root.join(".anneal").exists());
+}
+
+#[test]
+fn alias_only_change_suggests_commands_for_the_alias_target() {
+    let repo = init_repo();
+    let root = repo.path();
+
+    write_file(root, "lib/BUILD", "cargo_workspace(name = \"rust\")\n");
+    write_file(
+        root,
+        "entry/BUILD",
+        "alias(name = \"default\", actual = \"//lib:rust\")\n",
+    );
+    write_file(root, "entry/note.txt", "v1\n");
+    git_ok(root, &["add", "."]);
+    git_ok(root, &["commit", "-q", "-m", "initial"]);
+
+    write_file(root, "entry/note.txt", "v2\n");
+
+    let report = ok_json(root, &["plan", "--json"]);
+    assert_eq!(strings(&report["targets"]), vec!["//entry:default"]);
+    let row = &report["affected"][0];
+    assert_eq!(row["kind"], "alias");
+    assert_eq!(row["reason"], "direct");
+    assert_eq!(strings(&row["supports"]), vec!["check", "test", "build"]);
+
+    let commands: Vec<&str> = report["suggestions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["command"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        commands,
+        vec![
+            "anneal check //entry:default",
+            "anneal test //entry:default",
+            "anneal build //entry:default",
+        ]
+    );
+    assert!(!root.join(".anneal").exists());
+}
+
+#[test]
+fn moved_file_plans_and_shards_both_packages_without_running_an_unrelated_failure() {
+    let tmp = init_repo();
+    let root = tmp.path();
+    for package in ["before", "after", "unrelated"] {
+        let code = i32::from(package == "unrelated");
+        write_file(
+            root,
+            &format!("{package}/BUILD"),
+            &format!(r#"command_test(name="verify", cmd="exit {code}")"#),
+        );
+    }
+    write_file(root, "before/input", "tracked");
+    git_ok(root, &["add", "."]);
+    git_ok(root, &["commit", "-qm", "base"]);
+    git_ok(root, &["mv", "before/input", "after/new file"]);
+    let plan = ok_json(root, &["plan", "--base", "HEAD", "--json"]);
+    let mut expected = strings(&plan["targets"]);
+    expected.sort();
+    assert_eq!(expected, ["//after:verify", "//before:verify"]);
+    let mut seen = Vec::new();
+    for spec in ["1/2", "2/2"] {
+        let report = ok_json(root, &["test", "--base", "HEAD", "--shard", spec, "--json"]);
+        let actions = report["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 1, "{report}");
+        assert_eq!(actions[0]["test_exit"], 0);
+        seen.push(
+            actions[0]["action"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("command_test ")
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    seen.sort();
+    assert_eq!(seen, expected);
+}

@@ -1,0 +1,85 @@
+# First-run onboarding with `anneal init`
+
+`anneal init` scans an existing repository (the workspace root and subdirectories up to depth 2) and scaffolds starter `BUILD` files and `anneal.toml` without overwriting existing files.
+
+## Quick start
+
+Preview what `anneal init` plans to create before writing anything:
+
+```sh
+anneal init --dry-run
+```
+
+Write the starter files and validate the workspace:
+
+```sh
+anneal init
+anneal doctor
+anneal check //...
+anneal test //...
+```
+
+`anneal init` never overwrites an existing `BUILD`, `anneal.toml`, or symlink, and never edits `.gitignore` (it prints a reminder if `.anneal/` is not listed). Re-running `anneal init` skips any file that already exists. The optional `--pin-toolchains` step updates toolchain entries in a regular `anneal.toml` and refuses a symlink at that path.
+
+## What `anneal init` scaffolds
+
+### Cargo workspaces (`cargo_workspace`)
+
+A directory with a valid `Cargo.toml` receives `cargo_workspace(name = "<name>")` when:
+
+- no ancestor directory is already a Cargo workspace root (so workspace member crates under a root or subdirectory Cargo workspace are never scaffolded as duplicate targets);
+- the manifest declares `[workspace]` (with at least one member for virtual workspaces) or `[package]` with a `name`;
+- a standalone `[package]` does not declare `[package].workspace` or `*.workspace = true` inheritance; and
+- neither `[workspace].members` nor path dependencies escape the package directory via `..` or absolute paths.
+
+`cargo_workspace` runs Cargo with `--offline --locked`. If `Cargo.lock` (and `vendor/`) is missing, `anneal init` still scaffolds the target and prints a note to run `cargo generate-lockfile` before `anneal check` or `anneal build`. If `Cargo.lock` contains Git dependencies without `vendor/`, `anneal init` points to [pinned Git archives](cargo-git.md). See [Cargo check and test selection](cargo-check.md) for daily commands.
+
+### pnpm workspaces (`pnpm_workspace`)
+
+A directory with both `package.json` and `pnpm-lock.yaml` (and not inside an ancestor pnpm workspace) receives a `pnpm_workspace` target.
+
+`anneal init` maps only scripts with safe, unambiguous semantics in `pnpm_workspace`:
+
+- `"check"` → `{"kind": "build"}` (stamp-only; powers `anneal check`)
+- `"typecheck"` → `{"kind": "build"}` (stamp-only; powers `anneal check` when `"check"` is absent)
+- `"test"` → `{"kind": "test"}` (first-class test action for `anneal test`)
+
+`anneal init` does not guess `output_dirs` for a `"build"` script and does not wire `"dev"`, `"start"`, or lifecycle scripts. If `package.json` defines `"build"`, `anneal init` prints a note showing how to declare its actual `outputs` or `output_dirs`. See [`pnpm_workspace`](pnpm-workspace.md) and [pnpm package sharing](pnpm-sharing.md).
+
+### Python workspaces (`python_workspace`)
+
+A directory with both `pyproject.toml` and `uv.lock` (and not inside an ancestor Python workspace) receives a `python_workspace` target **only when the lockfile satisfies Anneal's local/offline constraints**:
+
+- every `[[package]]` entry in `uv.lock` uses `{ editable = "..." }`, `{ virtual = "..." }`, or a local `{ path = "...whl" }` inside the package directory;
+- registry (`registry`), Git (`git`), URL (`url`), directory (`directory`), and non-wheel (sdist) dependencies are skipped with a note because `python_workspace` runs `uv sync --locked --no-build` with `UV_OFFLINE=1` and `UV_NO_INDEX=1`;
+- local wheel files referenced by `{ path = "...whl" }` must exist on disk (missing wheels are skipped with a note explaining how to commit them or route them via `deps`).
+
+For eligible projects, `anneal init`:
+
+- populates `srcs` with `.py` files, workspace member `pyproject.toml` files, locked local `.whl` files, and any existing `[project].readme`, while excluding automatic inputs (`pyproject.toml`, `uv.lock`) and reserved paths (`.venv/`, `.anneal-python/`, `dist/`);
+- omits `wheel` so the default target is a safe check target (add `wheel = "..."` and `deterministic = True` explicitly after verifying the backend produces identical bytes);
+- wires `test = ["-m", "unittest", "discover"]` (or `["-m", "unittest", "discover", "-s", "tests"]` when tests live only under `tests/`) when `test_*.py` files import `unittest` and do not require an unlocked `pytest` runner.
+
+See [Python workspaces with uv](python.md) for full details on toolchains, wheel builds, and routed wheel dependencies.
+
+### Nickel configurations (`nickel_eval`)
+
+Top-level `.ncl` files in a scanned directory receive `nickel_eval(name = "...", src = "...")` targets.
+
+## Safety boundaries
+
+- **Nested Anneal workspaces:** subdirectories containing their own `anneal.toml` are skipped, matching workspace loading (`anneal doctor`, `anneal check //...`).
+- **Package and target labels:** directories whose names are not valid Anneal package segments (`[a-zA-Z0-9_][a-zA-Z0-9_-]*`) are skipped with a note rather than emitting an unloadable `BUILD` file. Target names are sanitized to start with `[a-zA-Z0-9_]` and deduplicated when multiple ecosystems share a directory.
+- **Symlinks and build directories:** symlinks, dot-directories, and build/cache directories (`target`, `node_modules`, `vendor`, `.venv`, `venv`, `__pycache__`, `dist`, `build`, `out`) are never traversed or overwritten.
+
+## Toolchains after `anneal init`
+
+Anneal resolves toolchains in three tiers:
+
+1. **Nix manifest (`ANNEAL_TOOLCHAIN_MANIFEST`)** — the default when working inside `nix develop` (supplies Rust, Node, pnpm, Python, uv, and Nickel).
+2. **Hash-pinned toolchains in `anneal.toml`** — `anneal init` inspects `rust-toolchain.toml` / `rust-toolchain`, `.node-version` / `.nvmrc`, `packageManager` (`pnpm@...`), exact `[tool.uv] required-version`, and `go.mod`, and prints matching `anneal toolchain add <preset> <version>` commands (or runs them with `anneal init --pin-toolchains`). Custom tools can be pinned with `anneal toolchain pin`. For `python_workspace`, configure both `python` (`python3`) and `uv` (`uv`) as shown in [Python workspaces with uv](python.md#toolchains).
+3. **Explicit local-only host opt-in** — pass `--host-toolchains`, set `ANNEAL_HOST_TOOLCHAINS=1`, or uncomment `provider = "host"` in `anneal.toml` for local experimentation (capped at the local cache tier and rejected by `--require-enforced`).
+
+## Verification
+
+Onboarding scaffolding guarantees and end-to-end checks are covered by [`crates/anneal-cli/tests/init_onboarding.rs`](../crates/anneal-cli/tests/init_onboarding.rs).

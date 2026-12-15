@@ -35,6 +35,20 @@ use self::toml_archive::{
     resolved_toolchain_env,
 };
 
+/// PATH alone loses the filenames of explicitly mapped tools (e.g. python3.13).
+#[derive(Debug)]
+struct ResolvedToolchain {
+    toolchain: Toolchain,
+    executables: BTreeMap<String, PathBuf>,
+    env: BTreeMap<String, String>,
+}
+
+impl ResolvedToolchain {
+    fn into_named(self) -> (Toolchain, BTreeMap<String, String>) {
+        (self.toolchain, self.env)
+    }
+}
+
 const POSIX_RUNTIME_TOOLS: &[&str] = &[
     // `gzip` is not invoked directly by any rule script, but GNU tar's
     // `z` flag execs it from PATH (the §FOD vendor assembly).
@@ -58,7 +72,30 @@ pub(crate) fn resolve_toolchain(
         )));
     }
     let ws_root = ctx.workspace_root();
-    resolve_toolchain_inner(&ws_root, ctx.host_toolchains(), name, tools)
+    Ok(resolve_toolchain_inner(&ws_root, ctx.host_toolchains(), name, tools, true)?.toolchain)
+}
+
+/// Resolve a tool for direct execution, preserving its configured filename.
+pub(crate) fn resolve_executable(
+    ctx: &RuleContext,
+    name: &str,
+    tool: &str,
+) -> Result<(Toolchain, String), RuleError> {
+    let mut resolved = resolve_toolchain_inner(
+        &ctx.workspace_root(),
+        ctx.host_toolchains(),
+        name,
+        &[tool],
+        false,
+    )?;
+    let executable = resolved
+        .executables
+        .remove(tool)
+        .ok_or_else(|| RuleError::Message(format!("{name} toolchain did not resolve `{tool}`")))?;
+    let command = executable.into_os_string().into_string().map_err(|path| {
+        RuleError::Message(format!("{name} tool `{tool}` path is not UTF-8: {path:?}"))
+    })?;
+    Ok((resolved.toolchain, command))
 }
 
 /// Resolve a named toolchain (e.g. `genrule(toolchains = [...])` or
@@ -87,15 +124,16 @@ fn resolve_toolchain_inner(
     host_flag: bool,
     name: &str,
     tools: &[&str],
-) -> Result<Toolchain, RuleError> {
+    require_on_path: bool,
+) -> Result<ResolvedToolchain, RuleError> {
     let mut nix_missing_err = None;
     if let Some(manifest_path) = nix_manifest_env_path() {
         let manifest = load_nix_manifest_cached(&manifest_path)?;
         if manifest.toolchains.contains_key(name) {
-            return manifest_toolchain_from_manifest(&manifest, name, tools);
+            return manifest_toolchain_from_manifest(&manifest, name, tools, require_on_path);
         }
         nix_missing_err = Some(
-            manifest_toolchain_from_manifest(&manifest, name, tools)
+            manifest_toolchain_from_manifest(&manifest, name, tools, require_on_path)
                 .expect_err("missing toolchain yields error"),
         );
     }
@@ -106,8 +144,7 @@ fn resolve_toolchain_inner(
         let cfg = load_anneal_config(&config_path)?;
         toml_host_fallback = cfg.toolchains.provider.as_deref() == Some("host");
         if let Some(entry) = parse_toml_toolchain_entry(&cfg, name)? {
-            let (tc, _) = materialize_toml_toolchain(ws_root, name, &entry, Some(tools))?;
-            return Ok(tc);
+            return materialize_toml_toolchain(ws_root, name, &entry, Some(tools));
         }
         // Zero-Nix Tier 2 ergonomics: if `anneal.toml` declares pinned toolchains
         // without an explicit `[toolchains.posix-runtime]` entry, resolve base
@@ -132,7 +169,7 @@ fn resolve_toolchain_inner(
     }
 
     if host_flag || toml_host_fallback || env_host_toolchains_enabled() {
-        return probe_host_toolchain(name, tools).map(|(tc, _)| tc);
+        return probe_host_toolchain(name, tools);
     }
 
     Err(RuleError::Message(missing_toolchain_manifest_message()))
@@ -148,8 +185,8 @@ fn resolve_named_toolchain_inner(
         let manifest = load_nix_manifest_cached(&manifest_path)?;
         if let Some(declared) = manifest.toolchains.get(name) {
             let tools: Vec<&str> = declared.tools.keys().map(String::as_str).collect();
-            let tc = manifest_toolchain_from_manifest(&manifest, name, &tools)?;
-            return Ok((tc, declared.env.clone()));
+            return manifest_toolchain_from_manifest(&manifest, name, &tools, true)
+                .map(ResolvedToolchain::into_named);
         }
         nix_missing_err = Some(RuleError::Message(format!(
             "toolchain {name:?} is not declared in `{TOOLCHAIN_MANIFEST_ENV}`; \
@@ -164,7 +201,8 @@ fn resolve_named_toolchain_inner(
         let cfg = load_anneal_config(&config_path)?;
         toml_host_fallback = cfg.toolchains.provider.as_deref() == Some("host");
         if let Some(entry) = parse_toml_toolchain_entry(&cfg, name)? {
-            return materialize_toml_toolchain(ws_root, name, &entry, None);
+            return materialize_toml_toolchain(ws_root, name, &entry, None)
+                .map(ResolvedToolchain::into_named);
         }
         if let Some(err) = nix_missing_err {
             return Err(err);
@@ -182,7 +220,7 @@ fn resolve_named_toolchain_inner(
     }
 
     if host_flag || toml_host_fallback || env_host_toolchains_enabled() {
-        return probe_host_toolchain(name, &[name]);
+        return probe_host_toolchain(name, &[name]).map(ResolvedToolchain::into_named);
     }
 
     Err(RuleError::Message(missing_toolchain_manifest_message()))
@@ -252,7 +290,7 @@ mod tests {
             )));
         }
         let manifest = load_nix_manifest_from_env()?;
-        manifest_toolchain_from_manifest(&manifest, name, tools)
+        manifest_toolchain_from_manifest(&manifest, name, tools, true).map(|r| r.toolchain)
     }
 
     #[test]
@@ -270,7 +308,8 @@ mod tests {
             version: 1,
             toolchains: BTreeMap::new(),
         };
-        let err = manifest_toolchain_from_manifest(&manifest, "rust", &["cargo"]).unwrap_err();
+        let err =
+            manifest_toolchain_from_manifest(&manifest, "rust", &["cargo"], true).unwrap_err();
         assert!(err
             .to_string()
             .contains("toolchain manifest does not declare `rust`"));
@@ -313,7 +352,9 @@ mod tests {
             version: 1,
             toolchains,
         };
-        let tc = manifest_toolchain_from_manifest(&manifest, "zlib", &[]).unwrap();
+        let tc = manifest_toolchain_from_manifest(&manifest, "zlib", &[], true)
+            .unwrap()
+            .toolchain;
         assert_eq!(
             tc.read_only_roots().to_vec(),
             vec![PathBuf::from("/nix/store/abc-zlib")]
@@ -336,7 +377,8 @@ mod tests {
             version: 1,
             toolchains,
         };
-        let err = manifest_toolchain_from_manifest(&manifest, "rust", &["cargo"]).unwrap_err();
+        let err =
+            manifest_toolchain_from_manifest(&manifest, "rust", &["cargo"], true).unwrap_err();
         assert!(err
             .to_string()
             .contains("rust toolchain manifest does not declare required tool `cargo`"));
@@ -374,6 +416,35 @@ mod tests {
             .read_only_roots()
             .iter()
             .all(|root| nix_store_root(root).as_deref() == Some(root.as_path())));
+    }
+
+    #[test]
+    fn direct_manifest_lookup_does_not_require_a_sibling_named_after_the_key() {
+        if nix_manifest_env_path().is_none() {
+            return;
+        }
+        let original = load_nix_manifest_from_env().unwrap();
+        let runtime = &original.toolchains["posix-runtime"];
+        let shell = &runtime.tools["sh"];
+        let manifest = ToolchainManifest {
+            version: 1,
+            toolchains: BTreeMap::from([(
+                "runtime".into(),
+                ManifestToolchain {
+                    tools: BTreeMap::from([("shell-alias".into(), shell.clone())]),
+                    read_only_roots: runtime.read_only_roots.clone(),
+                    env: BTreeMap::new(),
+                },
+            )]),
+        };
+        let resolve = |on_path| {
+            manifest_toolchain_from_manifest(&manifest, "runtime", &["shell-alias"], on_path)
+        };
+        assert_eq!(&resolve(false).unwrap().executables["shell-alias"], shell);
+        assert!(resolve(true)
+            .unwrap_err()
+            .to_string()
+            .contains("no executable named"));
     }
 
     #[test]
@@ -443,7 +514,9 @@ mod tests {
             env: BTreeMap::from([("MYTOOL_FLAG".to_owned(), "1".to_owned())]),
             ..TomlToolchainEntry::default()
         };
-        let (tc, env) = materialize_toml_toolchain(ws.path(), "mytool", &good_entry, None).unwrap();
+        let (tc, env) = materialize_toml_toolchain(ws.path(), "mytool", &good_entry, None)
+            .unwrap()
+            .into_named();
         assert!(!tc.is_host_probed());
         assert!(tc
             .identity()
@@ -461,7 +534,9 @@ mod tests {
         // Materializing the exact same pinned archive from a different workspace
         // produces the exact same portable identity.
         let ws2 = tempfile::tempdir().unwrap();
-        let (tc2, _) = materialize_toml_toolchain(ws2.path(), "mytool", &good_entry, None).unwrap();
+        let (tc2, _) = materialize_toml_toolchain(ws2.path(), "mytool", &good_entry, None)
+            .unwrap()
+            .into_named();
         assert_eq!(tc.identity(), tc2.identity());
 
         let _ = handle.join();
@@ -560,7 +635,8 @@ mod tests {
         };
         let (tc, _) =
             materialize_toml_toolchain(ws.path(), "rust", &entry, Some(&["rustc", "cargo"]))
-                .unwrap();
+                .unwrap()
+                .into_named();
         assert!(!tc.is_host_probed());
         assert!(tc.bin_dirs()[0].join("rustc").is_file());
         assert!(tc.bin_dirs()[0].join("cargo").is_file());
@@ -573,7 +649,7 @@ mod tests {
 
     #[test]
     fn system_posix_runtime_is_not_host_probed_and_finds_sh() {
-        let tc = system_posix_runtime(&["sh", "cat"]).unwrap();
+        let tc = system_posix_runtime(&["sh", "cat"]).unwrap().toolchain;
         assert!(!tc.is_host_probed());
         assert!(tc.identity().starts_with("sys-posix:"));
         assert!(!tc.bin_dirs().is_empty());
@@ -581,7 +657,9 @@ mod tests {
 
     #[test]
     fn host_probed_toolchain_marks_is_host_probed() {
-        let (tc, _) = probe_host_toolchain("posix-runtime", &["sh"]).unwrap();
+        let (tc, _) = probe_host_toolchain("posix-runtime", &["sh"])
+            .unwrap()
+            .into_named();
         assert!(
             tc.is_host_probed(),
             "host toolchain must mark is_host_probed"

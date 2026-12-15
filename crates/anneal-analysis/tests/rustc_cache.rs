@@ -496,7 +496,17 @@ fn proc_macro_vendor_declaration_keeps_local_reexports_fully_tracked() {
     check_macro_reuse(true, true, ", vendor_proc_macro_inputs = []");
 }
 
-fn check_macro_reuse(reexport: bool, compiler_cache: bool, vendor_policy: &str) {
+#[test]
+fn explicit_macro_inputs_skip_unrelated_edits_and_track_reexports() {
+    check_macro_reuse(true, true, r#", proc_macro_inputs = ["schema.txt"]"#);
+}
+
+#[test]
+fn clean_verification_rejects_missing_workspace_macro_reads() {
+    check_macro_reuse(true, true, ", proc_macro_inputs = []");
+}
+
+fn check_macro_reuse(reexport: bool, compiler_cache: bool, policy: &str) {
     let _ = wrapper_bin_path();
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -557,7 +567,7 @@ fn check_macro_reuse(reexport: bool, compiler_cache: bool, vendor_policy: &str) 
     let analyze = |value: &str, prefix: &str| {
         fs::write(
             workspace.join("BUILD"),
-            format!("cargo_workspace(name = \"ws\", env = {{\"SCHEMA_PREFIX\": \"{prefix}\"}}{vendor_policy})\n"),
+            format!("cargo_workspace(name = \"ws\", env = {{\"SCHEMA_PREFIX\": \"{prefix}\"}}{policy})\n"),
         )
         .unwrap();
         fs::write(workspace.join("schema.txt"), value).unwrap();
@@ -572,7 +582,19 @@ fn check_macro_reuse(reexport: bool, compiler_cache: bool, vendor_policy: &str) 
             .clone()
     };
     let old = analyze("old", "");
+    fs::write(workspace.join("README.md"), "notes").unwrap();
+    let unrelated = analyze("old", "");
     let new = analyze("new", "");
+    if policy == ", proc_macro_inputs = []" {
+        let verifying = exec.verify_macro_inputs(true);
+        assert!(verifying.execute(&old).unwrap().success());
+        let error = verifying.execute(&new).unwrap_err().to_string();
+        assert!(
+            error.contains("schema.txt") && error.contains("Check proc_macro_inputs"),
+            "{error}"
+        );
+        return;
+    }
     let env_edit = analyze("new", "env-");
     let run = |action, fresh| {
         let result = exec.run_warm_uncached(action, fresh).unwrap();
@@ -592,6 +614,14 @@ fn check_macro_reuse(reexport: bool, compiler_cache: bool, vendor_policy: &str) 
         initial,
         "unchanged macro consumers rebuilt"
     );
+    if policy.starts_with(", proc_macro_inputs") {
+        assert_eq!(run(&unrelated, false).0, "old");
+        assert_eq!(
+            exec.rustc_cache_stats(),
+            initial,
+            "unrelated edit launched rustc"
+        );
+    }
     let edited = run(&new, false);
     assert_eq!(edited.0, "new", "warm edit: {:?}", exec.rustc_cache_stats());
     if compiler_cache {

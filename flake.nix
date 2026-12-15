@@ -156,6 +156,8 @@
         rustClosure = pkgs.closureInfo { rootPaths = rustToolPackages; };
         runtimeClosure = pkgs.closureInfo { rootPaths = runtimeToolPackages; };
         nodeClosure = pkgs.closureInfo { rootPaths = nodeToolPackages; };
+        pythonClosure = pkgs.closureInfo { rootPaths = [ pkgs.python3 ]; };
+        uvClosure = pkgs.closureInfo { rootPaths = [ pkgs.uv ]; };
         nickelClosure = pkgs.closureInfo { rootPaths = nickelToolPackages; };
 
         shellWordList = names: lib.concatStringsSep " " names;
@@ -168,7 +170,7 @@
               ++ nodeToolPackages
               ++ nickelToolPackages
               ++ zlibLib.packages
-              ++ [ pkgs.jq ];
+              ++ [ pkgs.jq pkgs.python3 pkgs.uv ];
           }
           ''
             set -eu
@@ -233,6 +235,10 @@
               --argjson runtime_roots "$runtime_roots" \
               --argjson node_tools "$node_tools" \
               --argjson node_roots "$node_roots" \
+              --argjson python_tools "$(json_tools python3)" \
+              --argjson python_roots "$(json_roots ${pythonClosure}/store-paths python3)" \
+              --argjson uv_tools "$(json_tools uv)" \
+              --argjson uv_roots "$(json_roots ${uvClosure}/store-paths uv)" \
               --argjson nickel_tools "$nickel_tools" \
               --argjson nickel_roots "$nickel_roots" \
               --argjson zlib_tools "$zlib_tools" \
@@ -256,6 +262,8 @@
                     read_only_roots: $node_roots,
                     env: {}
                   },
+                  python: {tools: $python_tools, read_only_roots: $python_roots, env: {}},
+                  uv: {tools: $uv_tools, read_only_roots: $uv_roots, env: {}},
                   nickel: {
                     tools: $nickel_tools,
                     read_only_roots: $nickel_roots,
@@ -299,6 +307,7 @@
             git
             jq
             python3
+            uv
           ])
           ++ lib.optionals pkgs.stdenv.isLinux (with pkgs; [
             bubblewrap

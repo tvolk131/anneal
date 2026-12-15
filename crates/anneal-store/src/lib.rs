@@ -7,12 +7,14 @@
 //! .anneal/
 //!   store/               # the transport unit — everything content-addressed
 //!     format              # layout-version marker (the import gate)
+//!     lock                # shared by split builds, exclusive for GC
 //!     objects/            # CAS blobs
 //!     actions/            # action-cache entries
 //!     claims/             # disposable producer locks, swept by exclusive GC
 //!     trees/              # disposable read-only views derived from CAS manifests
 //!     snapshots/          # snapshot index (manifests and contents are blobs)
 //!   local/                # never leaves this machine
+//!     lock                # exclusive per workspace
 //!     digest-cache        # (path, mtime, size, ctime, inode) → digest memo
 //!     warm/<key16>/       # warm working trees
 //!     warm-meta/<key16>/  # warm commit records
@@ -20,7 +22,7 @@
 //!     queries/            # per-identity stable query execution roots
 //!     materialized/       # worktree materialization ownership
 //!     tmp/                # staging and crash debris
-//!   lock                  # the single immortal advisory lock
+//!   lock                  # original single-root lock (also held for compatibility)
 //! ```
 //!
 //! Placement rule: **if it is addressed by content, it goes in `store/`; if it
@@ -32,7 +34,7 @@
 //!
 //! Readers are lock-free at both levels: everything reachable without a guard
 //! is immutable-once-published, and consumers fail open on absence. Mutators
-//! serialize on one immortal `flock(LOCK_EX)` acquired through
+//! serialize per workspace on an immortal `flock(LOCK_EX)` acquired through
 //! [`Store::lock`] → [`WorkspaceGuard`] — the write capability. In-process
 //! warm owners serialize on an RAII [`WarmHandle`]. Split stores also have a
 //! shared build lock. Per-key producer claims live under it and are swept
@@ -50,6 +52,7 @@
 mod action_cache;
 mod claims;
 mod gc;
+mod maintenance;
 mod trees;
 mod trust;
 mod warm;
@@ -57,6 +60,7 @@ mod warm;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -69,6 +73,7 @@ use anneal_snapshot::SnapshotStore;
 pub use action_cache::{parse_entry, serialize_entry, ActionCache, ActionEntryMeta, StoredResult};
 pub use claims::ProducerClaim;
 pub use gc::{GcPolicy, GcReport, StoreStats};
+pub use maintenance::MaintenancePolicy;
 pub use trust::{CacheTier, EnforcementGrade, Provenance};
 pub use warm::{WarmEntry, WarmManifest};
 
@@ -135,13 +140,10 @@ struct StoreInner {
     store_root: PathBuf,
     /// The machine-bound half (`local/`).
     local_root: PathBuf,
-    /// Optional shared-store lock (`store/lock`) when `store_root` is shared
-    /// across multiple repositories (`Store::open_split`). Normal builds take
-    /// `LOCK_SH`; `gc` takes `LOCK_EX`.
-    store_lock_path: Option<PathBuf>,
-    /// Exclusive per-workspace lock (`.anneal/lock` for single-root,
-    /// `local/lock` for split-root).
-    lock_path: PathBuf,
+    /// Keep the original single-root lock for compatibility with older builds.
+    /// Both layouts also lock store/lock and local/lock, since an explicit
+    /// store override can share either half with a single-root build.
+    single_root_lock: Option<PathBuf>,
     /// Per-warm-key serialization locks: same-key owners share one warm dir
     /// and serialize on it; different keys run free.
     warm_locks: Mutex<HashMap<Digest, Arc<Mutex<()>>>>,
@@ -167,7 +169,7 @@ impl Store {
         let root = root.into();
         let store_root = root.join("store");
         let local_root = root.join("local");
-        Self::open_inner(store_root, local_root, None, root.join("lock"))
+        Self::open_inner(store_root, local_root, Some(root.join("lock")))
     }
 
     /// Open (creating if necessary) a split store: a machine-wide shared
@@ -183,16 +185,13 @@ impl Store {
     ) -> io::Result<Store> {
         let store_root = store_root.into();
         let local_root = local_root.into();
-        let store_lock = store_root.join("lock");
-        let local_lock = local_root.join("lock");
-        Self::open_inner(store_root, local_root, Some(store_lock), local_lock)
+        Self::open_inner(store_root, local_root, None)
     }
 
     fn open_inner(
         store_root: PathBuf,
         local_root: PathBuf,
-        store_lock_path: Option<PathBuf>,
-        lock_path: PathBuf,
+        single_root_lock: Option<PathBuf>,
     ) -> io::Result<Store> {
         for dir in [
             store_root.join("objects"),
@@ -244,8 +243,7 @@ impl Store {
                 cas,
                 actions,
                 snapshots,
-                store_lock_path,
-                lock_path,
+                single_root_lock,
                 store_root,
                 local_root,
                 warm_locks: Mutex::new(HashMap::new()),
@@ -256,7 +254,7 @@ impl Store {
 
     /// Whether this store uses a separate shared `store/` directory (split layout).
     pub fn is_split(&self) -> bool {
-        self.inner.store_lock_path.is_some()
+        self.inner.single_root_lock.is_none()
     }
 
     /// The CAS — blob storage shared by every zone.
@@ -330,17 +328,16 @@ impl Store {
             .clone()
     }
 
-    /// Take the workspace write capability: `flock(LOCK_EX)` on the single
-    /// immortal `.anneal/lock`, then **boot recovery** (sweep crash-orphaned
-    /// sandboxes, query roots, and tmp debris). Held until every clone of the
-    /// returned guard drops; `flock` is also released on process death, so a
-    /// crash leaves no stale lock.
+    /// Take the workspace write capability, then perform **boot recovery**
+    /// (sweep crash-orphaned sandboxes, query roots, and tmp debris).
+    /// The lock lasts until every guard clone drops or the process exits.
+    /// A crash leaves no stale lock.
     ///
     /// A second `lock()` while one is held in this process is a defined error,
     /// not a deadlock. If another *process* holds the lock, this blocks (with
     /// a one-line note about the holder).
     pub fn lock(&self) -> io::Result<WorkspaceGuard> {
-        self.lock_with_store_mode(/* exclusive_store */ false)
+        self.lock_with_store_mode(!self.is_split(), true)
     }
 
     /// Take the workspace write capability **plus** an exclusive lock on the
@@ -348,51 +345,63 @@ impl Store {
     /// other repositories finish. Required for `WorkspaceGuard::gc` on split
     /// stores.
     pub fn lock_exclusive_store(&self) -> io::Result<WorkspaceGuard> {
-        self.lock_with_store_mode(/* exclusive_store */ true)
+        self.lock_with_store_mode(true, true)
     }
 
-    fn lock_with_store_mode(&self, exclusive_store: bool) -> io::Result<WorkspaceGuard> {
+    /// Attempt maintenance without waiting, recovering scratch, or printing
+    /// contention diagnostics. A busy store or workspace just skips this run.
+    fn try_lock_exclusive_store(&self) -> io::Result<Option<WorkspaceGuard>> {
+        match self.lock_with_store_mode(true, false) {
+            Ok(guard) => Ok(Some(guard)),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn lock_with_store_mode(
+        &self,
+        exclusive_store: bool,
+        wait: bool,
+    ) -> io::Result<WorkspaceGuard> {
         if self.inner.lock_held.swap(true, Ordering::SeqCst) {
+            if !wait {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
             return Err(io::Error::other(
                 "workspace lock already held by this process",
             ));
         }
-        // Fixed lock ordering (store lock FIRST, then local lock) prevents
-        // deadlocks between concurrent builds (`LOCK_SH` + local `LOCK_EX`) and
-        // GC (`LOCK_EX` + local `LOCK_EX`).
-        let acquired = (|| -> io::Result<(Option<fs::File>, fs::File)> {
-            let store_file = match &self.inner.store_lock_path {
-                Some(path) => {
-                    let mode = if exclusive_store {
-                        libc::LOCK_EX
-                    } else {
-                        libc::LOCK_SH
-                    };
-                    Some(acquire_flock_at(path, mode, exclusive_store)?)
-                }
-                None => None,
+        let acquired = (|| {
+            let mode = if exclusive_store {
+                libc::LOCK_EX
+            } else {
+                libc::LOCK_SH
             };
-            let local_file = acquire_flock_at(&self.inner.lock_path, libc::LOCK_EX, true)?;
-            Ok((store_file, local_file))
-        })();
-        match acquired {
-            Ok((store_file, local_file)) => {
+            // Keep store locks before the workspace lock, including the
+            // legacy .anneal/lock: it doubles as the store lock for an
+            // explicit --store-dir .anneal pointing at this same workspace.
+            let mut locks = vec![(self.store_root().join("lock"), mode)];
+            if let Some(path) = &self.inner.single_root_lock {
+                locks.push((path.clone(), libc::LOCK_EX));
+            }
+            locks.push((self.local_root().join("lock"), libc::LOCK_EX));
+            let files = acquire_flocks(&locks, wait)?;
+            if wait {
                 self.recover()?;
-                Ok(WorkspaceGuard {
-                    store: self.clone(),
-                    exclusive_store: exclusive_store || self.inner.store_lock_path.is_none(),
-                    lock: Some(Arc::new(LockHeld {
-                        _store_file: store_file,
-                        _local_file: local_file,
-                        clones: AtomicUsize::new(1),
-                    })),
-                })
             }
-            Err(e) => {
-                self.inner.lock_held.store(false, Ordering::SeqCst);
-                Err(e)
-            }
+            Ok(WorkspaceGuard {
+                store: self.clone(),
+                exclusive_store,
+                lock: Some(Arc::new(LockHeld {
+                    _files: files,
+                    clones: AtomicUsize::new(1),
+                })),
+            })
+        })();
+        if acquired.is_err() {
+            self.inner.lock_held.store(false, Ordering::SeqCst);
         }
+        acquired
     }
 
     /// Boot recovery (§3.2): sweep crash-orphaned scratch. Safe under the
@@ -408,6 +417,8 @@ impl Store {
                 continue;
             };
             for child in children.flatten() {
+                #[cfg(target_os = "linux")]
+                remove_legacy_accounts(&child.path());
                 let _ = fs::remove_dir_all(child.path());
             }
         }
@@ -415,23 +426,94 @@ impl Store {
     }
 }
 
-/// Open `path` and acquire `flock(mode)` (`LOCK_SH` or `LOCK_EX`), blocking on
-/// contention with a one-line diagnostic.
-fn acquire_flock_at(path: &Path, mode: libc::c_int, write_pid: bool) -> io::Result<fs::File> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+/// Older Linux sandboxes left a 0555 directory in the working tree. Even
+/// its owner cannot unlink the two 0444 files. Only handle that exact layout
+/// under the workspace lock. Never follow a sandbox-supplied directory link.
+#[cfg(target_os = "linux")]
+fn remove_legacy_accounts(root: &Path) {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let path = root.join(".anneal-synthetic-etc");
+    if !fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()) {
+        return;
     }
-    let file = OpenOptions::new()
-        .create(true)
+    let Ok(dir) = OpenOptions::new()
         .read(true)
-        .write(true)
-        .truncate(false)
-        .open(path)?;
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(&path)
+    else {
+        return;
+    };
+    if !dir.metadata().is_ok_and(|m| m.mode() & 0o7777 == 0o555) {
+        return;
+    }
+    let pinned = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    let files = [
+        (
+            pinned.join("passwd"),
+            "anneal:x:1000:1000:Anneal Sandbox:/home/anneal:/bin/sh\n",
+        ),
+        (pinned.join("group"), "anneal:x:1000:\n"),
+    ];
+    if !files.iter().all(|(file, contents)| {
+        fs::symlink_metadata(file).is_ok_and(|m| {
+            m.is_file() && m.mode() & 0o7777 == 0o444 && m.len() == contents.len() as u64
+        }) && fs::read(file).is_ok_and(|data| data == contents.as_bytes())
+    }) || !fs::read_dir(&pinned).is_ok_and(|entries| entries.count() == 2)
+    {
+        return;
+    }
+    if dir
+        .set_permissions(fs::Permissions::from_mode(0o700))
+        .is_ok()
+    {
+        for (file, _) in files {
+            let _ = fs::remove_file(file);
+        }
+        let _ = fs::remove_dir(path);
+    }
+}
+
+/// Check the actual open descriptors before taking any locks. Two opens
+/// of one inode (even via hard links) can block each other indefinitely.
+fn acquire_flocks(locks: &[(PathBuf, libc::c_int)], wait: bool) -> io::Result<Vec<fs::File>> {
+    let mut files = Vec::with_capacity(locks.len());
+    let mut identities = HashMap::new();
+    for (path, _) in locks {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if let Some(other) = identities.insert((meta.dev(), meta.ino()), path) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "lock paths {} and {} refer to the same file",
+                    other.display(),
+                    path.display()
+                ),
+            ));
+        }
+        files.push(file);
+    }
+    for ((path, mode), file) in locks.iter().zip(&files) {
+        acquire_flock(file, path, *mode, wait)?;
+    }
+    Ok(files)
+}
+
+/// Acquire `flock(mode)`, optionally waiting with a one-line diagnostic.
+fn acquire_flock(file: &fs::File, path: &Path, mode: libc::c_int, wait: bool) -> io::Result<()> {
     let fd = file.as_raw_fd();
     // SAFETY: `fd` is a valid open descriptor owned by `file` for the call's duration.
     if unsafe { libc::flock(fd, mode | libc::LOCK_NB) } != 0 {
         let err = io::Error::last_os_error();
-        if err.raw_os_error() != Some(libc::EWOULDBLOCK) {
+        if !wait || err.raw_os_error() != Some(libc::EWOULDBLOCK) {
             return Err(err);
         }
         let lock_dir = path
@@ -452,18 +534,17 @@ fn acquire_flock_at(path: &Path, mode: libc::c_int, write_pid: bool) -> io::Resu
             return Err(io::Error::last_os_error());
         }
     }
-    if write_pid {
+    if mode == libc::LOCK_EX && wait {
         let _ = fs::write(path, format!("{}\n", std::process::id()));
     }
-    Ok(file)
+    Ok(())
 }
 
 /// One held workspace flock: the file descriptor(s) keep the `flock` alive (the
 /// fields are read by `Drop` semantics, not by code), and `clones` counts guards
 /// sharing it — the flag clears when the last drops.
 struct LockHeld {
-    _store_file: Option<fs::File>,
-    _local_file: fs::File,
+    _files: Vec<fs::File>,
     clones: AtomicUsize,
 }
 
@@ -502,7 +583,7 @@ impl WorkspaceGuard {
     /// lock serializes same-key owners while different keys run free.
     pub fn warm(&self, key: &Digest) -> WarmHandle {
         WarmHandle {
-            store: self.store.clone(),
+            guard: self.clone(),
             key: *key,
             mutex: self.store.key_lock(key),
         }
@@ -543,7 +624,8 @@ impl Drop for WorkspaceGuard {
 /// serialization mutex for the handle's lifetime (RAII — the BEGIN/sync/run/
 /// COMMIT sequence cannot forget it).
 pub struct WarmHandle {
-    store: Store,
+    // Keep maintenance excluded even if the caller drops its original guard.
+    guard: WorkspaceGuard,
     key: Digest,
     mutex: Arc<Mutex<()>>,
 }
@@ -578,11 +660,11 @@ pub struct WarmTxn<'a> {
 impl WarmTxn<'_> {
     /// The warm working tree this transaction owns.
     pub fn warm_dir(&self) -> PathBuf {
-        self.handle.store.warm_dir(&self.handle.key)
+        self.handle.guard.store.warm_dir(&self.handle.key)
     }
 
     fn manifest_path(&self) -> PathBuf {
-        self.handle.store.warm_manifest_path(&self.handle.key)
+        self.handle.guard.store.warm_manifest_path(&self.handle.key)
     }
 
     /// BEGIN: destroy the commit record *before* any mutation of the tree.
@@ -598,6 +680,8 @@ impl WarmTxn<'_> {
         // Crash-injection point: after the record is destroyed, before the
         // tree is touched — the "unproven tree" crash state.
         anneal_core::crash_point("warm-begin");
+        #[cfg(target_os = "linux")]
+        remove_legacy_accounts(&self.warm_dir());
         Ok(())
     }
 
@@ -620,9 +704,87 @@ impl WarmTxn<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
 
     fn store(tmp: &tempfile::TempDir) -> Store {
         Store::open(tmp.path().join(".anneal")).unwrap()
+    }
+
+    const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
+    // A blocking flock regression must fail the test without hanging the suite.
+    fn start_lock(
+        store: &Store,
+        lock: fn(&Store) -> io::Result<WorkspaceGuard>,
+    ) -> mpsc::Receiver<io::Result<WorkspaceGuard>> {
+        let store = store.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(lock(&store));
+        });
+        rx
+    }
+
+    #[test]
+    fn local_build_takes_legacy_lock_before_workspace_like_explicit_anneal_gc() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join(".anneal");
+        let local = Store::open(&root).unwrap();
+        let explicit = Store::open_split(&root, local.local_root()).unwrap();
+
+        // Hold the last lock so the order is observable without racing two
+        // builds. A legacy reader must already be excluded at this point.
+        let workspace = fs::File::create(local.local_root().join("lock")).unwrap();
+        workspace.try_lock().unwrap();
+        let legacy = fs::File::create_new(root.join("lock")).unwrap();
+        let build = start_lock(&local, Store::lock);
+        let deadline = Instant::now() + LOCK_TIMEOUT;
+        loop {
+            match legacy.try_lock_shared() {
+                Err(fs::TryLockError::WouldBlock) => break,
+                Err(e) => panic!("probing legacy lock: {e}"),
+                Ok(()) => legacy.unlock().unwrap(),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "legacy lock was not acquired first"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(build.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        drop(workspace);
+        let guard = build.recv_timeout(LOCK_TIMEOUT).unwrap().unwrap();
+        assert!(explicit.try_lock_exclusive_store().unwrap().is_none());
+        let gc = start_lock(&explicit, Store::lock_exclusive_store);
+        drop(guard);
+        let guard = gc.recv_timeout(LOCK_TIMEOUT).unwrap().unwrap();
+        assert!(local.try_lock_exclusive_store().unwrap().is_none());
+        guard.gc(&GcPolicy::default()).unwrap();
+    }
+
+    #[test]
+    fn identical_lock_files_are_rejected_before_waiting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let local = store(&tmp);
+        let split = Store::open_split(local.local_root(), local.local_root()).unwrap();
+        let legacy = tmp.path().join(".anneal/lock");
+        fs::File::create(&legacy).unwrap();
+        fs::hard_link(&legacy, local.local_root().join("lock")).unwrap();
+        for store in [&split, &local] {
+            for lock in [Store::lock, Store::lock_exclusive_store] {
+                let err = start_lock(store, lock)
+                    .recv_timeout(LOCK_TIMEOUT)
+                    .unwrap()
+                    .err()
+                    .expect("duplicate lock must fail");
+                assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+            }
+            let err = store.try_lock_exclusive_store().err().unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+        }
+        fs::remove_file(legacy).unwrap();
+        assert!(local.try_lock_exclusive_store().unwrap().is_some());
     }
 
     #[test]
@@ -706,6 +868,42 @@ mod tests {
         let _guard = s.lock().unwrap();
         assert!(!orphan.exists(), "recovery must sweep sandbox debris");
         assert!(!query_orphan.exists(), "recovery must sweep query roots");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn warm_upgrade_removes_only_the_legacy_account_directory() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let s = store(&tmp);
+        let guard = s.lock().unwrap();
+        let warm = guard.warm(&Digest::of(b"upgrade"));
+        let txn = warm.lock();
+        let etc = txn.warm_dir().join(".anneal-synthetic-etc");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(txn.warm_dir()).unwrap();
+        fs::create_dir(&outside).unwrap();
+        for (name, text) in [
+            (
+                "passwd",
+                "anneal:x:1000:1000:Anneal Sandbox:/home/anneal:/bin/sh\n",
+            ),
+            ("group", "anneal:x:1000:\n"),
+        ] {
+            fs::write(outside.join(name), text).unwrap();
+            fs::set_permissions(outside.join(name), fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o555)).unwrap();
+        symlink(&outside, &etc).unwrap();
+        txn.begin().unwrap();
+        assert!(etc.is_symlink() && outside.join("passwd").exists());
+        fs::remove_file(&etc).unwrap();
+        // Moving a directory between parents updates its ".." entry.
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::rename(&outside, &etc).unwrap();
+        fs::set_permissions(&etc, fs::Permissions::from_mode(0o555)).unwrap();
+        txn.begin().unwrap();
+        assert!(!etc.exists());
     }
 
     #[test]

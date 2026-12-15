@@ -370,5 +370,9 @@ pub fn builtin_rules() -> RuleRegistry {
         "pnpm_workspace",
         Box::new(crate::pnpm_workspace::PnpmWorkspace),
     );
+    rules.insert(
+        "python_workspace",
+        Box::new(crate::python_workspace::PythonWorkspace),
+    );
     RuleRegistry { rules }
 }

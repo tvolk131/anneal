@@ -5,11 +5,18 @@
 
 mod cache;
 mod config;
+mod doctor;
+mod explain;
+mod history;
 mod init;
+mod maintenance;
 mod materialize;
 mod pipeline;
+mod plan;
 mod query;
 mod serve;
+mod shard;
+mod test_options;
 mod toolchain_cmd;
 
 use std::path::PathBuf;
@@ -34,6 +41,37 @@ enum Command {
     Build {
         /// The target label, e.g. `//app:app`.
         target: String,
+        #[arg(long, conflicts_with = "json")]
+        explain: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate toolchains, storage and sandbox support. Optionally analyze a target.
+    Doctor {
+        target: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Explain the last successful single-target build in this workspace.
+    Explain {
+        target: String,
+        #[arg(long)]
+        trust: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run the target's check group without demanding its normal build outputs.
+    Check {
+        target: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate manifests before a separate build or check analyzes them.
+    Stage {
+        target: String,
+        /// Verify the generated files are current without writing them.
+        #[arg(long)]
+        check: bool,
     },
     /// Build a target and execute its binary output directly.
     Run {
@@ -56,6 +94,24 @@ enum Command {
         /// (merge-base).
         #[arg(long, conflicts_with = "target")]
         base: Option<String>,
+        /// Retry only failed test actions from the last test run in this workspace.
+        #[arg(long, conflicts_with_all = ["target", "base"])]
+        failed: bool,
+        #[command(flatten)]
+        selection: test_options::TestOptions,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Recommend verification commands for changed files without running them.
+    Plan {
+        /// Compare against this revision (defaults to uncommitted changes).
+        #[arg(long, conflicts_with = "base")]
+        since: Option<String>,
+        /// Compare against the merge base of HEAD and this revision.
+        #[arg(long)]
+        base: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
     /// List the targets affected by changes (the CI oracle).
     Affected {
@@ -210,13 +266,35 @@ enum CacheCommand {
     },
 }
 
+impl Command {
+    fn json(&self) -> bool {
+        match self {
+            Self::Build { json, .. }
+            | Self::Check { json, .. }
+            | Self::Test { json, .. }
+            | Self::Doctor { json, .. }
+            | Self::Plan { json, .. }
+            | Self::Explain { json, .. } => *json,
+            _ => false,
+        }
+    }
+}
+
 fn main() {
     anneal_exec::install_signal_handlers();
     let cli = Cli::parse();
+    let json = cli.command.json();
     let code = match run(cli) {
         Ok(code) => code,
         Err(message) => {
-            eprintln!("error: {message}");
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({"version":1, "ok":false, "error":{"code": if anneal_exec::is_cancelled() { "cancelled" } else { "command_failed" }, "message":message}})
+                );
+            } else {
+                eprintln!("error: {message}");
+            }
             if anneal_exec::is_cancelled() {
                 130
             } else {
@@ -232,14 +310,46 @@ fn run(cli: Cli) -> Result<i32, String> {
         Some(dir) => dir.clone(),
         None => std::env::current_dir().map_err(|e| format!("cannot read current dir: {e}"))?,
     };
+    if let Command::Plan { base, since, json } = &cli.command {
+        return plan::show(&root, base.as_deref(), since.as_deref(), *json);
+    }
+    if let Command::Explain {
+        target,
+        trust,
+        json,
+    } = &cli.command
+    {
+        return explain::show(&root, target, *trust, *json);
+    }
     let config = build_config(&cli.config)?;
-    let opts = build_exec_options(&cli.config)?;
+    let mut opts = build_exec_options(&cli.config)?;
+    opts.json = cli.command.json();
+    if let Command::Test { selection, .. } = &cli.command {
+        opts.test = selection.clone();
+    }
+    if opts.json {
+        opts.verbose = false;
+    }
     match cli.command {
-        Command::Build { target } => pipeline::build(&target, &config, &root, &opts),
+        Command::Stage { target, check } => {
+            materialize::stage(&target, &root, &config, &opts, check)
+        }
+        Command::Build {
+            target, explain, ..
+        } => {
+            opts.explain = explain;
+            pipeline::build(&target, &config, &root, &opts)
+        }
+        Command::Check { target, .. } => pipeline::check(&target, &config, &root, &opts),
+        Command::Doctor { target, .. } => doctor::run(target.as_deref(), &root, &config, &opts),
+        Command::Plan { .. } | Command::Explain { .. } => {
+            unreachable!("handled before loading execution options")
+        }
         Command::Run { target, bin, args } => {
             pipeline::run_target(&target, bin.as_deref(), &args, &config, &root, &opts)
         }
-        Command::Test { target, base } => match (target, base) {
+        Command::Test { failed: true, .. } => pipeline::retry_failed(&config, &root, &opts),
+        Command::Test { target, base, .. } => match (target, base) {
             (Some(target), None) => pipeline::test(&target, &config, &root, &opts),
             (None, Some(base)) => pipeline::test_affected(&base, &config, &root, &opts),
             (None, None) => Err("specify a target label or --base <git-ref>".to_owned()),

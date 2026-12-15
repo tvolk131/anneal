@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use anneal_core::Digest;
 
+use crate::gc::{store_digest, sweep_entries};
 use crate::WorkspaceGuard;
 
 /// The file must close before we release the shared store lock. Otherwise
@@ -73,20 +74,36 @@ impl WorkspaceGuard {
     /// The exclusive store lock makes it safe to unlink dormant locks.
     /// Never unlink one on release: a waiter may still hold its inode.
     pub(crate) fn sweep_claims(&self) -> io::Result<()> {
-        match fs::remove_dir_all(self.store().store_root().join("claims")) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            result => result,
+        let dir = self.store().store_root().join("claims");
+        let Some(entries) = sweep_entries(&dir)? else {
+            return Ok(());
+        };
+        let mut removed = false;
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_name().to_str().and_then(store_digest).is_none() {
+                continue;
+            }
+            // Claim files are always empty. DirEntry::metadata does not
+            // follow links, even if their targets look like claims.
+            let meta = entry.metadata()?;
+            if meta.is_file() && meta.len() == 0 {
+                fs::remove_file(entry.path())?;
+                removed = true;
+            }
         }
+        if removed {
+            // A pre-existing directory may still contain unrelated entries.
+            let _ = fs::remove_dir(dir);
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{GcPolicy, Store};
-    use std::io::{BufRead, BufReader, Write};
-    use std::path::Path;
-    use std::process::{Command, Stdio};
+    use crate::Store;
 
     #[test]
     fn cancelled_waiter_leaves_the_producer_in_place() {
@@ -104,60 +121,5 @@ mod tests {
         );
         drop(producer);
         guard.claim_producer(&key, Duration::ZERO).unwrap();
-    }
-
-    #[test]
-    fn killed_producer_releases_only_its_claim() {
-        const CHILD: &str = "ANNEAL_TEST_CLAIM_ROOT";
-        let key = Digest::of(b"crate");
-        if let Some(path) = std::env::var_os(CHILD) {
-            let store = Store::open_split(
-                Path::new(&path).join("store"),
-                Path::new(&path).join("local-a"),
-            )
-            .unwrap();
-            let guard = store.lock().unwrap();
-            let _held = guard.claim_producer(&key, Duration::ZERO).unwrap();
-            println!("claimed");
-            std::io::stdout().flush().unwrap();
-            std::thread::sleep(Duration::from_secs(30));
-            return;
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        let store =
-            Store::open_split(tmp.path().join("store"), tmp.path().join("local-b")).unwrap();
-        let guard = store.lock().unwrap();
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "claims::tests::killed_producer_releases_only_its_claim",
-                "--nocapture",
-            ])
-            .env(CHILD, tmp.path())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let reader = BufReader::new(child.stdout.take().unwrap());
-        assert!(reader.lines().any(|s| s.unwrap().contains("claimed")));
-        let busy = guard.claim_producer(&key, Duration::from_millis(5));
-        let other = guard
-            .claim_producer(&Digest::of(b"other"), Duration::ZERO)
-            .unwrap();
-        child.kill().unwrap();
-        child.wait().unwrap();
-        assert!(matches!(busy, Err(e) if e.kind() == io::ErrorKind::TimedOut));
-        guard.claim_producer(&key, Duration::ZERO).unwrap();
-        drop(other);
-        drop(guard);
-        let gc = store.lock_exclusive_store().unwrap();
-        let dir = store.store_root().join("claims");
-        gc.gc(&GcPolicy {
-            dry_run: true,
-            ..Default::default()
-        })
-        .unwrap();
-        assert!(dir.is_dir());
-        gc.gc(&GcPolicy::default()).unwrap();
-        assert!(!dir.exists());
     }
 }

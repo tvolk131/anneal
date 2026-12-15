@@ -872,3 +872,35 @@ fn documented_proc_mount_and_cgroup_surfaces_are_visible() {
     assert!(proc.contains("work_mount=visible"), "{proc}");
     assert!(proc.contains("tmp_mount=visible"), "{proc}");
 }
+
+#[test]
+fn account_files_never_leave_read_only_directories_in_reusable_sandboxes() {
+    if !bwrap_available() {
+        return;
+    }
+    let Some((runtime, shell)) = declared_system_runtime() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let exec = LocalExecutor::new(tmp.path().join(".anneal")).unwrap();
+    let action = Action::builder(
+        "account-reuse",
+        [
+            shell.to_str().unwrap(),
+            "-ec",
+            "test ! -e /work/.anneal-synthetic-etc; cat /etc/passwd > out; mkdir -p cache",
+        ],
+    )
+    .env("PATH", path_env(&runtime))
+    .toolchain(runtime)
+    .output("out", "out")
+    .state_mutate(Digest::of(b"account-reuse"), vec![PathBuf::from("cache")])
+    .build();
+    // The old backing directory could not be rewritten by a non-root host
+    // user. Check its absence too, so this catches regressions in root CI.
+    for fresh in [true, false, true] {
+        let result = exec.run_warm_uncached(&action, fresh).unwrap();
+        assert!(result.success(), "{result:?}");
+        assert!(output_text(&exec, &result, "out").starts_with("anneal:x:"));
+    }
+}

@@ -8,6 +8,10 @@
 //! * One coarse **`build`** action (`cargo build --workspace`), declaring each
 //!   member library (`.rlib`, `cdylib`, `dylib`, `staticlib`) and each member
 //!   binary executable as outputs and providers.
+//! * The **`[check]`** group runs `cargo check --workspace --all-targets`
+//!   and exposes a success stamp. Default build and test skip this action.
+//! * Explicit **`[test:…]`** selections run a single Cargo test target by
+//!   package and kind. Whole-workspace tests retain the shared actions below.
 //! * **Unit & bin-unit tests (`--lib`, `--bin`):** **one coarse `test-compile`**
 //!   action per workspace (`cargo test --workspace --lib/--bins --no-run`) that
 //!   compiles shared dependencies once and extracts every unit-test binary to its
@@ -21,24 +25,22 @@
 //!   action capturing `results.txt` with `ANNEAL_TEST_EXIT` when any crate has
 //!   integration tests. Compiling and running integration tests in the same sandbox
 //!   preserves compile-time `env!("CARGO_BIN_EXE_*")`, `env!("CARGO_MANIFEST_DIR")`,
-//!   and workspace fixtures identically on both Linux and macOS, while compiling
-//!   dependencies once in `Hermetic` mode and reusing warm `target/` in
-//!   `Incremental` mode.
+//!   and workspace fixtures identically on both Linux and macOS.
 //!
-//! All cargo compiling actions attach `cargo-target` in `ExecMode::Incremental`
-//! (and run completely cold with no mutable state in `ExecMode::Hermetic`).
+//! Only builds, checks and unit test compilation attach `cargo-target` in
+//! `ExecMode::Incremental`. Actions that run test code get fresh sandboxes.
 //! `CARGO_INCREMENTAL=0` keeps builds reproducible, a precondition for the §1.4
 //! correctness-neutral invariant.
 //!
 //! # Dependency acquisition: pre-vendored, or hash-pinned fetch (§FOD)
 //!
-//! Two ways the workspace's crates.io dependencies reach the sealed `--offline` build:
+//! Two ways the workspace's dependencies reach the sealed `--offline` build:
 //!
 //! * **Pre-vendored** — a committed `vendor/` + `.cargo/config.toml` (from `cargo
 //!   vendor`); `source_tree` materializes them and cargo reads them offline. No fetch.
-//! * **Fetch mode** — no committed `vendor/`, but a `Cargo.lock` lists crates.io deps.
-//!   Each crate becomes a target-scoped **fixed-output fetch** (`CachePolicy::FixedOutput`)
-//!   pinned to its lockfile checksum, and an independently cacheable
+//! * **Fetch mode** — no committed `vendor/`, but a `Cargo.lock` lists crates.io or Git deps.
+//!   Each archive becomes a target-scoped **fixed-output fetch** (`CachePolicy::FixedOutput`)
+//!   pinned to its lockfile checksum or `git_sources` SHA-256, and an independently cacheable
 //!   extraction action. Cargo receives immutable package trees under `vendor/`
 //!   and a separate merged `.cargo/config.toml` input.
 //!
@@ -76,13 +78,17 @@ use crate::toolchain::{
 
 /// Directories never treated as build inputs.
 const IGNORED_DIRS: &[&str] = &["target", ".git", ".anneal"];
-const CARGO_BUILD_EPOCH: u32 = 3;
+// Retire warm trees and cached results that may contain writes from test runs.
+const CARGO_BUILD_EPOCH: u32 = 4;
 
 /// Fetch mode stages a single merged config alongside the package trees.
 const FETCH_IGNORED_DIRS: &[&str] = &["target", ".git", ".anneal", ".cargo"];
 
 const SCHEMA: &[AttrSchema] = &[
+    AttrSchema::optional("warm_tests", AttrType::Bool),
     AttrSchema::optional("data", AttrType::LabelOrMap),
+    AttrSchema::optional("git_sources", AttrType::Dict),
+    AttrSchema::optional("proc_macro_inputs", AttrType::StringList),
     AttrSchema::optional("vendor_proc_macro_inputs", AttrType::StringList),
     AttrSchema::optional("native_libs", AttrType::StringList),
     AttrSchema::optional("features", AttrType::StringList),
@@ -141,8 +147,7 @@ impl Rule for CargoWorkspace {
             resolve_base_runtime(ctx)
         })?;
 
-        // Fetch mode (§FOD): no committed vendor/, but a lockfile with crates.io deps →
-        // hash-pin-fetch each crate and assemble a vendor tree in-sandbox.
+        // Fetch mode (§FOD) assembles the locked dependencies from pinned archives.
         let fetch_deps = diagnostics::time("cargo_workspace.fetch_plan", || fetch_plan(ctx))?;
         let ignored = if fetch_deps.is_some() {
             FETCH_IGNORED_DIRS
@@ -186,6 +191,7 @@ impl Rule for CargoWorkspace {
             "ANNEAL_MACRO_CONTEXT",
             "ANNEAL_VENDOR_MACRO_CONTEXT",
             "ANNEAL_VENDOR_MACRO_INPUTS",
+            "ANNEAL_PROC_MACRO_INPUTS",
         ] {
             if user_env.contains_key(reserved) {
                 return Err(RuleError::Message(format!(
@@ -216,7 +222,7 @@ impl Rule for CargoWorkspace {
 
         let merged_config = fetch_deps
             .as_ref()
-            .map(|_| merged_cargo_config_digest(ctx))
+            .map(|deps| merged_cargo_config_digest(ctx, deps))
             .transpose()?;
         let incremental = ctx.config().axes().exec_mode == ExecMode::Incremental;
         let target_state = if !incremental {
@@ -258,20 +264,27 @@ impl Rule for CargoWorkspace {
             resolve_routed_deps(ctx, "data", "cargo_workspace")
         })?;
 
-        if ctx.attrs().get("vendor_proc_macro_inputs").is_some() {
+        let policy = match (ctx.attrs().get("vendor_proc_macro_inputs"), ctx.attrs().get("proc_macro_inputs")) {
+            (Some(_), Some(_)) => return Err(RuleError::Message(
+                "cargo_workspace: choose either proc_macro_inputs (all consumers) or vendor_proc_macro_inputs (vendored consumers only)".into()
+            )),
+            (Some(_), None) => Some(("vendor_proc_macro_inputs", "ANNEAL_VENDOR_MACRO_INPUTS")),
+            (None, Some(_)) => Some(("proc_macro_inputs", "ANNEAL_PROC_MACRO_INPUTS")),
+            _ => None,
+        };
+        if let Some((attr, key)) = policy {
             let mut inputs: BTreeSet<_> = data.iter().map(|artifact| &artifact.path).collect();
-            for path in ctx.attrs().string_list("vendor_proc_macro_inputs")? {
+            for path in ctx.attrs().string_list(attr)? {
                 let artifact = sources.iter().chain(&data)
                     .find(|artifact| artifact.path.as_os_str() == path.as_str())
                     .ok_or_else(|| RuleError::Message(format!(
-                        "cargo_workspace: vendor_proc_macro_inputs entry {path:?} must match a staged file or data path"
+                        "cargo_workspace: {attr} entry {path:?} must match a staged file or data path"
                     )))?;
                 inputs.insert(&artifact.path);
             }
-            let encoded = serde_json::to_string(&inputs).map_err(|error| {
-                RuleError::Message(format!("vendor_proc_macro_inputs: {error}"))
-            })?;
-            env.insert("ANNEAL_VENDOR_MACRO_INPUTS".to_owned(), encoded);
+            let encoded = serde_json::to_string(&inputs)
+                .map_err(|error| RuleError::Message(format!("{attr}: {error}")))?;
+            env.insert(key.to_owned(), encoded);
         }
         // Dependencies have separate graph edges and cache keys. The merged
         // config belongs to this workspace and never enters an unpack key.
@@ -317,6 +330,26 @@ impl Rule for CargoWorkspace {
             native_libs: &native_libs,
             env: &env,
         };
+
+        // Every Cargo invocation sees the same declared inputs and configuration.
+        let workspace_action = |name, command| {
+            let action = route_data_inputs(
+                with_sources(cargo_builder(name, command, &setup), &sources),
+                &data,
+            );
+            configure_axis_action(action, ctx.config(), &axis_map, &[Axis::OptLevel])
+        };
+        // Linux keeps a stable /work path across sandboxes. For opted-in
+        // tests the executor treats this grant as a private seed only.
+        let seed_tests =
+            ctx.attrs().bool_opt("warm_tests")?.unwrap_or(false) && cfg!(target_os = "linux");
+        let test_action = |name, command| {
+            workspace_action(name, command)
+                .mutate_state_opt(target_state.as_ref().filter(|_| seed_tests))
+                .map(ActionBuilder::test_action)
+        };
+        let compile_action =
+            |name, command| workspace_action(name, command).mutate_state_opt(target_state.as_ref());
 
         // --- coarse build action ---
         let mut provided: Vec<Artifact> = Vec::new();
@@ -417,10 +450,7 @@ impl Rule for CargoWorkspace {
                     cargo_args("build", None, None, release_flag, &feature_cfg)
                 };
 
-                let mut build = route_data_inputs(
-                    with_sources(cargo_builder(build_id.clone(), build_cmd, &setup), &sources),
-                    &data,
-                );
+                let mut build = compile_action(build_id.clone(), build_cmd)?;
                 let mut seen_outputs = BTreeSet::new();
                 for (out, kind) in declared_outputs {
                     let name = out.to_string_lossy().into_owned();
@@ -442,19 +472,86 @@ impl Rule for CargoWorkspace {
                         kind,
                     });
                 }
-                actions.push(
-                    configure_axis_action(build, ctx.config(), &axis_map, &[Axis::OptLevel])
-                        .mutate_state_opt(target_state.as_ref())?
-                        .try_build()?,
-                );
+                actions.push(build.try_build()?);
                 Ok(())
             },
         )?;
 
-        // --- Option A2 test actions ---
+        // Only the named group exposes the stamp, never the default providers.
+        let check_id = format!("cargo_workspace check {label}");
+        let stamp = "target/.anneal-check.ok";
+        let check_cmd = shell_cmd(&format!(
+            "cargo check --offline --locked --workspace --all-targets{release_flag}{feature_shell_flags}\n\
+             mkdir -p target\n\
+             printf 'ok\\n' > {stamp}\n"
+        ));
+        actions.push(
+            compile_action(check_id.clone(), check_cmd)?
+                .output(stamp, stamp)
+                .try_build()?,
+        );
+        groups.insert(
+            "check".to_owned(),
+            FileSet {
+                files: vec![Artifact {
+                    path: stamp.into(),
+                    source: ArtifactSource::Output {
+                        action: check_id,
+                        name: stamp.into(),
+                    },
+                    kind: anneal_action::ArtifactKind::File,
+                }],
+            },
+        );
+
         diagnostics::time(
             "cargo_workspace.test_actions",
             || -> Result<(), RuleError> {
+                // Test groups have no build artifacts. Specialize only the requested
+                // root's test action, avoiding a copy of all sources and vendored
+                // inputs for every integration test in a large workspace.
+                let mut selected = None;
+                let mut register = |group: String, pkg: &str, flag: &str, name: Option<&str>| {
+                    if ctx.requested_subtarget() == Some(&group) {
+                        let mut args =
+                            cargo_args("test", Some(pkg), None, release_flag, &feature_cfg);
+                        args.push(flag.to_owned());
+                        if let Some(name) = name {
+                            args.push(name.to_owned());
+                        }
+                        selected = Some((format!("cargo_workspace test {label}[{group}]"), args));
+                    }
+                    groups.insert(group, FileSet::default());
+                };
+                for c in &crates {
+                    if c.has_lib_unit_tests {
+                        register(format!("test:unit:{}", c.name), &c.name, "--lib", None);
+                    }
+                    for bin in c.bins.iter().filter(|b| b.testable) {
+                        register(
+                            format!("test:bin:{}:{}", c.name, bin.name),
+                            &c.name,
+                            "--bin",
+                            Some(&bin.name),
+                        );
+                    }
+                    for test in &c.integration_tests {
+                        register(
+                            format!("test:integration:{}:{test}", c.name),
+                            &c.name,
+                            "--test",
+                            Some(test),
+                        );
+                    }
+                }
+                if let Some((name, args)) = selected {
+                    actions.push(test_action(name, args)?.try_build()?);
+                    return Ok(());
+                }
+                if ctx.requested_subtarget() == Some("check") {
+                    return Ok(());
+                }
+
                 // 1. Collect all unit & bin-unit test targets across the workspace.
                 let mut unit_targets = Vec::new();
                 for c in &crates {
@@ -504,19 +601,10 @@ impl Rule for CargoWorkspace {
                         release_flag,
                         &feature_shell_flags,
                     );
-                    let mut compile = route_data_inputs(
-                        with_sources(
-                            cargo_builder(compile_id.clone(), shell_cmd(&body), &setup),
-                            &sources,
-                        ),
-                        &data,
-                    );
+                    let mut compile = compile_action(compile_id.clone(), shell_cmd(&body))?;
                     for t in &unit_targets {
                         compile = compile.output_executable(t.out_name.clone(), t.bin_path.clone());
                     }
-                    let compile =
-                        configure_axis_action(compile, ctx.config(), &axis_map, &[Axis::OptLevel])
-                            .mutate_state_opt(target_state.as_ref())?;
                     actions.push(compile.try_build()?);
 
                     for t in &unit_targets {
@@ -526,22 +614,11 @@ impl Rule for CargoWorkspace {
 
                 // 2. Doc tests: one coarse workspace action when any crate has doctests.
                 if crates.iter().any(|c| c.has_lib_doctests) {
-                    let doc = route_data_inputs(
-                        with_sources(
-                            cargo_builder(
-                                format!("cargo_workspace test {label} doc"),
-                                cargo_args("test", None, Some("--doc"), release_flag, &feature_cfg),
-                                &setup,
-                            ),
-                            &sources,
-                        ),
-                        &data,
-                    )
-                    .test_action();
-                    let doc =
-                        configure_axis_action(doc, ctx.config(), &axis_map, &[Axis::OptLevel])
-                            .mutate_state_opt(target_state.as_ref())?;
-                    actions.push(doc.try_build()?);
+                    let doc = test_action(
+                        format!("cargo_workspace test {label} doc"),
+                        cargo_args("test", None, Some("--doc"), release_flag, &feature_cfg),
+                    );
+                    actions.push(doc?.try_build()?);
                 }
 
                 // 3. Integration tests: one coarse workspace action when any crate has
@@ -549,28 +626,11 @@ impl Rule for CargoWorkspace {
                 // `env!("CARGO_MANIFEST_DIR")`, and workspace fixtures working identically on
                 // both Linux and macOS while compiling dependencies once in Hermetic mode.
                 if crates.iter().any(|c| !c.integration_tests.is_empty()) {
-                    let integ = route_data_inputs(
-                        with_sources(
-                            cargo_builder(
-                                format!("cargo_workspace test {label} integration"),
-                                cargo_args(
-                                    "test",
-                                    None,
-                                    Some("--tests"),
-                                    release_flag,
-                                    &feature_cfg,
-                                ),
-                                &setup,
-                            ),
-                            &sources,
-                        ),
-                        &data,
-                    )
-                    .test_action();
-                    let integ =
-                        configure_axis_action(integ, ctx.config(), &axis_map, &[Axis::OptLevel])
-                            .mutate_state_opt(target_state.as_ref())?;
-                    actions.push(integ.try_build()?);
+                    let integ = test_action(
+                        format!("cargo_workspace test {label} integration"),
+                        cargo_args("test", None, Some("--tests"), release_flag, &feature_cfg),
+                    );
+                    actions.push(integ?.try_build()?);
                 }
 
                 Ok(())

@@ -27,7 +27,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -35,8 +35,27 @@ use anneal_core::Digest;
 use anneal_snapshot::SnapshotStore;
 
 use crate::action_cache::ActionEntryMeta;
+use crate::maintenance::DAY;
 use crate::warm::load_warm_manifest;
-use crate::{Recovered, Store, WorkspaceGuard};
+use crate::{Store, WorkspaceGuard};
+
+/// Optional cache directories may predate the store. Never follow a link
+/// in place of a directory when looking for disposable entries.
+pub(super) fn sweep_entries(path: &Path) -> io::Result<Option<fs::ReadDir>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => fs::read_dir(path).map(Some),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Only the lowercase spelling is emitted by store writers.
+pub(super) fn store_digest(name: &str) -> Option<Digest> {
+    Digest::from_hex(name)
+        .ok()
+        .filter(|_| !name.bytes().any(|b| b.is_ascii_uppercase()))
+}
 
 /// Size and entry counts for an `.anneal/` store.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -94,6 +113,13 @@ impl GcReport {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WarmScan {
+    Full,   // Manual GC and stats include local bytes in totals.
+    Mark,   // Automatic cache GC only needs references from warm baselines.
+    Expire, // Warm-only maintenance needs just the key and timestamp.
+}
+
 struct WarmDirInfo {
     warm_path: PathBuf,
     meta_dir: PathBuf,
@@ -125,7 +151,7 @@ impl Store {
         let snapshots = self.snapshots().list_slots()?;
         let snapshots_count = snapshots.len() as u64;
 
-        let warm_dirs = scan_warm_dirs(self)?;
+        let warm_dirs = scan_warm_dirs(self, WarmScan::Full)?;
         let warm_dirs_count = warm_dirs.len() as u64;
         let warm_dirs_bytes: u64 = warm_dirs.iter().map(|w| w.bytes).sum();
 
@@ -151,6 +177,10 @@ impl WorkspaceGuard {
     /// the write capability (`WorkspaceGuard`) so GC never races with an active
     /// build.
     pub fn gc(&self, policy: &GcPolicy) -> io::Result<GcReport> {
+        self.gc_inner(policy, false)
+    }
+
+    pub(crate) fn gc_inner(&self, policy: &GcPolicy, automatic: bool) -> io::Result<GcReport> {
         if !self.exclusive_store {
             return Err(io::Error::other(
                 "gc on a split store requires Store::lock_exclusive_store()",
@@ -159,30 +189,64 @@ impl WorkspaceGuard {
         let store = self.store();
         let cas = store.cas();
 
+        // Warm-only automatic passes must never sweep shared data. Avoid even
+        // walking the shared cache when only this worktree's stamp is due.
+        let warm_only = automatic && policy.max_age.is_none() && policy.max_bytes.is_none();
+        let now = SystemTime::now();
+        let protected = |modified: Option<SystemTime>| {
+            automatic
+                && modified
+                    .and_then(|m| now.duration_since(m).ok())
+                    .is_none_or(|age| age < DAY)
+        };
+
         // 1. Inventory blobs, actions, snapshots, and warm directories.
-        let blobs = cas.list_blobs()?;
+        let (blobs, actions, snapshots) = if warm_only {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            // These inventory roots are created on open. Following a
+            // substituted directory could sweep a different store, and
+            // skipping it could drop references needed by the mark phase.
+            for name in ["objects", "actions", "snapshots", "snapshots/index"] {
+                let path = store.store_root().join(name);
+                if !fs::symlink_metadata(&path)?.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("expected store directory at {}", path.display()),
+                    ));
+                }
+            }
+            (
+                cas.list_blobs()?,
+                store.actions().list_entries()?,
+                store.snapshots().list_slots()?,
+            )
+        };
         let blob_sizes: HashMap<Digest, u64> = blobs.iter().map(|b| (b.digest, b.size)).collect();
 
-        let actions = store.actions().list_entries()?;
-        let snapshots = store.snapshots().list_slots()?;
-        let warm_dirs = scan_warm_dirs(store)?;
+        let warm_scan = if warm_only {
+            WarmScan::Expire
+        } else if automatic {
+            WarmScan::Mark
+        } else {
+            WarmScan::Full
+        };
+        let warm_dirs = scan_warm_dirs(store, warm_scan)?;
 
         let mut tree_cache: HashMap<Digest, Vec<Digest>> = HashMap::new();
         let action_refs: Vec<HashSet<Digest>> = actions
             .iter()
             .map(|a| collect_action_blobs(cas, a, &mut tree_cache))
-            .collect();
+            .collect::<io::Result<_>>()?;
         let snapshot_refs: Vec<HashSet<Digest>> = snapshots
             .iter()
             .map(|s| {
                 let mut set = HashSet::new();
                 set.insert(s.manifest);
-                if let Ok(children) = SnapshotStore::manifest_referenced_blobs(cas, &s.manifest) {
-                    set.extend(children);
-                }
-                set
+                set.extend(SnapshotStore::manifest_referenced_blobs(cas, &s.manifest)?);
+                Ok(set)
             })
-            .collect();
+            .collect::<io::Result<_>>()?;
 
         let mut action_alive = vec![true; actions.len()];
         let mut snapshot_alive = vec![true; snapshots.len()];
@@ -190,7 +254,7 @@ impl WorkspaceGuard {
 
         // 2. Age-based pruning.
         if let Some(max_age) = policy.max_age {
-            if let Some(cutoff) = SystemTime::now().checked_sub(max_age) {
+            if let Some(cutoff) = now.checked_sub(max_age) {
                 for (i, a) in actions.iter().enumerate() {
                     if a.modified.is_some_and(|m| m < cutoff) {
                         action_alive[i] = false;
@@ -215,7 +279,7 @@ impl WorkspaceGuard {
         }
 
         if let Some(warm_age) = policy.warm_max_age {
-            if let Some(cutoff) = SystemTime::now().checked_sub(warm_age) {
+            if let Some(cutoff) = now.checked_sub(warm_age) {
                 for (i, w) in warm_dirs.iter().enumerate() {
                     if w.modified.is_some_and(|m| m <= cutoff) {
                         warm_alive[i] = false;
@@ -239,6 +303,13 @@ impl WorkspaceGuard {
             *count += 1;
         };
 
+        // Young blobs, including newly ingested inputs without action roots,
+        // survive automatic sweeps. Their bytes still count toward the target.
+        for blob in &blobs {
+            if protected(blob.modified) {
+                add_ref(blob.digest, &mut refcounts, &mut live_blobs_bytes);
+            }
+        }
         for (i, refs) in action_refs.iter().enumerate() {
             if action_alive[i] {
                 for &d in refs {
@@ -278,7 +349,7 @@ impl WorkspaceGuard {
         if let Some(budget) = policy.max_bytes {
             let mut candidates: Vec<(SystemTime, EvictTarget)> = Vec::new();
             for (i, a) in actions.iter().enumerate() {
-                if action_alive[i] {
+                if action_alive[i] && !protected(a.modified) {
                     candidates.push((
                         a.modified.unwrap_or(SystemTime::UNIX_EPOCH),
                         EvictTarget::Action(i),
@@ -286,7 +357,7 @@ impl WorkspaceGuard {
                 }
             }
             for (i, s) in snapshots.iter().enumerate() {
-                if snapshot_alive[i] {
+                if snapshot_alive[i] && !protected(s.modified) {
                     candidates.push((
                         s.modified.unwrap_or(SystemTime::UNIX_EPOCH),
                         EvictTarget::Snapshot(i),
@@ -371,6 +442,18 @@ impl WorkspaceGuard {
             if !snapshot_alive[i] {
                 report.snapshots_removed += 1;
                 if !policy.dry_run {
+                    // Reading an index slot can succeed through a symlink.
+                    // Do not unlink one or proceed to sweep its references.
+                    let slot = store
+                        .store_root()
+                        .join("snapshots/index")
+                        .join(s.key.to_hex());
+                    if !fs::symlink_metadata(&slot)?.is_file() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("expected snapshot file at {}", slot.display()),
+                        ));
+                    }
                     store.snapshots().remove_slot(&s.key)?;
                 }
             }
@@ -379,21 +462,32 @@ impl WorkspaceGuard {
         for (i, w) in warm_dirs.iter().enumerate() {
             if !warm_alive[i] {
                 report.warm_dirs_removed += 1;
-                report.warm_bytes_freed = report.warm_bytes_freed.saturating_add(w.bytes);
+                // Automatic budgets exclude local trees. Only walk the ones
+                // actually being removed to report their reclaimed size.
+                let bytes = if automatic {
+                    dir_size(&w.warm_path).saturating_add(dir_size(&w.meta_dir))
+                } else {
+                    w.bytes
+                };
+                report.warm_bytes_freed = report.warm_bytes_freed.saturating_add(bytes);
                 if !policy.dry_run {
                     // Pointer (commit record) before pointee (warm tree).
-                    if w.meta_dir.exists() {
-                        let _ = fs::remove_dir_all(&w.meta_dir);
-                    }
-                    if w.warm_path.exists() {
-                        let _ = fs::remove_dir_all(&w.warm_path);
+                    for dir in [&w.meta_dir, &w.warm_path] {
+                        #[cfg(target_os = "linux")]
+                        if dir == &w.warm_path {
+                            crate::remove_legacy_accounts(dir);
+                        }
+                        match fs::remove_dir_all(dir) {
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                            result => result?,
+                        }
                     }
                 }
             }
         }
 
         // Drop derived tree hardlinks before sweeping their CAS blobs.
-        if !policy.dry_run {
+        if !policy.dry_run && !warm_only {
             self.sweep_claims()?;
             self.sweep_tree_mounts(|d| refcounts.contains_key(d))?;
         }
@@ -419,42 +513,70 @@ fn collect_action_blobs(
     cas: &anneal_cas::Cas,
     entry: &ActionEntryMeta,
     tree_cache: &mut HashMap<Digest, Vec<Digest>>,
-) -> HashSet<Digest> {
+) -> io::Result<HashSet<Digest>> {
     let mut out = HashSet::new();
     for &digest in entry.result.outputs.values() {
         out.insert(digest);
         if let Some(children) = tree_cache.get(&digest) {
             out.extend(children.iter().copied());
         } else {
-            let children = match cas.get(&digest) {
-                Ok(Some(bytes)) => {
-                    anneal_snapshot::tree::referenced_blobs(&bytes).unwrap_or_default()
-                }
-                _ => Vec::new(),
-            };
+            let children = tree_children(cas, &digest)?;
             out.extend(children.iter().copied());
             tree_cache.insert(digest, children);
         }
     }
-    out
+    Ok(out)
+}
+
+// Avoid reading every binary output into memory during a maintenance pass.
+// An I/O failure while marking live children must abort before the sweep.
+fn tree_children(cas: &anneal_cas::Cas, digest: &Digest) -> io::Result<Vec<Digest>> {
+    const HEADER: &[u8] = b"anneal-tree-v1\n";
+    let Some(mut file) = cas.open_blob(digest)? else {
+        return Ok(Vec::new());
+    };
+    let mut bytes = Vec::with_capacity(HEADER.len());
+    file.by_ref()
+        .take(HEADER.len() as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes != HEADER {
+        return Ok(Vec::new());
+    }
+    file.read_to_end(&mut bytes)?;
+    Ok(anneal_snapshot::tree::referenced_blobs(&bytes).unwrap_or_default())
 }
 
 /// Scan `local/warm/` and `local/warm-meta/` for warm directories, their total
 /// disk footprint, last-modified time, and any CAS digests referenced in their
 /// commit records.
-fn scan_warm_dirs(store: &Store) -> io::Result<Vec<WarmDirInfo>> {
+fn scan_warm_dirs(store: &Store, scan: WarmScan) -> io::Result<Vec<WarmDirInfo>> {
     let warm_root = store.local_root().join("warm");
     let meta_root = store.local_root().join("warm-meta");
     let mut names: HashSet<String> = HashSet::new();
     for root in [&warm_root, &meta_root] {
-        let Ok(rd) = fs::read_dir(root) else {
-            continue;
-        };
-        for entry in rd.flatten() {
+        // Never descend through a symlink substituted for a managed root.
+        if !fs::symlink_metadata(root)?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected warm directory",
+            ));
+        }
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
             if let Some(name) = entry.file_name().to_str() {
-                if !name.starts_with('.') {
-                    names.insert(name.to_owned());
+                if name.starts_with('.')
+                    || (scan != WarmScan::Full
+                        && (name.len() != 16 || !name.bytes().all(|c| c.is_ascii_hexdigit())))
+                {
+                    continue;
                 }
+                if !entry.file_type()?.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "expected warm key directory",
+                    ));
+                }
+                names.insert(name.to_owned());
             }
         }
     }
@@ -467,26 +589,30 @@ fn scan_warm_dirs(store: &Store) -> io::Result<Vec<WarmDirInfo>> {
         let warm_path = warm_root.join(&name);
         let meta_dir = meta_root.join(&name);
         let inputs_path = meta_dir.join("inputs");
-        let bytes = dir_size(&warm_path).saturating_add(dir_size(&meta_dir));
-        let modified = fs::metadata(&inputs_path)
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .or_else(|| {
-                fs::metadata(&warm_path)
-                    .ok()
-                    .and_then(|m| m.modified().ok())
-            });
+        let modified = match fs::symlink_metadata(&inputs_path) {
+            Ok(m) if m.is_file() => m.modified().ok(),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "expected warm commit file",
+                ))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => fs::symlink_metadata(&warm_path)
+                .or_else(|_| fs::symlink_metadata(&meta_dir))?
+                .modified()
+                .ok(),
+            Err(e) => return Err(e),
+        };
+        let bytes = if scan == WarmScan::Full {
+            dir_size(&warm_path).saturating_add(dir_size(&meta_dir))
+        } else {
+            0
+        };
 
         let mut referenced_blobs = HashSet::new();
-        if let Ok(
-            Recovered::Clean(manifest)
-            | Recovered::Degraded {
-                value: manifest, ..
-            },
-        ) = load_warm_manifest(&inputs_path)
-        {
-            for (_, entry) in manifest.iter() {
-                referenced_blobs.insert(entry.digest);
+        if scan != WarmScan::Expire {
+            if let Some(manifest) = load_warm_manifest(&inputs_path)?.into_value() {
+                referenced_blobs.extend(manifest.iter().map(|(_, entry)| entry.digest));
             }
         }
 

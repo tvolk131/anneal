@@ -171,20 +171,25 @@ pub(crate) fn capture(
     cas: &Cas,
     action: &Action,
     prepared: &PreparedSandbox,
+    warm_outputs: bool,
 ) -> Result<BTreeMap<String, Digest>, ExecError> {
     let mut outputs = BTreeMap::new();
     for (name, rel_path) in action.outputs() {
         let path = prepared.cwd.join(rel_path);
         let digest = match action.output_kind(name) {
             ArtifactKind::File | ArtifactKind::Executable => {
-                let bytes = std::fs::read(&path).map_err(|e| {
+                let captured = if warm_outputs {
+                    cas.ingest_warm_output(&path)
+                } else {
+                    std::fs::read(&path).and_then(|bytes| cas.put(&bytes))
+                };
+                captured.map_err(|e| {
                     if e.kind() == std::io::ErrorKind::NotFound {
                         ExecError::MissingOutput(name.clone())
                     } else {
                         ExecError::Io(e)
                     }
-                })?;
-                cas.put(&bytes).map_err(ExecError::Io)?
+                })?
             }
             ArtifactKind::Tree => anneal_snapshot::tree::capture(cas, &path).map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {

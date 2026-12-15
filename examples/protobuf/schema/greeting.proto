@@ -1,0 +1,13 @@
+syntax = "proto3";
+
+package greeting;
+
+import "common/person.proto";
+
+service Greeter {
+  rpc Greet(common.Person) returns (Greeting);
+}
+
+message Greeting {
+  string message = 1;
+}

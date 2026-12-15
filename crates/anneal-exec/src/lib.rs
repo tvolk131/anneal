@@ -31,6 +31,7 @@
 //! Linux.
 //! The precise sealed-mode contract lives in `docs/sandbox-contract.md`.
 
+mod budget;
 /// Demand-driven pruning: which actions an operation may run (backward
 /// reachability from demanded outputs over the scheduler's edge set).
 mod demand;
@@ -77,7 +78,8 @@ pub use executor::{ActionResult, Executor, LocalExecutor, PhaseTimings};
 pub use fetch::FetchError;
 pub use process::{install_signal_handlers, is_cancelled};
 pub use remote::{RemoteCache, RemoteCacheBackend, RemoteCacheConfig, RemoteCacheStats};
-pub use rustc_cache::RustcCacheStats;
+pub use rustc_cache::{is_eligible as uses_rustc_wrapper, resolve_wrapper_binary, RustcCacheStats};
+pub use sandbox::probe_sandbox;
 pub use trust::compute_tier;
 pub use verify::{
     prime_snapshot, verify_correctness_neutral, verify_warm_neutral, NeutralityReport,

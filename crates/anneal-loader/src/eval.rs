@@ -224,6 +224,14 @@ fn build_globals(builder: &mut GlobalsBuilder) {
     ) -> anyhow::Result<NoneType> {
         record(eval, "pnpm_workspace", name, kwargs)
     }
+
+    fn python_workspace<'v>(
+        #[starlark(require = named)] name: String,
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<NoneType> {
+        record(eval, "python_workspace", name, kwargs)
+    }
 }
 
 /// Starlark [`FileLoader`] resolving `.bzl` macro files inside a workspace.

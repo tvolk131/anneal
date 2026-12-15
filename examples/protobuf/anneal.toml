@@ -1,0 +1,2 @@
+# Use the toolchains supplied by the repository's Nix development shell.
+[toolchains]

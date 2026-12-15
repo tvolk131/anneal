@@ -1,16 +1,18 @@
-//! `anneal materialize`: mirror generated inputs consumed by a target into tree-shaped paths.
+//! Export generated files for native tools. Materialize mirrors routed inputs,
+//! while stage publishes a producer's manifests for the next analysis.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 
-use anneal_action::Action;
+use anneal_action::{Action, ArtifactKind};
 use anneal_core::{Configuration, Digest, Label};
-use anneal_exec::materialize::{MaterializeStore, TreeState};
+use anneal_exec::materialize::{ApplyReport, CheckReport, MaterializeStore, TreeState};
 use anneal_exec::{ActionResult, LocalExecutor};
-use anneal_rules::ArtifactSource;
+use anneal_rules::{Artifact, ArtifactSource};
 
 use crate::config::{open_workspace_store, ExecOptions};
-use crate::pipeline::{analyze_target, failure_counts, print_action_status};
+use crate::pipeline::{analyze_target, failure_counts, print_action_status, Pipeline};
 
 pub fn apply(
     target: &str,
@@ -20,8 +22,8 @@ pub fn apply(
     root: &Path,
     opts: &ExecOptions,
 ) -> Result<i32, String> {
-    let label = Label::parse(target).map_err(|e| format!("invalid target {target:?}: {e}"))?;
     let pipeline = analyze_target(target, config, root, opts)?;
+    let label = &pipeline.label;
 
     if let Some(actual) = &pipeline.alias_actual {
         return Err(format!(
@@ -30,71 +32,92 @@ pub fn apply(
         ));
     }
 
-    let routed: Vec<anneal_rules::Artifact> = pipeline
+    let routed = pipeline
         .graph
-        .routed_data(&label)
-        .ok_or_else(|| format!("{label} was not analyzed"))?
-        .to_vec();
+        .routed_data(label)
+        .ok_or_else(|| format!("{label} was not analyzed"))?;
     if routed.is_empty() {
         println!("{label} routes no generated files — nothing to materialize");
         return Ok(0);
     }
 
-    let producers = producer_subgraph(&pipeline.actions, &routed);
-    let results = pipeline
-        .exec
-        .execute_graph_observed(&producers, &|action, result| {
-            print_action_status(action, result)
-        })
-        .map_err(|e| e.to_string())?;
-    let (failed, skipped) = failure_counts(&results);
-    if failed > 0 || skipped > 0 {
-        eprintln!(
-            "materialize FAILED — {failed}/{} producing action(s) failed ({skipped} skipped)",
-            producers.len()
-        );
+    let Some(files) = run_producers("materialize", &pipeline, routed)? else {
         return Ok(1);
-    }
-
-    let files = routed_files(&routed, &producers, &results, &pipeline.exec)?;
+    };
     if files.is_empty() {
         println!("{label}'s routed data is all source-backed — already in the tree");
         return Ok(0);
     }
 
-    let open_store = || {
-        let local_root = pipeline.exec.store().local_root().to_path_buf();
-        MaterializeStore::open(local_root, root)
-            .map_err(|e| format!("reading materialize manifest: {e}"))
-    };
+    let local_root = pipeline.exec.store().local_root();
+    let staged = stage_store(local_root, root)?.paths();
+    for (path, _) in &files {
+        if staged.contains(path) {
+            return Err(format!("{} is owned by anneal stage", path.display()));
+        }
+    }
+    let mut store = MaterializeStore::open(local_root, root)
+        .map_err(|e| format!("reading materialize manifest: {e}"))?;
+    let owner = label.to_string();
 
     if check {
-        let report = open_store()?
-            .check(&label.to_string(), &files)
+        let report = store
+            .check(&owner, &files)
             .map_err(|e| format!("checking materialized files: {e}"))?;
-        for path in &report.fresh {
-            println!("   fresh  {}", path.display());
-        }
-        for path in &report.stale {
-            println!("   STALE  {}", path.display());
-        }
-        return Ok(if report.stale.is_empty() { 0 } else { 1 });
+        return Ok(print_check(report));
     }
 
     if !force {
-        let tracked = git_tracked(root, files.iter().map(|(path, _)| path.as_path()));
-        if !tracked.is_empty() {
-            return Err(format!(
-                "destination(s) tracked in git: {} — generated files should be gitignored; \
-                 pass --force to overwrite anyway",
-                join_paths(&tracked)
-            ));
-        }
+        check_materialize_tracking(root, &store, Some(&owner), &files)?;
     }
 
-    let report = open_store()?
-        .apply(&label.to_string(), &files, pipeline.exec.cas(), force)
+    let report = store
+        .apply(&owner, &files, pipeline.exec.cas(), force)
         .map_err(|e| format!("materializing: {e}"))?;
+    Ok(print_apply(root, report))
+}
+
+// Both apply (orphan pruning) and clean can remove previously owned paths.
+// Check those alongside any new destinations before mutating the tree.
+fn check_materialize_tracking(
+    root: &Path,
+    store: &MaterializeStore,
+    owner: Option<&str>,
+    files: &[(PathBuf, Digest)],
+) -> Result<(), String> {
+    let entries = store.entries();
+    let mut paths: BTreeSet<_> = files.iter().map(|(path, _)| path.as_path()).collect();
+    for entry in &entries {
+        if owner.is_none_or(|label| label == entry.label) {
+            paths.insert(entry.path.as_path());
+        }
+    }
+    let tracked = git_tracked(root, paths.into_iter())?;
+    if !tracked.is_empty() {
+        return Err(format!(
+            "destination(s) tracked in git: {} — generated files should be gitignored; \
+             pass --force to proceed anyway",
+            join_paths(&tracked)
+        ));
+    }
+    Ok(())
+}
+
+fn print_check(report: CheckReport) -> i32 {
+    for path in &report.fresh {
+        println!("   fresh  {}", path.display());
+    }
+    for path in &report.stale {
+        println!("   STALE  {}", path.display());
+    }
+    if report.stale.is_empty() {
+        0
+    } else {
+        1
+    }
+}
+
+fn print_apply(root: &Path, report: ApplyReport) -> i32 {
     for path in &report.written {
         println!("   wrote      {}", path.display());
     }
@@ -113,7 +136,190 @@ pub fn apply(
     }
     warn_unignored(root, report.written.iter().chain(&report.unchanged));
 
-    Ok(if report.refused.is_empty() { 0 } else { 1 })
+    if report.refused.is_empty() {
+        0
+    } else {
+        1
+    }
+}
+
+// Stage uses the same digest-guarded writer under the same workspace lock,
+// but its files must stay visible to source walks in subsequent invocations.
+fn stage_store(local_root: &Path, root: &Path) -> Result<MaterializeStore, String> {
+    MaterializeStore::open(local_root.join("stage"), root)
+        .map_err(|e| format!("reading stage manifest: {e}"))
+}
+
+pub fn stage(
+    target: &str,
+    root: &Path,
+    config: &Configuration,
+    opts: &ExecOptions,
+    check: bool,
+) -> Result<i32, String> {
+    let pipeline = analyze_target(target, config, root, opts)?;
+    let label = &pipeline.label;
+    if let Some(actual) = &pipeline.alias_actual {
+        return Err(format!(
+            "{label} is an alias; use `anneal stage {actual}` directly"
+        ));
+    }
+    let mut outputs = pipeline
+        .graph
+        .providers_for(label)
+        .and_then(|p| p.files)
+        .filter(|set| !set.files.is_empty())
+        .ok_or_else(|| format!("{label} provides no files to stage"))?
+        .files;
+    for output in &mut outputs {
+        if !matches!(output.source, ArtifactSource::Output { .. })
+            || output.kind != ArtifactKind::File
+        {
+            return Err(format!(
+                "stage requires generated regular files: {}",
+                output.path.display()
+            ));
+        }
+        output.path = Path::new(label.package()).join(&output.path);
+        validate_stage_path(&output.path)?;
+    }
+    let Some(files) = run_producers("stage", &pipeline, &outputs)? else {
+        return Ok(1);
+    };
+
+    let owner = label.to_string();
+    let local_root = pipeline.exec.store().local_root();
+    let mut store = stage_store(local_root, root)?;
+    let materialized = MaterializeStore::open(local_root, root)
+        .map_err(|e| format!("reading materialize manifest: {e}"))?;
+    let report = preflight_stage(root, &owner, &files, &store, &materialized, check)?;
+    if check {
+        return Ok(print_check(report));
+    }
+    let report = store
+        .apply(&owner, &files, pipeline.exec.cas(), false)
+        .map_err(|e| format!("staging: {e}"))?;
+    Ok(print_apply(root, report))
+}
+
+// Check the entire set before updating a manifest/lockfile pair. In addition
+// to content, stage requires ownership even when the bytes already match.
+fn preflight_stage(
+    root: &Path,
+    owner: &str,
+    files: &[(PathBuf, Digest)],
+    store: &MaterializeStore,
+    materialized: &MaterializeStore,
+    check: bool,
+) -> Result<CheckReport, String> {
+    let mut desired: BTreeMap<_, _> = files
+        .iter()
+        .map(|(path, digest)| (path.as_path(), Some(*digest)))
+        .collect();
+    if desired.len() != files.len() {
+        return Err(format!("{owner} provides duplicate stage destinations"));
+    }
+    let entries = store.entries();
+    let mut owned = HashMap::new();
+    for entry in &entries {
+        if entry.label == owner {
+            // Include orphans that apply would prune.
+            validate_stage_path(&entry.path)?;
+            desired.entry(entry.path.as_path()).or_insert(None);
+            owned.insert(entry.path.as_path(), entry);
+        } else if desired.contains_key(entry.path.as_path()) {
+            return Err(format!(
+                "{} is already staged by {}",
+                entry.path.display(),
+                entry.label
+            ));
+        }
+    }
+    let tracked = git_tracked(root, desired.keys().copied())?;
+    if !tracked.is_empty() {
+        return Err(format!(
+            "stage refused destination(s) tracked in git: {}",
+            join_paths(&tracked)
+        ));
+    }
+    let materialized = materialized.paths();
+    let mut report = CheckReport::default();
+    for (path, digest) in desired {
+        if materialized.contains(path) {
+            return Err(format!("{} is owned by anneal materialize", path.display()));
+        }
+        let exists = stage_destination_exists(root, path)?;
+        if let Some(entry) = owned.get(path) {
+            let state = store
+                .tree_state(entry)
+                .map_err(|e| format!("checking {}: {e}", path.display()))?;
+            if state == TreeState::Intact && digest == Some(entry.digest) {
+                report.fresh.push(path.to_owned());
+                continue;
+            }
+            if !check && state == TreeState::Edited {
+                return Err(format!(
+                    "stage refused {}: edited since staged",
+                    path.display()
+                ));
+            }
+        } else if !check && exists {
+            return Err(format!(
+                "stage refused {}: existing file was not staged by anneal",
+                path.display()
+            ));
+        }
+        report.stale.push(path.to_owned());
+    }
+    Ok(report)
+}
+
+fn validate_stage_path(path: &Path) -> Result<(), String> {
+    if !matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some(
+            "Cargo.toml" | "Cargo.lock" | "package.json" | "pnpm-lock.yaml" | "pnpm-workspace.yaml"
+        )
+    ) {
+        return Err(format!(
+            "stage requires Cargo or pnpm manifests and lockfiles: {}",
+            path.display()
+        ));
+    }
+    for component in path.components() {
+        let Component::Normal(name) = component else {
+            return Err(format!("invalid stage destination: {}", path.display()));
+        };
+        if name.eq_ignore_ascii_case(".git")
+            || name.eq_ignore_ascii_case(".anneal")
+            || name.to_string_lossy().contains(['\n', '\r'])
+        {
+            return Err(format!("invalid stage destination: {}", path.display()));
+        }
+    }
+    Ok(())
+}
+
+// Never follow a link through a destination's parent or its final component,
+// even for a missing file or an orphan that would be pruned.
+fn stage_destination_exists(root: &Path, path: &Path) -> Result<bool, String> {
+    let mut dest = root.to_path_buf();
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
+        dest.push(component);
+        match fs::symlink_metadata(&dest) {
+            Ok(meta) if meta.is_symlink() => {
+                return Err(format!("stage refused symlink: {}", dest.display()))
+            }
+            Ok(meta) if components.peek().is_none() && !meta.is_file() => {
+                return Err(format!("stage requires a regular file: {}", dest.display()))
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(format!("checking {}: {e}", dest.display())),
+        }
+    }
+    Ok(true)
 }
 
 pub fn list(root: &Path, opts: &ExecOptions) -> Result<i32, String> {
@@ -155,6 +361,9 @@ pub fn clean(
         .map_err(|e| format!("acquiring workspace lock: {e}"))?;
     let mut store = MaterializeStore::open(_store.local_root().to_path_buf(), root)
         .map_err(|e| format!("reading materialize manifest: {e}"))?;
+    if !force {
+        check_materialize_tracking(root, &store, label.as_deref(), &[])?;
+    }
     let report = store
         .clean(label.as_deref(), force)
         .map_err(|e| format!("cleaning materialized files: {e}"))?;
@@ -175,8 +384,34 @@ pub fn clean(
     Ok(if report.refused.is_empty() { 0 } else { 1 })
 }
 
-fn producer_subgraph(actions: &[Action], routed: &[anneal_rules::Artifact]) -> Vec<Action> {
-    let terminals: Vec<anneal_exec::Terminal> = routed
+type GeneratedFiles = Vec<(PathBuf, Digest)>;
+
+fn run_producers(
+    command: &str,
+    pipeline: &Pipeline,
+    artifacts: &[Artifact],
+) -> Result<Option<GeneratedFiles>, String> {
+    let producers = producer_subgraph(&pipeline.actions, artifacts);
+    let results = pipeline
+        .exec
+        .execute_graph_observed(&producers, &|action, result| {
+            print_action_status(action, result)
+        })
+        .map_err(|e| e.to_string())?;
+    let (failed, skipped) = failure_counts(&results);
+    if failed > 0 || skipped > 0 {
+        eprintln!(
+            "{command} FAILED — {failed}/{} producing action(s) failed ({skipped} skipped)",
+            producers.len()
+        );
+        return Ok(None);
+    }
+
+    generated_files(artifacts, &producers, &results, &pipeline.exec).map(Some)
+}
+
+fn producer_subgraph(actions: &[Action], artifacts: &[Artifact]) -> Vec<Action> {
+    let terminals: Vec<anneal_exec::Terminal> = artifacts
         .iter()
         .filter_map(|artifact| match &artifact.source {
             ArtifactSource::Output { action, name } => Some(anneal_exec::Terminal {
@@ -189,31 +424,31 @@ fn producer_subgraph(actions: &[Action], routed: &[anneal_rules::Artifact]) -> V
     anneal_exec::demanded(actions, &terminals)
 }
 
-fn routed_files(
-    routed: &[anneal_rules::Artifact],
+fn generated_files(
+    artifacts: &[Artifact],
     actions: &[Action],
     results: &[ActionResult],
     exec: &LocalExecutor,
-) -> Result<Vec<(PathBuf, Digest)>, String> {
+) -> Result<GeneratedFiles, String> {
     let result_by_action: HashMap<&str, &ActionResult> =
         actions.iter().map(|a| a.name()).zip(results).collect();
     let mut files = Vec::new();
-    for artifact in routed {
+    for artifact in artifacts {
         match &artifact.source {
             ArtifactSource::Source(_) => continue,
             ArtifactSource::Output { action, name } => {
                 let result = result_by_action.get(action.as_str()).ok_or_else(|| {
-                    format!("routed data references an action not in the graph: {action:?}")
+                    format!("artifact references an action not in the graph: {action:?}")
                 })?;
                 let digest = result
                     .outputs
                     .get(name)
                     .ok_or_else(|| format!("action {action:?} did not produce output {name:?}"))?;
                 match artifact.kind {
-                    anneal_action::ArtifactKind::File | anneal_action::ArtifactKind::Executable => {
+                    ArtifactKind::File | ArtifactKind::Executable => {
                         files.push((artifact.path.clone(), *digest));
                     }
-                    anneal_action::ArtifactKind::Tree => {
+                    ArtifactKind::Tree => {
                         let expanded =
                             anneal_exec::tree::files_under(exec.cas(), digest, &artifact.path)
                                 .map_err(|e| {
@@ -231,8 +466,11 @@ fn routed_files(
     Ok(files)
 }
 
-fn git_tracked<'p>(root: &Path, paths: impl Iterator<Item = &'p Path>) -> Vec<PathBuf> {
-    anneal_query::changes::tracked(root, paths)
+fn git_tracked<'p>(
+    root: &Path,
+    paths: impl Iterator<Item = &'p Path>,
+) -> Result<Vec<PathBuf>, String> {
+    anneal_query::changes::tracked(root, paths).map_err(|e| format!("checking git index: {e}"))
 }
 
 fn warn_unignored<'p>(root: &Path, paths: impl Iterator<Item = &'p PathBuf>) {

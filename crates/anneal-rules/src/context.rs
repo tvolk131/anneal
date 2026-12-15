@@ -97,6 +97,7 @@ impl SourcePathRecorder {
 /// query without one is an honest "this run has no executor" — not a wiring bug.
 pub struct RuleContext<'a> {
     label: Label,
+    requested_subtarget: Option<&'a str>,
     attrs: &'a Attrs,
     config: &'a Configuration,
     package_dir: &'a Path,
@@ -147,6 +148,7 @@ impl<'a> RuleContext<'a> {
     ) -> Self {
         RuleContext {
             label,
+            requested_subtarget: None,
             attrs,
             config,
             package_dir,
@@ -248,6 +250,17 @@ impl<'a> RuleContext<'a> {
 
     pub fn label(&self) -> &Label {
         &self.label
+    }
+
+    /// Specialize test actions for a directly requested output group. Dependency
+    /// providers and the stable base label stay independent of this selection.
+    pub fn with_requested_subtarget(mut self, group: Option<&'a str>) -> Self {
+        self.requested_subtarget = group;
+        self
+    }
+
+    pub fn requested_subtarget(&self) -> Option<&str> {
+        self.requested_subtarget
     }
 
     pub fn attrs(&self) -> &Attrs {

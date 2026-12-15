@@ -1,6 +1,6 @@
 //! Build, run, and test execution pipelines (`build`, `run`, `test`, `test --base`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -10,7 +10,7 @@ use anneal_analysis::{ActionGraph, Analyzer};
 use anneal_core::{Configuration, Digest, Label};
 use anneal_exec::materialize::MaterializeStore;
 use anneal_exec::{ActionResult, LocalExecutor};
-use anneal_loader::{load_closure, load_workspace};
+use anneal_loader::{load_closure, load_workspace, TargetGraph};
 use anneal_rules::{builtin_rules, ArtifactSource};
 use anneal_store::Store;
 use anneal_test::{parse_libtest, parse_tap_or_node, TestCase, TestOutcome};
@@ -36,10 +36,19 @@ fn locked_exec(
     opts: &ExecOptions,
 ) -> Result<(Store, anneal_store::WorkspaceGuard, LocalExecutor), String> {
     let store = open_workspace_store(root, opts.store_dir.as_deref())?;
+    if opts.auto_maintenance {
+        crate::maintenance::maybe_maintain(&store);
+    }
     let guard = store
         .lock()
         .map_err(|e| format!("acquiring workspace lock: {e}"))?;
     let mut exec = LocalExecutor::with_store_guard(store.clone(), guard.clone());
+    if opts.test.write_timings.is_some() {
+        exec = exec.record_timings();
+    }
+    if let Some(j) = opts.machine_jobs {
+        exec = exec.machine_jobs(j);
+    }
     if let Some(j) = opts.jobs {
         exec = exec.jobs(j);
     }
@@ -59,6 +68,44 @@ pub fn analyze_target(
     root: &Path,
     opts: &ExecOptions,
 ) -> Result<Pipeline, String> {
+    analyze_single(target, config, root, opts, false)
+}
+
+/// Aliases forward providers but do not own test actions. Pass the selector
+/// through before analysis so the actual rule can specialize its test action.
+fn test_label(graph: &TargetGraph, requested: &Label) -> Result<Label, String> {
+    let mut label = requested.clone();
+    let mut seen = BTreeSet::new();
+    while let Some(alias) = graph.get(&label.base()).filter(|decl| decl.kind == "alias") {
+        if !seen.insert(&alias.label) {
+            return Err(format!("dependency cycle detected at `{}`", alias.label));
+        }
+        let actual = alias
+            .deps
+            .first()
+            .ok_or_else(|| format!("alias {label} has no actual target"))?;
+        label = match (label.subtarget(), actual.subtarget()) {
+            (Some(_), Some(_)) => {
+                return Err(format!(
+                    "cannot select another group on {label} pointing to {actual}"
+                ));
+            }
+            (Some(group), None) => {
+                Label::parse(&format!("{actual}[{group}]")).map_err(|e| e.to_string())?
+            }
+            (None, _) => actual.clone(),
+        };
+    }
+    Ok(label)
+}
+
+fn analyze_single(
+    target: &str,
+    config: &Configuration,
+    root: &Path,
+    opts: &ExecOptions,
+    for_test: bool,
+) -> Result<Pipeline, String> {
     let label = Label::parse(target).map_err(|e| format!("invalid target {target:?}: {e}"))?;
     let registry = builtin_rules();
     let (store, guard, exec) = locked_exec(root, opts)?;
@@ -74,17 +121,24 @@ pub fn analyze_target(
         match incremental_cone(root, &graph, &opts.incremental_targets)? {
             Some(cone) => {
                 let total = graph.len();
-                println!(
-                    "exec mode: {} incremental / {} hermetic target(s)",
-                    cone.len(),
-                    total.saturating_sub(cone.len())
-                );
+                if !opts.json {
+                    println!(
+                        "exec mode: {} incremental / {} hermetic target(s)",
+                        cone.len(),
+                        total.saturating_sub(cone.len())
+                    );
+                }
                 analyzer.with_incremental_cone(cone)
             }
             None => analyzer,
         }
     } else {
         analyzer
+    };
+    let label = if for_test {
+        test_label(&graph, &label)?
+    } else {
+        label
     };
     let alias_actual = graph
         .get(&label.base())
@@ -129,7 +183,10 @@ pub fn build(
     opts: &ExecOptions,
 ) -> Result<i32, String> {
     if is_target_pattern(target) {
-        return build_pattern(target, config, root, opts);
+        if opts.explain {
+            return Err("--explain requires a single target".into());
+        }
+        return build_pattern(target, config, root, opts, false);
     }
     let started = Instant::now();
     let mut pipeline = analyze_target(target, config, root, opts)?;
@@ -138,12 +195,24 @@ pub fn build(
     if opts.verbose {
         pipeline.exec = pipeline.exec.record_timings();
     }
-    let observer = ProgressObserver::new(opts.verbose);
+    let observer = ProgressObserver::new(opts.verbose, opts.json);
     let results = pipeline
         .exec
         .execute_graph_observed(&actions, &|action, result| observer.observe(action, result))
         .map_err(|e| e.to_string())?;
     observer.flush();
+    if results.iter().all(ActionResult::success) {
+        crate::explain::record(
+            pipeline.exec.store().local_root(),
+            target,
+            &actions,
+            &results,
+            opts.explain,
+        );
+    }
+    if opts.json {
+        return Ok(json_results(&pipeline.exec, &actions, &results, false));
+    }
     if opts.verbose {
         print_build_timings(&pipeline.exec, frontend);
     }
@@ -180,6 +249,7 @@ fn build_pattern(
     config: &Configuration,
     root: &Path,
     opts: &ExecOptions,
+    check: bool,
 ) -> Result<i32, String> {
     let started = Instant::now();
     let (graph, labels) = resolve_target_pattern(root, pattern)?;
@@ -195,21 +265,41 @@ fn build_pattern(
     if opts.auto_cone {
         if let Some(cone) = incremental_cone(root, &graph, &opts.incremental_targets)? {
             let total = graph.len();
-            println!(
-                "exec mode: {} incremental / {} hermetic target(s)",
-                cone.len(),
-                total.saturating_sub(cone.len())
-            );
+            if !opts.json {
+                println!(
+                    "exec mode: {} incremental / {} hermetic target(s)",
+                    cone.len(),
+                    total.saturating_sub(cone.len())
+                );
+            }
             analyzer = analyzer.with_incremental_cone(cone);
         }
     }
 
     let mut by_name: BTreeMap<String, Action> = BTreeMap::new();
+    let mut selected = 0;
     for label in &labels {
         let analyzed = analyzer.analyze(label).map_err(|e| e.to_string())?;
-        for action in anneal_analysis::demanded_actions(&analyzed, label, false) {
+        let group;
+        let requested = if check {
+            if !analyzed
+                .providers(label)
+                .is_some_and(|p| p.groups.contains_key("check"))
+            {
+                continue;
+            }
+            group = Label::parse(&format!("{label}[check]")).map_err(|e| e.to_string())?;
+            &group
+        } else {
+            label
+        };
+        selected += 1;
+        for action in anneal_analysis::demanded_actions(&analyzed, requested, false) {
             by_name.entry(action.name().to_owned()).or_insert(action);
         }
+    }
+    if check && (selected == 0 || by_name.is_empty()) {
+        return Err(format!("no check actions for {pattern}"));
     }
     let actions: Vec<Action> = by_name.into_values().collect();
     let frontend = started.elapsed();
@@ -218,11 +308,14 @@ fn build_pattern(
     } else {
         exec
     };
-    let observer = ProgressObserver::new(opts.verbose);
+    let observer = ProgressObserver::new(opts.verbose, opts.json);
     let results = exec
         .execute_graph_observed(&actions, &|action, result| observer.observe(action, result))
         .map_err(|e| e.to_string())?;
     observer.flush();
+    if opts.json {
+        return Ok(json_results(&exec, &actions, &results, false));
+    }
     if opts.verbose {
         print_build_timings(&exec, frontend);
     }
@@ -241,14 +334,14 @@ fn build_pattern(
         eprintln!(
             "build FAILED — {failed}/{} action(s) failed ({skipped} skipped, {cached} cached) across {} target(s) in {elapsed:.2}s",
             actions.len(),
-            labels.len()
+            selected
         );
         Ok(1)
     } else {
         println!(
             "build ok — {} action(s) across {} target(s) ({executed} executed, {cached} cached) in {elapsed:.2}s",
             actions.len(),
-            labels.len()
+            selected
         );
         Ok(0)
     }
@@ -266,7 +359,7 @@ pub fn run_target(
 ) -> Result<i32, String> {
     let pipeline = analyze_target(target, config, root, opts)?;
     let (actions, _pruned) = demanded_for(&pipeline, /*include_tests*/ false);
-    let observer = ProgressObserver::new(opts.verbose);
+    let observer = ProgressObserver::new(opts.verbose, opts.json);
     let results = pipeline
         .exec
         .execute_graph_observed(&actions, &|action, result| observer.observe(action, result))
@@ -397,18 +490,29 @@ pub fn test(
 ) -> Result<i32, String> {
     if is_target_pattern(target) {
         let (graph, labels) = resolve_target_pattern(root, target)?;
-        return test_targets(&graph, &labels, target, config, root, opts);
+        return test_targets(Some((&graph, &labels)), target, config, root, opts);
     }
     let started = Instant::now();
-    let pipeline = analyze_target(target, config, root, opts)?;
-    let (actions, pruned) = demanded_for(&pipeline, /*include_tests*/ true);
-    let observer = ProgressObserver::new(opts.verbose);
+    let pipeline = analyze_single(target, config, root, opts, true)?;
+    let (actions, _) = demanded_for(&pipeline, /*include_tests*/ true);
+    let mut actions = opts.test.select(actions)?;
+    let pruned = pipeline.actions.len().saturating_sub(actions.len());
+    let case = opts.test.case.as_deref();
+    crate::test_options::apply_case(&mut actions, case)?;
+    let observer = ProgressObserver::new(opts.verbose, opts.json);
     let results = pipeline
         .exec
         .execute_graph_observed(&actions, &|action, result| observer.observe(action, result))
         .map_err(|e| e.to_string())?;
     observer.flush();
-
+    let mut owners = HashMap::new();
+    collect_test_owners(&mut owners, &pipeline.graph, &pipeline.label);
+    crate::test_options::verify_case(&pipeline.exec, &actions, &results, case)?;
+    record_tests(&pipeline.exec, &owners, &actions, &results, case)?;
+    opts.test.write(Some(&pipeline.exec), &actions)?;
+    if opts.json {
+        return Ok(json_results(&pipeline.exec, &actions, &results, true));
+    }
     let mut passed = 0usize;
     let mut failed = 0usize;
     let mut saw_test = false;
@@ -452,8 +556,7 @@ pub fn test_affected(
 ) -> Result<i32, String> {
     let (base_desc, changed) = change_set(Some(base), None, root)?;
     if changed.is_empty() {
-        println!("no changes since {base_desc}");
-        return Ok(0);
+        return empty_tests(opts, format!("no changes since {base_desc}"));
     }
     let registry = builtin_rules();
     let graph = load_workspace(root, &registry).map_err(|e| e.to_string())?;
@@ -467,16 +570,14 @@ pub fn test_affected(
     }
     let affected = result.targets;
     if affected.is_empty() {
-        println!("no affected targets since {base_desc}");
-        return Ok(0);
+        return empty_tests(opts, format!("no affected targets since {base_desc}"));
     }
     eprintln!("{} affected target(s) since {base_desc}", affected.len());
-    test_targets(&graph, &affected, &base_desc, config, root, opts)
+    test_targets(Some((&graph, &affected)), &base_desc, config, root, opts)
 }
 
 fn test_targets(
-    graph: &anneal_loader::TargetGraph,
-    labels: &[Label],
+    selection: Option<(&TargetGraph, &[Label])>,
     scope_desc: &str,
     config: &Configuration,
     root: &Path,
@@ -484,45 +585,114 @@ fn test_targets(
 ) -> Result<i32, String> {
     let registry = builtin_rules();
     let (store, _guard, exec) = locked_exec(root, opts)?;
+    let retry_labels;
+    let mut case = opts.test.case.clone();
+    let (labels, failed, exec) = if let Some((_, labels)) = selection {
+        (labels, None, exec)
+    } else {
+        let bytes = std::fs::read(store.local_root().join("last-tests.json")).map_err(|e| {
+            format!("cannot read previous test run ({e}). Run anneal test <target> first.")
+        })?;
+        let saved = serde_json::from_slice::<LastTests>(&bytes)
+            .map_err(|e| format!("invalid previous test record: {e}"))?;
+        if saved.failed.is_empty() {
+            if saved.build_failed {
+                return Err("the previous build failed without a retryable test. Run the original test selection again.".into());
+            }
+            return empty_tests(opts, "no previously failed tests".to_owned());
+        }
+        case = saved.case;
+        retry_labels = saved
+            .labels
+            .iter()
+            .map(|s| Label::parse(s).map_err(|e| e.to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        (
+            retry_labels.as_slice(),
+            Some(saved.failed),
+            exec.rerun_tests(),
+        )
+    };
     let materialized = MaterializeStore::open(store.local_root(), root)
         .map_err(|e| format!("reading materialize manifest: {e}"))?
         .paths();
-    let mut analyzer = Analyzer::new(graph, &registry, config, root, exec.cas())
-        .with_executor(&exec)
-        .with_materialized_paths(materialized)
-        .with_host_toolchains(opts.host_toolchains);
-    if opts.auto_cone {
-        if let Some(cone) = incremental_cone(root, graph, &opts.incremental_targets)? {
-            let total = graph.len();
-            println!(
-                "exec mode: {} incremental / {} hermetic target(s)",
-                cone.len(),
-                total.saturating_sub(cone.len())
-            );
-            analyzer = analyzer.with_incremental_cone(cone);
+    let mut owners = HashMap::new();
+    let mut by_name = BTreeMap::new();
+    let mut collect = |graph: &TargetGraph, labels: &[Label]| -> Result<(), String> {
+        let mut analyzer = Analyzer::new(graph, &registry, config, root, exec.cas())
+            .with_executor(&exec)
+            .with_materialized_paths(materialized.clone())
+            .with_host_toolchains(opts.host_toolchains);
+        if opts.auto_cone {
+            if let Some(cone) = incremental_cone(root, graph, &opts.incremental_targets)? {
+                let total = graph.len();
+                if !opts.json {
+                    println!(
+                        "exec mode: {} incremental / {} hermetic target(s)",
+                        cone.len(),
+                        total.saturating_sub(cone.len())
+                    );
+                }
+                analyzer = analyzer.with_incremental_cone(cone);
+            }
+        }
+        for label in labels {
+            let label = test_label(graph, label)?;
+            let analyzed = analyzer.analyze(&label).map_err(|e| e.to_string())?;
+            collect_test_owners(&mut owners, &analyzed, &label);
+            for action in anneal_analysis::demanded_actions(&analyzed, &label, true) {
+                by_name.entry(action.name().to_owned()).or_insert(action);
+            }
+        }
+        Ok(())
+    };
+    if let Some((graph, _)) = selection {
+        collect(graph, labels)?;
+    } else {
+        // History is sorted by label. Load each failed package's closure once,
+        // without parsing unrelated BUILD files during a retry.
+        for group in labels.chunk_by(|a, b| a.package() == b.package()) {
+            let graph = load_closure(root, &group[0], &registry).map_err(|e| e.to_string())?;
+            collect(&graph, group)?;
         }
     }
-
-    let mut by_name: BTreeMap<String, Action> = BTreeMap::new();
-    for label in labels {
-        let analyzed = analyzer.analyze(label).map_err(|e| e.to_string())?;
-        for action in anneal_analysis::demanded_actions(&analyzed, label, true) {
-            by_name.entry(action.name().to_owned()).or_insert(action);
+    let mut actions = if let Some(failed) = failed {
+        let mut terminals = Vec::new();
+        for name in failed {
+            if !by_name.get(&name).is_some_and(is_test_action) {
+                return Err(format!("previous test action {name:?} no longer exists. Run the original test selection again."));
+            }
+            terminals.push(anneal_exec::Terminal {
+                action: name,
+                output: anneal_exec::TEST_RESULT_OUTPUT.to_string(),
+            });
         }
+        let actions: Vec<_> = by_name.into_values().collect();
+        anneal_exec::demanded(&actions, &terminals)
+    } else {
+        opts.test.select(by_name.into_values().collect())?
+    };
+    crate::test_options::apply_case(&mut actions, case.as_deref())?;
+    if !opts.json {
+        println!(
+            "{} demanded action(s) across {} target(s) ({scope_desc})",
+            actions.len(),
+            labels.len()
+        );
     }
-    let actions: Vec<Action> = by_name.into_values().collect();
-    println!(
-        "{} demanded action(s) across {} target(s) ({scope_desc})",
-        actions.len(),
-        labels.len()
-    );
 
     let started = Instant::now();
-    let observer = ProgressObserver::new(opts.verbose);
+    let observer = ProgressObserver::new(opts.verbose, opts.json);
     let results = exec
         .execute_graph_observed(&actions, &|action, result| observer.observe(action, result))
         .map_err(|e| e.to_string())?;
     observer.flush();
+    crate::test_options::verify_case(&exec, &actions, &results, case.as_deref())?;
+    record_tests(&exec, &owners, &actions, &results, case.as_deref())?;
+    opts.test.write(Some(&exec), &actions)?;
+    if opts.json {
+        return Ok(json_results(&exec, &actions, &results, true));
+    }
     let (failed_actions, skipped) = failure_counts(&results);
     let remote_hits = results.iter().filter(|r| r.remote_cache_hit).count();
     let local_hits = results
@@ -569,13 +739,15 @@ fn test_targets(
 /// fetches and archive extractions unless `verbose` is enabled.
 pub struct ProgressObserver {
     verbose: bool,
+    quiet: bool,
     cached_fetches: AtomicUsize,
     cached_extractions: AtomicUsize,
 }
 
 impl ProgressObserver {
-    pub fn new(verbose: bool) -> Self {
+    pub fn new(verbose: bool, quiet: bool) -> Self {
         ProgressObserver {
+            quiet,
             verbose,
             cached_fetches: AtomicUsize::new(0),
             cached_extractions: AtomicUsize::new(0),
@@ -583,6 +755,9 @@ impl ProgressObserver {
     }
 
     pub fn observe(&self, action: &Action, result: &ActionResult) {
+        if self.quiet {
+            return;
+        }
         if !self.verbose && result.cache_hit && result.success() {
             if action.fetch_url().is_some() {
                 self.cached_fetches.fetch_add(1, Ordering::Relaxed);
@@ -698,7 +873,10 @@ pub fn failure_counts(results: &[ActionResult]) -> (usize, usize) {
     (failed, skipped)
 }
 
-fn read_test_result(exec: &LocalExecutor, result: &ActionResult) -> Option<(bool, String)> {
+pub(crate) fn read_test_result(
+    exec: &LocalExecutor,
+    result: &ActionResult,
+) -> Option<(bool, String)> {
     if let Some(code) = result.test_exit_code {
         let text = result
             .outputs
@@ -721,21 +899,7 @@ fn read_test_result(exec: &LocalExecutor, result: &ActionResult) -> Option<(bool
 
 fn print_test_failure(action_name: &str, text: &str, verbose: bool) {
     println!("  FAIL  {action_name}");
-    let libtest_report = parse_libtest(text);
-    let mut failed_cases: Vec<TestCase> = libtest_report
-        .cases
-        .into_iter()
-        .filter(|c| c.outcome == TestOutcome::Failed)
-        .collect();
-    if failed_cases.is_empty() {
-        let tap_report = parse_tap_or_node(text);
-        failed_cases = tap_report
-            .cases
-            .into_iter()
-            .filter(|c| c.outcome == TestOutcome::Failed)
-            .collect();
-    }
-
+    let failed_cases = failed_cases(text);
     if !failed_cases.is_empty() {
         let max_cases = if verbose { failed_cases.len() } else { 10 };
         let max_lines = if verbose { usize::MAX } else { 12 };
@@ -777,4 +941,239 @@ fn print_test_failure(action_name: &str, text: &str, verbose: bool) {
     for line in &body_lines[start..] {
         println!("          | {line}");
     }
+}
+
+fn failed_cases(text: &str) -> Vec<TestCase> {
+    let libtest_report = parse_libtest(text);
+    let mut failed_cases: Vec<TestCase> = libtest_report
+        .cases
+        .into_iter()
+        .filter(|c| c.outcome == TestOutcome::Failed)
+        .collect();
+    if failed_cases.is_empty() {
+        let tap_report = parse_tap_or_node(text);
+        failed_cases = tap_report
+            .cases
+            .into_iter()
+            .filter(|c| c.outcome == TestOutcome::Failed)
+            .collect();
+    }
+
+    failed_cases
+}
+
+/// Select the explicit check group. Patterns skip targets without check groups
+/// and fail if none match, so an empty CI check cannot silently pass.
+pub fn check(
+    target: &str,
+    config: &Configuration,
+    root: &Path,
+    opts: &ExecOptions,
+) -> Result<i32, String> {
+    if is_target_pattern(target) {
+        return build_pattern(target, config, root, opts, true);
+    }
+    let label = Label::parse(target).map_err(|e| e.to_string())?;
+    if label.subtarget().is_some() {
+        return Err("check requires a base target without a [group]".into());
+    }
+    build(&format!("{label}[check]"), config, root, opts)
+}
+
+fn location(text: &str) -> Option<serde_json::Value> {
+    text.lines().find_map(|line| {
+        let mut parts = line.trim().strip_prefix("--> ")?.rsplitn(3, ':');
+        let column = parts.next()?.parse::<u32>().ok()?;
+        let line = parts.next()?.parse::<u32>().ok()?;
+        let file = parts.next()?;
+        Some(serde_json::json!({"file":file,"line":line,"column":column}))
+    })
+}
+
+/// Extract primary Rust diagnostic headers and spans from Cargo's text
+/// output. Keep the raw message for tools with other diagnostic formats.
+fn rust_diagnostics(text: &str) -> Vec<serde_json::Value> {
+    let mut rows = Vec::new();
+    let mut header = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("error") {
+            header = rest.split_once(": ").and_then(|(tag, message)| {
+                let code = if tag.is_empty() {
+                    None
+                } else {
+                    Some(tag.strip_prefix('[')?.strip_suffix(']')?)
+                };
+                Some((code, message))
+            });
+        } else if line.starts_with("warning") {
+            header = None;
+        } else if let (Some((code, message)), Some(span)) = (header, location(line)) {
+            rows.push(serde_json::json!({"code":code,"message":message,"location":span}));
+            header = None;
+        }
+    }
+    rows
+}
+
+fn json_results(
+    exec: &LocalExecutor,
+    actions: &[Action],
+    results: &[ActionResult],
+    tests: bool,
+) -> i32 {
+    use serde_json::json;
+    let mut ok = true;
+    let mut rows = Vec::with_capacity(actions.len());
+    for (action, result) in actions.iter().zip(results) {
+        let test = tests.then(|| read_test_result(exec, result)).flatten();
+        let mut cases = Vec::new();
+        let (code, message) = if let Some(dependency) = &result.skipped_dependency {
+            ("dependency_failed", Some(dependency.as_str()))
+        } else if !result.success() {
+            ("action_failed", result.failure_output.as_deref())
+        } else if let Some((false, text)) = &test {
+            cases = failed_cases(text)
+                .into_iter()
+                .map(|case| json!({"name": case.name, "message": case.failure_message}))
+                .collect();
+            ("test_failed", Some(text.as_str()))
+        } else {
+            ("ok", None)
+        };
+        ok &= code == "ok";
+        let cache = if result.remote_cache_hit {
+            "remote"
+        } else if result.cache_hit {
+            "local"
+        } else {
+            "none"
+        };
+        rows.push(json!({
+            "action": action.name(), "code": code, "cache": cache,
+            "exit": result.exit_code, "test_exit": result.test_exit_code,
+            "message": message, "location": message.and_then(location),
+            "failed_cases": cases,
+            "diagnostics": message.filter(|_| action.toolchains().contains_key("rust")).map(rust_diagnostics).unwrap_or_default(),
+        }));
+    }
+    let rc = exec.rustc_cache_stats();
+    let report = json!({
+        "version": 1, "ok": ok, "actions": rows,
+        "summary": {
+            "local_hits":results.iter().filter(|r| r.cache_hit && !r.remote_cache_hit).count(),
+            "remote_hits":results.iter().filter(|r| r.remote_cache_hit).count(),
+            "executed":results.iter().filter(|r| !r.cache_hit && r.skipped_dependency.is_none()).count(),
+            "skipped":results.iter().filter(|r| r.skipped_dependency.is_some()).count(),
+        },
+        "remote": exec.remote_cache_stats().map(|s| json!({
+            "misses":s.action_misses, "uploads":s.action_uploads,
+            "bytes_downloaded":s.bytes_downloaded, "bytes_uploaded":s.bytes_uploaded,
+            "downloads":s.action_hits, "errors":s.errors,
+            "blob_downloads":s.blob_downloads, "blob_uploads":s.blob_uploads,
+        })),
+        "rustc": {
+            "hits": rc.hits, "remote_hits": rc.remote_hits, "misses": rc.misses, "stores": rc.stores,
+            "peer_reuses": rc.peer_reuses, "shared_artifacts": rc.shared_artifacts,
+        },
+    });
+    println!("{report}");
+    i32::from(!ok)
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct LastTests {
+    #[serde(default)]
+    case: Option<String>,
+    /// Sorted unique owners of failed or blocked tests, including selectors.
+    labels: Vec<String>,
+    failed: Vec<String>,
+    #[serde(default)]
+    build_failed: bool,
+}
+
+pub(crate) fn is_test_action(action: &Action) -> bool {
+    action.is_test()
+        || action
+            .outputs()
+            .contains_key(anneal_exec::TEST_RESULT_OUTPUT)
+}
+
+/// Use the rule that emitted each action, even when reached through another
+/// target. Only the requested root can have selector-specific test actions.
+fn collect_test_owners(owners: &mut HashMap<String, Label>, graph: &ActionGraph, root: &Label) {
+    let base = root.base();
+    for label in graph.order() {
+        let owner = if label == &base { root } else { label };
+        for action in graph
+            .target_actions(label)
+            .into_iter()
+            .flatten()
+            .filter(|a| is_test_action(a))
+        {
+            owners.insert(action.name().to_owned(), owner.clone());
+        }
+    }
+}
+
+fn record_tests(
+    exec: &LocalExecutor,
+    owners: &HashMap<String, Label>,
+    actions: &[Action],
+    results: &[ActionResult],
+    case: Option<&str>,
+) -> Result<(), String> {
+    if actions.is_empty() {
+        return Ok(());
+    }
+    let path = exec.store().local_root().join("last-tests.json");
+    let failed: Vec<String> = actions
+        .iter()
+        .zip(results)
+        .filter(|(a, r)| {
+            is_test_action(a)
+                && (!r.success()
+                    || r.test_exit_code.is_some_and(|code| code != 0)
+                    || (r.test_exit_code.is_none()
+                        && matches!(read_test_result(exec, r), Some((false, _)))))
+        })
+        .map(|(a, _)| a.name().to_owned())
+        .collect();
+    let record = LastTests {
+        case: case.map(str::to_owned),
+        labels: failed
+            .iter()
+            .map(|name| &owners[name])
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(ToString::to_string)
+            .collect(),
+        failed,
+        build_failed: results.iter().any(|r| !r.success()),
+    };
+    let previous = std::fs::read(&path).ok();
+    crate::history::save(&path, previous.as_deref(), &record)
+        .map_err(|e| format!("saving last test selection: {e}"))
+}
+
+pub fn retry_failed(
+    config: &Configuration,
+    root: &Path,
+    opts: &ExecOptions,
+) -> Result<i32, String> {
+    test_targets(None, "previous failures", config, root, opts)
+}
+
+fn empty_tests(opts: &ExecOptions, message: String) -> Result<i32, String> {
+    opts.test.select(Vec::new())?;
+    opts.test.write(None, &[])?;
+    if opts.json {
+        println!(
+            "{}",
+            serde_json::json!({"version":1, "ok":true,"actions":[], "message":message,
+                "summary":{"local_hits":0,"remote_hits":0,"executed":0,"skipped":0}})
+        );
+    } else {
+        println!("{message}");
+    }
+    Ok(0)
 }

@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use crate::rule::RuleError;
 
-use super::push_unique;
+use super::{push_unique, ResolvedToolchain};
 
 pub(crate) const TOOLCHAIN_MANIFEST_ENV: &str = "ANNEAL_TOOLCHAIN_MANIFEST";
 
@@ -68,17 +68,19 @@ pub(crate) fn load_nix_manifest_cached(path: &Path) -> Result<Arc<ToolchainManif
     Ok(manifest)
 }
 
-pub(crate) fn manifest_toolchain_from_manifest(
+pub(super) fn manifest_toolchain_from_manifest(
     manifest: &ToolchainManifest,
     name: &str,
     tools: &[&str],
-) -> Result<Toolchain, RuleError> {
+    require_on_path: bool,
+) -> Result<ResolvedToolchain, RuleError> {
     let declared = manifest.toolchains.get(name).ok_or_else(|| {
         RuleError::Message(format!(
             "toolchain manifest does not declare `{name}`; update the Nix-generated `{TOOLCHAIN_MANIFEST_ENV}` manifest"
         ))
     })?;
 
+    let mut executables = BTreeMap::new();
     let mut bin_dirs: Vec<PathBuf> = Vec::new();
     let mut roots: Vec<PathBuf> = Vec::new();
     for root in &declared.read_only_roots {
@@ -154,7 +156,13 @@ pub(crate) fn manifest_toolchain_from_manifest(
                 ))
             })?
             .to_path_buf();
-        if !bin_dir.join(tool).is_file() {
+        if !executable.is_file() {
+            return Err(RuleError::Message(format!(
+                "{name} toolchain manifest tool `{tool}` at `{}` is not a file",
+                executable.display()
+            )));
+        }
+        if require_on_path && !bin_dir.join(tool).is_file() {
             return Err(RuleError::Message(format!(
                 "{name} toolchain manifest declares `{tool}` as `{}`, but no executable named `{tool}` was found in `{}`",
                 executable.display(),
@@ -162,6 +170,7 @@ pub(crate) fn manifest_toolchain_from_manifest(
             )));
         }
 
+        executables.insert((*tool).to_owned(), executable.clone());
         push_unique(&mut bin_dirs, bin_dir);
         identity_parts.push(format!("{tool}={}", resolved.display()));
     }
@@ -169,8 +178,13 @@ pub(crate) fn manifest_toolchain_from_manifest(
         identity_parts.push(format!("closure={}", root.display()));
     }
 
-    Toolchain::new(name, identity_parts.join(";"), bin_dirs, roots)
-        .map_err(|e| RuleError::Message(format!("invalid {name} toolchain manifest: {e}")))
+    let toolchain = Toolchain::new(name, identity_parts.join(";"), bin_dirs, roots)
+        .map_err(|e| RuleError::Message(format!("invalid {name} toolchain manifest: {e}")))?;
+    Ok(ResolvedToolchain {
+        toolchain,
+        executables,
+        env: declared.env.clone(),
+    })
 }
 
 fn load_toolchain_manifest_from_path(path: PathBuf) -> Result<ToolchainManifest, String> {

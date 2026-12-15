@@ -1,6 +1,11 @@
 # Current benchmark findings
 
-For the December 14 Linux ARM64 runs, see [Linux CLI benchmarks](linux.md).
+See [private Cargo test copies](test-seed.md) for post-build test latency
+and the [loopback CI demo](ci.md) for remote reuse and affected selections.
+For ten simultaneous Rust worktrees on Linux, see the
+[HDD and NVMe benchmark](agents.md) and the [ext4 and ZFS cache comparison](hdd-cache.md).
+For compiler reuse across worktrees and the concurrent build check, see
+[procedural macro benchmarks](macros.md). For the December 14 Linux ARM64 runs, see [Linux CLI benchmarks](linux.md).
 They cover `fd`, concurrent checkouts, dependency updates, disk usage and
 the polyglot release pipeline. The measurements below use macOS and different
 workloads. The APFS storage results depend on copy-on-write support.

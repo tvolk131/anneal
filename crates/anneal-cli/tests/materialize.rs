@@ -235,6 +235,50 @@ genrule(
 }
 
 #[test]
+fn materialize_checks_the_index_before_replacing_or_cleaning_orphans() {
+    let build = |name: &str| {
+        format!(
+            r#"
+genrule(name = "producer", outs = ["{name}"], cmd = "echo gen > {name}")
+genrule(name = "consumer", deps = ["//pkg:producer"], outs = ["unused"], cmd = "exit 1")
+"#
+        )
+    };
+    let ws = workspace(&build("old.txt"));
+    let root = ws.path();
+    let apply = &["materialize", "//pkg:consumer"];
+    let clean = &["materialize", "--clean"];
+    git(root, &["init"]);
+    assert!(anneal(root, apply).status.success());
+    fs::write(root.join("pkg/BUILD"), build("new.txt")).unwrap();
+    let old = root.join("pkg/old.txt");
+    let new = root.join("pkg/new.txt");
+    let expect_refusal = |message: &str| {
+        for args in [apply, clean] {
+            let out = anneal(root, args);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && stderr.contains(message),
+                "{args:?}: {stderr}"
+            );
+            assert_eq!(fs::read_to_string(&old).unwrap(), "gen\n");
+            assert!(!new.exists());
+        }
+    };
+
+    let index = root.join(".git/index");
+    fs::write(&index, "corrupt").unwrap();
+    expect_refusal("git ls-files");
+    fs::remove_file(index).unwrap();
+    git(root, &["add", "-f", "pkg/old.txt"]);
+    expect_refusal("tracked in git");
+    git(root, &["rm", "--cached", "pkg/old.txt"]);
+    assert!(anneal(root, apply).status.success());
+    assert!(!old.exists());
+    assert_eq!(fs::read_to_string(new).unwrap(), "gen\n");
+}
+
+#[test]
 fn materialize_rejects_alias_targets_with_actionable_hint() {
     let ws = workspace(
         r#"

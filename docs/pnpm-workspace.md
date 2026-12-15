@@ -1,6 +1,6 @@
 # `pnpm_workspace`
 
-> **Status:** Current first-party rule reference, last reconciled July 14, 2026.
+> **Status:** Current first-party rule reference.
 > The rule is `Partial`; the [README status matrix](../README.md#current-implementation-status)
 > is authoritative.
 
@@ -8,6 +8,9 @@
 
 1. a frozen offline installation that owns managed state; and
 2. explicitly declared build or test scripts that consume that state.
+
+For package reuse across checkouts and the `[check]` output group, see
+[Sharing pnpm packages](pnpm-sharing.md).
 
 pnpm remains authoritative for lockfile, workspace, installation, and script semantics. Anneal
 declares the sandbox and graph boundaries around those operations.
@@ -27,8 +30,8 @@ declares the sandbox and graph boundaries around those operations.
 | Network | Denied during install and scripts in the current supported path |
 | Cache tier | Snapshot owners conservatively local; scripts do not receive remote promotion |
 
-External package acquisition, lifecycle/native-build actions, structured JavaScript test
-results, generated-package name resolution, and a portable pnpm store are not implemented.
+Lifecycle/native-build actions, structured JavaScript test results, generated-package
+name resolution and remote transfers of the expanded pnpm store remain unsupported.
 
 ## Installation action
 
@@ -45,8 +48,8 @@ Lifecycle scripts are not silently admitted into the install boundary. They may 
 arbitrary code, perform network access, or compile native extensions, so supporting them requires
 explicit action modeling.
 
-The current rule assumes required package content is already available offline. It does not
-populate a registry-backed store from `pnpm-lock.yaml` integrity records.
+For supported SHA-512 integrity records, Anneal fetches pinned tarballs and runs an offline
+`pnpm fetch` action. Its package store tree supplies the private working copy for install.
 
 ## Script actions
 
@@ -67,8 +70,8 @@ randomness, process information, or other visible surfaces even when sealed. The
 action cache-policy deviation is documented in [`rules.md`](rules.md#known-generic-action-deviation)
 and must be resolved before script promotion is advertised.
 
-Structured per-case JavaScript test parsing, retry/flake policy, and separately addressable
-script/test targets are future work.
+Each declared build script exposes a named output group. A `typecheck` build also exposes
+`[check]` unless a `check` build exists. Both names support checks that emit no files.
 
 ## Generated-file routing
 
@@ -98,9 +101,8 @@ pnpm installation state is phase-separated:
 The current state includes working-tree-shaped content such as `node_modules`. That state is
 local-only and is not suitable for cross-machine transport.
 
-The desired portable layer is a lockfile-pinned content-addressed package store. A future
-implementation would acquire immutable package content, then run offline installation locally to
-re-link `node_modules` for the current machine. This is roadmap work, not current behavior.
+The shared package store seed is an immutable tree artifact. The writable store copy stays
+inside the install sandbox and never enters the script snapshot.
 
 ## Configuration
 
@@ -114,14 +116,12 @@ changing an ignored axis does not.
 
 ## Known limitations
 
-- No external registry acquisition or portable pnpm content store.
+- Package store sharing requires a common Anneal store and compatible locked inputs.
 - No lifecycle or native-addon build actions.
 - No structured JavaScript test-result protocol.
 - No reproducibility graduation for arbitrary scripts.
-- No separately addressable script/test targets or demand-driven output pruning.
 - No generated-package name resolution.
 - No toolchain provisioning outside the Nix manifest path.
-- No meaningful snapshot-restore neutrality fixture with nontrivial external dependencies yet.
 
 The archived [long-form pnpm design](archive/pnpm-workspace-design.md) preserves the original
 Milestone 1 tradeoff analysis and deferred alternatives; it is not the current rule reference.

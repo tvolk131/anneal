@@ -61,6 +61,27 @@ pub(crate) fn sealed_enforcement_grade() -> crate::trust::EnforcementGrade {
     }
 }
 
+/// Check availability of the configured sealed backend without executing a build.
+pub fn probe_sandbox() -> Result<crate::EnforcementGrade, String> {
+    #[cfg(target_os = "linux")]
+    bwrap_program()
+        .and_then(|p| ensure_bwrap_works(&p, false))
+        .map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    if !Command::new("/usr/bin/sandbox-exec")
+        .args([
+            "-p",
+            "(version 1)(allow default)(deny network*)",
+            "/usr/bin/true",
+        ])
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        return Err("Seatbelt sandbox-exec probe failed".into());
+    }
+    Ok(sealed_enforcement_grade())
+}
+
 /// Everything the sandbox needs that is not on the action itself.
 pub(crate) struct SandboxSpec<'a> {
     pub mode: ExecutionMode,
@@ -110,12 +131,21 @@ const GUEST_TMP: &str = "/tmp";
 const SANDBOX_UID: &str = "1000";
 #[cfg(target_os = "linux")]
 const SANDBOX_GID: &str = "1000";
-#[cfg(target_os = "linux")]
-const SYNTHETIC_ETC_DIR: &str = ".anneal-synthetic-etc";
 
-/// Build the command to spawn for `action` under `spec`.
-pub(crate) fn build_command(action: &Action, spec: &SandboxSpec) -> Result<Command, SandboxError> {
-    let mut cmd = wrap(action, spec)?;
+/// Keep any temporary bind sources alive until the child has finished.
+pub(crate) struct PreparedCommand {
+    pub cmd: Command,
+    pub _accounts: Option<tempfile::TempDir>,
+}
+
+pub(crate) fn build_command(
+    action: &Action,
+    spec: &SandboxSpec,
+) -> Result<PreparedCommand, SandboxError> {
+    #[cfg(target_os = "linux")]
+    let (mut cmd, accounts) = wrap(action, spec)?;
+    #[cfg(not(target_os = "linux"))]
+    let (mut cmd, accounts) = (wrap(action, spec)?, None);
 
     match spec.mode {
         ExecutionMode::Sealed | ExecutionMode::Permeable => {
@@ -126,7 +156,10 @@ pub(crate) fn build_command(action: &Action, spec: &SandboxSpec) -> Result<Comma
         ExecutionMode::Native => {}
     }
 
-    Ok(cmd)
+    Ok(PreparedCommand {
+        cmd,
+        _accounts: accounts,
+    })
 }
 
 fn apply_sandbox_process_hardening(cmd: &mut Command) -> Result<(), SandboxError> {
@@ -342,6 +375,19 @@ fn macos_profile(action: &Action, spec: &SandboxSpec) -> String {
 
     append_path_rule(&mut profile, "file-read*", &read_paths);
     append_path_rule(&mut profile, "file-write*", &write_paths);
+    // Cargo searches the parents of a standalone package for a workspace.
+    // With a local store the real checkout is an ancestor of the staged tree.
+    // Hide those host manifests even from stat, as in Linux's mount namespace.
+    if action.toolchains().contains_key("rust") {
+        let root = std::fs::canonicalize(spec.root).unwrap_or_else(|_| spec.root.to_owned());
+        profile.push_str("(deny file-read-metadata (with errno ENOENT)");
+        for parent in root.ancestors().skip(1) {
+            profile.push_str(" (literal ");
+            profile.push_str(&sbpl_string(&parent.join("Cargo.toml")));
+            profile.push(')');
+        }
+        profile.push_str(")\n");
+    }
     profile
 }
 
@@ -402,16 +448,20 @@ fn sbpl_string(path: &Path) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn wrap(action: &Action, spec: &SandboxSpec) -> Result<Command, SandboxError> {
+fn wrap(
+    action: &Action,
+    spec: &SandboxSpec,
+) -> Result<(Command, Option<tempfile::TempDir>), SandboxError> {
     let argv = action.command();
     let program = &argv[0];
     let args = &argv[1..];
 
+    let mut accounts = None;
     let cmd = match spec.mode {
         ExecutionMode::Sealed => {
             let bwrap = bwrap_program()?;
             ensure_bwrap_works(&bwrap, action.allows_network())?;
-            let synthetic_etc = prepare_synthetic_etc(spec.root)?;
+            let synthetic_etc = accounts.insert(prepare_synthetic_etc()?).path();
             let mut cmd = Command::new(bwrap);
             cmd.arg("--die-with-parent")
                 .arg("--unshare-pid")
@@ -531,7 +581,7 @@ fn wrap(action: &Action, spec: &SandboxSpec) -> Result<Command, SandboxError> {
             cmd
         }
     };
-    Ok(cmd)
+    Ok((cmd, accounts))
 }
 
 #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
@@ -542,11 +592,12 @@ fn wrap(action: &Action, spec: &SandboxSpec) -> Result<Command, SandboxError> {
 }
 
 #[cfg(target_os = "linux")]
-fn prepare_synthetic_etc(root: &Path) -> Result<PathBuf, SandboxError> {
-    let etc = root.join(SYNTHETIC_ETC_DIR);
-    std::fs::create_dir_all(&etc).map_err(synthetic_etc_error)?;
-    let passwd = etc.join("passwd");
-    let group = etc.join("group");
+fn prepare_synthetic_etc() -> Result<tempfile::TempDir, SandboxError> {
+    // Never put read-only backing files inside the persistent work tree.
+    // An unprivileged host cannot rewrite or clean up a 0555 directory.
+    let etc = tempfile::tempdir().map_err(synthetic_etc_error)?;
+    let passwd = etc.path().join("passwd");
+    let group = etc.path().join("group");
     std::fs::write(
         &passwd,
         format!("anneal:x:{SANDBOX_UID}:{SANDBOX_GID}:Anneal Sandbox:{GUEST_HOME}:/bin/sh\n"),
@@ -555,7 +606,6 @@ fn prepare_synthetic_etc(root: &Path) -> Result<PathBuf, SandboxError> {
     std::fs::write(&group, format!("anneal:x:{SANDBOX_GID}:\n")).map_err(synthetic_etc_error)?;
     set_permissions(&passwd, 0o444)?;
     set_permissions(&group, 0o444)?;
-    set_permissions(&etc, 0o555)?;
     Ok(etc)
 }
 
@@ -731,10 +781,15 @@ fn apply_canonical_env(cmd: &mut Command, spec: &SandboxSpec, paths: EnvPaths) {
 
     if let Some(rc) = spec.rustc_cache {
         cmd.env("RUSTC_WRAPPER", &rc.wrapper_guest_path);
+        cmd.env_remove("ANNEAL_RUSTC_CACHE_SOCK");
+        cmd.env_remove("ANNEAL_RUSTC_SLOT_SOCK");
         if let Some(socket) = &rc.socket {
-            cmd.env("ANNEAL_RUSTC_CACHE_SOCK", &socket.guest);
-        } else {
-            cmd.env_remove("ANNEAL_RUSTC_CACHE_SOCK");
+            if socket.allow_cache {
+                cmd.env("ANNEAL_RUSTC_CACHE_SOCK", &socket.guest);
+            }
+            // Cargo, build scripts and tests see the same environment with or
+            // without a budget. Only the server knows the scheduling policy.
+            cmd.env("ANNEAL_RUSTC_SLOT_SOCK", &socket.guest);
         }
         cmd.env("ANNEAL_RUSTC_SANDBOX_ROOT", &rc.sandbox_root_guest);
         cmd.env("ANNEAL_RUSTC_IDENTITY", &rc.rustc_identity);

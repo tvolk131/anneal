@@ -172,6 +172,7 @@ pub struct LocalExecutor {
     /// Max actions to run concurrently in [`execute_graph`]. Defaults to the machine's
     /// available parallelism.
     parallelism: usize,
+    machine_jobs: Option<std::num::NonZeroUsize>,
     /// When set, every executed action appends its [`PhaseTimings`] here (diagnostic).
     timings: Option<Mutex<Vec<PhaseTimings>>>,
     /// Warm-sandbox reuse for snapshot owners (`docs/sandboxing.md` §5). **On by default**
@@ -195,6 +196,7 @@ pub struct LocalExecutor {
     /// is available and `ANNEAL_RUSTC_CACHE != "0"`).
     rustc_cache_enabled: bool,
     verify_macro_inputs: bool,
+    rerun_tests: bool,
     rustc_wrapper: OnceLock<Option<PathBuf>>,
     rustc_cache_stats: std::sync::Arc<crate::rustc_cache::RustcCacheStatsInner>,
 }
@@ -222,12 +224,14 @@ impl LocalExecutor {
             guard,
             retain_sandboxes: false,
             parallelism: default_parallelism(),
+            machine_jobs: None,
             timings: None,
             warm_reuse: true,
             require_enforced: false,
             remote: None,
             rustc_cache_enabled: true,
             verify_macro_inputs: false,
+            rerun_tests: false,
             rustc_wrapper: OnceLock::new(),
             rustc_cache_stats: std::sync::Arc::new(
                 crate::rustc_cache::RustcCacheStatsInner::default(),
@@ -235,10 +239,35 @@ impl LocalExecutor {
         }
     }
 
+    /// Cooperate with other workspaces using the same store and budget.
+    /// Limit concurrent action misses and wrapped Rust compilations separately.
+    pub fn machine_jobs(mut self, jobs: std::num::NonZeroUsize) -> Self {
+        self.machine_jobs = Some(jobs);
+        self
+    }
+
+    fn action_permit(&self) -> Result<Option<ProducerClaim>, ExecError> {
+        crate::budget::Pool::Action
+            .acquire(&self.guard, self.machine_jobs, is_cancelled)
+            .map_err(|e| {
+                if is_cancelled() {
+                    ExecError::Cancelled
+                } else {
+                    ExecError::Io(e)
+                }
+            })
+    }
+
     /// Toggle per-crate `RUSTC_WRAPPER` compiler caching (on by default when
     /// `anneal-rustc-wrapper` is present).
     pub fn rustc_cache(mut self, enabled: bool) -> Self {
         self.rustc_cache_enabled = enabled;
+        self
+    }
+
+    /// Re-execute selected tests even when a failing result was cached.
+    pub fn rerun_tests(mut self) -> Self {
+        self.rerun_tests = true;
         self
     }
 
@@ -251,7 +280,8 @@ impl LocalExecutor {
         self.verify_macro_inputs
             && action.has_interleaved_mutation()
             && crate::rustc_cache::is_eligible(action)
-            && action.env().contains_key("ANNEAL_VENDOR_MACRO_INPUTS")
+            && (action.env().contains_key("ANNEAL_VENDOR_MACRO_INPUTS")
+                || action.env().contains_key("ANNEAL_PROC_MACRO_INPUTS"))
     }
 
     /// Snapshot of per-run `RUSTC_WRAPPER` compiler cache hits, misses, and stores.
@@ -484,6 +514,31 @@ impl LocalExecutor {
         })
     }
 
+    // Bare SHA-256 hits skip the action cache, but GC still needs a root
+    // with its own recency. Never change a CAS blob's mtime on a cache hit.
+    fn retain_pin(&self, key: &Digest, pin: Digest) -> io::Result<()> {
+        let entries = self.store.actions();
+        // Recover a torn retention record from the pin and the blob we
+        // already have. It is bookkeeping, never the authority on content.
+        let existing = match entries.lookup(key) {
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => None,
+            result => result?,
+        };
+        if existing.is_some_and(|r| r.outputs.get("pin") == Some(&pin)) {
+            entries.touch_if_older(key, Duration::from_secs(86_400));
+            return Ok(());
+        }
+        self.guard.actions().insert(
+            key,
+            &StoredResult {
+                exit_code: 0,
+                test_exit_code: None,
+                outputs: BTreeMap::from([("pin".into(), pin)]),
+                provenance: None,
+            },
+        )
+    }
+
     /// Execute a fixed-output (FOD) fetch (§FOD): a network-permitted action whose single
     /// declared output is pinned to `expected`.
     ///
@@ -523,12 +578,19 @@ impl LocalExecutor {
             ExpectedHash::Sha512(_) => key,
         };
         let claim = match self.lookup_or_claim(Some(claim_key), || match expected {
-            ExpectedHash::Sha256(pin) => Ok(self.cas().has(&pin).then(|| StoredResult {
-                exit_code: 0,
-                test_exit_code: None,
-                outputs: BTreeMap::from([(out_name.clone(), pin)]),
-                provenance: Some(self.provenance_for(action)),
-            })),
+            ExpectedHash::Sha256(pin) => {
+                if !self.cas().has(&pin) {
+                    return Ok(None);
+                }
+                self.retain_pin(&claim_key, pin)?;
+                Ok(Some(StoredResult {
+                    exit_code: 0,
+                    test_exit_code: None,
+                    outputs: BTreeMap::from([(out_name.clone(), pin)]),
+                    // We know the content, not which machine produced it.
+                    provenance: None,
+                }))
+            }
             ExpectedHash::Sha512(_) => {
                 let stored = self
                     .store
@@ -552,13 +614,14 @@ impl LocalExecutor {
                 if let Some(remote) = &self.remote {
                     match remote.fetch_blob(self.store.cas(), &expected_digest) {
                         Ok(true) => {
+                            self.retain_pin(&claim_key, expected_digest)?;
                             return Ok(ActionResult {
                                 exit_code: 0,
                                 test_exit_code: None,
                                 outputs: BTreeMap::from([(out_name, expected_digest)]),
                                 cache_hit: true,
                                 remote_cache_hit: true,
-                                provenance: Some(self.provenance_for(action)),
+                                provenance: None,
                                 skipped_dependency: None,
                                 failure_output: None,
                             });
@@ -605,6 +668,7 @@ impl LocalExecutor {
             }
         }
 
+        let permit = self.action_permit()?;
         // Native fetches verify the pin before admitting any bytes. Command
         // fetches capture to the CAS first under their actual SHA-256 digest.
         let result = if let Some(url) = action.fetch_url() {
@@ -652,7 +716,10 @@ impl LocalExecutor {
             result
         };
 
-        let record = if matches!(expected, ExpectedHash::Sha512(_)) {
+        let record = if let ExpectedHash::Sha256(pin) = expected {
+            self.retain_pin(&claim_key, pin)?;
+            None
+        } else {
             let stored = StoredResult {
                 exit_code: 0,
                 test_exit_code: None,
@@ -661,9 +728,8 @@ impl LocalExecutor {
             };
             self.guard.actions().insert(&key, &stored)?;
             Some(stored)
-        } else {
-            None
         };
+        drop(permit);
         drop(claim);
 
         if let Some(remote) = &self.remote {
@@ -710,6 +776,7 @@ impl LocalExecutor {
             &host_cwd,
             &guest_cwd,
             self.rustc_cache_enabled && reuse != Reuse::Cold,
+            self.machine_jobs,
             self.store.clone(),
             self.guard.clone(),
             self.remote.clone(),
@@ -737,7 +804,8 @@ impl LocalExecutor {
                 .iter()
                 .any(|path| snapshots.has(&snapshot_slot_key(&owner.key, path))),
         });
-        let fresh_inputs = owner.is_some_and(|state| state.access == StateAccess::Mutate);
+        let fresh_inputs = Self::private_test(action)
+            || owner.is_some_and(|state| state.access == StateAccess::Mutate);
         let prepared = staging::prepare_at(&self.guard, action, root, fresh_inputs)?;
         let t_materialize = started.elapsed();
 
@@ -764,6 +832,17 @@ impl LocalExecutor {
         reuse: Reuse,
     ) -> Result<crate::process::CommandOutput, ExecError> {
         let session = self.compiler_session(action, prepared, reuse);
+        if self.machine_jobs.is_some()
+            && crate::rustc_cache::is_eligible(action)
+            && session
+                .as_ref()
+                .and_then(|s| s.mount().socket.as_ref())
+                .is_none()
+        {
+            return Err(std::io::Error::other(
+                "--machine-jobs requires anneal-rustc-wrapper and a working local compiler socket for Cargo actions",
+            ).into());
+        }
         let output = run_command(
             action,
             &SandboxSpec {
@@ -777,12 +856,68 @@ impl LocalExecutor {
                 rustc_cache: session.as_ref().map(|session| session.mount()),
             },
         )?;
+        // Cargo test reports both compiler and test failures as nonzero.
+        // A failed permit is an infrastructure error, never a test verdict.
+        if session.as_ref().is_some_and(|s| s.permit_failed()) {
+            return Err(io::Error::other("could not acquire a compiler permit").into());
+        }
         if output.exit_code == 0 {
             if let Some(session) = session {
                 session.share_outputs(self.store.cas(), &self.rustc_cache_stats);
             }
         }
         Ok(output)
+    }
+
+    fn private_test(action: &Action) -> bool {
+        action.is_test()
+            && action.has_interleaved_mutation()
+            && crate::rustc_cache::is_eligible(action)
+    }
+
+    // Only the managed target directory is eligible. Never expose warm
+    // sources, scratch directories or the mutable tree itself to a test.
+    fn seed_test(&self, action: &Action, prepared: &staging::PreparedSandbox) -> io::Result<bool> {
+        let key = warm_dir_key(action);
+        let warm = self.guard.warm(&key);
+        let txn = warm.lock();
+        let Recovered::Clean(manifest) = self.store.load_warm_manifest(&key)? else {
+            return Ok(false);
+        };
+        let cwd = txn.warm_dir().join(action.working_directory());
+        let mut inputs = Vec::new();
+        for input in action
+            .inputs()
+            .values()
+            .filter(|i| !staging::mount_tree(action, i))
+        {
+            let InputSource::Blob(d) = &input.source else {
+                return Ok(false);
+            };
+            let Some(old) = manifest.entry(&input.path) else {
+                return Ok(false);
+            };
+            let source = cwd.join(&input.path);
+            if input.writable
+                || input.kind == ArtifactKind::Tree
+                || old.digest != *d
+                || !old.matches_file(&source)
+            {
+                return Ok(false);
+            }
+            inputs.push((
+                prepared.cwd.join(&input.path),
+                fs::metadata(source)?.modified()?,
+            ));
+        }
+        if manifest.iter().count() != inputs.len() {
+            return Ok(false);
+        }
+        warm::copy_private(&cwd.join("target"), &prepared.cwd.join("target"))?;
+        for (path, modified) in inputs {
+            fs::File::open(path)?.set_modified(modified)?;
+        }
+        Ok(true)
     }
 
     fn run_core(
@@ -804,7 +939,33 @@ impl LocalExecutor {
         } else {
             (reuse, save_owner)
         };
-        let (prepared, t_materialize) = self.prepare_sandbox(action, root, reuse)?;
+        let private = Self::private_test(action);
+        let save_owner = save_owner && !private;
+        // Private tests never restore or save owner snapshots. As with
+        // ordinary runs, clear abandoned sandboxes before staging inputs.
+        let restore = if private { Reuse::Cold } else { reuse };
+        let (prepared, t_materialize) = self.prepare_sandbox(action, root, restore)?;
+        let prepared = if private
+            && self.warm_reuse
+            && cfg!(target_os = "linux")
+            && matches!(reuse, Reuse::IfAvailable | Reuse::Required)
+        {
+            match self.seed_test(action, &prepared) {
+                Ok(true) => prepared,
+                _ if reuse == Reuse::Required => {
+                    return Err(ExecError::VerificationFailed {
+                        action: action.name().to_owned(),
+                        reason: "no matching private Cargo test seed".into(),
+                    });
+                }
+                // A mismatched manifest leaves the new sandbox pristine.
+                Ok(false) => prepared,
+                // Discard partial copies or partially restored timestamps.
+                Err(_) => self.prepare_sandbox(action, prepared.root, Reuse::Cold)?.0,
+            }
+        } else {
+            prepared
+        };
         let t_restore = started.elapsed() - t_materialize;
 
         let run_start = Instant::now();
@@ -824,7 +985,7 @@ impl LocalExecutor {
             let mut captured = if action.is_test() && cmd_out.exit_code != 0 {
                 BTreeMap::new()
             } else {
-                staging::capture(self.store.cas(), action, &prepared)?
+                staging::capture(self.store.cas(), action, &prepared, false)?
             };
             if action.is_test() {
                 let combined = combine_test_stdio(&cmd_out.stdout, &cmd_out.stderr);
@@ -931,13 +1092,20 @@ impl LocalExecutor {
         let owner = action
             .state_owner()
             .expect("run_warm is only called for state owners (Produce/Mutate)");
+        if Self::private_test(action) {
+            return self.run_core(
+                action,
+                self.sandbox_root(&action_digest(action)),
+                reuse,
+                false,
+            );
+        }
         let verify = self.checks_macro_inputs(action) && reuse == Reuse::IfAvailable;
         if self.unguarded_cargo_state(action) {
             if verify {
                 return Err(ExecError::VerificationFailed {
                     action: action.name().to_owned(),
-                    reason: "checking vendor_proc_macro_inputs requires anneal-rustc-wrapper"
-                        .to_owned(),
+                    reason: "checking macro inputs requires anneal-rustc-wrapper".to_owned(),
                 });
             }
             return self.run_core(
@@ -1063,7 +1231,12 @@ impl LocalExecutor {
             let mut captured = if action.is_test() && cmd_out.exit_code != 0 {
                 BTreeMap::new()
             } else {
-                staging::capture(self.store.cas(), action, &prepared)?
+                staging::capture(
+                    self.store.cas(),
+                    action,
+                    &prepared,
+                    !verify && reuse == Reuse::IfAvailable,
+                )?
             };
             if action.is_test() {
                 let combined = combine_test_stdio(&cmd_out.stdout, &cmd_out.stderr);
@@ -1077,7 +1250,7 @@ impl LocalExecutor {
                     self.prepare_sandbox(action, prepared.root.clone(), Reuse::Cold)?;
                 let output = self.run_prepared(action, &clean, Reuse::Cold)?;
                 let cold = if output.exit_code == 0 {
-                    Ok(staging::capture(self.store.cas(), action, &clean)?)
+                    Ok(staging::capture(self.store.cas(), action, &clean, false)?)
                 } else {
                     Err(format!(
                         "clean build exited with {}: {}",
@@ -1171,6 +1344,7 @@ impl LocalExecutor {
             (true, false) => Reuse::Required,
             (true, true) => Reuse::IfAvailable,
         };
+        let _permit = self.action_permit()?;
         self.run_core(action, root, reuse, save)
     }
 
@@ -1229,7 +1403,8 @@ impl LocalExecutor {
             env: action.env(),
             rustc_cache: None,
         };
-        let mut cmd = sandbox::build_command(action, &sandbox_spec).map_err(ExecError::Sandbox)?;
+        let sandbox::PreparedCommand { mut cmd, _accounts } =
+            sandbox::build_command(action, &sandbox_spec).map_err(ExecError::Sandbox)?;
         isolate_process_group(&mut cmd);
         cmd.stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -1307,6 +1482,7 @@ impl LocalExecutor {
                 reason: "warm reuse requires a state owner".to_owned(),
             });
         }
+        let _permit = self.action_permit()?;
         self.run_warm(action, false, reuse)
     }
 }
@@ -1347,9 +1523,16 @@ impl Executor for LocalExecutor {
             && matches!(action.execution_mode(), ExecutionMode::Sealed);
 
         let verify_macros = self.checks_macro_inputs(action);
-        let mut extraction_claim = None;
-        if cacheable && !verify_macros {
-            let claim_key = action.is_local_extraction().then_some(key);
+        let mut producer_claim = None;
+        let retry = self.rerun_tests
+            && (action.is_test() || action.outputs().contains_key(crate::TEST_RESULT_OUTPUT));
+        if cacheable && !verify_macros && !retry {
+            // Coalesce cold deterministic work across checkouts. Never wait
+            // for a peer while holding a machine permit or a warm-state lock.
+            let stateless = action.states().is_empty()
+                && !action.is_test()
+                && !action.outputs().contains_key(crate::TEST_RESULT_OUTPUT);
+            let claim_key = (action.is_local_extraction() || stateless).then_some(key);
             match self.lookup_or_claim(claim_key, || {
                 let Some(stored) =
                     self.store
@@ -1358,11 +1541,7 @@ impl Executor for LocalExecutor {
                 else {
                     return Ok(None);
                 };
-                // An interrupted or incomplete package record must not
-                // pass the child check vacuously with no declared tree.
-                if action.is_local_extraction()
-                    && (stored.exit_code != 0 || !stored.outputs.keys().eq(action.outputs().keys()))
-                {
+                if !complete_result(action, &stored) {
                     return Ok(None);
                 }
                 let trees_ok = stored.outputs.iter().all(|(name, digest)| {
@@ -1398,7 +1577,7 @@ impl Executor for LocalExecutor {
                 Ok(None)
             })? {
                 LocalLookup::Hit(hit) => return Ok(hit),
-                LocalLookup::Miss(claim) => extraction_claim = claim,
+                LocalLookup::Miss(claim) => producer_claim = claim,
             }
 
             // Local miss: consult remote cache for actions that do not need to
@@ -1423,6 +1602,7 @@ impl Executor for LocalExecutor {
             }
         }
 
+        let permit = self.action_permit()?;
         let result = if let Some(spec) = action.oci_spec() {
             let out_name = action
                 .outputs()
@@ -1490,7 +1670,12 @@ impl Executor for LocalExecutor {
             self.run_core(action, root, Reuse::IfAvailable, save_owner)?
         };
 
-        if result.exit_code == 0 && cacheable {
+        drop(permit);
+        // A broken wrapper connection can also fail before the server sees
+        // the request. Do not publish failed compile-and-test invocations.
+        let failed_compilation_or_test = result.test_exit_code.is_some_and(|c| c != 0)
+            && crate::rustc_cache::is_eligible(action);
+        if result.exit_code == 0 && cacheable && !failed_compilation_or_test {
             let stored = StoredResult {
                 exit_code: result.exit_code,
                 test_exit_code: result.test_exit_code,
@@ -1498,7 +1683,7 @@ impl Executor for LocalExecutor {
                 provenance: result.provenance.clone(),
             };
             self.guard.actions().insert(&key, &stored)?;
-            drop(extraction_claim);
+            drop(producer_claim);
             if let Some(remote) = &self.remote {
                 if let Err(msg) = remote.upload_action(&key, action, &stored, self.store.cas()) {
                     eprintln!(
@@ -1510,6 +1695,27 @@ impl Executor for LocalExecutor {
         }
         Ok(result)
     }
+}
+
+/// Missing outputs and test verdicts must never turn a torn cache record
+/// into a green check. A failed test captures only its diagnostic stream.
+pub(crate) fn complete_result(action: &Action, stored: &StoredResult) -> bool {
+    if stored.exit_code != 0 || stored.test_exit_code.is_some() != action.is_test() {
+        return false;
+    }
+    let test = crate::TEST_RESULT_OUTPUT;
+    if action.is_test() && !stored.outputs.contains_key(test) {
+        return false;
+    }
+    if stored.test_exit_code.is_some_and(|c| c != 0) {
+        return stored.outputs.len() == 1 && !crate::rustc_cache::is_eligible(action);
+    }
+    let extra = usize::from(action.is_test() && !action.outputs().contains_key(test));
+    stored.outputs.len() == action.outputs().len() + extra
+        && action
+            .outputs()
+            .keys()
+            .all(|name| stored.outputs.contains_key(name))
 }
 
 fn combine_test_stdio(stdout: &[u8], stderr: &[u8]) -> Vec<u8> {

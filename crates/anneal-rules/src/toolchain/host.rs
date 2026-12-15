@@ -14,7 +14,7 @@ use anneal_action::Toolchain;
 
 use crate::rule::RuleError;
 
-use super::push_unique;
+use super::{push_unique, ResolvedToolchain};
 
 pub(crate) const HOST_TOOLCHAINS_ENV: &str = "ANNEAL_HOST_TOOLCHAINS";
 
@@ -24,10 +24,11 @@ pub(crate) fn env_host_toolchains_enabled() -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
-pub(crate) fn probe_host_toolchain(
+pub(super) fn probe_host_toolchain(
     name: &str,
     tools: &[&str],
-) -> Result<(Toolchain, BTreeMap<String, String>), RuleError> {
+) -> Result<ResolvedToolchain, RuleError> {
+    let mut executables = BTreeMap::new();
     let mut bin_dirs: Vec<PathBuf> = Vec::new();
     let mut roots: Vec<PathBuf> = Vec::new();
     let mut identity_parts: Vec<String> = Vec::new();
@@ -50,6 +51,7 @@ pub(crate) fn probe_host_toolchain(
         push_unique(&mut bin_dirs, bin_dir.clone());
         push_unique(&mut roots, bin_dir);
 
+        executables.insert((*tool).to_owned(), found.clone());
         if let Ok(canon) = fs::canonicalize(&found) {
             if let Some(canon_parent) = canon.parent() {
                 let mount_root = canon_parent
@@ -86,15 +88,20 @@ pub(crate) fn probe_host_toolchain(
     let identity = format!("host:{}", identity_parts.join(";"));
     let tc = Toolchain::new(name, identity, bin_dirs, roots)
         .map_err(|e| RuleError::Message(format!("invalid host toolchain `{name}`: {e}")))?;
-    Ok((tc, host_toolchain_env(name)))
+    Ok(ResolvedToolchain {
+        toolchain: tc,
+        executables,
+        env: host_toolchain_env(name),
+    })
 }
 
 /// Resolve standard OS POSIX base utilities (`/bin`, `/usr/bin`) for Tier 2
 /// (`anneal.toml`) pinned workspaces where the user pinned language compilers
 /// without Nix. Strictly restricted to standard system paths (`/bin`, `/usr/bin`)
 /// — never searches arbitrary user `PATH` directories.
-pub(crate) fn system_posix_runtime(tools: &[&str]) -> Result<Toolchain, RuleError> {
+pub(super) fn system_posix_runtime(tools: &[&str]) -> Result<ResolvedToolchain, RuleError> {
     let std_bins = [Path::new("/bin"), Path::new("/usr/bin")];
+    let mut executables = BTreeMap::new();
     let mut bin_dirs: Vec<PathBuf> = Vec::new();
     let mut roots: Vec<PathBuf> = Vec::new();
 
@@ -113,6 +120,7 @@ pub(crate) fn system_posix_runtime(tools: &[&str]) -> Result<Toolchain, RuleErro
             push_unique(&mut bin_dirs, parent.to_path_buf());
             push_unique(&mut roots, parent.to_path_buf());
         }
+        executables.insert((*tool).to_owned(), found.clone());
         if let Ok(canon) = fs::canonicalize(&found) {
             if let Some(canon_parent) = canon.parent() {
                 let mount_root = canon_parent
@@ -140,8 +148,13 @@ pub(crate) fn system_posix_runtime(tools: &[&str]) -> Result<Toolchain, RuleErro
         std::env::consts::ARCH,
         sorted_tools.join(",")
     );
-    Toolchain::new("posix-runtime", identity, bin_dirs, roots)
-        .map_err(|e| RuleError::Message(format!("invalid system posix-runtime: {e}")))
+    let toolchain = Toolchain::new("posix-runtime", identity, bin_dirs, roots)
+        .map_err(|e| RuleError::Message(format!("invalid system posix-runtime: {e}")))?;
+    Ok(ResolvedToolchain {
+        toolchain,
+        executables,
+        env: BTreeMap::new(),
+    })
 }
 
 /// Standard Linux read-only system roots required for dynamically linked binaries
@@ -235,7 +248,7 @@ fn find_on_host_path(tool: &str, include_std_bins: bool) -> Option<PathBuf> {
 fn tool_fingerprint(tool: &str, path: &Path) -> String {
     if matches!(
         tool,
-        "rustc" | "cargo" | "node" | "pnpm" | "nickel" | "go" | "python3"
+        "rustc" | "cargo" | "node" | "pnpm" | "nickel" | "go" | "python3" | "uv"
     ) {
         if let Ok(out) = Command::new(path).arg("--version").output() {
             if out.status.success() {

@@ -4,6 +4,9 @@
 //! a `build`-kind script declares outputs and exposes them as a provider. Both are
 //! `SnapshotConsuming`: they restore `install`'s snapshot read-only and never cache.
 
+use std::fs;
+use std::path::Path;
+
 use anneal_action::Action;
 use anneal_analysis::Analyzer;
 use anneal_core::{AxisValues, Configuration, Label, OptLevel, Platform};
@@ -175,7 +178,7 @@ fn serve_once(body: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
 
 /// Build a real gzip-compressed npm package tarball (`package/package.json` + `package/index.js`)
 /// using the host `tar`, returning `(tgz_bytes, sri_sha512)`.
-fn make_npm_tgz() -> (Vec<u8>, String) {
+fn make_npm_tgz(value: u32) -> (Vec<u8>, String) {
     let dir = tempfile::tempdir().unwrap();
     let pkg = dir.path().join("package");
     std::fs::create_dir_all(&pkg).unwrap();
@@ -184,7 +187,7 @@ fn make_npm_tgz() -> (Vec<u8>, String) {
         "{\"name\":\"tiny\",\"version\":\"1.0.0\",\"main\":\"index.js\"}\n",
     )
     .unwrap();
-    std::fs::write(pkg.join("index.js"), "module.exports = 42;\n").unwrap();
+    std::fs::write(pkg.join("index.js"), format!("module.exports = {value};\n")).unwrap();
     let tgz_path = dir.path().join("tiny-1.0.0.tgz");
     let status = std::process::Command::new("tar")
         .args(["czf", tgz_path.to_str().unwrap(), "package"])
@@ -224,7 +227,7 @@ fn encode_base64(data: &[u8]) -> String {
 
 #[test]
 fn external_npm_fod_fetch_installs_offline_emits_tree_output_and_caches_deterministic_script() {
-    let (tgz_bytes, sri) = make_npm_tgz();
+    let (tgz_bytes, sri) = make_npm_tgz(42);
     let (tarball_url, server) = serve_once(tgz_bytes);
 
     let tmp = tempfile::tempdir().unwrap();
@@ -286,7 +289,7 @@ fn external_npm_fod_fetch_installs_offline_emits_tree_output_and_caches_determin
         .unwrap();
     let actions: Vec<Action> = g.actions().cloned().collect();
 
-    // Fetch + install + test + build + verify_dist.
+    // Fetch + store seed + install + test + build + verify_dist.
     assert!(
         actions
             .iter()
@@ -341,7 +344,7 @@ fn external_npm_fod_fetch_installs_offline_emits_tree_output_and_caches_determin
     assert!(second[idx(&actions, "genrule //app:verify_dist")].cache_hit);
     assert!(!second[idx(&actions, "pnpm_workspace test")].cache_hit);
 
-    // Demand pruning on `build //app:app` demands fetch + install + build, pruning test.
+    // Demand pruning on `build //app:app` keeps the complete install chain.
     let demanded_build = anneal_analysis::demanded_actions(&g, &app_label, false);
     assert!(demanded_build
         .iter()
@@ -352,6 +355,9 @@ fn external_npm_fod_fetch_installs_offline_emits_tree_output_and_caches_determin
     assert!(demanded_build
         .iter()
         .any(|a| a.name().starts_with("pnpm_workspace install")));
+    assert!(demanded_build
+        .iter()
+        .any(|a| a.name().starts_with("pnpm_workspace store-seed")));
 }
 
 #[test]
@@ -515,7 +521,7 @@ fn multi_package_pnpm_workspace_links_members_and_skips_reinstall_on_source_edit
 
 #[test]
 fn two_pnpm_workspaces_sharing_npm_package_do_not_collide_and_share_fod_cache() {
-    let (tgz_bytes, sri) = make_npm_tgz();
+    let (tgz_bytes, sri) = make_npm_tgz(42);
     // Single-request server: if the second workspace tries to hit the network instead of
     // reusing the shared FOD cache entry, it will fail!
     let (tarball_url, server) = serve_once(tgz_bytes);
@@ -598,6 +604,18 @@ fn two_pnpm_workspaces_sharing_npm_package_do_not_collide_and_share_fod_cache() 
         res_b[idx(&acts_b, "pnpm_workspace fetch")].cache_hit,
         "second pnpm_workspace must hit shared FOD cache for tiny@1.0.0"
     );
+    let seed_a = &res_a[idx(&acts_a, "pnpm_workspace store-seed")];
+    let seed_b = &res_b[idx(&acts_b, "pnpm_workspace store-seed")];
+    assert!(!seed_a.cache_hit && seed_b.cache_hit);
+    assert_eq!(seed_a.outputs["store"], seed_b.outputs["store"]);
+    assert!(!res_b[idx(&acts_b, "pnpm_workspace install")].cache_hit);
+    assert_eq!(
+        exec.cas()
+            .get(&res_b[idx(&acts_b, "pnpm_workspace build")].outputs["web_b.txt"])
+            .unwrap()
+            .unwrap(),
+        b"web_b=42"
+    );
 }
 
 #[test]
@@ -630,4 +648,177 @@ fn build_script_without_outputs_or_output_dirs_is_rejected() {
         msg.contains("outputs") && msg.contains("output_dirs"),
         "expected clear error about missing outputs/output_dirs, got: {msg}"
     );
+}
+
+#[test]
+fn fresh_checkout_uses_seed_but_has_independent_store_and_modules() {
+    use anneal_exec::tree::{decode_manifest, TreeEntryKind};
+
+    let original = tempfile::tempdir().unwrap();
+    let checkout = tempfile::tempdir().unwrap();
+    let first = LocalExecutor::new(original.path().join(".anneal")).unwrap();
+    // Only the transportable store is shared. Each executor owns its local/
+    // tree, with separate warm sandboxes and input digest caches.
+    fs::create_dir(checkout.path().join(".anneal")).unwrap();
+    std::os::unix::fs::symlink(
+        first.store().store_root(),
+        checkout.path().join(".anneal/store"),
+    )
+    .unwrap();
+    let second = LocalExecutor::new(checkout.path().join(".anneal")).unwrap();
+
+    let pinned = |value| {
+        let (bytes, sri) = make_npm_tgz(value);
+        let (url, server) = serve_once(bytes);
+        (format!("lockfileVersion: '9.0'\n\n\
+            importers:\n  .:\n    dependencies:\n      tiny:\n        specifier: 1.0.0\n        version: 1.0.0\n\n\
+            packages:\n  tiny@1.0.0:\n    resolution: {{integrity: {sri}, tarball: {url}}}\n\n\
+            snapshots:\n  tiny@1.0.0: {{}}\n"), server)
+    };
+    let (lock, server) = pinned(42);
+    for root in [original.path(), checkout.path()] {
+        let app = root.join("app");
+        fs::create_dir(&app).unwrap();
+        fs::write(app.join("pnpm-lock.yaml"), &lock).unwrap();
+        fs::write(
+            app.join("package.json"),
+            r#"{"name":"app","dependencies":{"tiny":"1.0.0"},"scripts":{"build":"node build.js"}}"#,
+        )
+        .unwrap();
+        fs::write(app.join("BUILD"), r#"pnpm_workspace(name="app", scripts={"build": {"kind":"build", "outputs":["answer.txt"]}})"#).unwrap();
+        fs::write(
+            app.join("build.js"),
+            r#"
+const fs = require('node:fs');
+if (fs.existsSync('.pnpm-store') || fs.existsSync('.anneal-pnpm-seed')) process.exit(1);
+fs.writeFileSync('answer.txt', String(require('tiny') + 0));
+fs.writeFileSync(require.resolve('tiny'), 'throw Error("script mutation")');
+"#,
+        )
+        .unwrap();
+    }
+    let run = |root: &Path, exec: &LocalExecutor, seed_hit, install_hit, answer: &[u8]| {
+        let registry = builtin_rules();
+        let graph = load_package(root, "app", &registry).unwrap();
+        let g = Analyzer::new(&graph, &registry, &debug(), root, exec.cas())
+            .analyze(&Label::parse("//app:app").unwrap())
+            .unwrap();
+        let actions: Vec<_> = g.actions().cloned().collect();
+        let results = exec.execute_graph(&actions).unwrap();
+        for (a, r) in actions.iter().zip(&results) {
+            assert!(r.success(), "{}: {:?}", a.name(), r.failure_output);
+        }
+        let seed = idx(&actions, "pnpm_workspace store-seed");
+        let install = idx(&actions, "pnpm_workspace install");
+        let build = idx(&actions, "pnpm_workspace build");
+        assert!(actions[seed].is_local_extraction());
+        assert!(!actions[install]
+            .inputs()
+            .values()
+            .any(|i| i.path.extension().is_some_and(|e| e == "tgz")));
+        assert_eq!(results[seed].cache_hit, seed_hit, "seed reuse");
+        assert_eq!(results[install].cache_hit, install_hit, "install reuse");
+        assert_eq!(
+            exec.cas()
+                .get(&results[build].outputs["answer.txt"])
+                .unwrap()
+                .unwrap(),
+            answer
+        );
+        (
+            results[seed].outputs["store"],
+            actions[install].state_owner().unwrap().key,
+        )
+    };
+    let (seed, state) = run(original.path(), &first, false, false, b"42");
+    server.join().unwrap();
+
+    // Deliberately change the package bytes in both mutable directories.
+    // A shared writable hardlink to the captured package would corrupt the next install.
+    let digest = anneal_core::Digest::of(b"module.exports = 42;\n");
+    let package_file = decode_manifest(first.cas(), &seed)
+        .unwrap()
+        .into_iter()
+        .find(|e| matches!(e.kind, TreeEntryKind::File { digest: d, .. } if d == digest))
+        .unwrap()
+        .path;
+    let working_copy = |exec: &LocalExecutor| {
+        fs::read_dir(exec.store().local_root().join("warm"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.join("node_modules/tiny/index.js").exists())
+            .unwrap()
+    };
+    let warm = working_copy(&first);
+    let store_file = Path::new(".pnpm-store").join(package_file);
+    fs::write(warm.join(&store_file), "bad store").unwrap();
+    fs::write(warm.join("node_modules/tiny/index.js"), "bad modules").unwrap();
+    assert_eq!(
+        first.cas().get(&digest).unwrap().unwrap(),
+        b"module.exports = 42;\n"
+    );
+
+    let root = checkout.path();
+    let (reused, other_state) = run(root, &second, true, false, b"42");
+    assert_eq!(seed, reused);
+    assert_ne!(state, other_state);
+    assert_eq!(
+        fs::read(working_copy(&second).join(store_file)).unwrap(),
+        b"module.exports = 42;\n"
+    );
+
+    let script = root.join("app/build.js");
+    fs::write(
+        &script,
+        fs::read_to_string(&script).unwrap().replace("+ 0", "+ 1"),
+    )
+    .unwrap();
+    run(root, &second, true, true, b"43");
+    let manifest = root.join("app/package.json");
+    fs::write(
+        &manifest,
+        fs::read_to_string(&manifest)
+            .unwrap()
+            .replace("\"app\"", "\"renamed\""),
+    )
+    .unwrap();
+    run(root, &second, true, false, b"43");
+    let (updated, server) = pinned(99);
+    fs::write(root.join("app/pnpm-lock.yaml"), updated).unwrap();
+    let (changed, _) = run(root, &second, false, false, b"100");
+    server.join().unwrap();
+    assert_ne!(seed, changed);
+}
+
+#[test]
+fn check_group_demand_runs_only_declared_checker_and_propagates_failure() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let app = root.join("app");
+    fs::write(app.join("package.json"), r#"{"name":"app","scripts":{"typecheck":"node -e 'process.exit(3)'","check":"node -e 'process.exit(0)'"}}"#).unwrap();
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    for (extra, selected, success) in [
+        ("", "typecheck", false),
+        (r#","check":{"kind":"build"}"#, "check", true),
+    ] {
+        fs::write(app.join("BUILD"), format!(r#"pnpm_workspace(name="app", scripts={{"typecheck":{{"kind":"build"}}, "build":{{"kind":"build","outputs":["dist.txt"]}}{extra}}})"#)).unwrap();
+        let registry = builtin_rules();
+        let graph = load_package(root, "app", &registry).unwrap();
+        let label = Label::parse("//app:app[check]").unwrap();
+        let g = Analyzer::new(&graph, &registry, &debug(), root, exec.cas())
+            .analyze(&label)
+            .unwrap();
+        let actions = anneal_analysis::demanded_actions(&g, &label, false);
+        assert_eq!(actions.len(), 2);
+        let check = idx(&actions, "pnpm_workspace build");
+        assert!(actions[check].name().ends_with(&format!(" {selected}")));
+        let results = exec.execute_graph(&actions).unwrap();
+        assert_eq!(results[check].success(), success);
+        assert_eq!(results[check].outputs.contains_key("stamp"), success);
+        let normal = anneal_analysis::demanded_actions(&g, &label.base(), false);
+        assert_eq!(normal.len(), 2);
+        assert!(normal[idx(&normal, "pnpm_workspace build")]
+            .name()
+            .ends_with(" build"));
+    }
 }

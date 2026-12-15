@@ -105,6 +105,7 @@ fn parse_case_line(line: &str) -> Option<(String, TestOutcome)> {
         r if r.starts_with("ignored") => TestOutcome::Skipped,
         _ => return None, // benches and other shapes are out of scope
     };
+    let name = name.strip_suffix(" - should panic").unwrap_or(name);
     Some((name.to_owned(), outcome))
 }
 

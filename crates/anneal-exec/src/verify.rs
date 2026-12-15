@@ -21,7 +21,7 @@ use anneal_store::WarmManifest;
 
 use crate::error::ExecError;
 use crate::executor::{warm_dir_key, ActionResult, LocalExecutor, Reuse};
-use crate::rustc_cache::VendorMacroInputs;
+use crate::rustc_cache::MacroInputs;
 use anneal_action::Action;
 
 /// The shared sandbox the verifier (and snapshot priming) run in. Priming and both
@@ -81,7 +81,12 @@ pub(crate) fn check_macro_outputs(
         }
         Err(reason) => reason,
     };
-    let policy = VendorMacroInputs::from_action(action);
+    let policy = MacroInputs::from_action(action);
+    let attr = if action.env().contains_key("ANNEAL_PROC_MACRO_INPUTS") {
+        "proc_macro_inputs"
+    } else {
+        "vendor_proc_macro_inputs"
+    };
     let changed = desired
         .iter()
         .filter(|(path, digest)| baseline.entry(path).map(|old| old.digest) != Some(**digest))
@@ -113,7 +118,7 @@ pub(crate) fn check_macro_outputs(
     };
     Err(ExecError::VerificationFailed {
         action: action.name().to_owned(),
-        reason: format!("{difference}.{hint} Check vendor_proc_macro_inputs for missing files or remove the declaration to restore full tracking."),
+        reason: format!("{difference}.{hint} Check {attr} for missing files or remove the declaration to restore full tracking."),
     })
 }
 

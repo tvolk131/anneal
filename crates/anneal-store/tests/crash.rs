@@ -12,11 +12,13 @@
 //! state, or a cold path — never a dangling reference or a build error.
 
 use std::collections::BTreeMap;
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use anneal_core::Digest;
-use anneal_store::{Recovered, Store, StoredResult, WarmManifest};
+use anneal_store::{GcPolicy, Recovered, Store, StoredResult, WarmManifest};
 
 /// The child entry point: performs the labeled operation and dies inside it.
 #[test]
@@ -230,4 +232,60 @@ fn warm_crashes_leave_an_unproven_tree_and_a_cold_next_run() {
             Recovered::Clean(_)
         ));
     }
+}
+
+/// Keep the child spawn separate from the nonblocking maintenance unit
+/// tests. A fork can briefly inherit their locked descriptors before exec.
+#[test]
+fn killed_producer_releases_only_its_claim() {
+    const CHILD: &str = "ANNEAL_TEST_CLAIM_ROOT";
+    let key = Digest::of(b"crate");
+    if let Some(path) = std::env::var_os(CHILD) {
+        let store = Store::open_split(
+            Path::new(&path).join("store"),
+            Path::new(&path).join("local-a"),
+        )
+        .unwrap();
+        let guard = store.lock().unwrap();
+        let _held = guard.claim_producer(&key, Duration::ZERO).unwrap();
+        println!("claimed");
+        std::io::stdout().flush().unwrap();
+        std::thread::sleep(Duration::from_secs(30));
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open_split(tmp.path().join("store"), tmp.path().join("local-b")).unwrap();
+    let guard = store.lock().unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "killed_producer_releases_only_its_claim",
+            "--nocapture",
+        ])
+        .env(CHILD, tmp.path())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let reader = BufReader::new(child.stdout.take().unwrap());
+    assert!(reader.lines().any(|s| s.unwrap().contains("claimed")));
+    let busy = guard.claim_producer(&key, Duration::from_millis(5));
+    let other = guard
+        .claim_producer(&Digest::of(b"other"), Duration::ZERO)
+        .unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(matches!(busy, Err(e) if e.kind() == io::ErrorKind::TimedOut));
+    guard.claim_producer(&key, Duration::ZERO).unwrap();
+    drop(other);
+    drop(guard);
+    let gc = store.lock_exclusive_store().unwrap();
+    let dir = store.store_root().join("claims");
+    gc.gc(&GcPolicy {
+        dry_run: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(dir.is_dir());
+    gc.gc(&GcPolicy::default()).unwrap();
+    assert!(!dir.exists());
 }

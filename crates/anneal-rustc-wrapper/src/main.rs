@@ -40,6 +40,7 @@ const PLACEHOLDER_OUT_DIR: &str = "__ANNEAL_OUT_DIR__";
 #[derive(Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Request {
+    Compile,
     Manifest {
         k1: String,
     },
@@ -360,13 +361,31 @@ fn compile(
         Some(Lookup::Miss(connection)) => Some(connection),
         None => None,
     };
-    let output = match Command::new(rustc).args(rustc_args).output() {
+    // Only a real compilation consumes a slot. Wait for cache lookups and
+    // producer claims first so another producer can always finish.
+    let permit = if let Ok(path) = env::var("ANNEAL_RUSTC_SLOT_SOCK") {
+        match send_rpc::<StoreResponse>(&path, &Request::Compile) {
+            Ok((reply, socket)) if reply.ok => Some(socket),
+            _ => {
+                eprintln!("anneal-rustc-wrapper: could not acquire a compiler permit");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+    let output = match Command::new(rustc)
+        .env_remove("ANNEAL_RUSTC_SLOT_SOCK")
+        .args(rustc_args)
+        .output()
+    {
         Ok(output) => output,
         Err(error) => {
             eprintln!("anneal-rustc-wrapper: failed to run `{rustc}`: {error}");
             return 1;
         }
     };
+    drop(permit);
     if output.status.success() {
         if let Err(error) = record_macro_dependencies(dep_info, context_key) {
             eprintln!(
@@ -1107,6 +1126,7 @@ fn is_ignored_env_var(key: &str) -> bool {
             | "RUSTC_WORKSPACE_WRAPPER"
             | "RUSTC_LINKER"
             | "ANNEAL_RUSTC_CACHE_SOCK"
+            | "ANNEAL_RUSTC_SLOT_SOCK"
             | "ANNEAL_RUSTC_SANDBOX_ROOT"
             | "ANNEAL_RUSTC_IDENTITY"
             | MACRO_CONTEXT

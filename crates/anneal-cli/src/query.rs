@@ -287,11 +287,7 @@ pub fn change_set(
         ),
         (None, None) => return Err("specify --base <git-ref> or --since <git-ref>".to_owned()),
     };
-    for path in changes::untracked(root).map_err(|e| e.to_string())? {
-        if !changed.contains(&path) {
-            changed.push(path);
-        }
-    }
+    changed.extend(changes::untracked(root).map_err(|e| e.to_string())?);
     changed.sort();
     changed.dedup();
     Ok((base_desc, changed))

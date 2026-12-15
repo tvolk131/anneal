@@ -288,6 +288,17 @@ impl Cas {
     /// content write and cannot be restored by user code, so a same-size,
     /// same-mtime replacement cannot reuse a stale digest.
     pub fn ingest_file(&self, path: &Path) -> io::Result<Digest> {
+        self.ingest_cached(path, false)
+    }
+
+    /// For completed files at stable, locked warm paths only. Cold verification
+    /// always reads the output independently. Avoid a second physical copy of
+    /// large binaries when the store supports reflinks.
+    pub fn ingest_warm_output(&self, path: &Path) -> io::Result<Digest> {
+        self.ingest_cached(path, true)
+    }
+
+    fn ingest_cached(&self, path: &Path, output: bool) -> io::Result<Digest> {
         let meta = fs::metadata(path)?;
         let identity = file_identity(&meta);
 
@@ -303,8 +314,16 @@ impl Cas {
 
         // Slow path: read + hash + store, then record the identity for next time.
         self.reads.fetch_add(1, Ordering::Relaxed);
-        let bytes = fs::read(path)?;
-        let digest = self.put(&bytes)?;
+        let digest = if output && meta.len() >= 256 * 1024 {
+            // Clone-only here. On a volume without CoW, hash before writing
+            // so an existing blob incurs no redundant file copy.
+            match self.ingest_cow(path, false) {
+                Ok((digest, _, _)) => digest,
+                Err(_) => self.put(&fs::read(path)?)?,
+            }
+        } else {
+            self.put(&fs::read(path)?)?
+        };
         if let Some(id) = identity {
             let mut cache = self.digest_cache.lock().unwrap();
             cache
@@ -767,6 +786,36 @@ fn hash_file_streaming(path: &Path) -> io::Result<Digest> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_capture_skips_unchanged_binaries_and_recovers_after_gc() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = Cas::open(dir.path().join("store")).unwrap();
+        let output = dir.path().join("app");
+        let bytes = vec![7; 1024 * 1024];
+        fs::write(&output, &bytes).unwrap();
+        let first = cas.ingest_warm_output(&output).unwrap();
+        assert_eq!(first, Digest::of(&bytes));
+        assert_eq!(cas.ingest_warm_output(&output).unwrap(), first);
+        assert_eq!(cas.reads(), 1);
+        #[cfg(target_os = "macos")]
+        assert!(
+            cow_core::measure_disk_usage(&[dir.path().to_owned()], None, None).duplicate_bytes
+                >= bytes.len() as u64
+        );
+        let time = output.metadata().unwrap().modified().unwrap();
+        let next = dir.path().join("new");
+        fs::write(&next, vec![6; bytes.len()]).unwrap();
+        fs::File::open(&next).unwrap().set_modified(time).unwrap();
+        fs::rename(next, &output).unwrap();
+        let second = cas.ingest_warm_output(&output).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(cas.get(&first).unwrap().unwrap(), bytes);
+        cas.remove_blob(&second).unwrap();
+        assert_eq!(cas.ingest_warm_output(&output).unwrap(), second);
+        assert!(cas.has(&second));
+        assert_eq!(cas.reads(), 3);
+    }
 
     #[test]
     fn dedup_seeds_only_on_cow_and_never_aliases_writable_outputs() {

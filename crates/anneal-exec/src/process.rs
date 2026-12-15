@@ -79,7 +79,8 @@ pub(crate) fn run_command(action: &Action, spec: &SandboxSpec) -> Result<Command
     if is_cancelled() {
         return Err(ExecError::Cancelled);
     }
-    let mut cmd = sandbox::build_command(action, spec).map_err(ExecError::Sandbox)?;
+    let sandbox::PreparedCommand { mut cmd, _accounts } =
+        sandbox::build_command(action, spec).map_err(ExecError::Sandbox)?;
     isolate_process_group(&mut cmd);
     if action.execution_mode() == ExecutionMode::Native {
         let mut child = cmd.spawn().map_err(ExecError::Spawn)?;

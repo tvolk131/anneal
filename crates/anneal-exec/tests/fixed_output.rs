@@ -140,3 +140,48 @@ fn sha512_command_publishes_only_the_verified_result() {
     let hit = exec.execute(&right).unwrap();
     assert!(hit.cache_hit && hit.outputs == first.outputs);
 }
+
+#[test]
+fn reused_sha256_archive_survives_automatic_gc_without_inventing_provenance() {
+    use anneal_store::{MaintenancePolicy, Store};
+    use std::time::{Duration, SystemTime};
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let pin = store.cas().put(b"archive").unwrap();
+    let hex = pin.to_hex();
+    let path = store
+        .store_root()
+        .join("objects")
+        .join(&hex[..2])
+        .join(&hex[2..]);
+    let age = Duration::from_secs(86400);
+    std::fs::File::open(path)
+        .unwrap()
+        .set_modified(SystemTime::now() - 2 * age)
+        .unwrap();
+    let offline = fetch_action("no network", pin);
+    let claim = Digest::of(format!("anneal-fetch-sha256-v1:{pin}").as_bytes());
+    let key = claim.to_hex();
+    let shard = store.store_root().join("actions").join(&key[..2]);
+    std::fs::create_dir_all(&shard).unwrap();
+    std::fs::write(shard.join(&key[2..]), "torn").unwrap();
+    {
+        let exec = LocalExecutor::new(tmp.path()).unwrap();
+        let result = exec.execute(&offline).unwrap();
+        assert!(result.cache_hit);
+        assert_eq!(result.provenance, None);
+        assert_eq!(
+            store.actions().lookup(&claim).unwrap().unwrap().outputs["pin"],
+            pin
+        );
+    }
+    assert!(store
+        .try_maintain(&MaintenancePolicy {
+            max_age: Some(30 * age),
+            ..Default::default()
+        })
+        .unwrap()
+        .is_some());
+    let exec = LocalExecutor::new(tmp.path()).unwrap();
+    assert!(exec.execute(&offline).unwrap().cache_hit);
+}

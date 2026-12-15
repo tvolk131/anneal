@@ -99,6 +99,7 @@ pub(crate) struct RustcCacheMount {
 
 #[derive(Debug, Clone)]
 pub(crate) struct SocketPaths {
+    pub allow_cache: bool,
     pub host: PathBuf,
     pub guest: PathBuf,
 }
@@ -159,11 +160,16 @@ pub(crate) struct RustcCacheSession {
     mount: RustcCacheMount,
     host_cwd: PathBuf,
     candidates: Option<Candidates>,
+    permit_failed: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl RustcCacheSession {
+    pub fn permit_failed(&self) -> bool {
+        self.permit_failed.load(Ordering::Acquire)
+    }
+
     pub fn share_outputs(&self, cas: &anneal_cas::Cas, stats: &RustcCacheStatsInner) {
         let Some(candidates) = &self.candidates else {
             return;
@@ -199,7 +205,7 @@ impl Drop for RustcCacheSession {
 }
 
 /// Whether `action` is eligible for `anneal-rustc-wrapper` compiler caching.
-pub(crate) fn is_eligible(action: &Action) -> bool {
+pub fn is_eligible(action: &Action) -> bool {
     matches!(action.execution_mode(), ExecutionMode::Sealed)
         && action.fetch_url().is_none()
         && action.oci_spec().is_none()
@@ -212,10 +218,14 @@ pub(crate) fn is_eligible(action: &Action) -> bool {
 ///
 /// Checks `ANNEAL_RUSTC_WRAPPER`, sibling of `current_exe()`, and parent-of-sibling
 /// (`target/debug/deps/<test>` → `target/debug/anneal-rustc-wrapper`).
-pub(crate) fn resolve_wrapper_binary() -> Option<PathBuf> {
+pub fn resolve_wrapper_binary() -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let executable = |p: &Path| {
+        fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
     if let Ok(explicit) = std::env::var("ANNEAL_RUSTC_WRAPPER") {
         let p = PathBuf::from(explicit.trim());
-        if p.is_file() {
+        if executable(&p) {
             return Some(fs::canonicalize(&p).unwrap_or(p));
         }
     }
@@ -226,7 +236,7 @@ pub(crate) fn resolve_wrapper_binary() -> Option<PathBuf> {
     for _ in 0..5 {
         let Some(dir) = cur else { break };
         let candidate = dir.join("anneal-rustc-wrapper");
-        if candidate.is_file() {
+        if executable(&candidate) {
             return Some(fs::canonicalize(&candidate).unwrap_or(candidate));
         }
         cur = dir.parent();
@@ -247,13 +257,18 @@ fn macro_context(action: &Action, guest_cwd: &Path, include: impl Fn(&Path) -> b
     context.finalize().to_hex()
 }
 
-pub(crate) struct VendorMacroInputs(BTreeSet<PathBuf>);
+pub(crate) struct MacroInputs(BTreeSet<PathBuf>);
 
-impl VendorMacroInputs {
+impl MacroInputs {
     pub(crate) fn from_action(action: &Action) -> Option<Self> {
-        serde_json::from_str(action.env().get("ANNEAL_VENDOR_MACRO_INPUTS")?)
-            .ok()
-            .map(Self)
+        serde_json::from_str(
+            action
+                .env()
+                .get("ANNEAL_VENDOR_MACRO_INPUTS")
+                .or_else(|| action.env().get("ANNEAL_PROC_MACRO_INPUTS"))?,
+        )
+        .ok()
+        .map(Self)
     }
 
     pub(crate) fn covers(&self, path: &Path) -> bool {
@@ -267,8 +282,20 @@ impl VendorMacroInputs {
     }
 }
 
+fn workspace_macro_context(action: &Action, guest_cwd: &Path) -> String {
+    if action.env().contains_key("ANNEAL_PROC_MACRO_INPUTS") {
+        if let Some(inputs) = MacroInputs::from_action(action) {
+            return macro_context(action, guest_cwd, |path| inputs.covers(path));
+        }
+    }
+    macro_context(action, guest_cwd, |_| true)
+}
+
 fn vendor_macro_context(action: &Action, guest_cwd: &Path) -> Option<String> {
-    let inputs = VendorMacroInputs::from_action(action)?;
+    // A single context applies to all consumers unless only vendors
+    // opted in. Absence of a valid declaration keeps full tracking.
+    action.env().get("ANNEAL_VENDOR_MACRO_INPUTS")?;
+    let inputs = MacroInputs::from_action(action)?;
     Some(macro_context(action, guest_cwd, |path| inputs.covers(path)))
 }
 
@@ -281,6 +308,7 @@ pub(crate) fn start_session(
     host_cwd: &Path,
     guest_cwd: &Path,
     allow_cache: bool,
+    machine_jobs: Option<std::num::NonZeroUsize>,
     store: Store,
     guard: WorkspaceGuard,
     remote: Option<RemoteCache>,
@@ -300,16 +328,16 @@ pub(crate) fn start_session(
             socket: None,
             sandbox_root_guest: guest_cwd.to_path_buf(),
             rustc_identity: rust_tc.identity().to_owned(),
-            macro_context: macro_context(action, guest_cwd, |_| true),
+            macro_context: workspace_macro_context(action, guest_cwd),
             vendor_macro_context: vendor_macro_context(action, guest_cwd),
         },
+        permit_failed: Default::default(),
         shutdown: Arc::new(AtomicBool::new(false)),
         handle: None,
         candidates: None,
     };
-    if !allow_cache || std::env::var("ANNEAL_RUSTC_CACHE").ok().as_deref() == Some("0") {
-        return Some(session);
-    }
+    let allow_cache =
+        allow_cache && std::env::var("ANNEAL_RUSTC_CACHE").ok().as_deref() != Some("0");
     let host_probed = action.toolchains().values().any(|t| t.is_host_probed());
 
     // Keep socket path short (< 40 bytes) to respect macOS's 104-byte `sun_path` limit.
@@ -320,6 +348,7 @@ pub(crate) fn start_session(
         return Some(session);
     };
     session.mount.socket = Some(SocketPaths {
+        allow_cache,
         guest: if cfg!(target_os = "linux") {
             PathBuf::from("/tmp/.anneal-rustc.sock")
         } else {
@@ -350,6 +379,10 @@ pub(crate) fn start_session(
         session.candidates = Some(Default::default());
     }
     let ctx = Arc::new(ServerCtx {
+        allow_cache,
+        machine_jobs,
+        permit_failed: Arc::clone(&session.permit_failed),
+        shutdown: Arc::clone(&session.shutdown),
         candidates: session.candidates.clone(),
         host_cwd: host_cwd.to_path_buf(),
         guest_cwd: guest_cwd.to_path_buf(),
@@ -379,6 +412,10 @@ pub(crate) fn start_session(
 }
 
 struct ServerCtx {
+    allow_cache: bool,
+    machine_jobs: Option<std::num::NonZeroUsize>,
+    permit_failed: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
     candidates: Option<Candidates>,
     host_cwd: PathBuf,
     guest_cwd: PathBuf,
@@ -409,6 +446,34 @@ fn handle_connection(mut stream: UnixStream, ctx: &ServerCtx) -> std::io::Result
         Err(_) => return Ok(()),
     };
     let op = req.get("op").and_then(Value::as_str).unwrap_or("");
+    if op == "compile" {
+        // The wrapper keeps the socket open only while rustc is executing.
+        // A disconnect, kill or session shutdown releases the slot.
+        let stopped = || crate::is_cancelled() || ctx.shutdown.load(Ordering::Acquire);
+        let slot = crate::budget::Pool::Rustc
+            .acquire(&ctx.guard, ctx.machine_jobs, stopped)
+            .inspect_err(|_| ctx.permit_failed.store(true, Ordering::Release))?;
+        stream.write_all(b"{\"ok\":true}\n")?;
+        if slot.is_none() {
+            return Ok(());
+        }
+        stream.set_read_timeout(Some(Duration::from_millis(250)))?;
+        while !stopped() {
+            match reader.read(&mut [0]) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                _ => break,
+            }
+        }
+        return Ok(());
+    }
+    // A cold verification session can grant permits, never access the cache.
+    if !ctx.allow_cache {
+        return Ok(());
+    }
     let debug = std::env::var("ANNEAL_RUSTC_CACHE_DEBUG").ok().as_deref() == Some("1");
     let mut claim = None;
     let resp = match op {
@@ -850,6 +915,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::open(tmp.path().join(".anneal")).unwrap();
         let ctx = ServerCtx {
+            allow_cache: true,
+            machine_jobs: None,
+            permit_failed: Default::default(),
+            shutdown: Default::default(),
             candidates: None,
             host_cwd: tmp.path().to_owned(),
             guest_cwd: "/work".into(),

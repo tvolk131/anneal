@@ -8,17 +8,17 @@
 
 ## Priority 1 — production operation
 
-- [ ] Add an explicit staged re-analysis workflow for generated manifests needed by native
-      tools outside Anneal.
+- [ ] Measure fairness, peak memory and disk queue depth under 3–10 concurrent agents.
+- [ ] Exercise storage retention and cancellation in long-running multi-worktree workloads.
 
 ## Priority 2 — diagnostics and adoption
 
-- [ ] Add stable diagnostic codes and actionable undeclared-input messages based on behavior
+- [ ] Expand version 1 JSON action codes with actionable undeclared-input messages based on behavior
       the current sandbox can actually report.
 
 ## Performance and CI
 
-- [ ] Replace "incremental must beat native" with measured gates matching the architecture:
+- [ ] Expand the [agent gates](docs/benchmarks/gates.md) with live, hardware-matched runs covering
       decisive wins when Anneal avoids native work, bounded overhead when it invokes the same
       tool, and correctness-neutral warm reuse.
 - [ ] Add a representative benchmark matrix covering no-op, one-file edits, dependency edits,
@@ -39,9 +39,8 @@ Current benchmark methodology and indicative measurements live in
 
 ### `cargo_workspace`
 
-- [ ] Support separately addressable tests and richer structured test results.
-- [ ] Support generated lockfiles through an explicit staged workflow.
-- [ ] Support pinned non-crates.io dependency acquisition.
+- [ ] Add individual doctest selection and support for non-libtest harnesses.
+- [ ] Support multi-package Git sources and alternate registries.
 - [ ] Define the relationship between warm Cargo fingerprint reuse,
       `CARGO_INCREMENTAL=0`, and a future portable compiler cache.
 
@@ -53,6 +52,11 @@ Current benchmark methodology and indicative measurements live in
       policy alongside the built-in TAP v13/v14 and `node --test` parsers.
 - [ ] Add generated-package name-resolution routing after its dependency and tree-artifact
       requirements are explicit.
+
+### Python and Protobuf
+
+- [ ] Add pinned registry wheels and native dependency builds for Python.
+- [ ] Validate generated Tonic clients and servers over HTTP/2 and TLS.
 
 ### Generic rules
 

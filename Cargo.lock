@@ -116,6 +116,7 @@ dependencies = [
  "clap",
  "cow-core",
  "libc",
+ "serde",
  "serde_json",
  "tempfile",
  "toml",

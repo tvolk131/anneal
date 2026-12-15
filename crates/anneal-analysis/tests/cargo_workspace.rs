@@ -600,6 +600,15 @@ fn doc_and_integration_tests_are_demanded_and_capture_results() {
         1,
         "expected a single coarse unit test-compile action; got {names:?}"
     );
+    let build = build_action(&g);
+    assert!(build.has_interleaved_mutation());
+    for action in &test_set {
+        if action.is_test() {
+            assert!(action.states().is_empty(), "{}", action.name());
+        } else if action.name().contains("test-compile") {
+            assert_eq!(action.states(), build.states());
+        }
+    }
 
     let results = exec.execute_graph(&test_set).unwrap();
     for suffix in [" unit", " doc", " integration"] {
@@ -1207,4 +1216,208 @@ fn cargo_workspace_feature_flags_compile_test_and_bust_cache() {
         !b2.cache_hit,
         "all_features build must not reuse the beta-only build cache entry"
     );
+}
+
+#[test]
+fn check_is_opt_in_cached_and_rechecks_changed_test_sources_in_warm_state() {
+    let tmp = cargo_fixture_build(
+        r#"cargo_workspace(name = "ws", features = ["api"], env = {"APP_NAME": "demo"})"#,
+    );
+    let root = tmp.path();
+    let member = root.join("ws/mylib");
+    std::fs::write(
+        member.join("Cargo.toml"),
+        "[package]\nname = \"mylib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\napi = []\n",
+    )
+    .unwrap();
+    std::fs::create_dir(member.join("tests")).unwrap();
+    let test = member.join("tests/api.rs");
+    std::fs::write(
+        &test,
+        r#"#[cfg(not(feature = "api"))] compile_error!("feature missing");
+           const NAME: &str = env!("APP_NAME");
+           #[test] fn only_checked() { panic!("{NAME} must not run"); }"#,
+    )
+    .unwrap();
+
+    let registry = builtin_rules();
+    let graph = load_package(root, "ws", &registry).unwrap();
+    let cfg = config(OptLevel::Debug);
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    let analyzer = Analyzer::new(&graph, &registry, &cfg, root, exec.cas()).with_executor(&exec);
+    let base = anneal_core::Label::parse("//ws:ws").unwrap();
+    let label = anneal_core::Label::parse("//ws:ws[check]").unwrap();
+    let check = || {
+        let g = analyzer.analyze(&label).unwrap();
+        let mut actions = anneal_analysis::demanded_actions(&g, &label, false);
+        assert_eq!(actions.len(), 1);
+        let check = actions.pop().unwrap();
+        assert_eq!(check.name(), "cargo_workspace check //ws:ws");
+        assert!(!check.is_test());
+        assert!(check.has_interleaved_mutation());
+        assert_eq!(check.states(), build_action(&g).states());
+        check
+    };
+    let g = analyzer.analyze(&base).unwrap();
+    for include_tests in [false, true] {
+        let normal = anneal_analysis::demanded_actions(&g, &base, include_tests);
+        assert!(normal.iter().all(|a| !a.name().contains(" check ")));
+        assert_eq!(
+            normal.iter().any(|a| a.name().ends_with(" integration")),
+            include_tests
+        );
+    }
+
+    let good = check();
+    let first = exec.execute(&good).unwrap();
+    assert!(first.success(), "{:?}", first.failure_output);
+    assert!(!first.cache_hit);
+    assert_eq!(first.outputs.len(), 1);
+    assert!(first.outputs.contains_key("target/.anneal-check.ok"));
+    assert!(exec.execute(&check()).unwrap().cache_hit);
+
+    // Keep the same target directory. A previous success stamp must never mask
+    // a compiler error in a target that an ordinary cargo build skips.
+    std::fs::write(&test, "#[test] fn broken() { let _: u8 = false; }").unwrap();
+    let bad = check();
+    let failed = exec.run_warm_uncached(&bad, false).unwrap();
+    assert!(!failed.success());
+    assert!(failed.failure_output.unwrap().contains("mismatched types"));
+    assert!(failed.outputs.is_empty());
+    let build = build_action(&analyzer.analyze(&base).unwrap());
+    assert!(exec.execute(&build).unwrap().success());
+}
+
+#[test]
+fn selected_test_writes_are_invisible_to_warm_and_cold_checks() {
+    let tmp = cargo_fixture();
+    let root = tmp.path();
+    let lib = root.join("ws/mylib/src/lib.rs");
+    std::fs::write(
+        &lib,
+        r#"#[test] fn write_files() {
+            std::fs::write("test-only.txt", "scratch").unwrap();
+            std::fs::write("../target/test-output.txt", "scratch").unwrap();
+        }"#,
+    )
+    .unwrap();
+
+    let registry = builtin_rules();
+    let graph = load_package(root, "ws", &registry).unwrap();
+    let cfg = config(OptLevel::Debug);
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    let analyzer = Analyzer::new(&graph, &registry, &cfg, root, exec.cas()).with_executor(&exec);
+    let action = |group: &str, tests| {
+        let label = anneal_core::Label::parse(&format!("//ws:ws[{group}]")).unwrap();
+        let g = analyzer.analyze(&label).unwrap();
+        let mut actions = anneal_analysis::demanded_actions(&g, &label, tests);
+        assert_eq!(actions.len(), 1);
+        actions.pop().unwrap()
+    };
+
+    let initial = action("check", false);
+    assert!(exec.execute(&initial).unwrap().success());
+    let test = action("test:unit:mylib", true);
+    let result = exec.execute(&test).unwrap();
+    assert_eq!(result.test_exit_code, Some(0));
+
+    std::fs::write(
+        &lib,
+        r#"pub const SOURCE: &str = include_str!("../test-only.txt");
+           pub const TARGET: &str = include_str!("../../target/test-output.txt");"#,
+    )
+    .unwrap();
+    let check = action("check", false);
+    assert_eq!(check.states(), initial.states());
+    for fresh in [false, true] {
+        let result = exec.run_warm_uncached(&check, fresh).unwrap();
+        assert!(!result.success(), "check succeeded with fresh={fresh}");
+        let errors = result.failure_output.unwrap();
+        for file in ["test-only.txt", "test-output.txt"] {
+            assert!(
+                errors
+                    .lines()
+                    .any(|line| line.contains(file) && line.contains("No such file")),
+                "fresh={fresh}: {errors}"
+            );
+        }
+    }
+}
+
+#[test]
+fn selected_test_binary_skips_sibling_tests_and_reports_its_own_result() {
+    let tmp = cargo_fixture();
+    let root = tmp.path();
+    let member = root.join("ws/mylib");
+    std::fs::write(member.join("src/lib.rs"), "#[test] fn library_case() {}").unwrap();
+    std::fs::write(
+        member.join("src/main.rs"),
+        "fn main() {}\n#[test] fn binary_case() { panic!(\"selected failure\"); }",
+    )
+    .unwrap();
+    std::fs::create_dir(member.join("tests")).unwrap();
+    std::fs::write(
+        member.join("tests/smoke.rs"),
+        r#"#[test] fn integration_case() {
+            assert!(std::path::Path::new(env!("CARGO_BIN_EXE_mylib")).exists());
+            assert!(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/smoke.rs").exists());
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        member.join("tests/unrelated.rs"),
+        r#"compile_error!("unrelated test must not even compile");"#,
+    )
+    .unwrap();
+    // Cargo permits integration targets with the same name in different packages.
+    let ws = root.join("ws");
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"mylib\", \"other\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(ws.join("other/tests")).unwrap();
+    std::fs::write(
+        ws.join("other/Cargo.toml"),
+        "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("other/tests/smoke.rs"),
+        r#"compile_error!("wrong package");"#,
+    )
+    .unwrap();
+    gen_lockfile(&ws);
+
+    let registry = builtin_rules();
+    let graph = load_package(root, "ws", &registry).unwrap();
+    let cfg = config(OptLevel::Debug);
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    let analyzer = Analyzer::new(&graph, &registry, &cfg, root, exec.cas()).with_executor(&exec);
+    for (selector, case, passes) in [
+        ("test:unit:mylib", "library_case", true),
+        ("test:bin:mylib:mylib", "binary_case", false),
+        ("test:integration:mylib:smoke", "integration_case", true),
+    ] {
+        let label = anneal_core::Label::parse(&format!("//ws:ws[{selector}]")).unwrap();
+        let g = analyzer.analyze(&label).unwrap();
+        let actions = anneal_analysis::demanded_actions(&g, &label, true);
+        assert_eq!(actions.len(), 1);
+        let action = &actions[0];
+        assert!(action.is_test());
+        assert!(action.states().is_empty(), "{selector}");
+        let result = exec.execute(action).unwrap();
+        let digest = result.outputs[anneal_exec::TEST_RESULT_OUTPUT];
+        let text = String::from_utf8(exec.cas().get(&digest).unwrap().unwrap()).unwrap();
+        assert!(text.contains(case), "{selector}: {text}");
+        assert_eq!(result.test_exit_code.unwrap() == 0, passes, "{text}");
+        if passes {
+            assert!(exec.execute(action).unwrap().cache_hit);
+        }
+    }
+
+    let unknown = anneal_core::Label::parse("//ws:ws[test:integration:mylib:missing]").unwrap();
+    let error = analyzer.analyze(&unknown).unwrap_err().to_string();
+    assert!(error.contains("test:integration:mylib:smoke"), "{error}");
+    assert!(error.contains("test:integration:other:smoke"), "{error}");
 }

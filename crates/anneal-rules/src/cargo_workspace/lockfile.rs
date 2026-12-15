@@ -1,8 +1,11 @@
-//! `Cargo.lock` dependency parsing, fixed-output crates.io fetch actions,
+//! `Cargo.lock` dependency parsing, fixed-output registry and Git archive fetches,
 //! repo `.cargo/config.toml` preservation/merging, and offline vendor-tree
 //! assembly from independent immutable package trees.
 
-use std::path::{Path, PathBuf};
+mod git;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use anneal_action::{Action, Toolchain};
 use anneal_core::{Digest, Label};
@@ -12,29 +15,24 @@ use crate::rule::RuleError;
 
 const CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
-/// One crates.io dependency pinned by `Cargo.lock`: its name, version, and the SHA-256
-/// of its `.crate` tarball (the lockfile `checksum`, which is also the fixed-output pin).
+/// An independently downloadable and extractable archive.
 pub(super) struct LockDep {
-    pub(super) name: String,
-    pub(super) version: String,
-    pub(super) checksum: Digest,
-}
-
-impl LockDep {
-    /// The `<name>-<version>` stem shared by the registry path, the `.crate` filename,
-    /// and the extracted vendor directory.
-    pub(super) fn base(&self) -> String {
-        format!("{}-{}", self.name, self.version)
-    }
+    base: String,
+    url: String,
+    checksum: Digest,
+    git: Option<git::GitSource>,
 }
 
 /// Read any existing repository `.cargo/config.toml` (or legacy `.cargo/config`),
-/// merge in the offline vendored-sources replacement for `crates-io`, and ingest
+/// merge in offline source replacements for crates.io and Git, and ingest
 /// the resulting TOML into the CAS.
 ///
 /// Preserves all other user settings (`[build]`, `[target.*]`, `[env]`, `[alias]`,
 /// other `[source.*]` entries) instead of silently dropping `.cargo/config.toml`.
-pub(super) fn merged_cargo_config_digest(ctx: &RuleContext) -> Result<Digest, RuleError> {
+pub(super) fn merged_cargo_config_digest(
+    ctx: &RuleContext,
+    deps: &[LockDep],
+) -> Result<Digest, RuleError> {
     let existing = if ctx.package_file_exists(Path::new(".cargo/config.toml")) {
         Some((
             ".cargo/config.toml",
@@ -49,13 +47,15 @@ pub(super) fn merged_cargo_config_digest(ctx: &RuleContext) -> Result<Digest, Ru
         None
     };
 
-    let merged = merge_vendor_config(existing.as_ref().map(|(p, s)| (*p, s.as_str())))?;
+    let merged = merge_vendor_config(existing.as_ref().map(|(p, s)| (*p, s.as_str())), deps)?;
     ctx.put_bytes(merged.as_bytes())
 }
 
-/// Pure TOML merge helper (unit-tested directly): merges `[source.crates-io]`
-/// and `[source.vendored-sources]` onto an optional existing `.cargo/config.toml`.
-fn merge_vendor_config(existing: Option<(&str, &str)>) -> Result<String, RuleError> {
+/// Merge directory sources onto an optional existing `.cargo/config.toml`.
+fn merge_vendor_config(
+    existing: Option<(&str, &str)>,
+    deps: &[LockDep],
+) -> Result<String, RuleError> {
     let mut root = match existing {
         Some((path, text)) => match text.parse::<toml::Value>() {
             Ok(toml::Value::Table(tbl)) => tbl,
@@ -96,33 +96,73 @@ fn merge_vendor_config(existing: Option<(&str, &str)>) -> Result<String, RuleErr
     );
     source_tbl.insert("vendored-sources".to_owned(), toml::Value::Table(vendored));
 
+    // Keep Git archives in separate directory sources. Two repos (or a repo
+    // and crates.io) can contain different code at the same name and version.
+    for dep in deps {
+        let Some(git) = &dep.git else { continue };
+        source_tbl.insert(git.id.clone(), toml::Value::Table(git.settings.clone()));
+        let mut directory = toml::Table::new();
+        directory.insert(
+            "directory".into(),
+            toml::Value::String(format!("vendor/{}", dep.base)),
+        );
+        source_tbl.insert(dep.base.clone(), toml::Value::Table(directory));
+    }
+
     toml::to_string_pretty(&toml::Value::Table(root))
         .map_err(|e| RuleError::Message(format!("serializing merged .cargo/config.toml: {e}")))
 }
 
-/// Decide whether to fetch dependencies (§FOD), and which. `Some(deps)` only when there
-/// is **no** committed `vendor/` **and** `Cargo.lock` lists crates.io dependencies.
+/// Pre-vendored workspaces bypass acquisition. In fetch mode every supplied Git pin
+/// must match exactly one locked source, including the precise commit.
 pub(super) fn fetch_plan(ctx: &RuleContext) -> Result<Option<Vec<LockDep>>, RuleError> {
+    let mut pins: BTreeMap<_, _> = ctx
+        .attrs()
+        .dict_opt("git_sources")?
+        .into_iter()
+        .flatten()
+        .map(|(source, entry)| (source.as_str(), entry))
+        .collect();
     if ctx.package_file_exists(Path::new("vendor"))
         || !ctx.package_file_exists(Path::new("Cargo.lock"))
     {
+        if !pins.is_empty() {
+            return Err(RuleError::Message(
+                "cargo_workspace: git_sources requires Cargo.lock and no committed vendor/".into(),
+            ));
+        }
         return Ok(None);
     }
     let lock: toml::Value = ctx
         .read_package_file(Path::new("Cargo.lock"))?
         .parse()
         .map_err(|e| RuleError::Message(format!("parsing Cargo.lock: {e}")))?;
-    let packages = match lock.get("package").and_then(|p| p.as_array()) {
-        Some(p) => p,
-        None => return Ok(None),
-    };
+    let packages = lock
+        .get("package")
+        .and_then(|p| p.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let encoded_selectors = lock
+        .get("version")
+        .and_then(toml::Value::as_integer)
+        .is_some_and(|v| v >= 4);
 
+    let mut git_ids = BTreeSet::new();
     let mut deps = Vec::new();
     for pkg in packages {
         let source = match pkg.get("source").and_then(|s| s.as_str()) {
             Some(s) => s,
             None => continue,
         };
+        if source.starts_with("git+") {
+            deps.push(git::dependency(
+                source,
+                pins.remove(source),
+                encoded_selectors,
+                &mut git_ids,
+            )?);
+            continue;
+        }
         let name = pkg.get("name").and_then(|n| n.as_str()).unwrap_or_default();
         let version = pkg
             .get("version")
@@ -159,8 +199,9 @@ pub(super) fn fetch_plan(ctx: &RuleContext) -> Result<Option<Vec<LockDep>>, Rule
             )));
         }
         deps.push(LockDep {
-            name: name.to_owned(),
-            version: version.to_owned(),
+            base: format!("{name}-{version}"),
+            url: format!("https://static.crates.io/crates/{name}/{name}-{version}.crate"),
+            git: None,
             checksum: Digest::from_hex(checksum).map_err(|e| {
                 RuleError::Message(format!(
                     "{name} {version}: invalid checksum hex in Cargo.lock: {e}"
@@ -168,28 +209,31 @@ pub(super) fn fetch_plan(ctx: &RuleContext) -> Result<Option<Vec<LockDep>>, Rule
             })?,
         });
     }
+    if let Some(source) = pins.keys().next() {
+        return Err(RuleError::Message(format!(
+            "cargo_workspace: unused git_sources pin {source:?}, check the Cargo.lock source and commit"
+        )));
+    }
     Ok((!deps.is_empty()).then_some(deps))
 }
 
-/// Action name for a target-scoped crates.io fetch action.
+/// Action name for a target-scoped fetch action.
 ///
 /// Scoped by `label` so two `cargo_workspace` targets in the same build graph
 /// never collide on action name in the scheduler; because `action.name` is
 /// excluded from `action_digest`, both still hit the exact same FOD cache entry.
 pub(super) fn fetch_action_name(label: &Label, dep: &LockDep) -> String {
-    format!("cargo_workspace fetch {label} {}", dep.base())
+    format!("cargo_workspace fetch {label} {}", dep.base)
 }
 
-/// A fixed-output fetch (§FOD) for one crate, performed natively by the executor.
+/// A fixed-output fetch (§FOD) for one archive, performed natively by the executor.
 pub(super) fn fetch_action(label: &Label, dep: &LockDep) -> Result<Action, RuleError> {
-    let base = dep.base();
-    let url = format!("https://static.crates.io/crates/{}/{base}.crate", dep.name);
-    let output_path = PathBuf::from(format!(".anneal/fetch/{base}.crate"));
+    let output_path = format!(".anneal/fetch/{}.crate", dep.base);
     Ok(
         Action::builder(fetch_action_name(label, dep), Vec::<String>::new())
             .output("crate", output_path)
             .platform_independent()
-            .fetch(url, dep.checksum)
+            .fetch(&dep.url, dep.checksum)
             .try_build()?,
     )
 }
@@ -202,17 +246,32 @@ pub(super) fn unpack_action(
     dep: &LockDep,
     runtime: &Toolchain,
 ) -> Result<Action, RuleError> {
-    let base = dep.base();
+    let base = &dep.base;
     let output = format!("vendor/{base}");
-    let checksum = dep.checksum;
-    // The materializer creates the output parent. Cargo checks the package
-    // checksum against Cargo.lock, and Anneal tracks every file in the tree.
+    let (extract, package, checksum) = if dep.git.is_some() {
+        // A Git source has no Cargo package checksum. Strip the forge's
+        // top-level directory, keeping the crate under its own directory source.
+        let package = format!("{output}/package");
+        (
+            format!(
+                "mkdir -p '{package}'\ntar xzf archive.crate --strip-components=1 -C '{package}'"
+            ),
+            package,
+            "null".to_owned(),
+        )
+    } else {
+        (
+            "tar xzf archive.crate -C vendor".to_owned(),
+            output.clone(),
+            format!("\"{}\"", dep.checksum),
+        )
+    };
     let command = super::shell_cmd(&format!(
-        "tar xzf archive.crate -C vendor\n\
-         test -d '{output}' && test ! -L '{output}' || exit 1\n\
-         test -f '{output}/Cargo.toml'\n\
-         test ! -L '{output}/.cargo-checksum.json' && test ! -e '{output}/.cargo-checksum.json' || exit 1\n\
-         printf '%s' '{{\"files\":{{}},\"package\":\"{checksum}\"}}' > '{output}/.cargo-checksum.json'\n"
+        "{extract}\n\
+         test -d '{package}' && test ! -L '{package}' || exit 1\n\
+         test -f '{package}/Cargo.toml'\n\
+         test ! -L '{package}/.cargo-checksum.json' && test ! -e '{package}/.cargo-checksum.json' || exit 1\n\
+         printf '%s' '{{\"files\":{{}},\"package\":{checksum}}}' > '{package}/.cargo-checksum.json'\n"
     ));
     Ok(
         Action::builder(format!("cargo_workspace unpack {label} {base}"), command)
@@ -236,7 +295,7 @@ mod tests {
 
     #[test]
     fn merge_vendor_config_without_existing_writes_vendored_sources() {
-        let out = merge_vendor_config(None).unwrap();
+        let out = merge_vendor_config(None, &[]).unwrap();
         let parsed: toml::Value = out.parse().unwrap();
         assert_eq!(
             parsed["source"]["crates-io"]["replace-with"].as_str(),
@@ -263,7 +322,7 @@ replace-with = "some-mirror"
 [source.my-other-registry]
 registry = "sparse+https://example.invalid/"
 "#;
-        let out = merge_vendor_config(Some((".cargo/config.toml", existing))).unwrap();
+        let out = merge_vendor_config(Some((".cargo/config.toml", existing)), &[]).unwrap();
         let parsed: toml::Value = out.parse().unwrap();
         assert_eq!(parsed["env"]["MY_CUSTOM_ENV"].as_str(), Some("hello"));
         assert_eq!(

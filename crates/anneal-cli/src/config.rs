@@ -43,7 +43,7 @@ pub struct ConfigArgs {
     #[arg(
         long,
         global = true,
-        help = "Check incremental vendor_proc_macro_inputs builds against clean outputs (ANNEAL_VERIFY_MACRO_INPUTS=1, automatic with CI=true)"
+        help = "Check incremental builds with explicit macro inputs against clean outputs (ANNEAL_VERIFY_MACRO_INPUTS=1, automatic with CI=true)"
     )]
     pub verify_macro_inputs: bool,
     /// Keep TARGET (and its transitive dependents) in incremental mode with warm
@@ -59,6 +59,10 @@ pub struct ConfigArgs {
     /// Scheduling-only — it never affects cache keys or results.
     #[arg(long, global = true, value_name = "N")]
     pub jobs: Option<usize>,
+    /// Shared action and rustc budgets across workspaces using this store.
+    /// Use the same limit in each process (ANNEAL_MACHINE_JOBS).
+    #[arg(long, global = true, value_name = "N")]
+    pub machine_jobs: Option<std::num::NonZeroUsize>,
     /// Fail sealed execution on any platform whose sandbox enforcement is below
     /// `enforced` (Linux namespaces), instead of silently degrading — the
     /// mandatory CI posture. macOS Seatbelt is `loud-best-effort`,
@@ -98,6 +102,11 @@ pub struct ConfigArgs {
 /// Execution-level runtime options (scheduling, trust floor, toolchains, remote cache).
 #[derive(Clone)]
 pub struct ExecOptions {
+    pub test: crate::test_options::TestOptions,
+    pub auto_maintenance: bool,
+    pub machine_jobs: Option<std::num::NonZeroUsize>,
+    pub json: bool,
+    pub explain: bool,
     pub verify_macro_inputs: bool,
     pub jobs: Option<usize>,
     pub require_enforced: bool,
@@ -164,7 +173,22 @@ pub fn build_exec_options(args: &ConfigArgs) -> Result<ExecOptions, String> {
         }
         None => None,
     };
+    let machine_jobs = match args.machine_jobs {
+        Some(n) => Some(n),
+        None => std::env::var_os("ANNEAL_MACHINE_JOBS")
+            .map(|s| {
+                s.to_string_lossy()
+                    .parse()
+                    .map_err(|_| "ANNEAL_MACHINE_JOBS must be a positive integer")
+            })
+            .transpose()?,
+    };
     Ok(ExecOptions {
+        test: Default::default(),
+        auto_maintenance: true,
+        machine_jobs,
+        json: false,
+        explain: false,
         verify_macro_inputs,
         jobs: args.jobs,
         require_enforced: args.require_enforced,
