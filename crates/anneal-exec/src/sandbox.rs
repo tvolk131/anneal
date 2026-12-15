@@ -84,6 +84,7 @@ pub fn probe_sandbox() -> Result<crate::EnforcementGrade, String> {
 
 /// Everything the sandbox needs that is not on the action itself.
 pub(crate) struct SandboxSpec<'a> {
+    pub command: &'a [String],
     pub mode: ExecutionMode,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub root: &'a Path,
@@ -242,7 +243,7 @@ fn process_hardening_error(error: io::Error) -> SandboxError {
 /// sealed mode where available.
 #[cfg(target_os = "macos")]
 fn wrap(action: &Action, spec: &SandboxSpec) -> Result<Command, SandboxError> {
-    let argv = action.command();
+    let argv = spec.command;
     let program = &argv[0];
     let args = &argv[1..];
 
@@ -461,7 +462,7 @@ fn wrap(
     action: &Action,
     spec: &SandboxSpec,
 ) -> Result<(Command, Option<tempfile::TempDir>), SandboxError> {
-    let argv = action.command();
+    let argv = spec.command;
     let program = &argv[0];
     let args = &argv[1..];
 
@@ -608,9 +609,9 @@ fn wrap(
 }
 
 #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
-fn wrap(action: &Action, spec: &SandboxSpec) -> Result<Command, SandboxError> {
-    let mut cmd = Command::new(action.command()[0]);
-    cmd.args(action.command()[1..]).current_dir(spec.cwd);
+fn wrap(_action: &Action, spec: &SandboxSpec) -> Result<Command, SandboxError> {
+    let mut cmd = Command::new(&spec.command[0]);
+    cmd.args(&spec.command[1..]).current_dir(spec.cwd);
     Ok(cmd)
 }
 
@@ -896,6 +897,7 @@ mod tests {
                 .build();
             let work = tempfile::tempdir_in(tmp.path()).unwrap();
             let spec = SandboxSpec {
+                command: action.command(),
                 mode: ExecutionMode::Sealed,
                 root: work.path(),
                 cwd: work.path(),

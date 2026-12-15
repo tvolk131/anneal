@@ -135,6 +135,8 @@ start from private copies of a matching Cargo target.
 For repeated edits to a selected Rust test binary, try
 [`--incremental-tests true`](docs/cargo-check.md#incremental-compilation-for-selected-tests).
 It keeps rustc work between edits and can skip relinking when switching cases.
+Native tests can [launch directly after compilation](docs/benchmarks/edit-agents.md#selected-test-launch-and-staging)
+and reuse an intact private source directory.
 On Linux without reflinks, this also [reduces repeated writes](docs/benchmarks/edit-agents.md#private-compiler-artifacts)
 by keeping verified dependency files in the checkout's test checkpoint.
 For many worktrees on the same Linux filesystem, experimental

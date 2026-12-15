@@ -193,6 +193,7 @@ impl Rule for CargoWorkspace {
             "ANNEAL_TEST_VENDOR_LIBS",
             "ANNEAL_TEST_SEED",
             "ANNEAL_INCREMENTAL_TEST",
+            "ANNEAL_TEST_LAUNCH_VERSION",
             "ANNEAL_SHARED_TEST_ARTIFACTS",
             "ANNEAL_MACRO_CONTEXT",
             "ANNEAL_VENDOR_MACRO_CONTEXT",
@@ -393,7 +394,8 @@ impl Rule for CargoWorkspace {
                     let builder = if incremental_test {
                         let builder = builder
                             .env("CARGO_INCREMENTAL", "1")
-                            .env("ANNEAL_INCREMENTAL_TEST", "1");
+                            .env("ANNEAL_INCREMENTAL_TEST", "1")
+                            .env("ANNEAL_TEST_LAUNCH_VERSION", "1");
                         if cfg!(target_os = "linux") && options.shared_test_artifacts {
                             builder.env("ANNEAL_SHARED_TEST_ARTIFACTS", "1")
                         } else {

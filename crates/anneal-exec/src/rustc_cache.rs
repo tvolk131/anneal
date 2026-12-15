@@ -336,6 +336,14 @@ fn vendor_macro_context(action: &Action, guest_cwd: &Path) -> Option<String> {
     Some(macro_context(action, guest_cwd, |path| inputs.covers(path)))
 }
 
+pub(crate) fn wrapper_guest_path(host: &Path) -> PathBuf {
+    if cfg!(target_os = "linux") {
+        PathBuf::from("/tmp/.anneal-rustc-wrapper")
+    } else {
+        host.to_owned()
+    }
+}
+
 /// Start a per-action Unix-socket compiler cache server if `action` is eligible
 /// and `anneal-rustc-wrapper` is available.
 #[allow(clippy::too_many_arguments)]
@@ -357,11 +365,7 @@ pub(crate) fn start_session(
     let mut session = RustcCacheSession {
         host_cwd: host_cwd.to_owned(),
         mount: RustcCacheMount {
-            wrapper_guest_path: if cfg!(target_os = "linux") {
-                PathBuf::from("/tmp/.anneal-rustc-wrapper")
-            } else {
-                wrapper_host_path.clone()
-            },
+            wrapper_guest_path: wrapper_guest_path(&wrapper_host_path),
             wrapper_host_path,
             socket: None,
             sandbox_root_guest: guest_cwd.to_path_buf(),

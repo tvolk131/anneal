@@ -192,6 +192,11 @@ fn cli() {
             .find_map(|l| l.trim().strip_prefix("Cargo test state: "));
         assert_eq!(actual, expected, "{stdout}");
         assert_eq!(
+            stdout.contains("Cargo test launch: direct"),
+            expected.is_some(),
+            "{stdout}"
+        );
+        assert_eq!(
             stdout.contains("Cargo compile "),
             expected.is_some(),
             "{stdout}"

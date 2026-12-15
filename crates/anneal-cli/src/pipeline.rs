@@ -175,6 +175,9 @@ fn print_phase_timings(timings: &[PhaseTimings], frontend: std::time::Duration) 
         );
         if let Some(status) = t.test_compile {
             println!("        Cargo test state: {status}");
+            if t.direct_test {
+                println!("        Cargo test launch: direct");
+            }
             println!(
                 "        Cargo compile {:.2?}  checkpoint {:.2?}  Cargo test {:.2?}",
                 t.cargo_compile,

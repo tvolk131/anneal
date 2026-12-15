@@ -105,12 +105,28 @@ integration tests in debug, incremental mode. Use matching `anneal` and
 `anneal-rustc-wrapper` binaries. Ordinary builds, checks, whole-suite runs,
 release profiles and hermetic actions keep their existing settings.
 
-On a miss Anneal creates a fresh sandbox at a stable path. It sets
-`CARGO_INCREMENTAL=1` and compiles with `cargo test --no-run`. Before running
-tests it moves rustc's incremental directory into private warm storage,
-separating any hard-linked objects. Cargo then runs the selected test in the
-same sandbox. Paths embedded by Cargo stay valid. Test writes never enter the
-checkpoint. A failed compilation never publishes partial state. When every
+On a miss Anneal creates a fresh sandbox at a stable path and sets
+`CARGO_INCREMENTAL=1`. For native tests, Cargo builds the binary and calls
+Anneal's runner with the executable, package directory and environment.
+The runner records them in the sandbox's temporary directory. Anneal moves
+rustc's incremental directory into private warm storage, separating any
+hard-linked objects. The runner then removes the record and launches the
+test in the same sandbox with the requested case filter. This avoids a
+second Cargo dependency check. Paths embedded by Cargo stay valid. Test
+writes never enter the compiler checkpoint.
+
+A project runner, alternate build target, custom Cargo home, config include
+or unrecognized Cargo configuration keeps the two-step
+`cargo test --no-run` and `cargo test` path. This respects custom launch
+behavior. When the linked binary is already available, Cargo runs once
+with its normal freshness checks.
+
+On macOS, a repository-root `.cargo/config.toml` above a local sandbox
+can make Cargo's ancestor search fail during metadata discovery, before
+Anneal plans the test launch. Keeping the Cargo workspace and its config
+in a package subdirectory avoids that lookup.
+
+A failed compilation never publishes partial state. When every
 rustc file can be privately cloned, the last good checkpoint survives a
 compiler error. Other filesystems move the state into the sandbox, so fixing a
 compiler error may require a cold compile. A failed test can still reuse a
@@ -119,8 +135,10 @@ successful compilation on retry.
 Use `anneal test -v` to see which state was available on an executed test.
 Within the run phase, `Cargo compile` includes dependency lookups, rustc and
 linking. `checkpoint` covers validation, restoration and saving. `Cargo test`
-includes Cargo startup and freshness checks as well as test execution. A
-linked case switch can show zero compile time.
+measures launching and running the test. Look for `Cargo test launch: direct`
+when the runner used the recorded launch. Otherwise the test duration also
+includes Cargo startup and freshness checks. A linked case switch can show
+zero compile time.
 
 For a project that has [audited its vendor macros](sandboxing.md#checking-vendor-macro-inputs),
 selected incremental tests can also reuse compiled vendored libraries that
@@ -169,6 +187,24 @@ checkpoint stays local and Anneal caps the test verdict at the local cache
 tier. Use hermetic tests for clean verification. See the
 [measurements](benchmarks/test-seed.md#incremental-compilation-and-case-switching).
 
+### Source directories between edits
+
+Selected incremental tests can keep one private source directory per checkout.
+Anneal considers the largest top-level group by file count, excluding hidden
+directories, `vendor` and `target`. It must contain at least 64 plain read-only
+inputs, no outputs and at most 128 MiB of file contents. These thresholds
+limit the cost of scanning small projects and retaining large fixtures.
+The directory is ordinary warm storage, separate from the compiler checkpoint
+budget. [Warm cleanup](retention.md) can remove it.
+
+Anneal moves the directory into a fresh sandbox for exclusive use. It checks
+the declared paths and a saved inventory of names, file identities, modes,
+sizes and timestamps. Only changed inputs need new private copies. Unexpected
+files, links, deleted paths or a damaged record cause fresh staging. Anneal
+compares the inventory again after execution and discards the directory if
+a test changed it. This optimization relies on reliable local change times.
+See [the staging benchmark](benchmarks/edit-agents.md#selected-test-launch-and-staging).
+
 ### Sharing compiled dependencies on Linux
 
 For multiple worktrees on a Linux filesystem without reflinks, try the
@@ -198,7 +234,7 @@ exit. Other worktrees can read the same underlying store file throughout.
 Use the private default if build scripts write to compiled dependencies,
 or if your project depends on library paths being regular files, link
 counts or particular timestamps. A write to a large shared file during
-testing can consume temporary memory. Cargo sometimes requests the same
+testing can consume temporary memory. On the two-step path, Cargo can request the same
 library again because the original timestamp is preserved. The wrapper
 checks the guest-visible bytes against the requested digest on those
 repeat hits. Extra checks and Cargo work can increase latency.

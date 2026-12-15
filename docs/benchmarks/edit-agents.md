@@ -182,10 +182,10 @@ done
 
 ## Shared compiler artifacts
 
+These measurements predate [direct launch](#selected-test-launch-and-staging).
 The [optional shared view](../cargo-check.md#sharing-compiled-dependencies-on-linux)
 removed the retained dependency copies in this fixture. The private default
-finished sooner. Choose sharing for worktrees where disk space matters
-more than edit latency.
+finished sooner with two Cargo invocations.
 
 | Worktrees | Mode | Retained dependency files | Output per batch | Wall per batch |
 | ---: | --- | ---: | ---: | ---: |
@@ -207,8 +207,8 @@ Linux process block accounting and excludes some temporary writes. It
 cannot establish physical disk traffic.
 
 Each job executed the changed test. Typical compiler hits increased from
-44 to 59 per job. Shared files keep their original timestamps, so Cargo
-can request an artifact again in the test phase. The wrapper hashes the
+44 to 59 per job. Shared files keep their original timestamps, so a second
+Cargo invocation can request an artifact again in the test phase. The wrapper hashes the
 contents visible to that test before accepting a repeat. This extra work
 is one cost of sharing. The counters do not isolate its share of elapsed
 time.
@@ -230,3 +230,65 @@ bench 3 --require-shared-artifacts
 bench 5 --require-shared-artifacts
 bench 5 --require-private-reuse
 ```
+
+## Selected test launch and staging
+
+We compared matching debug builds of Anneal and its wrapper at `3c1f918`
+and with [direct test launch and source reuse](../cargo-check.md#incremental-compilation-for-selected-tests).
+Both used Rust 1.95.0. These short local runs show where work went on two
+fixtures. Host load varied, especially in Docker.
+
+### One worktree on macOS
+
+On Apple Silicon with APFS, each revision edited one exact unit test in
+a dependency-free crate. Another 2,000 small Rust files were inputs to
+Anneal but outside the Rust module graph. This isolates the cost of
+staging many files. Each binary had a separate checkout and local store.
+After one prime, the harness alternated order across six paired edits.
+
+| Median per edit | Before | After |
+| --- | ---: | ---: |
+| Stage sources | 414 ms | 47 ms |
+| Tear down sandbox | 91 ms | 18 ms |
+| Launch and run the test | 129 ms | 117 ms |
+| Whole command | 1,142 ms | 712 ms |
+
+The median of setup plus teardown fell from 509 to 66 ms. This accounts
+for most of the improvement here. Phase medians need not sum to the
+median total. To repeat, place the previous CLI and its matching wrapper
+together and run in the development shell.
+
+```sh
+cargo build --locked -p anneal-cli -p anneal-rustc-wrapper
+python3 scripts/bench-test-staging.py target/debug/anneal \
+  --before /path/to/previous/anneal --files 2000 --rounds 6
+```
+
+The same 2,000-file staging stress test on Linux Docker had a separate
+bottleneck. With the new code, staging took a median 39 ms but the command
+still took 24.1 s across three edits. Bubblewrap sets up a separate
+read-only bind mount per input for each sandbox launch. We observed it
+using a full CPU during startup. The staging timer excludes this work.
+Mounting a whole directory read-only would also prevent tests from creating
+scratch files beside inputs. We kept the existing isolation behavior.
+
+### Three worktrees in Linux Docker
+
+We repeated `bench 3 --require-shared-artifacts` from the preceding section
+on Linux without reflinks. Each batch ran the changed test in all three
+worktrees. We primed each version separately and ran the baseline first.
+
+| Per batch | Before | After |
+| --- | ---: | ---: |
+| Wall time, three runs in seconds | 3.324, 2.716, 2.979 | 2.166, 1.586, 1.661 |
+| Compiler hits | 177 | 132 |
+| Compiler misses | 3 | 3 |
+| Retained private dependency files | 0 MiB | 0 MiB |
+| Linux block output | 18.14 MiB | 17.86 MiB |
+
+The second Cargo invocation had requested 15 cached compiler results per
+worktree again. Direct launch removed those requests. The median batch
+took 1.661 s versus 2.979 s previously. The reduction in requests was
+consistent, while elapsed time depends on machine load. These runs used
+the shared dependency option throughout and do not compare it with the
+current private default.

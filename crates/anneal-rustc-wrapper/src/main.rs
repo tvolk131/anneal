@@ -89,12 +89,19 @@ struct StoreResponse {
     ok: bool,
 }
 
+mod test_runner;
+
 fn main() {
     let mut args = env::args().skip(1);
     let Some(rustc) = args.next() else {
         eprintln!("anneal-rustc-wrapper: expected <rustc> [args...]");
         std::process::exit(2);
     };
+    match rustc.as_str() {
+        "--anneal-capture-test" => test_runner::run(true),
+        "--anneal-run-test" => test_runner::run(false),
+        _ => {}
+    }
     let mut rustc_args: Vec<_> = args.collect();
     let code = env::var_os("ANNEAL_RUSTC_SANDBOX_ROOT")
         .and_then(|_| CwdAliases::detect())

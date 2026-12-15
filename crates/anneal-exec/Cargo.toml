@@ -15,6 +15,7 @@ libc = "0.2"
 tempfile = "3"
 flate2 = "1"
 serde_json = "1"
+toml = "0.8"
 # Native fixed-output fetch (src/fetch.rs): pure-Rust HTTP/TLS with Mozilla's
 # root store compiled in — defaults are rustls + ring + webpki-roots.
 ureq = "3"

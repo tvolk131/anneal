@@ -137,7 +137,9 @@ pub struct PhaseTimings {
     pub run: Duration,
     /// State supplied to Cargo before this selected test ran.
     pub test_compile: Option<&'static str>,
-    /// Inside run, time in Cargo's compile-only and test invocations. The
+    /// Whether the test ran directly from a captured Cargo launch.
+    pub direct_test: bool,
+    /// Inside run, time in the compilation and test invocations. The
     /// remainder is private checkpoint validation, restore and commit.
     pub cargo_compile: Duration,
     pub cargo_test: Duration,
@@ -825,6 +827,7 @@ impl LocalExecutor {
         action: &Action,
         root: PathBuf,
         reuse: Reuse,
+        reuse_sources: bool,
     ) -> Result<(staging::PreparedSandbox, Duration), ExecError> {
         let started = Instant::now();
         if root.exists() {
@@ -848,6 +851,7 @@ impl LocalExecutor {
             root,
             fresh_inputs,
             self.reuse_vendor(action, reuse),
+            reuse_sources,
         )?;
         let t_materialize = started.elapsed();
 
@@ -873,6 +877,7 @@ impl LocalExecutor {
         prepared: &staging::PreparedSandbox,
         reuse: Reuse,
         artifacts: Option<crate::test_artifacts::Artifacts>,
+        command: &[String],
     ) -> Result<crate::process::CommandOutput, ExecError> {
         let session = self.compiler_session(action, prepared, reuse, artifacts.clone());
         if self.machine_jobs.is_some()
@@ -889,6 +894,7 @@ impl LocalExecutor {
         let output = run_command(
             action,
             &SandboxSpec {
+                command,
                 mode: action.execution_mode(),
                 root: &prepared.root,
                 cwd: &prepared.cwd,
@@ -1010,7 +1016,8 @@ impl LocalExecutor {
         // Private tests never restore or save owner snapshots. As with
         // ordinary runs, clear abandoned sandboxes before staging inputs.
         let restore = if private { Reuse::Cold } else { reuse };
-        let (prepared, t_materialize) = self.prepare_sandbox(action, root, restore)?;
+        let (prepared, t_materialize) =
+            self.prepare_sandbox(action, root, restore, compile.is_some())?;
         let prepared = if private
             && self.warm_reuse
             && cfg!(target_os = "linux")
@@ -1027,7 +1034,10 @@ impl LocalExecutor {
                 // A mismatched manifest leaves the new sandbox pristine.
                 Ok(false) => prepared,
                 // Discard partial copies or partially restored timestamps.
-                Err(_) => self.prepare_sandbox(action, prepared.root, Reuse::Cold)?.0,
+                Err(_) => {
+                    self.prepare_sandbox(action, prepared.root, Reuse::Cold, false)?
+                        .0
+                }
             }
         } else {
             prepared
@@ -1037,7 +1047,12 @@ impl LocalExecutor {
         let run_start = Instant::now();
         let mut cargo_compile = Duration::ZERO;
         let mut cargo_test = Duration::ZERO;
+        let mut direct_test = false;
         let (cmd_out, test_compile) = if let (Some(compile), Some(txn)) = (&compile, &txn) {
+            let launch = self.rustc_wrapper().and_then(|wrapper| {
+                crate::test_launch::Launch::plan(self.store.cas(), action, wrapper)
+            });
+            let mut captured = false;
             let (output, status) = crate::test_compile::run(
                 &self.guard,
                 txn,
@@ -1046,18 +1061,38 @@ impl LocalExecutor {
                 &prepared.cwd,
                 |step, artifacts| {
                     let start = Instant::now();
-                    let result = self.run_prepared(step, &prepared, reuse, artifacts);
-                    if std::ptr::eq(step, compile) {
+                    let compiling = std::ptr::eq(step, compile);
+                    let command = match &launch {
+                        Some(plan) if compiling => &plan.compile,
+                        Some(plan) if captured => &plan.run,
+                        // Linked case switches already require just one Cargo call.
+                        _ => step.command(),
+                    };
+                    let mut result =
+                        self.run_prepared(step, &prepared, reuse, artifacts, command)?;
+                    if compiling {
                         cargo_compile = start.elapsed();
+                        if launch.is_some() && result.exit_code == 0 {
+                            crate::test_launch::Launch::verify_capture(&prepared.tmp)?;
+                            captured = true;
+                        }
                     } else {
                         cargo_test = start.elapsed();
+                        direct_test = captured;
+                        if direct_test && result.exit_code != 0 {
+                            // Match Cargo's test failure exit code, including signals.
+                            result.exit_code = 101;
+                        }
                     }
-                    result
+                    Ok(result)
                 },
             )?;
             (output, Some(status))
         } else {
-            (self.run_prepared(action, &prepared, reuse, None)?, None)
+            (
+                self.run_prepared(action, &prepared, reuse, None, action.command())?,
+                None,
+            )
         };
         let t_run = run_start.elapsed();
 
@@ -1109,6 +1144,9 @@ impl LocalExecutor {
         };
 
         let teardown_start = Instant::now();
+        if let Some(sources) = prepared.sources {
+            let _ = sources.put_back(&self.guard, &prepared.cwd);
+        }
         if let Some(stamp) = prepared.vendor_stamp {
             let _ = crate::test_vendor::put_back(&self.guard, &prepared.cwd, stamp);
         }
@@ -1126,6 +1164,7 @@ impl LocalExecutor {
                 capture: t_capture,
                 save: t_save,
                 test_compile,
+                direct_test,
                 cargo_compile,
                 cargo_test,
                 teardown: t_teardown,
@@ -1303,14 +1342,14 @@ impl LocalExecutor {
         } else {
             // Cold-populate: wipe, materialize all inputs, restore Read states + owner state.
             let m = Instant::now();
-            let (prepared, materialize) = self.prepare_sandbox(action, warm_dir, reuse)?;
+            let (prepared, materialize) = self.prepare_sandbox(action, warm_dir, reuse, false)?;
             t_materialize = materialize;
             t_restore = m.elapsed() - materialize;
             prepared
         };
 
         let run_start = Instant::now();
-        let cmd_out = self.run_prepared(action, &prepared, reuse, None)?;
+        let cmd_out = self.run_prepared(action, &prepared, reuse, None, action.command())?;
         let mut t_run = run_start.elapsed();
 
         let (exit_code, test_exit_code, failure_output) = if action.is_test() {
@@ -1342,8 +1381,9 @@ impl LocalExecutor {
             if let Some(old) = baseline.as_ref().filter(|_| verify && !action.is_test()) {
                 let started_check = Instant::now();
                 let (clean, _) =
-                    self.prepare_sandbox(action, prepared.root.clone(), Reuse::Cold)?;
-                let output = self.run_prepared(action, &clean, Reuse::Cold, None)?;
+                    self.prepare_sandbox(action, prepared.root.clone(), Reuse::Cold, false)?;
+                let output =
+                    self.run_prepared(action, &clean, Reuse::Cold, None, action.command())?;
                 let cold = if output.exit_code == 0 {
                     Ok(staging::capture(self.store.cas(), action, &clean, false)?)
                 } else {
@@ -1403,6 +1443,7 @@ impl LocalExecutor {
                 capture: t_capture,
                 save: t_save,
                 test_compile: None,
+                direct_test: false,
                 cargo_compile: Duration::ZERO,
                 cargo_test: Duration::ZERO,
                 teardown: Duration::ZERO,
@@ -1489,9 +1530,10 @@ impl LocalExecutor {
         if root.exists() {
             fs::remove_dir_all(&root)?;
         }
-        let prepared = staging::prepare_at(&self.guard, action, root, false, false)?;
+        let prepared = staging::prepare_at(&self.guard, action, root, false, false, false)?;
 
         let sandbox_spec = SandboxSpec {
+            command: action.command(),
             mode: action.execution_mode(),
             root: &prepared.root,
             cwd: &prepared.cwd,

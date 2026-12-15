@@ -33,6 +33,7 @@ pub(crate) struct PreparedSandbox {
     pub tmp: PathBuf,
     /// Pre-execution signature for the checkout-local macOS package tree.
     pub vendor_stamp: Option<Digest>,
+    pub sources: Option<crate::test_sources::Staged>,
     /// Relative input path -> host directory exposed only via a read-only bind.
     pub tree_mounts: BTreeMap<PathBuf, PathBuf>,
 }
@@ -46,18 +47,28 @@ pub(crate) fn prepare_at(
     root: PathBuf,
     fresh_inputs: bool,
     reuse_vendor: bool,
+    reuse_sources: bool,
 ) -> Result<PreparedSandbox, ExecError> {
     let mut prepared = layout(guard, action, root)?;
     if reuse_vendor {
         prepared.vendor_stamp = crate::test_vendor::take(guard, action, &prepared.cwd)?;
     }
+    let sources = reuse_sources
+        .then(|| crate::test_sources::Sources::candidate(action))
+        .flatten();
+    let restored = match &sources {
+        Some(s) if s.restore(guard, &prepared.cwd)? => Some(s),
+        _ => None,
+    };
     materialize_inputs(
         guard.store().cas(),
         action,
         &prepared.cwd,
         fresh_inputs,
         prepared.vendor_stamp.is_some(),
+        restored,
     )?;
+    prepared.sources = sources.and_then(|s| s.staged(&prepared.cwd));
     if reuse_vendor && prepared.vendor_stamp.is_none() {
         prepared.vendor_stamp =
             crate::test_vendor::signature(action, &prepared.cwd.join("vendor")).ok();
@@ -124,6 +135,7 @@ pub(crate) fn layout(
     }
     Ok(PreparedSandbox {
         vendor_stamp: None,
+        sources: None,
         tree_mounts,
         root,
         cwd,
@@ -150,9 +162,13 @@ fn materialize_inputs(
     cwd: &Path,
     fresh_inputs: bool,
     vendor_restored: bool,
+    restored: Option<&crate::test_sources::Sources>,
 ) -> Result<(), ExecError> {
     for input in action.inputs().values() {
-        if mount_tree(action, input) || (vendor_restored && input.path.starts_with("vendor")) {
+        if restored.is_some_and(|s| s.covers(&input.path))
+            || mount_tree(action, input)
+            || (vendor_restored && input.path.starts_with("vendor"))
+        {
             continue;
         }
         let digest = input_digest(input)?;
