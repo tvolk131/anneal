@@ -440,3 +440,33 @@ fn genrule_out_dirs_produces_and_routes_tree_artifacts() {
     let second = exec.execute_graph(&actions).unwrap();
     assert!(second.iter().all(|r| r.cache_hit));
 }
+
+#[test]
+fn generated_output_paths_must_not_shadow_build_anneal_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("pkg/build")).unwrap();
+    std::fs::write(
+        root.join("pkg/BUILD.anneal"),
+        "genrule(name = \"bad\", outs = [\"BUILD.anneal\"], cmd = \"printf x > $(OUTS)\")\n",
+    )
+    .unwrap();
+
+    let registry = builtin_rules();
+    let graph = load_package(root, "pkg", &registry).unwrap();
+    let config = host_config();
+    let cas = anneal_cas::Cas::open(root.join("cas")).unwrap();
+    let analyzer = Analyzer::new(&graph, &registry, &config, root, &cas);
+
+    let err = analyzer
+        .analyze(&Label::parse("//pkg:bad").unwrap())
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            AnalysisError::GeneratedOutputShadowsSource { ref path, .. }
+                if path == &std::path::PathBuf::from("pkg/BUILD.anneal")
+        ),
+        "expected GeneratedOutputShadowsSource for pkg/BUILD.anneal, got {err}"
+    );
+}

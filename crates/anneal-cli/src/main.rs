@@ -277,10 +277,25 @@ enum Command {
         #[arg(long)]
         explain: bool,
     },
-    /// Mirror generated files consumed by a target into tree-shaped paths.
+    /// Prepare ignored generated inputs for native tools. Managed builds need no setup.
+    #[command(
+        after_help = "Route generated files through deps or data. Leave them out of Git. For native tools, ignore each destination and add a [[materialize]] entry with target = \"//pkg:consumer\" to anneal.toml. Setup skips tracked groups. Review [[setup.install]] commands before opting in."
+    )]
+    Setup {
+        /// Check native copies without writing them or installing dependencies.
+        #[arg(long, conflicts_with = "install")]
+        check: bool,
+        /// Also run configured dependency commands on the host, outside the sandbox.
+        #[arg(long)]
+        install: bool,
+    },
+    /// Mirror generated inputs of a consumer. Prefer setup for native development.
     Materialize {
-        /// The consuming target label, e.g. `//:ws`. Optional with `--clean` / `--list`.
+        /// Consumer label. Omit with --refresh or --check for all [[materialize]] entries.
         target: Option<String>,
+        /// Prepare configured consumers, including explicitly declared clean Git copies.
+        #[arg(long, conflicts_with_all = ["clean", "list", "check", "force"])]
+        refresh: bool,
         /// Report fresh/stale instead of writing; exit 1 if anything is stale.
         #[arg(long, conflicts_with_all = ["clean", "list"])]
         check: bool,
@@ -313,7 +328,7 @@ enum Command {
         #[command(subcommand)]
         command: CacheCommand,
     },
-    /// Non-destructively scaffold starter `BUILD` file(s) and `anneal.toml`.
+    /// Scaffold BUILD or BUILD.anneal and anneal.toml without overwriting files.
     Init {
         /// Scaffold only this detected directory (use . for the root) plus root config.
         #[arg(long, value_name = "DIR", conflicts_with = "pin_toolchains")]
@@ -611,6 +626,7 @@ fn run(cli: Cli) -> Result<i32, String> {
         | Command::Doctor { .. }
         | Command::Run { .. }
         | Command::Stage { .. }
+        | Command::Setup { .. }
         | Command::Materialize { .. } => settings::resolve(&root, &cli.config, &config)?,
         _ => settings::Resolved::default(),
     };
@@ -671,8 +687,12 @@ fn run(cli: Cli) -> Result<i32, String> {
                 "specify either a target ({target}) or --base, not both"
             )),
         },
+        Command::Setup { check, install } => {
+            materialize::setup(&root, &config, &opts, check, install)
+        }
         Command::Materialize {
             target,
+            refresh,
             check,
             clean,
             list,
@@ -682,9 +702,11 @@ fn run(cli: Cli) -> Result<i32, String> {
                 materialize::list(&root, &opts)
             } else if clean {
                 materialize::clean(target.as_deref(), force, &root, &opts)
+            } else if refresh || (check && target.is_none()) {
+                materialize::configured(target.as_deref(), check, &config, &root, &opts)
             } else {
                 let target = target.as_deref().ok_or_else(|| {
-                    "materialize requires a target label (or --clean / --list)".to_owned()
+                    "materialize requires a target label or --refresh / --check / --clean / --list".to_owned()
                 })?;
                 materialize::apply(target, check, force, &config, &root, &opts)
             }

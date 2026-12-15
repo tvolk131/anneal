@@ -362,10 +362,17 @@ impl<'a> Analyzer<'a> {
             })?;
 
         let package_dir = self.workspace_root.join(decl.label.package());
-        source_paths.record_workspace_path(workspace_relative_path(
-            decl.label.package(),
-            Path::new("BUILD"),
-        ));
+        let build_file = self
+            .graph
+            .build_file(decl.label.package())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                workspace_relative_path(
+                    decl.label.package(),
+                    Path::new(anneal_loader::BUILD_FILE_NAME),
+                )
+            });
+        source_paths.record_workspace_path(build_file);
         let node_config = self.node_config(label);
         let ctx = RuleContext::new(
             decl.label.clone(),

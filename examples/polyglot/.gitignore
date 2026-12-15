@@ -1,0 +1,4 @@
+.anneal/
+/api/crates/core/generated/app.json
+/web/packages/app/generated/app-config.json
+/web/packages/client/generated/api-types.ts

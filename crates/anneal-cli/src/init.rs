@@ -6,9 +6,12 @@
 //! files**.
 
 use std::collections::{BTreeMap, BTreeSet};
+mod build_file;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+
+use anneal_loader::is_build_file_name;
 
 use crate::toolchain_cmd::{self, AddOptions};
 
@@ -219,6 +222,8 @@ pub(crate) fn parse_exact_semver(raw: &str) -> Option<String> {
 pub(crate) struct Project {
     pub dir: PathBuf,
     pub manifest: &'static str,
+    /// A supported project can already have a package file blocking initialization.
+    pub eligible: bool,
     pub starter: Option<String>,
     pub notes: Vec<String>,
 }
@@ -232,10 +237,10 @@ struct Scan {
 }
 
 pub(crate) fn projects(root: &Path) -> Vec<Project> {
-    scan(root, None).projects
+    scan(root, None, false).projects
 }
 
-fn scan(root: &Path, only: Option<&Path>) -> Scan {
+fn scan(root: &Path, only: Option<&Path>, scaffold: bool) -> Scan {
     let mut projects = Vec::new();
     let mut planned: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut notes: Vec<String> = Vec::new();
@@ -251,6 +256,10 @@ fn scan(root: &Path, only: Option<&Path>) -> Scan {
     let mut python_roots: Vec<PathBuf> = Vec::new();
     let mut emitted_python = false;
     let mut existing_build = false;
+    let in_git_repo = scaffold
+        && root
+            .ancestors()
+            .any(|dir| dir.join(".git").symlink_metadata().is_ok());
 
     for rel in candidate_dirs {
         // Inspect ancestors to avoid scaffolding a workspace member by itself.
@@ -262,16 +271,18 @@ fn scan(root: &Path, only: Option<&Path>) -> Scan {
         } else {
             root.join(&rel)
         };
-        let build_rel = if rel.as_os_str().is_empty() {
-            PathBuf::from("BUILD")
-        } else {
-            rel.join("BUILD")
-        };
-        existing_build |= is_regular_file(&dir.join("BUILD"));
+        // Native command discovery has no reason to read ignore files or
+        // launch Git for each manifest when it won't create any files.
+        if !scaffold && !has_any_manifest(&dir) {
+            continue;
+        }
+        let state = build_file::inspect(root, &rel, &dir, scaffold, in_git_repo);
+        existing_build |= state.existing();
+        let (build_rel, blocked) = state.destination(&rel);
         let mut stanzas = Vec::new();
-        let blocked = dir.join("BUILD").symlink_metadata().is_ok();
         let mut record = |manifest, name: Option<String>, notes: &[String]| {
             let mut notes = notes.to_vec();
+            let eligible = name.is_some();
             let starter = if blocked {
                 notes.push(format!(
                     "{} already exists. Review it manually.",
@@ -284,6 +295,7 @@ fn scan(root: &Path, only: Option<&Path>) -> Scan {
             projects.push(Project {
                 dir: rel.clone(),
                 manifest,
+                eligible,
                 starter,
                 notes,
             });
@@ -294,7 +306,7 @@ fn scan(root: &Path, only: Option<&Path>) -> Scan {
         if is_regular_file(&dir.join("Cargo.toml")) && !is_under_any_root(&rel, &cargo_roots) {
             let before = notes.len();
             let mut proposed = None;
-            match inspect_cargo_dir(&dir, &rel, &mut notes) {
+            match inspect_cargo_dir(&dir, &rel, &build_rel, &mut notes) {
                 CargoInspection::Emit(cargo) => {
                     cargo_roots.push(rel.clone());
                     let name = claim_unique_name(&mut used_names, cargo.target_name, None);
@@ -343,6 +355,10 @@ fn scan(root: &Path, only: Option<&Path>) -> Scan {
             continue;
         }
 
+        if !scaffold {
+            continue;
+        }
+
         // 4. Top-level `.ncl` files in this directory.
         let mut ncl_files = Vec::new();
         if let Ok(rd) = fs::read_dir(&dir) {
@@ -372,6 +388,7 @@ fn scan(root: &Path, only: Option<&Path>) -> Scan {
             ));
         }
 
+        state.advise(&rel, !stanzas.is_empty(), &mut notes);
         if !stanzas.is_empty() {
             planned.insert(build_rel, stanzas.join("\n"));
         }
@@ -419,7 +436,7 @@ pub fn run(
         notes,
         existing_build,
         ..
-    } = scan(root, only);
+    } = scan(root, only, true);
     if let Some(dir) = only {
         if planned.is_empty() {
             return Err(format!("no starter BUILD for `{}`. Run `anneal init --dry-run` to see available directories and skips.", display_rel(dir)));
@@ -441,7 +458,10 @@ pub fn run(
             skipped += 1;
             continue;
         }
-        creates_build |= rel.ends_with("BUILD");
+        creates_build |= rel
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_build_file_name);
         if dry_run {
             println!("  would create  {}", rel.display());
             for line in content.lines() {
@@ -575,12 +595,16 @@ fn collect_candidate_dirs(
             rel.join(s)
         };
         let child_abs = root.join(&child_rel);
-        // Match `anneal_loader::load_workspace`: stop at nested standalone Anneal workspaces.
+        // Match `anneal_loader::load_workspace`: stop at nested standalone Anneal workspaces
+        // and CMake build output directories.
         if is_regular_file(&child_abs.join("anneal.toml")) {
             notes.push(format!(
                 "skipped nested Anneal workspace `{}` (contains anneal.toml)",
                 display_rel(&child_rel)
             ));
+            continue;
+        }
+        if is_regular_file(&child_abs.join("CMakeCache.txt")) {
             continue;
         }
         // Match `anneal_core::Label` package segment grammar so generated BUILD files
@@ -654,7 +678,12 @@ enum CargoInspection {
     Skip,
 }
 
-fn inspect_cargo_dir(dir: &Path, rel: &Path, notes: &mut Vec<String>) -> CargoInspection {
+fn inspect_cargo_dir(
+    dir: &Path,
+    rel: &Path,
+    build_rel: &Path,
+    notes: &mut Vec<String>,
+) -> CargoInspection {
     let loc = display_rel(rel);
     let manifest_path = dir.join("Cargo.toml");
     let text = match fs::read_to_string(&manifest_path) {
@@ -795,7 +824,8 @@ fn inspect_cargo_dir(dir: &Path, rel: &Path, notes: &mut Vec<String>) -> CargoIn
         if let Ok(lock_text) = fs::read_to_string(dir.join("Cargo.lock")) {
             if lock_text.contains("source = \"git+") {
                 notes.push(format!(
-                    "`{loc}` Cargo.lock includes Git dependencies; add `git_sources` pins in BUILD (see docs/cargo-git.md) or commit `vendor/`"
+                    "`{loc}` Cargo.lock includes Git dependencies; add `git_sources` pins in {} (see docs/cargo-git.md) or commit `vendor/`",
+                    build_rel.display()
                 ));
             }
         }
@@ -1551,9 +1581,55 @@ fn starter_anneal_toml() -> String {
 #
 # Example: pin an archive with `anneal toolchain pin mytool https://... --tool mytool=bin/mytool`
 
+# Route generated inputs with deps or data. Keep generated copies out of Git.
+# Optional for native tools: ignore the destination paths and run `anneal setup`.
+# [[materialize]]
+# target = \"//pkg:consumer\"
+
 [toolchains]
 # Uncomment for quick local-only experimentation without Nix or pinned archives:
 # provider = \"host\"
 "
     .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projects_is_unblocked_by_build_dir_and_blocked_by_build_anneal() {
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path();
+        fs::create_dir_all(root.join("build")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+
+        let detected = projects(root);
+        assert_eq!(detected.len(), 1);
+        assert_eq!(detected[0].dir, PathBuf::new());
+        assert_eq!(detected[0].manifest, "Cargo.toml");
+        assert_eq!(detected[0].starter.as_deref(), Some("//:demo"));
+
+        // Once BUILD.anneal exists, projects() marks it blocked with a note citing BUILD.anneal.
+        fs::write(
+            root.join("BUILD.anneal"),
+            "cargo_workspace(name = \"demo\")\n",
+        )
+        .unwrap();
+        let blocked = projects(root);
+        assert_eq!(blocked.len(), 1);
+        assert_eq!(blocked[0].starter, None);
+        assert!(
+            blocked[0]
+                .notes
+                .iter()
+                .any(|n| n.contains("BUILD.anneal already exists")),
+            "{:?}",
+            blocked[0].notes
+        );
+    }
 }

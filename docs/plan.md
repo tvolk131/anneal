@@ -11,7 +11,7 @@ anneal plan --base origin/main --json
 ```
 
 `anneal plan` is strictly read-only. It queries git for changed paths, loads the
-workspace `BUILD` target graph, and computes the reverse-dependency closure. It
+workspace target graph, and computes the reverse-dependency closure. It
 does not run rule analysis, invoke native tools, open or create `.anneal/`,
 acquire workspace locks, or write any files. It can read Cargo manifests to
 suggest a focused test. It does not estimate cache hits or execution time.
@@ -36,6 +36,25 @@ is uncertain, use the workspace command. Python and JavaScript detection
 uses project metadata and test layout. Files outside a project, dynamic
 configuration, generated inputs and cross-project imports can require
 additional tests. Explicit BUILD declarations take precedence once present.
+
+## Partially configured projects
+
+Once there are targets, `plan` and `verify` can still include an optional
+`native` array alongside the declared work. Entries are scoped to the
+selection. A clean plan or full verification gives a broader overview.
+The `tests` list can include JavaScript build and type-check commands.
+Use each command's `kind` and `scope` to distinguish a focused test from
+a project suite, check or build. Discovery looks up to two directories below the workspace root. It
+uses Cargo, `pyproject.toml` and `package.json` manifests and can detect
+pytest requirements in a neighboring `setup.cfg`. A workspace build
+script alone leaves member tests visible. These suggestions never count
+as executed actions. Treat them as a checklist to review against local CI.
+
+For example, a FastAPI backend can have a custom schema check while
+pytest depends on an existing virtual environment. A frontend consuming
+that schema can still need `npm run build`. An affected plan can report
+both commands alongside the graph targets, without importing the app,
+running npm or changing either project's dependencies.
 
 ## Find tests that exercised a line
 
@@ -117,7 +136,7 @@ it can still show native suite commands.
 ## Ownership, chains, and workspace-wide fallback
 
 Anneal maps each changed path to its nearest enclosing directory containing a
-`BUILD` file (package granularity) and walks reverse dependencies across the
+[`BUILD` or `BUILD.anneal` file](onboarding.md#choose-a-package-file) and walks reverse dependencies across the
 loaded `TargetGraph`.
 
 - **`direct`:** the target belongs to a package with changed files.
@@ -125,7 +144,7 @@ loaded `TargetGraph`.
   target. Anneal prints the shortest deterministic dependency chain
   (`target → … → seed`) using sorted-label tie breaking.
 - **`workspace_wide`:** one or more changed files sit outside every package (for
-  example, a root-level `flake.nix` when the workspace has no root `BUILD`).
+  example, a root-level `flake.nix` when the workspace has no root package file).
   Anneal conservatively treats every target in the workspace as affected and
   lists the triggering `unowned` paths.
 

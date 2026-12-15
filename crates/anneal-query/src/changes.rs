@@ -200,7 +200,7 @@ fn parse_porcelain(text: &str) -> Vec<PathBuf> {
 
 // A workspace can be nested in a checkout, and linked worktrees have a .git
 // file. Treat even broken markers as grounds to require a successful lookup.
-fn has_git_worktree(root: &Path) -> Result<bool, ChangesError> {
+pub fn has_git_worktree(root: &Path) -> Result<bool, ChangesError> {
     if std::env::var_os("GIT_DIR").is_some() || std::env::var_os("GIT_WORK_TREE").is_some() {
         return Ok(true);
     }
@@ -247,6 +247,51 @@ pub fn tracked<'p>(
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .collect())
+}
+
+/// Prove that a working copy is a regular file from HEAD with an unchanged
+/// index. Compare raw bytes too: status can skip assume-unchanged files or
+/// report a filtered checkout as clean. Never authorize edits on that basis.
+pub fn check_committed_file(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), ChangesError> {
+    let name = path
+        .to_str()
+        .ok_or_else(|| ChangesError("non-UTF-8 path".into()))?;
+    let index = git(
+        root,
+        &[
+            "--literal-pathspecs",
+            "ls-files",
+            "--stage",
+            "-z",
+            "--",
+            name,
+        ],
+    )?;
+    let head = git(
+        root,
+        &["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", name],
+    )?;
+    let refuse = || {
+        ChangesError(format!(
+            "{name} must be a clean, tracked regular file matching HEAD and the index"
+        ))
+    };
+    let entry = head
+        .strip_suffix(&format!("\t{name}\0"))
+        .ok_or_else(refuse)?;
+    let (mode, oid) = entry.split_once(" blob ").ok_or_else(refuse)?;
+    if !matches!(mode, "100644" | "100755") || index != format!("{mode} {oid} 0\t{name}\0") {
+        return Err(refuse());
+    }
+    let blob = Command::new("git")
+        .current_dir(root)
+        .args(["cat-file", "blob", oid])
+        .output()
+        .map_err(|e| ChangesError(format!("reading committed file {name}: {e}")))?;
+    if !blob.status.success() || blob.stdout != bytes {
+        return Err(refuse());
+    }
+    Ok(())
 }
 
 /// Whether git's ignore rules cover `path` (true = ignored). This advisory

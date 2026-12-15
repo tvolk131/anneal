@@ -29,6 +29,23 @@ A quick pass covers only the selected steps. Run ordinary verification before
 handing off. A clean working tree returns success with no actions and leaves
 the previous run available.
 
+## Native follow-up
+
+A pass covers the selected graph actions. For example, a custom Python
+check might compare generated version files without exercising the
+protocol that uses them. In partially configured projects, look below
+the result for suggestions such as `(cd python/ipywidgets && pytest)`.
+Review these commands and run them in the project's own dependency
+environment. [Refresh generated inputs](materialize.md) first if the
+project declares them.
+
+Anneal uses manifest and test layout clues to suggest commands. It
+cannot determine what arbitrary custom checks cover, so suggestions can
+overlap existing checks or miss required suites. Discovery never runs
+these commands. Suggestions are separate from the action counts, pass
+status and exit code. See [plan](plan.md#partially-configured-projects)
+for the structured output.
+
 ## Investigate a failure
 
 ```sh
@@ -112,7 +129,9 @@ anneal tests-for api/crates/core/src/lib.rs
 ```
 
 Owners are package-level. A declared generated route can identify the producer
-even when a file has never been materialized. `tests-for` lists conservative
+even when a file has never been materialized. For explicit mappings see
+`generated_inputs` in JSON for declared source paths and the commands to
+[check or refresh generated files](materialize.md). `tests-for` lists conservative
 downstream test targets and, when available, focused Cargo commands. These are
 static suggestions. They do not measure test coverage. Use the `argv` arrays
 directly or quote bracketed labels in a shell.

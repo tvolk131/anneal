@@ -1205,3 +1205,241 @@ fn native_coverage_falls_back_on_bad_or_excessive_data_and_ignores_links() {
             .success()
     );
 }
+
+#[test]
+fn partial_adoption_plan_surfaces_fastapi_native_commands_by_scope() {
+    let repo = init_repo();
+    let root = repo.path();
+    write_file(
+        root,
+        "backend/pyproject.toml",
+        "[project]\nname = \"app\"\n[dependency-groups]\ndev = [\"pytest>=8.0\"]\n",
+    );
+    write_file(
+        root,
+        "backend/uv.lock",
+        "[[package]]\nname = \"fastapi\"\nsource = { registry = \"https://pypi.org/simple\" }\n",
+    );
+    write_file(root, "backend/app/models.py", "class Item: pass\n");
+    write_file(root, "backend/tests/test_models.py", "def test_m(): pass\n");
+    write_file(
+        root,
+        "backend/BUILD",
+        r#"genrule(name="schema", srcs=["app/models.py"], outs=["schema.json"], cmd="echo '{}' > $(OUTS)")
+command_test(name="schema_check", deps=["//backend:schema"], cmd="true")
+"#,
+    );
+    write_file(
+        root,
+        "frontend/package.json",
+        r#"{"name":"frontend","scripts":{"dev":"vite","build":"tsc -b && vite build","prebuild":"touch RAN"}}"#,
+    );
+    write_file(root, "frontend/package-lock.json", "{}");
+    write_file(root, "frontend/src/App.tsx", "export const App = 1;\n");
+    write_file(
+        root,
+        "frontend/BUILD",
+        r#"command_test(name="client_check", srcs=["src/App.tsx"], deps=["//backend:schema"], cmd="true")
+"#,
+    );
+    git_ok(root, &["add", "."]);
+    git_ok(root, &["commit", "-qm", "initial"]);
+
+    // Clean tree plan shows full-scope uncovered native projects.
+    let clean = ok_json(root, &["plan", "--json"]);
+    let clean_native = clean["native"].as_array().unwrap();
+    assert_eq!(clean_native.len(), 2, "{clean}");
+    assert_eq!(clean_native[0]["scope"], "full");
+    assert_eq!(clean_native[0]["manifest"], "backend/pyproject.toml");
+    assert_eq!(clean_native[1]["manifest"], "frontend/package.json");
+    assert_eq!(
+        clean_native[1]["tests"][0]["command"],
+        "(cd frontend && npm run build)"
+    );
+
+    // Editing only frontend surfaces only frontend's native command alongside managed plan.
+    write_file(root, "frontend/src/App.tsx", "export const App = 2;\n");
+    let fe_plan = ok_json(root, &["plan", "--json"]);
+    assert_eq!(
+        strings(&fe_plan["targets"]),
+        vec!["//frontend:client_check"]
+    );
+    let fe_native = fe_plan["native"].as_array().unwrap();
+    assert_eq!(fe_native.len(), 1, "{fe_plan}");
+    assert_eq!(fe_native[0]["manifest"], "frontend/package.json");
+    assert_eq!(fe_native[0]["scope"], "affected");
+    let fe_human = ok(root, &["plan"]);
+    assert!(
+        fe_human.contains("anneal test //frontend:client_check"),
+        "{fe_human}"
+    );
+    assert!(
+        fe_human.contains("(cd frontend && npm run build)"),
+        "{fe_human}"
+    );
+    assert!(
+        fe_human.contains("unless covered by custom checks"),
+        "{fe_human}"
+    );
+    git_ok(root, &["checkout", "--", "frontend/src/App.tsx"]);
+
+    // Editing backend affects //frontend:client_check transitively, so both appear.
+    write_file(root, "backend/app/models.py", "class Item: x = 1\n");
+    let be_plan = ok_json(root, &["plan", "--json"]);
+    let be_native = be_plan["native"].as_array().unwrap();
+    assert_eq!(be_native.len(), 2, "{be_plan}");
+    assert_eq!(be_native[0]["manifest"], "backend/pyproject.toml");
+    assert_eq!(
+        be_native[0]["tests"][0]["command"],
+        "(cd backend && pytest)"
+    );
+    assert_eq!(
+        be_native[0]["tests"][1]["command"],
+        "(cd backend && pytest tests/test_models.py)"
+    );
+    assert_eq!(be_native[1]["manifest"], "frontend/package.json");
+
+    assert!(!root.join("frontend/RAN").exists());
+    assert!(!root.join(".anneal").exists());
+}
+
+#[test]
+fn managed_workspace_coverage_suppresses_duplicate_native_commands_in_plan() {
+    let repo = init_repo();
+    let root = repo.path();
+    write_file(root, "rust/BUILD", "cargo_workspace(name = \"rust\")\n");
+    write_file(
+        root,
+        "rust/Cargo.toml",
+        "[package]\nname = \"rust\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(root, "rust/src/lib.rs", "pub fn ok() {}\n");
+
+    write_file(
+        root,
+        "py/BUILD",
+        "python_workspace(name = \"py\", srcs = [\"app.py\"], test = [\"pytest\"])\n",
+    );
+    write_file(
+        root,
+        "py/pyproject.toml",
+        "[project]\nname = \"py\"\n[tool.pytest.ini_options]\n",
+    );
+    write_file(root, "py/app.py", "x = 1\n");
+
+    write_file(
+        root,
+        "web/BUILD",
+        "pnpm_workspace(name = \"web\", scripts = {\"test\": {\"kind\": \"test\"}, \"typecheck\": {\"kind\": \"build\"}, \"build\": {\"kind\": \"build\", \"output_dirs\": [\"dist\"]}})\n",
+    );
+    write_file(
+        root,
+        "web/package.json",
+        r#"{"name":"web","packageManager":"pnpm@9.12.3","scripts":{"test":"vitest","typecheck":"tsc --noEmit","build":"vite build"}}"#,
+    );
+    write_file(root, "web/pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+    write_file(root, "web/src/index.ts", "export const a = 1;\n");
+
+    git_ok(root, &["add", "."]);
+    git_ok(root, &["commit", "-qm", "initial"]);
+
+    // All three workspaces have genuine managed test coverage -> stay quiet.
+    assert!(ok_json(root, &["plan", "--json"]).get("native").is_none());
+    assert!(!ok(root, &["plan"]).contains("Native project commands"));
+
+    write_file(root, "rust/src/lib.rs", "pub fn ok() { let _ = 1; }\n");
+    write_file(root, "py/app.py", "x = 2\n");
+    write_file(root, "web/src/index.ts", "export const a = 2;\n");
+    assert!(ok_json(root, &["plan", "--json"]).get("native").is_none());
+
+    // A managed test does not cover a separate typecheck script.
+    write_file(
+        root,
+        "web/BUILD",
+        r#"pnpm_workspace(name="web", scripts={"test": {"kind":"test"}})"#,
+    );
+    let plan = ok_json(root, &["plan", "--json"]);
+    assert_eq!(
+        plan["native"][0]["tests"][0]["command"],
+        "(cd web && pnpm run typecheck)"
+    );
+
+    // Dropping managed test coverage from py and web surfaces only uncovered commands.
+    write_file(
+        root,
+        "py/BUILD",
+        "python_workspace(name = \"py\", srcs = [\"app.py\"], wheel = \"py-0.1.0-py3-none-any.whl\")\n",
+    );
+    write_file(
+        root,
+        "web/BUILD",
+        "pnpm_workspace(name = \"web\", scripts = {\"typecheck\": {\"kind\": \"build\"}})\n",
+    );
+    let partial = ok_json(root, &["plan", "--json"]);
+    let native = partial["native"].as_array().unwrap();
+    assert_eq!(native.len(), 2, "{partial}");
+    assert_eq!(native[0]["manifest"], "py/pyproject.toml");
+    assert_eq!(native[0]["tests"][0]["command"], "(cd py && pytest)");
+    assert_eq!(native[1]["manifest"], "web/package.json");
+    let web_cmds: Vec<&str> = native[1]["tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["command"].as_str().unwrap())
+        .collect();
+    assert!(web_cmds.iter().any(|c| c.contains("pnpm run test")));
+    assert!(!web_cmds.iter().any(|c| c.contains("typecheck")));
+    assert!(!root.join(".anneal").exists());
+}
+
+#[test]
+fn setuptools_nested_tests_are_visible_beside_custom_checks() {
+    let repo = init_repo();
+    let root = repo.path();
+    write_file(
+        root,
+        "python/widgets/BUILD.anneal",
+        r#"command_test(name = "drift", cmd = "true")"#,
+    );
+    write_file(
+        root,
+        "python/widgets/pyproject.toml",
+        "[build-system]\nbuild-backend='setuptools.build_meta'\n",
+    );
+    write_file(
+        root,
+        "python/widgets/setup.cfg",
+        "[options.extras_require]\ntest =\n  pytest-cov\n  pytest>=3.6.0\n",
+    );
+    write_file(
+        root,
+        "python/widgets/widgets/tests/test_widget.py",
+        "def test_peer(): pass\n",
+    );
+    write_file(
+        root,
+        "python/widgets/widgets/widget.py",
+        "VERSION = '2.1'\n",
+    );
+    git_ok(root, &["add", "."]);
+    git_ok(root, &["commit", "-qm", "initial"]);
+    write_file(
+        root,
+        "python/widgets/widgets/widget.py",
+        "VERSION = '2.2'\n",
+    );
+    let plan = ok_json(root, &["plan", "--json"]);
+    assert_eq!(plan["targets"][0], "//python/widgets:drift");
+    let tests = &plan["native"][0]["tests"];
+    assert_eq!(tests[0]["command"], "(cd python/widgets && pytest)");
+    assert_eq!(
+        tests[1]["command"],
+        "(cd python/widgets && pytest widgets/tests/test_widget.py)"
+    );
+    write_file(
+        root,
+        "python/widgets/setup.cfg",
+        "[options.extras_require]\ntest = pytest-cov\n",
+    );
+    assert!(ok_json(root, &["plan", "--json"]).get("native").is_none());
+}

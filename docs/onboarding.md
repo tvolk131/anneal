@@ -50,9 +50,11 @@ anneal verify //api:service
 sharing its BUILD file. Use `.` for the root. This can create the root
 `anneal.toml` and the selected BUILD file. It leaves sibling directories
 alone and rejects nested workspace members without a starter of their own.
-Toolchain pinning is a separate workspace-wide operation. Once targets
-exist, discovery and planning use the declared graph for the workspace.
-Add remaining packages explicitly when ready.
+Toolchain pinning is a separate workspace-wide operation. After adoption,
+the graph determines which actions Anneal runs. `plan` and `verify` can
+still suggest [native commands](verify.md#native-follow-up) for projects
+with custom or incomplete coverage. If native tools consume generated
+files, [configure `anneal setup`](materialize.md) for fresh checkouts.
 
 Proposed labels describe what initialization can write. Review lockfiles,
 test scripts, and toolchain pins before verifying. Managed verification
@@ -60,6 +62,33 @@ runs the declared actions with sandboxing, stores run history and can reuse
 eligible results. Compare the cache counts from two verification runs.
 For details about a specific build, run `anneal build //api:service` and
 then [`anneal explain --trust //api:service`](explain.md).
+
+## Choose a package file
+
+Each package can use either `BUILD` or `BUILD.anneal`. Use one regular
+file with that exact spelling per directory. Both names can appear in
+different packages in the same workspace. Labels stay the same.
+
+On a case-insensitive filesystem, `BUILD` and `build/` occupy the same
+path. A Git ignore rule for `build` can also hide the declaration.
+`anneal init --dry-run` checks for common collisions, including CMake
+projects, existing build directories and ignore rules. It can propose
+`BUILD.anneal` for starter targets. It leaves existing files in place.
+For a package that already uses a tracked `BUILD`, the following migration
+keeps CMake's conventional output directory available.
+
+```sh
+git mv BUILD BUILD.anneal
+anneal describe
+cmake -S . -B build
+```
+
+Check any explicit references in scripts, ignore rules and CI paths.
+For example, `/build/` can ignore the CMake output directory. Remove any
+old `!BUILD` exception that also unignores that directory on your filesystem.
+Workspace discovery skips nested directories containing a regular
+`CMakeCache.txt`.
+CMake projects still need their own build declarations and dependencies.
 
 ## Quick start
 
@@ -83,7 +112,7 @@ anneal check //...
 anneal test //...
 ```
 
-`anneal init` never overwrites an existing `BUILD`, `anneal.toml`, or symlink, and never edits `.gitignore` (it prints a reminder if `.anneal/` is not listed). Re-running `anneal init` skips any file that already exists. The optional `--pin-toolchains` step updates toolchain entries in a regular `anneal.toml` and refuses a symlink at that path.
+`anneal init` never overwrites an existing `BUILD`, `BUILD.anneal`, `anneal.toml`, or symlink, and never edits `.gitignore` (it prints a reminder if `.anneal/` is not listed). Re-running `anneal init` skips any file that already exists. The optional `--pin-toolchains` step updates toolchain entries in a regular `anneal.toml` and refuses a symlink at that path.
 
 ## What `anneal init` scaffolds
 

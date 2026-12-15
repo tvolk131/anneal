@@ -25,6 +25,9 @@ pub struct TargetDecl {
 #[derive(Debug, Default)]
 pub struct TargetGraph {
     targets: BTreeMap<Label, TargetDecl>,
+    /// Workspace-relative build file path per loaded package (e.g. `"BUILD"`,
+    /// `"BUILD.anneal"`, `"app/BUILD"`, or `"app/BUILD.anneal"`).
+    build_files: BTreeMap<String, String>,
 }
 
 impl TargetGraph {
@@ -36,6 +39,11 @@ impl TargetGraph {
     /// Iterate all targets, in label order.
     pub fn targets(&self) -> impl Iterator<Item = &TargetDecl> + '_ {
         self.targets.values()
+    }
+
+    /// Workspace-relative build file path recorded for `package`, if loaded.
+    pub fn build_file(&self, package: &str) -> Option<&str> {
+        self.build_files.get(package).map(String::as_str)
     }
 
     pub fn len(&self) -> usize {
@@ -50,9 +58,13 @@ impl TargetGraph {
         self.targets.insert(decl.label.clone(), decl);
     }
 
-    /// Consume the graph, yielding its targets. Used by the workspace loader to merge
-    /// per-package graphs into one transitive-closure graph.
-    pub(crate) fn into_decls(self) -> impl Iterator<Item = TargetDecl> {
-        self.targets.into_values()
+    pub(crate) fn record_build_file(&mut self, package: String, path: String) {
+        self.build_files.insert(package, path);
+    }
+
+    /// Merge another graph's targets and package build-file metadata into `self`.
+    pub(crate) fn merge(&mut self, other: TargetGraph) {
+        self.build_files.extend(other.build_files);
+        self.targets.extend(other.targets);
     }
 }

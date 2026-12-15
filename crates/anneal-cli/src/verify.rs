@@ -122,7 +122,7 @@ impl Scope {
             }
             if !files.is_empty() && affected.targets.is_empty() {
                 return Err(
-                    "changed files have no verification targets. Check BUILD declarations or use `anneal plan` for native test suggestions".into(),
+                    "changed files have no verification targets. Check BUILD or BUILD.anneal declarations or use `anneal plan` for native test suggestions".into(),
                 );
             }
             scope.changed = files;
@@ -323,7 +323,7 @@ pub fn run(
         journal.check_baseline(&configuration)?
     }
     journal.snapshot = crate::freshness::capture(root);
-    let scope = match request {
+    let (scope, graph) = match request {
         Request::Retry => {
             let retry = journal.retry(&configuration)?;
             exec = exec.rerun_tests();
@@ -356,7 +356,7 @@ pub fn run(
             if !demand.empty.is_empty() {
                 return Err("a failed step no longer exists. Run anneal verify again".into());
             }
-            scope
+            (scope, None)
         }
         other => {
             let baseline = matches!(other, Request::Baseline);
@@ -373,7 +373,7 @@ pub fn run(
                 scope.mode = "baseline";
             }
             demand.collect(&graph, &scope.steps, root, config, opts, &exec)?;
-            scope
+            (scope, Some(graph))
         }
     };
     let actions: Vec<_> = demand.actions.into_values().collect();
@@ -447,6 +447,34 @@ pub fn run(
             compare,
         )?;
     }
+    let native = if let Some(graph) = graph.as_ref().filter(|_| !scope.targets.is_empty()) {
+        let packages: BTreeSet<std::path::PathBuf> = scope
+            .targets
+            .iter()
+            .filter_map(|t| Label::parse(t).ok())
+            .map(|l| std::path::PathBuf::from(l.package()))
+            .collect();
+        let partial_scope =
+            if matches!(scope.mode, "full" | "baseline") || scope.selection == "//..." {
+                crate::native::PartialScope::Full
+            } else if scope.changed.is_empty() {
+                crate::native::PartialScope::Focused {
+                    packages: &packages,
+                }
+            } else {
+                crate::native::PartialScope::Affected {
+                    changed: &scope.changed,
+                    packages: &packages,
+                    quick: scope.mode == "quick",
+                }
+            };
+        crate::native::discover_partial(root, graph, partial_scope)
+    } else {
+        Vec::new()
+    };
+    if !native.is_empty() {
+        report["native"] = json!(native);
+    }
     if opts.json {
         if let Some(rows) = report["actions"].as_array_mut() {
             for row in rows {
@@ -475,7 +503,7 @@ pub fn run(
         if opts.verbose {
             pipeline::print_phase_timings(&exec.take_timings(), frontend)
         }
-        print(&scope, &report, opts.verbose);
+        print(&scope, &report, &native, opts.verbose);
     }
     Ok(i32::from(report["ok"] != true))
 }
@@ -484,7 +512,7 @@ fn tail(s: &str) -> &str {
     &s[s.ceil_char_boundary(s.len().saturating_sub(4096))..]
 }
 
-fn print(scope: &Scope, report: &Value, verbose: bool) {
+fn print(scope: &Scope, report: &Value, native: &[crate::native::Project], verbose: bool) {
     for warning in report["warnings"].as_array().unwrap() {
         println!("  warning: {}", warning["message"].as_str().unwrap());
     }
@@ -551,4 +579,5 @@ fn print(scope: &Scope, report: &Value, verbose: bool) {
     if report["ok"] != true {
         println!("Retry failed steps with anneal retry.")
     }
+    crate::native::print_partial(native);
 }

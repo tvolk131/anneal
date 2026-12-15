@@ -85,7 +85,7 @@ pub fn run(
         None => match anneal_loader::load_workspace(root, &anneal_rules::builtin_rules()) {
             Ok(graph) if !graph.is_empty() => Some(graph.len()),
             Ok(_) => {
-                issues.push("No targets found. Review detection with `anneal init --dry-run` or use `anneal rules` to define a BUILD target manually.".into());
+                issues.push("No targets found. Review detection with `anneal init --dry-run` or use `anneal rules` to define targets in BUILD or BUILD.anneal.".into());
                 Some(0)
             }
             Err(e) => {

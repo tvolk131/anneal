@@ -4,3 +4,10 @@
 # inside `nix develop` or CI). Without Nix, run with `--host-toolchains` or pin
 # toolchains here via `anneal toolchain pin`.
 [toolchains]
+
+# Prepare both projects before running native tools in a fresh checkout.
+[[materialize]]
+target = "//api:api"
+
+[[materialize]]
+target = "//web:web"

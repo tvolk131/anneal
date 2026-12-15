@@ -90,6 +90,35 @@ state stay separate.
   single-target build. [Inspect the saved decision](explain.md) later
   with `anneal explain //:anneal --trust`.
 
+## Prepare native checks in a fresh worktree
+
+If the project declares [generated copies](materialize.md), use
+`anneal materialize --check` on consumers with tracked files **before**
+refreshing them. This detects drift in the committed copies. Use
+`anneal setup` on consumers with ignored files before
+starting native services or exporting an API schema. A successful sandbox
+build can leave those files absent from the worktree.
+
+For example, the [FastAPI study](benchmarks/agent-polyglot.md) used
+`//backend:bundle` and `//frontend:bundle` for generated constants.
+With both configured as ignored copies, the following job can check
+the public client in a clean checkout. Prepare the project's Python
+environment, application settings and npm dependencies first.
+
+```sh
+set -e
+anneal setup
+(cd backend && python -c 'import app.main, json; print(json.dumps(app.main.app.openapi()))' > ../frontend/openapi.json)
+(cd frontend && npm run generate-client && node_modules/.bin/biome format --write src/client)
+git diff --exit-code -- frontend/src/client
+(cd frontend && npm run build)
+```
+
+Use the public deployment settings for this example to exclude local-only
+routes. Run the project's database and browser suites with their required
+services. Keep the results of native jobs separate from Anneal's
+[verification record](verify.md#native-follow-up).
+
 ## Use affected tests in CI
 
 Fetch the base branch and enough history for a merge base. For Actions, use

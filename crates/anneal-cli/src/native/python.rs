@@ -73,7 +73,7 @@ pub(super) fn suggest(
         let mut argv = vec!["pytest".to_owned()];
         argv.extend(paths);
         return vec![
-            Test::new(argv, "pytest files selected using coverage.json"),
+            Test::new(argv, "pytest files selected using coverage.json").with_scope("focused"),
             full(),
         ];
     }
@@ -168,10 +168,53 @@ fn detect_pytest(dir: &Path, doc: &Value) -> Option<(&'static str, Vec<String>)>
         "pyproject.toml [tool.uv]"
     } else if g(&["tool", "hatch", "envs"]).is_some_and(|v| sub(v, &arr)) {
         "pyproject.toml [tool.hatch]"
+    } else if let Some(ev) = setup_cfg_pytest(dir, req) {
+        ev
     } else {
-        return None;
+        [
+            "pytest.ini",
+            "conftest.py",
+            "tests/conftest.py",
+            "test/conftest.py",
+        ]
+        .into_iter()
+        .find(|p| walk(dir, p, Some(false)))?
     };
     Some((ev, Vec::new()))
+}
+
+// Setuptools projects can keep only their build backend in pyproject.toml.
+// Look for an explicit runner declaration without importing setup.py.
+fn setup_cfg_pytest(dir: &Path, is_pytest: impl Fn(&str) -> bool) -> Option<&'static str> {
+    if !walk(dir, "setup.cfg", Some(false)) {
+        return None;
+    }
+    let contents = read_lim(&dir.join("setup.cfg"), 256 * 1024)?;
+    let mut extras = false;
+    for line in contents.lines().map(str::trim) {
+        if line.starts_with('[') {
+            if line.eq_ignore_ascii_case("[tool:pytest]") {
+                return Some("setup.cfg [tool:pytest]");
+            }
+            extras = line.eq_ignore_ascii_case("[options.extras_require]");
+        } else if extras && !line.starts_with(['#', ';']) {
+            let value = match line.split_once('=') {
+                Some((key, value))
+                    if key
+                        .trim()
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) =>
+                {
+                    value
+                }
+                _ => line,
+            };
+            if is_pytest(value) {
+                return Some("setup.cfg [options.extras_require]");
+            }
+        }
+    }
+    None
 }
 
 fn detect_unittest(dir: &Path) -> Option<(Option<&'static str>, Vec<String>)> {
@@ -475,7 +518,8 @@ fn match_source(src: &str, tests: &[String], pt: bool) -> Vec<String> {
 
 fn full_cmd(pytest: bool, evidence: &str, start: Option<&str>) -> Test {
     if pytest {
-        return Test::new(vec!["pytest".into()], &format!("pytest suite ({evidence})"));
+        return Test::new(vec!["pytest".into()], &format!("pytest suite ({evidence})"))
+            .with_scope("full");
     }
     let mut argv = vec![
         "python3".into(),
@@ -486,7 +530,7 @@ fn full_cmd(pytest: bool, evidence: &str, start: Option<&str>) -> Test {
     if let Some(dir) = start {
         argv.extend(["-s".into(), dir.to_owned()]);
     }
-    Test::new(argv, "unittest discovery based on test imports")
+    Test::new(argv, "unittest discovery based on test imports").with_scope("full")
 }
 
 fn target_cmd(
@@ -537,7 +581,7 @@ fn target_cmd(
             ss.join(", ")
         ),
     };
-    let mut test = Test::new(argv, &reason);
+    let mut test = Test::new(argv, &reason).with_scope("focused");
     test.heuristic = srcs.is_some();
     Some(test)
 }

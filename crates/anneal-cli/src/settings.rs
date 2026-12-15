@@ -287,7 +287,7 @@ fn days(s: &Setting<String>) -> Option<String> {
         .map(|v| v.strip_suffix('d').unwrap_or(v).to_owned())
 }
 
-fn read(path: &Path) -> Result<toml::Table, String> {
+pub(crate) fn read(path: &Path) -> Result<toml::Table, String> {
     match fs::read_to_string(path) {
         Ok(text) => {
             toml::from_str(&text).map_err(|e| format!("{}: {}", path.display(), e.message()))

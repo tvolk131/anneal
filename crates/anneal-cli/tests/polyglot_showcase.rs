@@ -311,9 +311,10 @@ fn polyglot_showcase_builds_tests_runs_materializes_and_early_cutoffs() {
     assert!(!mat_cfg.exists() && !mat_ts.exists());
 
     assert_ok(
-        &anneal(root, &["materialize", "//web:web"]),
-        "materialize //web:web",
+        &anneal(root, &["setup"]),
+        "refresh native copies for both configured consumers",
     );
+    assert!(mat_api_cfg.is_file());
     assert!(mat_cfg.is_file(), "expected materialized app-config.json");
     assert!(mat_ts.is_file(), "expected materialized api-types.ts");
     assert!(fs::read_to_string(&mat_ts)
@@ -321,12 +322,13 @@ fn polyglot_showcase_builds_tests_runs_materializes_and_early_cutoffs() {
         .contains("export interface HealthResponse"));
 
     assert_ok(
-        &anneal(root, &["materialize", "--check", "//web:web"]),
-        "materialize --check //web:web",
+        &anneal(root, &["setup", "--check"]),
+        "check both configured consumers",
     );
     assert_ok(
-        &anneal(root, &["materialize", "--clean", "//web:web"]),
-        "materialize --clean //web:web",
+        &anneal(root, &["materialize", "--clean"]),
+        "clean both configured consumers",
     );
+    assert!(!mat_api_cfg.exists());
     assert!(!mat_cfg.exists() && !mat_ts.exists());
 }

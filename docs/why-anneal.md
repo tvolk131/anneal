@@ -135,8 +135,9 @@ anneal materialize //path/to/package:consumer --list
 anneal materialize //path/to/package:consumer --clean
 ```
 
-Materialization is not automatic staged analysis: if a generated manifest must reshape
-Anneal's own target graph, the current workflow requires an explicit materialize-and-rerun step.
+Use [configured refresh](materialize.md) for multi-project setup and
+checked-in generated copies. For generated Cargo or pnpm manifests that
+reshape analysis, use [stage](stage.md) before the next build.
 
 ## Reuse has two layers
 

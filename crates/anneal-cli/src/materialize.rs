@@ -1,6 +1,18 @@
 //! Export generated files for native tools. Materialize mirrors routed inputs,
 //! while stage publishes a producer's manifests for the next analysis.
 
+mod refresh;
+mod setup;
+pub(crate) use refresh::{configured, entries, Entry};
+pub(crate) use setup::setup;
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Write { force: bool },
+    Check,
+    Setup { check: bool },
+}
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -22,6 +34,35 @@ pub fn apply(
     root: &Path,
     opts: &ExecOptions,
 ) -> Result<i32, String> {
+    // An ordinary write never opts into tracked replacement. A targeted
+    // check should enforce the same declared set as a workspace check.
+    let tracked = if check {
+        entries(root)?
+            .into_iter()
+            .find(|e| e.target == target)
+            .map(|e| e.tracked)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mode = if check {
+        Mode::Check
+    } else {
+        Mode::Write { force }
+    };
+    apply_inner(target, mode, &tracked, config, root, opts)
+}
+
+fn apply_inner(
+    target: &str,
+    mode: Mode,
+    tracked: &[PathBuf],
+    config: &Configuration,
+    root: &Path,
+    opts: &ExecOptions,
+) -> Result<i32, String> {
+    let check = matches!(mode, Mode::Check | Mode::Setup { check: true });
+    let force = matches!(mode, Mode::Write { force: true });
     let pipeline = analyze_target(target, config, root, opts)?;
     let label = &pipeline.label;
 
@@ -36,7 +77,7 @@ pub fn apply(
         .graph
         .routed_data(label)
         .ok_or_else(|| format!("{label} was not analyzed"))?;
-    if routed.is_empty() {
+    if routed.is_empty() && tracked.is_empty() {
         println!("{label} routes no generated files — nothing to materialize");
         return Ok(0);
     }
@@ -44,7 +85,7 @@ pub fn apply(
     let Some(files) = run_producers("materialize", &pipeline, routed)? else {
         return Ok(1);
     };
-    if files.is_empty() {
+    if files.is_empty() && tracked.is_empty() {
         println!("{label}'s routed data is all source-backed — already in the tree");
         return Ok(0);
     }
@@ -52,12 +93,22 @@ pub fn apply(
     let local_root = pipeline.exec.store().local_root();
     let staged = stage_store(local_root, root)?.paths();
     for (path, _) in &files {
+        validate_destination(path)?;
+        if tracked.is_empty() {
+            destination_exists(root, path, "materialize")?;
+        }
         if staged.contains(path) {
             return Err(format!("{} is owned by anneal stage", path.display()));
         }
     }
+    if matches!(mode, Mode::Setup { .. }) {
+        setup::require_ignored(root, &files)?;
+    }
     let mut store = MaterializeStore::open(local_root, root)
         .map_err(|e| format!("reading materialize manifest: {e}"))?;
+    if !tracked.is_empty() {
+        return refresh::tracked(root, &pipeline.exec, &store, tracked, &files, check);
+    }
     let owner = label.to_string();
 
     if check {
@@ -67,36 +118,46 @@ pub fn apply(
         return Ok(print_check(report));
     }
 
-    if !force {
-        check_materialize_tracking(root, &store, Some(&owner), &files)?;
-    }
+    check_destinations(root, &store, Some(&owner), &files, force)?;
 
     let report = store
         .apply(&owner, &files, pipeline.exec.cas(), force)
         .map_err(|e| format!("materializing: {e}"))?;
-    Ok(print_apply(root, report))
+    let status = print_apply(root, report);
+    if status != 0 && matches!(mode, Mode::Setup { .. }) {
+        eprintln!(
+            "Save local edits first. The override `anneal materialize {label} --force` can replace or remove copies across this group."
+        );
+    }
+    Ok(status)
 }
 
 // Both apply (orphan pruning) and clean can remove previously owned paths.
 // Check those alongside any new destinations before mutating the tree.
-fn check_materialize_tracking(
+fn check_destinations(
     root: &Path,
     store: &MaterializeStore,
     owner: Option<&str>,
     files: &[(PathBuf, Digest)],
+    force: bool,
 ) -> Result<(), String> {
     let entries = store.entries();
     let mut paths: BTreeSet<_> = files.iter().map(|(path, _)| path.as_path()).collect();
     for entry in &entries {
         if owner.is_none_or(|label| label == entry.label) {
+            validate_destination(&entry.path)?;
+            destination_exists(root, &entry.path, "materialize")?;
             paths.insert(entry.path.as_path());
         }
+    }
+    if force {
+        return Ok(());
     }
     let tracked = git_tracked(root, paths.into_iter())?;
     if !tracked.is_empty() {
         return Err(format!(
             "destination(s) tracked in git: {} — generated files should be gitignored; \
-             pass --force to proceed anyway",
+             use a [[materialize]] tracked list and --refresh for committed copies, or pass --force to proceed anyway",
             join_paths(&tracked)
         ));
     }
@@ -248,7 +309,7 @@ fn preflight_stage(
         if materialized.contains(path) {
             return Err(format!("{} is owned by anneal materialize", path.display()));
         }
-        let exists = stage_destination_exists(root, path)?;
+        let exists = destination_exists(root, path, "stage")?;
         if let Some(entry) = owned.get(path) {
             let state = store
                 .tree_state(entry)
@@ -286,15 +347,22 @@ fn validate_stage_path(path: &Path) -> Result<(), String> {
             path.display()
         ));
     }
+    validate_destination(path)
+}
+
+fn validate_destination(path: &Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("empty materialization destination".into());
+    }
     for component in path.components() {
         let Component::Normal(name) = component else {
-            return Err(format!("invalid stage destination: {}", path.display()));
+            return Err(format!("invalid destination: {}", path.display()));
         };
         if name.eq_ignore_ascii_case(".git")
             || name.eq_ignore_ascii_case(".anneal")
             || name.to_string_lossy().contains(['\n', '\r'])
         {
-            return Err(format!("invalid stage destination: {}", path.display()));
+            return Err(format!("invalid destination: {}", path.display()));
         }
     }
     Ok(())
@@ -302,17 +370,20 @@ fn validate_stage_path(path: &Path) -> Result<(), String> {
 
 // Never follow a link through a destination's parent or its final component,
 // even for a missing file or an orphan that would be pruned.
-fn stage_destination_exists(root: &Path, path: &Path) -> Result<bool, String> {
+fn destination_exists(root: &Path, path: &Path, operation: &str) -> Result<bool, String> {
     let mut dest = root.to_path_buf();
     let mut components = path.components().peekable();
     while let Some(component) = components.next() {
         dest.push(component);
         match fs::symlink_metadata(&dest) {
             Ok(meta) if meta.is_symlink() => {
-                return Err(format!("stage refused symlink: {}", dest.display()))
+                return Err(format!("{operation} refused symlink: {}", dest.display()))
             }
             Ok(meta) if components.peek().is_none() && !meta.is_file() => {
-                return Err(format!("stage requires a regular file: {}", dest.display()))
+                return Err(format!(
+                    "{operation} requires a regular file: {}",
+                    dest.display()
+                ))
             }
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -361,9 +432,7 @@ pub fn clean(
         .map_err(|e| format!("acquiring workspace lock: {e}"))?;
     let mut store = MaterializeStore::open(_store.local_root().to_path_buf(), root)
         .map_err(|e| format!("reading materialize manifest: {e}"))?;
-    if !force {
-        check_materialize_tracking(root, &store, label.as_deref(), &[])?;
-    }
+    check_destinations(root, &store, label.as_deref(), &[], force)?;
     let report = store
         .clean(label.as_deref(), force)
         .map_err(|e| format!("cleaning materialized files: {e}"))?;

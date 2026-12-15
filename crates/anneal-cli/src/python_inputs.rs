@@ -3,13 +3,27 @@
 //! This is advisory. Never add the discovered paths to the action graph.
 use anneal_action::{Action, ArtifactKind};
 use anneal_core::Label;
-use anneal_loader::TargetGraph;
+use anneal_loader::{
+    build_file_rel_path, inspect_build_file, BuildFileResolution, TargetGraph, BUILD_FILE_NAME,
+};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeSet, VecDeque},
     fs,
     path::{Component, Path, PathBuf},
 };
+
+fn is_nested_package_boundary(dir: &Path) -> bool {
+    if matches!(
+        inspect_build_file(dir),
+        Ok(BuildFileResolution::Found(_) | BuildFileResolution::Ambiguous)
+    ) {
+        return true;
+    }
+    dir.join("anneal.toml")
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file())
+}
 
 fn python_file(path: &Path) -> bool {
     path.file_name().is_some_and(|s| s == "py.typed")
@@ -106,10 +120,7 @@ pub fn python(
         if absolute.canonicalize().as_ref().ok() != Some(&absolute)
             || dir.ancestors().any(|p| {
                 trees.contains(p)
-                    || (!p.as_os_str().is_empty()
-                        && ["BUILD", "anneal.toml"]
-                            .iter()
-                            .any(|n| package.join(p).join(n).exists()))
+                    || (!p.as_os_str().is_empty() && is_nested_package_boundary(&package.join(p)))
             })
         {
             continue;
@@ -165,7 +176,12 @@ pub fn python(
                 continue;
             }
             let path = Path::new(label.package()).join(&file);
-            let build = Path::new(label.package()).join("BUILD");
+            let build = graph
+                .build_file(label.package())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    PathBuf::from(build_file_rel_path(label.package(), BUILD_FILE_NAME))
+                });
             let reason = if test {
                 " matches unittest discovery but"
             } else {
@@ -195,5 +211,44 @@ mod tests {
         );
         assert_eq!(parse("-m unittest discover -p special*"), None);
         assert_eq!(parse("-m unittest test_one"), None);
+    }
+
+    #[test]
+    fn reports_build_anneal_path_respects_nested_build_anneal_and_ignores_build_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("py/src/pkg/build")).unwrap();
+        fs::create_dir_all(root.join("py/src/nested")).unwrap();
+        fs::write(
+            root.join("py/BUILD.anneal"),
+            "python_workspace(name = \"app\", srcs = [\"src/pkg/a.py\"])\n",
+        )
+        .unwrap();
+        fs::write(root.join("py/src/pkg/a.py"), "X = 1\n").unwrap();
+        // Undeclared sibling in the same package (which also has a `build/` dir).
+        fs::write(root.join("py/src/pkg/extra.py"), "Y = 2\n").unwrap();
+        // Nested package using BUILD.anneal must be excluded as a package boundary.
+        fs::write(root.join("py/src/nested/BUILD.anneal"), "").unwrap();
+        fs::write(root.join("py/src/nested/sub.py"), "Z = 3\n").unwrap();
+
+        let graph = anneal_loader::load_workspace(root, &anneal_rules::builtin_rules()).unwrap();
+        let label = Label::parse("//py:app").unwrap();
+        let action = Action::builder("py_check", ["./run"])
+            .source_input(
+                "src/pkg/a.py",
+                "src/pkg/a.py",
+                anneal_core::Digest::of(b"X = 1\n"),
+            )
+            .build();
+
+        let mut warnings = Vec::new();
+        python(root, &graph, &label, &[action], &mut warnings);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0]["path"], "py/src/pkg/extra.py");
+        let msg = warnings[0]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("py/BUILD.anneal"),
+            "expected diagnostic to cite py/BUILD.anneal, got: {msg}"
+        );
     }
 }

@@ -38,9 +38,8 @@ A self-contained, zero-network polyglot monorepo demonstrating Anneal across
 4. **Automatic early cutoff:** Editing Rust code that does not change the
    emitted `api-types.ts` digest lets `//web:web` hit cache without rebuilding
    or re-testing.
-5. **Native-tool preservation (`anneal materialize`):** Materialize generated
-   files into `api/` or `web/` so `cargo`, `rust-analyzer`, `pnpm`, and Node
-   work natively without knowing about Anneal.
+5. **Native setup** uses `anneal setup` to write ignored copies into
+   `api/` and `web/` for Cargo, rust-analyzer, pnpm and Node.
 6. **Reproducible release archive (`release/`):** `tar_pkg` remaps upstream
    files and trees into a clean FHS-style `.tar.gz` (`bin/`, `share/web/`,
    `etc/`, `types/`), preserving executable permissions on `bin/api-server`.
@@ -65,8 +64,9 @@ anneal --workspace-root examples/polyglot build //release:bundle --incremental /
 # 5. Explain every dependency path from the release bundle to the Nickel config
 anneal --workspace-root examples/polyglot why --all //release:bundle //config:app_config
 
-# 6. Materialize generated files for IDE / native tooling (and clean up afterward)
-anneal --workspace-root examples/polyglot materialize //web:web
-anneal --workspace-root examples/polyglot materialize --check //web:web
-anneal --workspace-root examples/polyglot materialize --clean //web:web
+# 6. Optional native setup. Steps 1–5 consume generated files directly.
+anneal --workspace-root examples/polyglot owners web/packages/client/generated/api-types.ts
+anneal --workspace-root examples/polyglot setup
+anneal --workspace-root examples/polyglot setup --check
+anneal --workspace-root examples/polyglot materialize --clean
 ```

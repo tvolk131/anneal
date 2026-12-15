@@ -400,3 +400,230 @@ fn lost_test_discovery_and_unconsumed_source_are_advisory() {
         .iter()
         .any(|w| w["code"] == "no_direct_input" && w["path"] == "test_lost.py"));
 }
+
+fn run_human(root: &Path, args: &[&str], exit: i32) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_anneal"))
+        .current_dir(root)
+        .env("ANNEAL_STORE_DIR", "local")
+        .env("XDG_CONFIG_HOME", root.join(".anneal/user"))
+        .env_remove("ANNEAL_REMOTE_CACHE")
+        .env_remove("ANNEAL_MACHINE_JOBS")
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(exit), "{args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn partial_adoption_fastapi_python_npm_surfaces_native_commands_by_scope() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    put(
+        root,
+        "backend/pyproject.toml",
+        "[project]\nname = \"app\"\n[dependency-groups]\ndev = [\"pytest>=8.0\"]\n",
+    );
+    put(
+        root,
+        "backend/uv.lock",
+        "[[package]]\nname = \"fastapi\"\nsource = { registry = \"https://pypi.org/simple\" }\n",
+    );
+    put(root, "backend/app/models.py", "class Item: pass\n");
+    put(
+        root,
+        "backend/app/tests/test_models.py",
+        "def test_item(): pass\n",
+    );
+    put(
+        root,
+        "backend/BUILD",
+        r#"command_test(name="schema_check", srcs=["app/models.py"], cmd="true")"#,
+    );
+    put(
+        root,
+        "frontend/package.json",
+        r#"{"name":"frontend","scripts":{"dev":"vite","build":"tsc -b && vite build","prebuild":"touch RAN"}}"#,
+    );
+    put(root, "frontend/package-lock.json", "{}");
+    put(root, "frontend/src/App.tsx", "export const App = 1;\n");
+    put(
+        root,
+        "frontend/BUILD",
+        r#"command_test(name="client_check", srcs=["src/App.tsx"], cmd="true")"#,
+    );
+    commit(root);
+
+    // Full verification surfaces both uncovered native projects without executing them.
+    let full = run(root, &["verify", "--full"], 0);
+    assert_eq!(full["ok"], true);
+    assert_eq!(full["warnings"], json!([]));
+    let native = full["native"].as_array().unwrap();
+    assert_eq!(native.len(), 2, "{full}");
+    assert_eq!(native[0]["manifest"], "backend/pyproject.toml");
+    assert_eq!(native[0]["scope"], "full");
+    assert_eq!(native[0]["tests"][0]["command"], "(cd backend && pytest)");
+    assert_eq!(native[0]["tests"][0]["kind"], "test");
+    assert_eq!(native[1]["manifest"], "frontend/package.json");
+    assert_eq!(native[1]["scope"], "full");
+    assert_eq!(
+        native[1]["tests"][0]["command"],
+        "(cd frontend && npm run build)"
+    );
+    assert_eq!(native[1]["tests"][0]["kind"], "build");
+
+    let human = run_human(root, &["verify", "--full"], 0);
+    assert!(human.contains("full scope"), "{human}");
+    assert!(human.contains("unless covered by custom checks"), "{human}");
+    assert!(human.contains("(cd backend && pytest)"), "{human}");
+    assert!(human.contains("(cd frontend && npm run build)"), "{human}");
+
+    // Focused target verification only surfaces the selected package's native project.
+    let focused = run(root, &["verify", "//backend:schema_check"], 0);
+    let focused_native = focused["native"].as_array().unwrap();
+    assert_eq!(focused_native.len(), 1, "{focused}");
+    assert_eq!(focused_native[0]["manifest"], "backend/pyproject.toml");
+    assert_eq!(focused_native[0]["scope"], "focused");
+
+    // Affected verification scopes to the edited project and surfaces focused + full tests.
+    put(
+        root,
+        "backend/app/tests/test_models.py",
+        "def test_item(): assert True\n",
+    );
+    let affected = run(root, &["verify"], 0);
+    let affected_native = affected["native"].as_array().unwrap();
+    assert_eq!(affected_native.len(), 1, "{affected}");
+    assert_eq!(affected_native[0]["manifest"], "backend/pyproject.toml");
+    assert_eq!(affected_native[0]["scope"], "affected");
+    assert_eq!(
+        affected_native[0]["tests"][0]["command"],
+        "(cd backend && pytest app/tests/test_models.py)"
+    );
+    assert_eq!(affected_native[0]["tests"][0]["scope"], "focused");
+    assert_eq!(
+        affected_native[0]["tests"][1]["command"],
+        "(cd backend && pytest)"
+    );
+    assert_eq!(affected_native[0]["tests"][1]["scope"], "full");
+
+    let quick = run(root, &["verify", "--quick"], 0);
+    assert_eq!(quick["native"][0]["scope"], "focused");
+
+    // Exit status is never altered by native suggestions when a managed check fails.
+    put(
+        root,
+        "backend/BUILD",
+        r#"command_test(name="schema_check", srcs=["app/models.py"], cmd="exit 1")"#,
+    );
+    let failed = run(root, &["verify", "//backend:schema_check"], 1);
+    assert_eq!(failed["ok"], false);
+    assert_eq!(failed["native"][0]["manifest"], "backend/pyproject.toml");
+
+    assert!(!root.join("frontend/RAN").exists());
+}
+
+#[test]
+fn partial_adoption_ipywidgets_yarn_python_avoids_workspace_member_noise() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    put(
+        root,
+        "package.json",
+        r#"{
+            "private": true,
+            "packageManager": "yarn@3.6.4",
+            "workspaces": ["packages/*"],
+            "scripts": {
+                "build": "tsc -b",
+                "test": "karma start --single-run",
+                "pretest": "touch RAN"
+            }
+        }"#,
+    );
+    put(root, "yarn.lock", "");
+    put(
+        root,
+        "packages/base/package.json",
+        r#"{"name":"@jupyter-widgets/base","scripts":{"build":"tsc -b","test":"karma start"}}"#,
+    );
+    put(
+        root,
+        "packages/controls/package.json",
+        r#"{"name":"@jupyter-widgets/controls","scripts":{"build":"tsc -b"}}"#,
+    );
+    put(
+        root,
+        "python/ipywidgets/pyproject.toml",
+        "[project]\nname = \"ipywidgets\"\n[project.optional-dependencies]\ntest = [\"pytest>=7\"]\n",
+    );
+    put(
+        root,
+        "python/ipywidgets/ipywidgets/widgets/tests/test_widget.py",
+        "def test_w(): pass\n",
+    );
+    // Unsupported or scriptless manifests should be ignored without errors or noise.
+    put(root, "misc/pyproject.toml", "[project]\nname = \"misc\"\n");
+    put(root, "native_c/CMakeLists.txt", "project(demo)\n");
+    put(
+        root,
+        "BUILD",
+        r#"command_test(name="version_check", cmd="true")"#,
+    );
+    commit(root);
+
+    let full = run(root, &["verify", "--full"], 0);
+    let native = full["native"].as_array().unwrap();
+    assert_eq!(native.len(), 2, "{full}");
+    assert_eq!(native[0]["manifest"], "package.json");
+    assert_eq!(native[0]["tests"][0]["command"], "yarn run test");
+    assert_eq!(native[0]["tests"][1]["command"], "yarn run build");
+    assert_eq!(native[1]["manifest"], "python/ipywidgets/pyproject.toml");
+    assert_eq!(
+        native[1]["tests"][0]["command"],
+        "(cd python/ipywidgets && pytest)"
+    );
+    assert!(!root.join("RAN").exists());
+
+    // Clean affected verify runs nothing and stays quiet.
+    let clean = run(root, &["verify"], 0);
+    assert!(clean.get("native").is_none(), "{clean}");
+
+    // Some Yarn roots have a build script and keep tests in member packages.
+    put(
+        root,
+        "package.json",
+        r#"{"workspaces":["packages/*"],"scripts":{"build":"tsc -b"}}"#,
+    );
+    let report = run(root, &["verify", "--full"], 0);
+    let commands = &report["native"][1]["tests"];
+    assert_eq!(commands.as_array().unwrap().len(), 1);
+    assert_eq!(
+        commands[0]["command"],
+        "(cd packages/base && yarn run test)"
+    );
+}
+
+#[test]
+fn managed_repos_without_gaps_stay_quiet_in_verify() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    put(root, "BUILD", "cargo_workspace(name='app')\n");
+    put(
+        root,
+        "Cargo.toml",
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    put(
+        root,
+        "Cargo.lock",
+        "version = 4\n[[package]]\nname = 'app'\nversion = '0.1.0'\n",
+    );
+    put(root, "src/lib.rs", "#[test] fn ok() {}\n");
+    commit(root);
+
+    let report = run(root, &["verify", "--full"], 0);
+    assert!(report.get("native").is_none(), "{report}");
+    let human = run_human(root, &["verify", "--full"], 0);
+    assert!(!human.contains("Native project commands"), "{human}");
+}

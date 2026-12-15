@@ -21,6 +21,8 @@ const MAX_HUMAN_REASON_FILES: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct PlanReport {
+    #[serde(skip)]
+    unconfigured: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     native: Vec<crate::native::Project>,
     version: u32,
@@ -151,12 +153,14 @@ fn build_plan(root: &Path, base: Option<&str>, since: Option<&str>) -> Result<Pl
     let changed_files: Vec<String> = changed.iter().map(|p| normalize_path(p)).collect();
 
     let graph = load_workspace(root, &builtin_rules()).map_err(|e| e.to_string())?;
+    let unconfigured = graph.is_empty();
     if changed.is_empty() {
         return Ok(PlanReport {
-            native: if graph.is_empty() {
+            unconfigured,
+            native: if unconfigured {
                 crate::native::discover(root, &[])
             } else {
-                Vec::new()
+                crate::native::discover_partial(root, &graph, crate::native::PartialScope::Full)
             },
             version: 1,
             ok: true,
@@ -229,13 +233,27 @@ fn build_plan(root: &Path, base: Option<&str>, since: Option<&str>) -> Result<Pl
     }
 
     let suggestions = build_suggestions(&candidates, base, result.workspace_wide);
+    let native = if unconfigured {
+        crate::native::discover(root, &changed)
+    } else {
+        let packages: BTreeSet<PathBuf> = affected_set
+            .iter()
+            .map(|l| PathBuf::from(l.package()))
+            .collect();
+        crate::native::discover_partial(
+            root,
+            &graph,
+            crate::native::PartialScope::Affected {
+                changed: &changed,
+                packages: &packages,
+                quick: false,
+            },
+        )
+    };
 
     Ok(PlanReport {
-        native: if graph.is_empty() {
-            crate::native::discover(root, &changed)
-        } else {
-            Vec::new()
-        },
+        unconfigured,
+        native,
         version: 1,
         ok: true,
         mode,
@@ -651,7 +669,11 @@ fn print_human(report: &PlanReport) {
 
     if report.changed_files.is_empty() {
         println!("plan ({scope}) — no changes");
-        crate::native::print(&report.native);
+        if report.unconfigured {
+            crate::native::print(&report.native);
+        } else {
+            crate::native::print_partial(&report.native);
+        }
         return;
     }
 
@@ -667,7 +689,7 @@ fn print_human(report: &PlanReport) {
         );
     }
 
-    if !report.native.is_empty() {
+    if report.unconfigured && !report.native.is_empty() {
         crate::native::print(&report.native);
         return;
     }
@@ -727,6 +749,9 @@ fn print_human(report: &PlanReport) {
                 s.reason
             );
         }
+    }
+    if !report.unconfigured {
+        crate::native::print_partial(&report.native);
     }
 }
 

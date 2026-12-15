@@ -72,6 +72,11 @@ struct GeneratedRoute {
     producer: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     producer_kind: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    declared_sources: Vec<String>,
+    check: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refresh: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -236,6 +241,7 @@ fn build_describe(root: &Path, subject: Option<&str>) -> Result<DescribeReport, 
 
     let mut targets = Vec::with_capacity(selected.len());
     let mut descriptions = Vec::with_capacity(selected.len());
+    let configured = crate::materialize::entries(root)?;
     for label in selected {
         let Some(decl) = graph.get(&label) else {
             continue;
@@ -243,7 +249,7 @@ fn build_describe(root: &Path, subject: Option<&str>) -> Result<DescribeReport, 
         let target = decl.label.base().to_string();
         let pkg = decl.label.package();
         let supports = crate::plan::supports(&graph, decl);
-        let commands = supports
+        let mut commands: Vec<_> = supports
             .iter()
             .map(|&kind| TargetCommand {
                 kind,
@@ -251,6 +257,25 @@ fn build_describe(root: &Path, subject: Option<&str>) -> Result<DescribeReport, 
                 argv: vec!["anneal".to_owned(), kind.to_owned(), target.clone()],
             })
             .collect();
+        if decl.kind != "alias" && configured.iter().any(|e| e.target == target) {
+            if configured.iter().any(|e| e.target == target && e.native()) {
+                commands.push(TargetCommand {
+                    kind: "setup",
+                    command: "anneal setup".into(),
+                    argv: vec!["anneal".into(), "setup".into()],
+                });
+            }
+            commands.push(TargetCommand {
+                kind: "materialize",
+                command: format!("anneal materialize {} --refresh", shell_arg(&target)),
+                argv: vec![
+                    "anneal".into(),
+                    "materialize".into(),
+                    target.clone(),
+                    "--refresh".into(),
+                ],
+            });
+        }
         let (alias_actual, resolved_target) = if decl.kind == "alias" {
             let actual = decl
                 .attrs
@@ -266,13 +291,13 @@ fn build_describe(root: &Path, subject: Option<&str>) -> Result<DescribeReport, 
         let mut deps: Vec<String> = decl.deps.iter().map(|d| d.base().to_string()).collect();
         deps.sort();
         deps.dedup();
-        let generated_inputs = target_generated_routes(&graph, decl);
+        let generated_inputs = target_generated_routes(&graph, decl, &configured);
 
         targets.push(target.clone());
         descriptions.push(TargetDescription {
             target,
             package: format_package(pkg),
-            build_file: build_file_path(pkg),
+            build_file: build_file_path(&graph, pkg),
             kind: decl.kind.clone(),
             alias_actual,
             resolved_target,
@@ -325,7 +350,8 @@ fn build_deps(root: &Path, raw_target: &str) -> Result<DepsReport, String> {
             }
         })
         .collect();
-    let generated_inputs = target_generated_routes(&graph, decl);
+    let generated_inputs =
+        target_generated_routes(&graph, decl, &crate::materialize::entries(root)?);
 
     Ok(DepsReport {
         version: 1,
@@ -349,6 +375,7 @@ fn build_rdeps(root: &Path, raw_target: &str) -> Result<RdepsReport, String> {
     let mut base_set = BTreeSet::new();
     let mut edge_set = BTreeSet::new();
     let mut generated_inputs = Vec::new();
+    let configured = crate::materialize::entries(root)?;
     for candidate in graph.targets() {
         for dep in &candidate.deps {
             if dep.base() == base {
@@ -356,14 +383,12 @@ fn build_rdeps(root: &Path, raw_target: &str) -> Result<RdepsReport, String> {
                 edge_set.insert((candidate.label.base(), dep.to_string()));
             }
         }
-        for route in target_generated_routes(&graph, candidate) {
-            let source_matches = Label::parse(&route.source)
-                .ok()
-                .is_some_and(|s| s.base() == base);
-            if source_matches || route.producer.as_deref() == Some(base_str.as_str()) {
-                generated_inputs.push(route);
-            }
-        }
+        generated_inputs.extend(filtered_routes(
+            &graph,
+            candidate,
+            &configured,
+            |source, producer, _| source.base() == base || producer == Some(base_str.as_str()),
+        ));
     }
     sort_and_dedup_routes(&mut generated_inputs);
 
@@ -398,7 +423,7 @@ fn build_owners(root: &Path, raw_path: &str) -> Result<OwnersReport, String> {
     let query_path = query_path_for(root, &rel_path);
     let graph = load_graph(root)?;
     let pkg = anneal_query::owner(root, &query_path);
-    let generated_inputs = matching_generated_routes(&graph, &rel_str);
+    let generated_inputs = matching_generated_routes(root, &graph, &rel_str)?;
 
     let (owned, package, build_file, targets, owners, note) = match pkg {
         Some(pkg) => {
@@ -418,7 +443,7 @@ fn build_owners(root: &Path, raw_path: &str) -> Result<OwnersReport, String> {
             (
                 true,
                 Some(format_package(&pkg)),
-                Some(build_file_path(&pkg)),
+                Some(build_file_path(&graph, &pkg)),
                 targets,
                 owners,
                 None,
@@ -481,7 +506,7 @@ fn build_tests_for(
     let pkg = anneal_query::owner(root, &query_path);
     let (affected, explanations) =
         affected_explained(root, &graph, std::slice::from_ref(&query_path));
-    let generated_inputs = matching_generated_routes(&graph, &rel_str);
+    let generated_inputs = matching_generated_routes(root, &graph, &rel_str)?;
 
     // First collect all affected concrete test-capable targets so redundant
     // aliases pointing at an already-selected target are not duplicated.
@@ -655,7 +680,50 @@ fn resolve_producer(graph: &TargetGraph, source: &Label) -> ProducerResolution {
     }
 }
 
-fn target_generated_routes(graph: &TargetGraph, decl: &TargetDecl) -> Vec<GeneratedRoute> {
+// Trace only explicit source declarations. Workspace rules can discover
+// additional files during analysis, so these are hints, not a full input set.
+fn declared_sources(graph: &TargetGraph, source: &Label) -> Vec<String> {
+    let mut todo = vec![source.base()];
+    let mut visited = BTreeSet::new();
+    let mut paths = BTreeSet::new();
+    while let Some(label) = todo.pop() {
+        if !visited.insert(label.clone()) {
+            continue;
+        }
+        let Some(decl) = graph.get(&label) else {
+            continue;
+        };
+        let src = decl.attrs.get("src").and_then(AttrValue::as_str);
+        let srcs = decl
+            .attrs
+            .get("srcs")
+            .and_then(AttrValue::as_string_list)
+            .unwrap_or_default();
+        for file in src.into_iter().chain(srcs.iter().map(String::as_str)) {
+            if let Some(path) = normalize_dest(file) {
+                paths.insert(Path::new(label.package()).join(path).display().to_string());
+            }
+        }
+        todo.extend(decl.deps.iter().map(Label::base));
+    }
+    paths.into_iter().collect()
+}
+
+fn target_generated_routes(
+    graph: &TargetGraph,
+    decl: &TargetDecl,
+    configured: &[crate::materialize::Entry],
+) -> Vec<GeneratedRoute> {
+    filtered_routes(graph, decl, configured, |_, _, _| true)
+}
+
+// Only traverse transitive source declarations for routes in the result.
+fn filtered_routes(
+    graph: &TargetGraph,
+    decl: &TargetDecl,
+    configured: &[crate::materialize::Entry],
+    include: impl Fn(&Label, Option<&str>, &str) -> bool,
+) -> Vec<GeneratedRoute> {
     let mut routes = Vec::new();
     for attr in ["data", "deps"] {
         let Some(AttrValue::LabelKeyedStringDict(pairs)) = decl.attrs.get(attr) else {
@@ -677,11 +745,22 @@ fn target_generated_routes(graph: &TargetGraph, decl: &TargetDecl) -> Vec<Genera
             } else {
                 format!("{}/{destination}", decl.label.package())
             };
+            if !include(source, producer.as_deref(), &path) {
+                continue;
+            }
+            let consumer = decl.label.base().to_string();
+            let command = format!("anneal materialize {}", shell_arg(&consumer));
             routes.push(GeneratedRoute {
+                declared_sources: declared_sources(graph, source),
+                check: format!("{command} --check"),
+                refresh: configured
+                    .iter()
+                    .any(|e| e.target == consumer)
+                    .then(|| format!("{command} --refresh")),
                 path,
                 destination,
                 attr,
-                consumer: decl.label.base().to_string(),
+                consumer,
                 source: source.to_string(),
                 producer,
                 producer_kind,
@@ -692,49 +771,26 @@ fn target_generated_routes(graph: &TargetGraph, decl: &TargetDecl) -> Vec<Genera
     routes
 }
 
-fn matching_generated_routes(graph: &TargetGraph, rel_str: &str) -> Vec<GeneratedRoute> {
+fn matching_generated_routes(
+    root: &Path,
+    graph: &TargetGraph,
+    rel_str: &str,
+) -> Result<Vec<GeneratedRoute>, String> {
     let rel = Path::new(rel_str);
+    let configured = crate::materialize::entries(root)?;
     let mut matched = Vec::new();
     for decl in graph.targets() {
-        for attr in ["data", "deps"] {
-            let Some(AttrValue::LabelKeyedStringDict(pairs)) = decl.attrs.get(attr) else {
-                continue;
-            };
-            for (source, raw_dest) in pairs {
-                let Some(destination) = normalize_dest(raw_dest) else {
-                    continue;
-                };
-                let (producer, producer_kind) = match resolve_producer(graph, source) {
-                    ProducerResolution::SourceOnly => continue,
-                    ProducerResolution::Generated { label, kind } => {
-                        (Some(label.to_string()), Some(kind))
-                    }
-                    ProducerResolution::Unidentifiable => (None, None),
-                };
-                let route_path = if decl.label.package().is_empty() {
-                    destination.clone()
-                } else {
-                    format!("{}/{destination}", decl.label.package())
-                };
-                let matches = route_path == rel_str
-                    || (rel.starts_with(Path::new(&route_path))
-                        && route_may_be_directory(graph, source));
-                if matches {
-                    matched.push(GeneratedRoute {
-                        path: route_path,
-                        destination,
-                        attr,
-                        consumer: decl.label.base().to_string(),
-                        source: source.to_string(),
-                        producer,
-                        producer_kind,
-                    });
-                }
-            }
-        }
+        matched.extend(filtered_routes(
+            graph,
+            decl,
+            &configured,
+            |source, _, path| {
+                path == rel_str || (rel.starts_with(path) && route_may_be_directory(graph, source))
+            },
+        ));
     }
     sort_and_dedup_routes(&mut matched);
-    matched
+    Ok(matched)
 }
 
 fn route_may_be_directory(graph: &TargetGraph, source: &Label) -> bool {
@@ -911,7 +967,7 @@ fn canonicalize_existing_prefix(path: &Path) -> Option<PathBuf> {
 
 fn query_path_for(root: &Path, rel: &Path) -> PathBuf {
     if root.join(rel).is_dir() {
-        rel.join("BUILD")
+        rel.join(anneal_loader::BUILD_FILE_NAME)
     } else {
         rel.to_path_buf()
     }
@@ -921,12 +977,11 @@ fn format_package(pkg: &str) -> String {
     format!("//{pkg}")
 }
 
-fn build_file_path(pkg: &str) -> String {
-    if pkg.is_empty() {
-        "BUILD".to_owned()
-    } else {
-        format!("{pkg}/BUILD")
+fn build_file_path(graph: &TargetGraph, pkg: &str) -> String {
+    if let Some(path) = graph.build_file(pkg) {
+        return path.to_owned();
     }
+    anneal_loader::build_file_rel_path(pkg, anneal_loader::BUILD_FILE_NAME)
 }
 
 fn shell_arg(value: &str) -> String {
@@ -1042,7 +1097,7 @@ fn print_rdeps(report: &RdepsReport) {
     if !report.generated_inputs.is_empty() {
         println!("routed to:");
         for route in &report.generated_inputs {
-            println!("  {} ({} via {})", route.path, route.consumer, route.attr);
+            println!("  {}", format_route_line(route, true));
         }
     }
 }
@@ -1117,12 +1172,28 @@ fn format_route_line(route: &GeneratedRoute, include_consumer: bool) -> String {
         (Some(p), None) => p.clone(),
         (None, _) => format!("{} (unidentified producer)", route.source),
     };
-    if include_consumer {
+    let mut line = if include_consumer {
         format!(
             "{} <- {producer} (via {} {})",
             route.path, route.consumer, route.attr
         )
     } else {
         format!("{} <- {producer} ({})", route.path, route.attr)
+    };
+    if !route.declared_sources.is_empty() {
+        let sources = &route.declared_sources;
+        let shown = sources.len().min(6);
+        line.push_str(&format!(
+            "\n      declared sources: {}",
+            sources[..shown].join(", ")
+        ));
+        if shown < sources.len() {
+            line.push_str(&format!(" (+{} more, use --json)", sources.len() - shown));
+        }
     }
+    line.push_str(&format!("\n      check: {}", route.check));
+    if let Some(refresh) = &route.refresh {
+        line.push_str(&format!("\n      refresh: {refresh}"));
+    }
+    line
 }

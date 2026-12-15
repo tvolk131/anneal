@@ -301,7 +301,7 @@ impl MacroInputs {
             || path.starts_with(".cargo")
             || matches!(
                 path.file_name().and_then(|name| name.to_str()),
-                Some("Cargo.toml" | "Cargo.lock" | "build.rs" | "BUILD")
+                Some("Cargo.toml" | "Cargo.lock" | "build.rs" | "BUILD" | "BUILD.anneal")
             )
     }
 }
@@ -1148,6 +1148,7 @@ mod tests {
             "Cargo.lock",
             "build.rs",
             "BUILD",
+            "BUILD.anneal",
         ] {
             assert_ne!(context(path, b"old"), context(path, b"new"), "{path}");
         }

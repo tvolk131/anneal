@@ -65,7 +65,7 @@ command_test(
 "#,
             attrs: &[
                 ("srcs", "Default []. Package-relative source files staged as inputs."),
-                ("deps", "Default empty. Upstream targets staged at natural or remapped paths."),
+                ("deps", "Route generated files directly to consumers with deps = {\"//pkg:producer\": \"src/generated.py\"}. Omit generated copies from Git and srcs. Native tools can use anneal setup."),
                 ("toolchains", "Default []. Extra named toolchains added to PATH and env."),
                 ("env", "Default {}. Extra string env vars (overrides toolchain env)."),
                 ("cmd", "Shell command run via sh -c; $(SRCS) expands to space-joined input paths."),

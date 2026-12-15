@@ -9,13 +9,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use anneal_core::Label;
-use anneal_loader::TargetGraph;
+use anneal_loader::{
+    inspect_build_file, resolve_package_build_file, BuildFileResolution, LoadError, TargetGraph,
+};
 
 pub mod changes;
 
 /// The package that **owns** a path: the nearest enclosing directory containing a
-/// `BUILD` file (§1.5). Returns the package path (`/`-separated; empty string for the
-/// root package), or `None` if no `BUILD` ancestor exists within the workspace.
+/// regular `BUILD` or `BUILD.anneal` file (§1.5). Returns the package path
+/// (`/`-separated; empty string for the root package), or `None` if no unambiguous
+/// package ancestor exists within the workspace.
 ///
 /// `rel_path` is workspace-relative. Ownership is resolved at the **package** level (not
 /// a target): a source file has no single owning target — it is shared usage — but it
@@ -23,18 +26,29 @@ pub mod changes;
 /// filesystem walk, no graph). `affected` then expands a package into its targets.
 ///
 /// Operates on the **path string**, not a live file, so it resolves owners for *deleted*
-/// files in a diff: the `BUILD` ancestor still exists even when the file is gone.
+/// files in a diff: the package ancestor still exists even when the file is gone.
 pub fn owner(workspace_root: &Path, rel_path: &Path) -> Option<String> {
+    try_owner(workspace_root, rel_path).ok().flatten()
+}
+
+/// Like [`owner`], but reports an error if an enclosing directory contains
+/// ambiguous dual regular build files (`BUILD` and `BUILD.anneal`).
+pub fn try_owner(workspace_root: &Path, rel_path: &Path) -> Result<Option<String>, LoadError> {
     // Walk up from the file's containing directory toward the root; the file itself is
     // never a package, so we start at its parent.
     let mut current = rel_path.parent();
     while let Some(dir) = current {
-        if workspace_root.join(dir).join("BUILD").is_file() {
-            return Some(package_path(dir));
+        match inspect_build_file(&workspace_root.join(dir)) {
+            Ok(BuildFileResolution::Found(_)) => return Ok(Some(package_path(dir))),
+            Ok(BuildFileResolution::Ambiguous) => {
+                let pkg = package_path(dir);
+                resolve_package_build_file(workspace_root, &pkg)?;
+            }
+            Ok(BuildFileResolution::None) | Err(_) => {}
         }
         current = dir.parent();
     }
-    None
+    Ok(None)
 }
 
 /// A relative path as a `/`-separated package path (empty string for the root package).
@@ -374,6 +388,50 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join("loose")).unwrap();
         assert_eq!(own(tmp.path(), "loose/x.txt"), None);
         assert_eq!(own(tmp.path(), "app/x.rs").as_deref(), Some("app"));
+    }
+
+    #[test]
+    fn owner_supports_build_anneal_and_ignores_build_dirs_and_lowercase_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("build")).unwrap();
+        std::fs::write(root.join("BUILD.anneal"), "").unwrap();
+        std::fs::create_dir_all(root.join("sub/build")).unwrap();
+        std::fs::create_dir_all(root.join("lower")).unwrap();
+        std::fs::write(root.join("lower/build"), "#!/bin/sh\n").unwrap();
+        std::fs::create_dir_all(root.join("nested")).unwrap();
+        std::fs::write(root.join("nested/BUILD.anneal"), "").unwrap();
+        std::fs::create_dir_all(root.join("nested/inner")).unwrap();
+        std::fs::write(root.join("nested/inner/BUILD"), "").unwrap();
+
+        // Root BUILD.anneal owns top-level files and directories containing only `build/` or lowercase `build`.
+        assert_eq!(own(root, "README.md").as_deref(), Some(""));
+        assert_eq!(own(root, "sub/src/main.c").as_deref(), Some(""));
+        assert_eq!(own(root, "lower/file.c").as_deref(), Some(""));
+        // Nested BUILD.anneal and inner BUILD shadow their ancestors, including for deleted paths.
+        assert_eq!(own(root, "nested/gone/file.c").as_deref(), Some("nested"));
+        assert_eq!(
+            own(root, "nested/inner/mod.rs").as_deref(),
+            Some("nested/inner")
+        );
+    }
+
+    #[test]
+    fn try_owner_rejects_ambiguous_dual_build_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("BUILD"), "").unwrap();
+        std::fs::create_dir_all(root.join("dual")).unwrap();
+        std::fs::write(root.join("dual/BUILD"), "").unwrap();
+        std::fs::write(root.join("dual/BUILD.anneal"), "").unwrap();
+
+        let err = try_owner(root, Path::new("dual/src.rs")).unwrap_err();
+        assert!(
+            err.to_string().contains("dual/BUILD") && err.to_string().contains("dual/BUILD.anneal"),
+            "{err}"
+        );
+        // Infallible `owner` does not silently fall through to the outer root package.
+        assert_eq!(own(root, "dual/src.rs"), None);
     }
 }
 
