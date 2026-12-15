@@ -368,11 +368,14 @@ fn affected_with_no_changes_exits_zero() {
 }
 
 #[test]
-fn affected_requires_a_ref() {
+fn affected_without_a_ref_requires_a_git_workspace() {
     let tmp = workspace(SIMPLE_GENRULE);
     std::fs::write(tmp.path().join("pkg/src.txt"), "v1\n").unwrap();
     let out = anneal(tmp.path(), &["affected"]);
-    assert!(!out.status.success(), "no ref is a usage error, not a pass");
+    assert!(
+        !out.status.success(),
+        "cannot inspect working tree edits outside Git"
+    );
 }
 
 /// `test` through an alias must find the aliased target's tests: aliases

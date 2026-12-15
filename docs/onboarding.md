@@ -56,7 +56,7 @@ A directory with both `pyproject.toml` and `uv.lock` (and not inside an ancestor
 
 For eligible projects, `anneal init`:
 
-- populates `srcs` with `.py` files, workspace member `pyproject.toml` files, locked local `.whl` files, and any existing `[project].readme`, while excluding automatic inputs (`pyproject.toml`, `uv.lock`) and reserved paths (`.venv/`, `.anneal-python/`, `dist/`);
+- populates `srcs` with `.py` and `.pyi` files, `py.typed` markers, workspace member `pyproject.toml` files, locked local `.whl` files, and any existing `[project].readme`, while excluding automatic inputs (`pyproject.toml`, `uv.lock`) and reserved paths (`.venv/`, `.anneal-python/`, `dist/`);
 - omits `wheel` so the default target is a safe check target (add `wheel = "..."` and `deterministic = True` explicitly after verifying the backend produces identical bytes);
 - wires `test = ["-m", "unittest", "discover"]` (or `["-m", "unittest", "discover", "-s", "tests"]` when tests live only under `tests/`) when `test_*.py` files import `unittest` and do not require an unlocked `pytest` runner.
 

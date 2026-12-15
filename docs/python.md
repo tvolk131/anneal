@@ -32,6 +32,19 @@ stop the build. Anneal passes the selected interpreter path to uv.
 
 ## Build and test a library
 
+`anneal init` includes Python source, typing stubs and `py.typed` markers.
+Set `wheel` to the exact filename the backend produces to enable packaging.
+To inspect a wheel, export a new file and use Python's zip reader.
+
+```sh
+anneal build //lib:demo --out demo.whl
+python3 -m zipfile -l demo.whl
+```
+
+The destination is relative to the current directory. Its parent must already
+exist. Anneal refuses to overwrite files or symlinks and requires a single
+generated file or executable. The exported copy is independent of the cache.
+
 In `lib/pyproject.toml`, choose a build backend compatible with the pinned uv.
 The example uses uv's bundled backend, which can build without downloading
 build requirements.
@@ -130,3 +143,10 @@ dependency source builds are disabled. Only the root wheel is built.
 Other backends and test runners must already be available from the locked
 environment. There is no automatic registry mirror, native build toolchain,
 or per-member import path configuration.
+
+Because `uv` walks parent directories looking for an enclosing workspace
+`pyproject.toml`, `python_workspace` invokes `uv` inside a temporary boundary
+under `.anneal-python/` with `UV_PROJECT_ENVIRONMENT` pointed at `.venv`. This
+prevents a repository-root or ancestor `pyproject.toml` from being read outside
+the sandbox (for example, when `.anneal` lives inside the repository root on
+macOS Seatbelt) and is removed before running checks or tests.

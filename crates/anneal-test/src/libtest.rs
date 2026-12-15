@@ -25,10 +25,10 @@ pub fn parse_libtest(output: &str) -> LibtestReport {
     let lines: Vec<&str> = output.lines().collect();
     let mut cases = Vec::new();
     let mut failures: BTreeMap<String, String> = BTreeMap::new();
-    let mut passed = 0;
-    let mut failed = 0;
-    let mut ignored = 0;
-    let mut duration_ms = 0;
+    let mut passed: usize = 0;
+    let mut failed: usize = 0;
+    let mut ignored: usize = 0;
+    let mut duration_ms: u64 = 0;
     let mut runner_exit = None;
 
     let mut i = 0;
@@ -37,10 +37,10 @@ pub fn parse_libtest(output: &str) -> LibtestReport {
 
         if let Some(rest) = line.strip_prefix("test result:") {
             let summary = parse_summary(rest);
-            passed += summary.0;
-            failed += summary.1;
-            ignored += summary.2;
-            duration_ms += summary.3;
+            passed = passed.saturating_add(summary.0);
+            failed = failed.saturating_add(summary.1);
+            ignored = ignored.saturating_add(summary.2);
+            duration_ms = duration_ms.saturating_add(summary.3);
         } else if let Some(code) = line.strip_prefix("ANNEAL_TEST_EXIT=") {
             runner_exit = code.trim().parse().ok();
         } else if let Some((name, outcome)) = parse_case_line(line) {

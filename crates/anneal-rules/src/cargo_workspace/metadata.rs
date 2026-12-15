@@ -22,6 +22,13 @@ pub(super) struct BinTarget {
     pub(super) testable: bool,
 }
 
+/// One integration test target (`tests/*.rs` / `[[test]]`) in a workspace member package.
+pub(super) struct IntegrationTestTarget {
+    pub(super) name: String,
+    pub(super) testable: bool,
+    pub(super) required_features: Vec<String>,
+}
+
 /// One member crate in a Cargo workspace: its package name and what testable
 /// / buildable targets it defines.
 pub(super) struct CrateInfo {
@@ -42,8 +49,8 @@ pub(super) struct CrateInfo {
     pub(super) has_lib_unit_tests: bool,
     pub(super) has_lib_doctests: bool,
     pub(super) bins: Vec<BinTarget>,
-    /// Integration test target names (`tests/*.rs` / `[[test]]`), sorted.
-    pub(super) integration_tests: Vec<String>,
+    /// Integration test targets (`tests/*.rs` / `[[test]]`), sorted by name.
+    pub(super) integration_tests: Vec<IntegrationTestTarget>,
 }
 
 /// Enumerate workspace member crates and their targets.
@@ -85,6 +92,8 @@ struct MetadataTarget {
     test: bool,
     #[serde(default)]
     doctest: bool,
+    #[serde(default, rename = "required-features")]
+    required_features: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -258,13 +267,17 @@ fn parse_cargo_metadata(stdout: &[u8], target_triple: &str) -> Result<Vec<CrateI
                     testable: target.test,
                 });
             }
-            if target.kind.iter().any(|k| k == "test") && target.test {
-                integration_tests.push(target.name);
+            if target.kind.iter().any(|k| k == "test") {
+                integration_tests.push(IntegrationTestTarget {
+                    name: target.name,
+                    testable: target.test,
+                    required_features: target.required_features,
+                });
             }
         }
         bins.sort_by(|a, b| a.name.cmp(&b.name));
-        integration_tests.sort();
-        integration_tests.dedup();
+        integration_tests.sort_by(|a, b| a.name.cmp(&b.name));
+        integration_tests.dedup_by(|a, b| a.name == b.name);
         crates.push(CrateInfo {
             name: pkg.name,
             rlib_name,
@@ -459,11 +472,35 @@ fn workspace_crates_from_manifests(
 
             let mut integration_tests = Vec::new();
             let mut seen_tests = BTreeSet::new();
+            let mut claimed_test_paths = BTreeSet::new();
             if let Some(explicit_tests) = parsed.get("test").and_then(|t| t.as_array()) {
                 for t in explicit_tests {
                     if let Some(test_name) = t.get("name").and_then(toml::Value::as_str) {
+                        let testable = t.get("test").and_then(toml::Value::as_bool).unwrap_or(true);
+                        let required_features = t
+                            .get("required-features")
+                            .and_then(toml::Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(toml::Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if let Some(path) = t.get("path").and_then(toml::Value::as_str) {
+                            claimed_test_paths.insert(PathBuf::from(path));
+                        } else {
+                            claimed_test_paths
+                                .insert(PathBuf::from(format!("tests/{test_name}.rs")));
+                            claimed_test_paths
+                                .insert(PathBuf::from(format!("tests/{test_name}/main.rs")));
+                        }
                         if seen_tests.insert(test_name.to_owned()) {
-                            integration_tests.push(test_name.to_owned());
+                            integration_tests.push(IntegrationTestTarget {
+                                name: test_name.to_owned(),
+                                testable,
+                                required_features,
+                            });
                         }
                     }
                 }
@@ -475,22 +512,35 @@ fn workspace_crates_from_manifests(
                 .unwrap_or(true);
             if autotests {
                 for entry in ctx.list_dir(&dir.join("tests"))? {
-                    if entry.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    let rel_to_crate = entry.strip_prefix(&dir).unwrap_or(&entry);
+                    if entry.extension().and_then(|e| e.to_str()) == Some("rs")
+                        && !claimed_test_paths.contains(rel_to_crate)
+                    {
                         if let Some(stem) = entry.file_stem().and_then(|s| s.to_str()) {
                             if seen_tests.insert(stem.to_owned()) {
-                                integration_tests.push(stem.to_owned());
+                                integration_tests.push(IntegrationTestTarget {
+                                    name: stem.to_owned(),
+                                    testable: true,
+                                    required_features: Vec::new(),
+                                });
                             }
                         }
-                    } else if ctx.package_file_exists(&entry.join("main.rs")) {
+                    } else if ctx.package_file_exists(&entry.join("main.rs"))
+                        && !claimed_test_paths.contains(&rel_to_crate.join("main.rs"))
+                    {
                         if let Some(name) = entry.file_name().and_then(|s| s.to_str()) {
                             if seen_tests.insert(name.to_owned()) {
-                                integration_tests.push(name.to_owned());
+                                integration_tests.push(IntegrationTestTarget {
+                                    name: name.to_owned(),
+                                    testable: true,
+                                    required_features: Vec::new(),
+                                });
                             }
                         }
                     }
                 }
             }
-            integration_tests.sort();
+            integration_tests.sort_by(|a, b| a.name.cmp(&b.name));
 
             crates.push(CrateInfo {
                 name: name.to_owned(),

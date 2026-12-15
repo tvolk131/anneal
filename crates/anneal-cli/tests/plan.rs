@@ -753,15 +753,23 @@ fn cargo_workspace_skips_unit_selector_for_ineligible_members() {
         write_file(root, rel, "// edited\n");
         let report = ok_json(root, &["plan", "--json"]);
         assert_eq!(strings(&report["targets"]), vec!["//:app"], "{case}");
-        assert_eq!(
-            suggestion_argvs(&report),
-            vec![
-                vec!["anneal", "check", "//:app"],
-                vec!["anneal", "test", "//:app"],
-                vec!["anneal", "build", "//:app"],
-            ],
-            "case {case} should not suggest a focused unit selector"
-        );
+        let mut expected = vec![
+            vec!["anneal", "check", "//:app"],
+            vec!["anneal", "test", "//:app"],
+            vec!["anneal", "build", "//:app"],
+        ];
+        if case == "missing_lib" {
+            // helper.rs belongs to a binary-only package.
+            expected.insert(
+                0,
+                vec![
+                    "anneal",
+                    "test",
+                    "//:app[test:bin:world-no-lib:world-no-lib]",
+                ],
+            );
+        }
+        assert_eq!(suggestion_argvs(&report), expected, "{case}");
         git_ok(root, &["checkout", "--", rel]);
     }
 

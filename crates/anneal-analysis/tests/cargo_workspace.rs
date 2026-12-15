@@ -1421,3 +1421,335 @@ fn selected_test_binary_skips_sibling_tests_and_reports_its_own_result() {
     assert!(error.contains("test:integration:mylib:smoke"), "{error}");
     assert!(error.contains("test:integration:other:smoke"), "{error}");
 }
+
+#[test]
+fn whole_suite_integration_skips_unit_tests_and_avoids_double_counting() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(ws.join("alpha/src")).unwrap();
+    std::fs::create_dir_all(ws.join("alpha/tests")).unwrap();
+    std::fs::create_dir_all(ws.join("beta/src")).unwrap();
+    std::fs::create_dir_all(ws.join("beta/tests")).unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"alpha\", \"beta\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("alpha/Cargo.toml"),
+        "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("alpha/src/lib.rs"),
+        "pub fn val() -> i32 { 7 }\n\
+         #[cfg(test)]\nmod tests {\n\
+             #[test] fn alpha_unit_ok() { assert_eq!(super::val(), 7); }\n\
+             #[test] fn alpha_unit_fails() { panic!(\"unrelated lib unit failure\"); }\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("alpha/src/main.rs"),
+        "fn main() { println!(\"alpha-bin-ok\"); }\n\
+         #[cfg(test)]\nmod tests {\n\
+             #[test] fn alpha_bin_unit_fails() { panic!(\"unrelated bin unit failure\"); }\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("alpha/tests/smoke.rs"),
+        r#"use std::path::Path;
+use std::process::Command;
+
+#[test]
+fn alpha_smoke() {
+    let out = Command::new(env!("CARGO_BIN_EXE_alpha")).output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "alpha-bin-ok");
+    let data = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../routed.txt"),
+    )
+    .unwrap();
+    assert_eq!(data.trim(), "routed-payload");
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("beta/Cargo.toml"),
+        "[package]\nname = \"beta\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("beta/src/lib.rs"),
+        "#[test] fn beta_unit_ok() { assert_eq!(1 + 1, 2); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("beta/tests/smoke.rs"),
+        "#[test] fn beta_smoke() { assert!(true); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("beta/tests/extra.rs"),
+        "#[test] fn beta_extra() { assert!(true); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("BUILD"),
+        "genrule(name = \"payload\", outs = [\"routed.txt\"], cmd = \"printf 'routed-payload\\n' > $(OUTS)\")\n\
+         cargo_workspace(name = \"ws\", data = [\"//ws:payload\"])\n",
+    )
+    .unwrap();
+    gen_lockfile(&ws);
+
+    let root = tmp.path();
+    let registry = builtin_rules();
+    let graph = load_package(root, "ws", &registry).unwrap();
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    let cfg = config(OptLevel::Debug);
+    let label = anneal_core::Label::parse("//ws:ws").unwrap();
+    let analyzer = Analyzer::new(&graph, &registry, &cfg, root, exec.cas()).with_executor(&exec);
+    let g = analyzer.analyze(&label).unwrap();
+
+    let test_set = anneal_analysis::demanded_actions(&g, &label, true);
+    let integ_idx = test_set
+        .iter()
+        .position(|a| a.name().ends_with(" integration"))
+        .expect("integration test action");
+    let integ_action = &test_set[integ_idx];
+    assert!(integ_action.states().is_empty());
+    let cmd = integ_action.command();
+    assert!(
+        !cmd.iter().any(|arg| arg == "--tests"),
+        "integration action must not use --tests: {cmd:?}"
+    );
+    assert!(
+        cmd.iter().any(|arg| arg == "--workspace")
+            && cmd.windows(2).any(|w| w == ["--test", "smoke"])
+            && cmd.windows(2).any(|w| w == ["--test", "extra"]),
+        "expected --workspace and explicit --test selection: {cmd:?}"
+    );
+
+    let results = exec.execute_graph(&test_set).unwrap();
+
+    // Failing unit & bin-unit tests record non-zero test exit codes.
+    let alpha_unit_idx = test_set
+        .iter()
+        .position(|a| a.name().ends_with(" alpha unit") && a.name().contains("test-run"))
+        .unwrap();
+    assert!(matches!(
+        results[alpha_unit_idx].test_exit_code,
+        Some(c) if c != 0
+    ));
+    let alpha_bin_idx = test_set
+        .iter()
+        .position(|a| a.name().ends_with(" alpha bin alpha") && a.name().contains("test-run"))
+        .unwrap();
+    assert!(matches!(
+        results[alpha_bin_idx].test_exit_code,
+        Some(c) if c != 0
+    ));
+    let beta_unit_idx = test_set
+        .iter()
+        .position(|a| a.name().ends_with(" beta unit") && a.name().contains("test-run"))
+        .unwrap();
+    assert_eq!(results[beta_unit_idx].test_exit_code, Some(0));
+
+    // Integration action still runs and passes without repeating any unit tests.
+    assert!(results[integ_idx].success());
+    let digest = results[integ_idx]
+        .outputs
+        .get(anneal_exec::TEST_RESULT_OUTPUT)
+        .unwrap();
+    let text = String::from_utf8(exec.cas().get(digest).unwrap().unwrap()).unwrap();
+    assert_eq!(
+        results[integ_idx].test_exit_code,
+        Some(0),
+        "failing unit tests must not stop independent integration tests:\n{text}"
+    );
+    for expected in [
+        "alpha_smoke ... ok",
+        "beta_smoke ... ok",
+        "beta_extra ... ok",
+    ] {
+        assert!(text.contains(expected), "missing {expected} in:\n{text}");
+    }
+    for forbidden in [
+        "alpha_unit_ok",
+        "alpha_unit_fails",
+        "alpha_bin_unit_fails",
+        "beta_unit_ok",
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "unit test {forbidden} must not be repeated in integration output:\n{text}"
+        );
+    }
+
+    // Release profile flag is preserved on the integration action.
+    let rel_cfg = config(OptLevel::Release);
+    let g_rel = Analyzer::new(&graph, &registry, &rel_cfg, root, exec.cas())
+        .with_executor(&exec)
+        .analyze(&label)
+        .unwrap();
+    let rel_integ = anneal_analysis::demanded_actions(&g_rel, &label, true)
+        .into_iter()
+        .find(|a| a.name().ends_with(" integration"))
+        .unwrap();
+    assert!(
+        rel_integ.command().iter().any(|arg| arg == "--release"),
+        "expected --release on release integration action: {:?}",
+        rel_integ.command()
+    );
+
+    // Existing individual integration selector still targets only one binary (plus its data dep).
+    let sel_label = anneal_core::Label::parse("//ws:ws[test:integration:beta:smoke]").unwrap();
+    let g_sel = analyzer.analyze(&sel_label).unwrap();
+    let sel_actions = anneal_analysis::demanded_actions(&g_sel, &sel_label, true);
+    let sel_test_idx = sel_actions
+        .iter()
+        .position(|a| a.is_test())
+        .expect("selected integration test action");
+    assert_eq!(sel_actions.iter().filter(|a| a.is_test()).count(), 1);
+    let sel_results = exec.execute_graph(&sel_actions).unwrap();
+    let sel_res = &sel_results[sel_test_idx];
+    assert_eq!(sel_res.test_exit_code, Some(0));
+    let sel_text = String::from_utf8(
+        exec.cas()
+            .get(&sel_res.outputs[anneal_exec::TEST_RESULT_OUTPUT])
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(sel_text.contains("beta_smoke ... ok"), "{sel_text}");
+    assert!(!sel_text.contains("alpha_smoke"), "{sel_text}");
+}
+
+#[test]
+fn whole_suite_integration_respects_features_required_features_and_disabled_tests() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(ws.join("core_lib/src")).unwrap();
+    std::fs::create_dir_all(ws.join("app/src")).unwrap();
+    std::fs::create_dir_all(ws.join("app/tests")).unwrap();
+    std::fs::create_dir_all(ws.join("other/src")).unwrap();
+    std::fs::create_dir_all(ws.join("other/tests")).unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"core_lib\", \"app\", \"other\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("core_lib/Cargo.toml"),
+        "[package]\nname = \"core_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [features]\nextra = []\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("core_lib/src/lib.rs"),
+        "pub fn has_extra() -> bool { cfg!(feature = \"extra\") }\n\
+         #[test] fn broken_core_unit() { panic!(\"unit failure in core_lib\"); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [dependencies]\ncore_lib = { path = \"../core_lib\" }\n\
+         [features]\napp_gate = []\n\
+         [[test]]\nname = \"gated\"\npath = \"tests/gated.rs\"\nrequired-features = [\"app_gate\"]\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("app/src/lib.rs"), "").unwrap();
+    std::fs::write(
+        ws.join("app/tests/feat_it.rs"),
+        "#[test] fn app_feat_it() { assert!(core_lib::has_extra()); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("app/tests/gated.rs"),
+        "#[cfg(not(feature = \"app_gate\"))] compile_error!(\"missing app_gate\");\n\
+         #[test] fn app_gated() { assert!(core_lib::has_extra()); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("app/tests/app_only.rs"),
+        "#[test] fn app_only_case() { assert!(core_lib::has_extra()); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("other/Cargo.toml"),
+        "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [[test]]\nname = \"feat_it\"\npath = \"tests/feat_it.rs\"\ntest = false\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("other/src/lib.rs"), "").unwrap();
+    std::fs::write(
+        ws.join("other/tests/feat_it.rs"),
+        "compile_error!(\"disabled sibling integration test must not compile\");\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("other/tests/other_it.rs"),
+        "#[test] fn other_case() { assert!(true); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("BUILD"),
+        "cargo_workspace(name = \"ws_feat\", features = [\"extra\"])\n\
+         cargo_workspace(name = \"ws_all\", all_features = True)\n",
+    )
+    .unwrap();
+    gen_lockfile(&ws);
+
+    let root = tmp.path();
+    let registry = builtin_rules();
+    let graph = load_package(root, "ws", &registry).unwrap();
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    let cfg = config(OptLevel::Debug);
+    let analyzer = Analyzer::new(&graph, &registry, &cfg, root, exec.cas()).with_executor(&exec);
+
+    // 1. `features = ["extra"]`: enables `core_lib/extra` across workspace, skips `app`'s
+    //    `gated` target (missing `app_gate`), and avoids `other`'s disabled `feat_it` target.
+    let feat_label = anneal_core::Label::parse("//ws:ws_feat").unwrap();
+    let g_feat = analyzer.analyze(&feat_label).unwrap();
+    let feat_actions = anneal_analysis::demanded_actions(&g_feat, &feat_label, true);
+    let combined = |actions: &[anneal_action::Action]| {
+        assert!(!actions.iter().any(|a| a.name().contains("test-run")));
+        let action = actions
+            .iter()
+            .find(|a| a.name().ends_with(" unit+integration"))
+            .unwrap();
+        let result = exec.execute(action).unwrap();
+        let text = String::from_utf8(
+            exec.cas()
+                .get(&result.outputs[anneal_exec::TEST_RESULT_OUTPUT])
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_ne!(result.test_exit_code, Some(0), "{text}");
+        assert_eq!(
+            text.matches("broken_core_unit ... FAILED").count(),
+            1,
+            "{text}"
+        );
+        for case in [
+            "app_feat_it ... ok",
+            "app_only_case ... ok",
+            "other_case ... ok",
+        ] {
+            assert!(text.contains(case), "{text}");
+        }
+        text
+    };
+    let feat_text = combined(&feat_actions);
+    assert!(!feat_text.contains("app_gated"), "{feat_text}");
+
+    // With every feature active, Cargo should now run the gated case too.
+    let all_label = anneal_core::Label::parse("//ws:ws_all").unwrap();
+    let g_all = analyzer.analyze(&all_label).unwrap();
+    let all_text = combined(&anneal_analysis::demanded_actions(&g_all, &all_label, true));
+    assert!(all_text.contains("app_gated ... ok"), "{all_text}");
+}

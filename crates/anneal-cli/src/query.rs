@@ -107,7 +107,7 @@ pub fn affected(
     explain: bool,
     root: &Path,
 ) -> Result<i32, String> {
-    let (base_desc, changed) = change_set(base, since, root)?;
+    let (_, base_desc, changed) = crate::plan::collect_changes(root, base, since)?;
 
     if changed.is_empty() {
         if format == Some("json") {

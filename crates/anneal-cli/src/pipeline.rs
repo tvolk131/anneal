@@ -31,7 +31,7 @@ pub struct Pipeline {
 }
 
 /// The locked execution setup shared by mutating commands.
-fn locked_exec(
+pub(crate) fn locked_exec(
     root: &Path,
     opts: &ExecOptions,
 ) -> Result<(Store, anneal_store::WorkspaceGuard, LocalExecutor), String> {
@@ -73,7 +73,7 @@ pub fn analyze_target(
 
 /// Aliases forward providers but do not own test actions. Pass the selector
 /// through before analysis so the actual rule can specialize its test action.
-fn test_label(graph: &TargetGraph, requested: &Label) -> Result<Label, String> {
+pub(crate) fn test_label(graph: &TargetGraph, requested: &Label) -> Result<Label, String> {
     let mut label = requested.clone();
     let mut seen = BTreeSet::new();
     while let Some(alias) = graph.get(&label.base()).filter(|decl| decl.kind == "alias") {
@@ -166,7 +166,7 @@ fn demanded_for(pipeline: &Pipeline, include_tests: bool) -> (Vec<Action>, usize
 }
 
 /// Independent actions overlap, so their durations need not sum to wall time.
-fn print_phase_timings(timings: &[PhaseTimings], frontend: std::time::Duration) {
+pub(crate) fn print_phase_timings(timings: &[PhaseTimings], frontend: std::time::Duration) {
     println!("timing  load and analyze {frontend:.2?}");
     for t in timings {
         println!(
@@ -191,11 +191,15 @@ fn print_phase_timings(timings: &[PhaseTimings], frontend: std::time::Duration) 
 /// Analyze and execute a target (or target pattern like `//...`, `//pkg/...`, `//pkg:all`).
 pub fn build(
     target: &str,
+    out: Option<&Path>,
     config: &Configuration,
     root: &Path,
     opts: &ExecOptions,
 ) -> Result<i32, String> {
     if is_target_pattern(target) {
+        if out.is_some() {
+            return Err("--out requires a single target".into());
+        }
         if opts.explain {
             return Err("--explain requires a single target".into());
         }
@@ -212,6 +216,12 @@ pub fn build(
         .map_err(|e| e.to_string())?;
     observer.flush();
     if results.iter().all(ActionResult::success) {
+        if let Some(dest) = out {
+            export_file(&pipeline, &actions, &results, dest)?;
+            if !opts.json {
+                println!("Wrote {}", dest.display());
+            }
+        }
         crate::explain::record(
             pipeline.exec.store().local_root(),
             target,
@@ -252,6 +262,65 @@ pub fn build(
         );
         Ok(0)
     }
+}
+
+// Copy into an independent file while the store lock is held. Never expose
+// a writable link into the CAS or replace an existing checkout path.
+fn export_file(
+    pipeline: &Pipeline,
+    actions: &[Action],
+    results: &[ActionResult],
+    dest: &Path,
+) -> Result<(), String> {
+    let files = pipeline
+        .graph
+        .providers_for(&pipeline.label)
+        .and_then(|p| p.files)
+        .map(|f| f.files)
+        .unwrap_or_default();
+    let [artifact] = files.as_slice() else {
+        return Err(format!("--out requires one generated file, {} exports {} outputs. Select a single output group.", pipeline.label,files.len()));
+    };
+    let ArtifactSource::Output { action, name } = &artifact.source else {
+        return Err("--out requires a generated output".into());
+    };
+    if artifact.kind == anneal_action::ArtifactKind::Tree {
+        return Err("--out requires a file or executable".into());
+    }
+    let digest = actions
+        .iter()
+        .zip(results)
+        .find(|(a, _)| a.name() == action)
+        .and_then(|(_, r)| r.outputs.get(name))
+        .ok_or_else(|| format!("missing output {name} from {action}"))?;
+    let export = || -> std::io::Result<()> {
+        let mut source = pipeline
+            .exec
+            .cas()
+            .open_blob(digest)?
+            .ok_or(std::io::ErrorKind::NotFound)?;
+        let dir = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        std::io::copy(&mut source, tmp.as_file_mut())?;
+        #[cfg(unix)]
+        if artifact.kind == anneal_action::ArtifactKind::Executable {
+            use std::os::unix::fs::PermissionsExt;
+            tmp.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        }
+        tmp.persist_noclobber(dest)?;
+        Ok(())
+    };
+    export().map_err(|e| {
+        format!(
+            "exporting {} to {}: {e}",
+            artifact.path.display(),
+            dest.display()
+        )
+    })
 }
 
 fn build_pattern(
@@ -530,6 +599,7 @@ pub fn test(
     for (action, result) in actions.iter().zip(&results) {
         if let Some((ok, text)) = read_test_result(&pipeline.exec, result) {
             saw_test = true;
+            crate::cases::print_counts(action.name(), &text);
             if ok {
                 passed += 1;
             } else {
@@ -733,6 +803,7 @@ fn test_targets(
     for (i, result) in results.iter().enumerate() {
         if let Some((ok, text)) = read_test_result(&exec, result) {
             saw_test = true;
+            crate::cases::print_counts(actions[i].name(), &text);
             if ok {
                 passed += 1;
             } else {
@@ -814,10 +885,17 @@ pub fn print_action_status(action: &Action, result: &ActionResult) {
         println!("    skip  {} (dependency failed: {root})", action.name());
         return;
     }
+    // A test action can produce a valid result file for a failing test.
+    // Its verdict is printed below once the output has been read.
+    if is_test_action(action) && result.success() && result.test_exit_code.is_some_and(|c| c != 0) {
+        return;
+    }
     let status = if result.remote_cache_hit {
         "REMOTE"
     } else if result.cache_hit {
         "CACHED"
+    } else if is_test_action(action) && result.success() && result.test_exit_code.is_none() {
+        "ran"
     } else if result.success() {
         "ok"
     } else {
@@ -1013,7 +1091,7 @@ pub fn check(
     if label.subtarget().is_some() {
         return Err("check requires a base target without a [group]".into());
     }
-    build(&format!("{label}[check]"), config, root, opts)
+    build(&format!("{label}[check]"), None, config, root, opts)
 }
 
 fn location(text: &str) -> Option<serde_json::Value> {
@@ -1057,6 +1135,17 @@ fn json_results(
     results: &[ActionResult],
     tests: bool,
 ) -> i32 {
+    let report = results_report(exec, actions, results, tests);
+    println!("{report}");
+    i32::from(report["ok"] != true)
+}
+
+pub(crate) fn results_report(
+    exec: &LocalExecutor,
+    actions: &[Action],
+    results: &[ActionResult],
+    tests: bool,
+) -> serde_json::Value {
     use serde_json::json;
     let mut ok = true;
     let mut rows = Vec::with_capacity(actions.len());
@@ -1073,6 +1162,8 @@ fn json_results(
                 .map(|case| json!({"name": case.name, "message": case.failure_message}))
                 .collect();
             ("test_failed", Some(text.as_str()))
+        } else if tests && is_test_action(action) && test.is_none() {
+            ("missing_verdict", Some("test produced no readable verdict"))
         } else {
             ("ok", None)
         };
@@ -1084,12 +1175,34 @@ fn json_results(
         } else {
             "none"
         };
+        let mut diagnostics = Vec::new();
+        if let Some(text) = message.filter(|_| code != "dependency_failed") {
+            let label = action
+                .name()
+                .split_whitespace()
+                .find_map(|s| Label::parse(s).ok());
+            let package = label.as_ref().map_or("", Label::package);
+            if action.toolchains().contains_key("rust") {
+                diagnostics = rust_diagnostics(text);
+                for diagnostic in &mut diagnostics {
+                    if let Some(file) = diagnostic["location"]["file"].as_str().filter(|f| {
+                        Path::new(f)
+                            .components()
+                            .all(|c| matches!(c, std::path::Component::Normal(_)))
+                    }) {
+                        diagnostic["location"]["workspace_file"] =
+                            json!(Path::new(package).join(file));
+                    }
+                }
+            }
+            diagnostics.extend(crate::diagnostics::parse(text, package));
+        }
         rows.push(json!({
             "action": action.name(), "code": code, "cache": cache,
             "exit": result.exit_code, "test_exit": result.test_exit_code,
-            "message": message, "location": message.and_then(location),
-            "failed_cases": cases,
-            "diagnostics": message.filter(|_| action.toolchains().contains_key("rust")).map(rust_diagnostics).unwrap_or_default(),
+            "message": message, "location": diagnostics.iter().find_map(|d|d["location"].is_object().then(||d["location"].clone())).or_else(||message.and_then(location)),
+            "failed_cases": cases, "cases":test.as_ref().and_then(|(_,text)|crate::cases::counts(text)),
+            "diagnostics": diagnostics,
         }));
     }
     let rc = exec.rustc_cache_stats();
@@ -1113,8 +1226,7 @@ fn json_results(
             "peer_reuses": rc.peer_reuses, "shared_artifacts": rc.shared_artifacts,
         },
     });
-    println!("{report}");
-    i32::from(!ok)
+    report
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -1137,7 +1249,11 @@ pub(crate) fn is_test_action(action: &Action) -> bool {
 
 /// Use the rule that emitted each action, even when reached through another
 /// target. Only the requested root can have selector-specific test actions.
-fn collect_test_owners(owners: &mut HashMap<String, Label>, graph: &ActionGraph, root: &Label) {
+pub(crate) fn collect_test_owners(
+    owners: &mut HashMap<String, Label>,
+    graph: &ActionGraph,
+    root: &Label,
+) {
     let base = root.base();
     for label in graph.order() {
         let owner = if label == &base { root } else { label };
@@ -1152,7 +1268,7 @@ fn collect_test_owners(owners: &mut HashMap<String, Label>, graph: &ActionGraph,
     }
 }
 
-fn record_tests(
+pub(crate) fn record_tests(
     exec: &LocalExecutor,
     owners: &HashMap<String, Label>,
     actions: &[Action],

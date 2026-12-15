@@ -47,7 +47,7 @@ pub(crate) fn build_target(
     for key in raw.attrs.keys() {
         if !known.contains(key.as_str()) {
             return Err(LoadError::schema(
-                format!("{label}: unknown attribute `{key}` for rule `{}`", raw.kind),
+                format!("{label}: unknown attribute `{key}` for rule `{}`. Supported attributes include {}", raw.kind, known.iter().copied().collect::<Vec<_>>().join(", ")),
                 location,
             ));
         }

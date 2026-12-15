@@ -10,6 +10,8 @@ anneal explain //pkg:app
 anneal explain //pkg:app --trust --json
 ```
 
+Run `anneal explain` without a target to list available records.
+
 Every successful single-target `build` records the demanded actions, even without
 `--explain`. The flag prints the comparison immediately. A standalone `explain`
 reads the saved report without loading BUILD files, running tools, opening the

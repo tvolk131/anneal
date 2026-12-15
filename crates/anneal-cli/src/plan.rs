@@ -35,7 +35,7 @@ struct PlanReport {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum ChangeMode {
+pub(crate) enum ChangeMode {
     Dirty,
     Base,
     Since,
@@ -114,7 +114,7 @@ impl Capabilities {
 
 struct SuggestionCandidate {
     label: Label,
-    focused_lib: Option<String>,
+    focused: Vec<String>,
     kind: String,
     reason: AffectedReason,
     distance: usize,
@@ -207,10 +207,10 @@ fn build_plan(root: &Path, base: Option<&str>, since: Option<&str>) -> Result<Pl
                 exp.path.len()
             };
             candidates.push(SuggestionCandidate {
-                focused_lib: if kind == "cargo_workspace" && reason == AffectedReason::Direct {
-                    changed_library(root, &base_label, &exp.files)
+                focused: if kind == "cargo_workspace" && reason == AffectedReason::Direct {
+                    crate::member_tests::suggest(root, &base_label, &exp.files)
                 } else {
-                    None
+                    Vec::new()
                 },
                 label: base_label,
                 kind,
@@ -237,7 +237,7 @@ fn build_plan(root: &Path, base: Option<&str>, since: Option<&str>) -> Result<Pl
     })
 }
 
-fn collect_changes(
+pub(crate) fn collect_changes(
     root: &Path,
     base: Option<&str>,
     since: Option<&str>,
@@ -346,6 +346,15 @@ fn resolve_capabilities(graph: &TargetGraph, decl: &TargetDecl) -> (Capabilities
     (caps, Some(concrete_label))
 }
 
+pub(crate) fn supports(graph: &TargetGraph, decl: &TargetDecl) -> Vec<&'static str> {
+    resolve_capabilities(graph, decl)
+        .0
+        .as_vec()
+        .into_iter()
+        .map(CommandKind::as_str)
+        .collect()
+}
+
 fn rule_capabilities(decl: &TargetDecl) -> Capabilities {
     match decl.kind.as_str() {
         "cargo_workspace" => Capabilities {
@@ -447,72 +456,6 @@ fn pnpm_has_build_script(decl: &TargetDecl, script_name: &str) -> bool {
         == Some("build")
 }
 
-/// Suggest a fast first test only when all edits in this package are Rust
-/// sources in one explicitly named member. Leave full coverage in the plan.
-/// Do not invoke cargo metadata or attempt Cargo's glob/path-dependency rules.
-fn changed_library(root: &Path, label: &Label, files: &[PathBuf]) -> Option<String> {
-    let dir = root.join(label.package()).canonicalize().ok()?;
-    let manifest = |path: &Path| -> Option<toml::Value> {
-        let path = path.join("Cargo.toml");
-        if !path.symlink_metadata().ok()?.is_file() {
-            return None;
-        }
-        std::fs::read_to_string(path).ok()?.parse().ok()
-    };
-    let cargo = manifest(&dir)?;
-    let workspace = cargo.get("workspace")?;
-    let members = workspace.get("members")?.as_array()?;
-    let member = members.iter().filter_map(toml::Value::as_str).find(|m| {
-        let src = Path::new(label.package()).join(m).join("src");
-        files.iter().all(|file| {
-            file.strip_prefix(&src).is_ok_and(|rel| {
-                rel.extension().is_some_and(|e| e == "rs")
-                    && !rel.starts_with("bin")
-                    && rel != Path::new("main.rs")
-            })
-        })
-    })?;
-    if member.is_empty()
-        || !Path::new(member)
-            .components()
-            .all(|c| matches!(c, std::path::Component::Normal(_)))
-        || member.contains(['*', '?', '['])
-        || workspace
-            .get("exclude")
-            .and_then(toml::Value::as_array)
-            .is_some_and(|list| {
-                list.iter()
-                    .filter_map(toml::Value::as_str)
-                    .any(|p| p.contains(['*', '?', '[']) || Path::new(p) == Path::new(member))
-            })
-    {
-        return None;
-    }
-    let path = dir.join(member);
-    if path.canonicalize().ok()? != path || !path.join("src/lib.rs").is_file() {
-        return None;
-    }
-    let member = manifest(&path)?;
-    let package = member.get("package")?;
-    let name = package.get("name")?.as_str()?;
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        || package.get("autolib").and_then(toml::Value::as_bool) == Some(false)
-        || member.get("lib").is_some_and(|lib| {
-            lib.get("test").and_then(toml::Value::as_bool) == Some(false)
-                || lib.get("harness").and_then(toml::Value::as_bool) == Some(false)
-                || lib
-                    .get("path")
-                    .is_some_and(|p| p.as_str() != Some("src/lib.rs"))
-        })
-    {
-        return None;
-    }
-    Some(name.to_owned())
-}
-
 fn build_suggestions(
     candidates: &[SuggestionCandidate],
     base: Option<&str>,
@@ -550,16 +493,16 @@ fn build_suggestions(
     let mut suggestions = Vec::new();
 
     for c in &test_list {
-        if let Some(name) = &c.focused_lib {
-            let target = format!("{}[test:unit:{name}]", c.label);
+        for target in &c.focused {
             suggestions.push(Suggestion {
                 priority: 0,
                 kind: CommandKind::Test,
                 targets: vec![c.label.to_string()],
                 target: Some(target.clone()),
-                command: format!("anneal test {}", shell_arg(&target)),
-                argv: vec!["anneal".into(), "test".into(), target],
-                reason: format!("run {name} library tests first, then verify the wider workspace"),
+                command: format!("anneal test {}", shell_arg(target)),
+                argv: vec!["anneal".into(), "test".into(), target.clone()],
+                reason: "focused Cargo member or dependent test, then verify the wider workspace"
+                    .into(),
             });
         }
     }

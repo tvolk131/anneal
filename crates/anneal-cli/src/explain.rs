@@ -90,7 +90,7 @@ struct Provenance {
 
 // Action names can contain package identifiers from lockfiles. Keep ordinary
 // identifiers and relative paths readable, but never copy URLs or queries.
-fn identifier(value: &str) -> String {
+pub(crate) fn identifier(value: &str) -> String {
     if value.contains("://")
         || value.contains(['?', '=', '\\', '#'])
         || value.contains(char::is_control)
@@ -340,6 +340,57 @@ pub fn record(
     if print {
         print_report(&report, false);
     }
+}
+
+/// List only records with matching target names and paths. Never emit
+/// private action inputs from the saved explanations.
+pub fn list(root: &Path, json: bool) -> Result<i32, String> {
+    let local = root.join(".anneal/local");
+    let mut targets = Vec::new();
+    match fs::read_dir(local.join("explain")) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|e| e.to_string())?;
+                if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(bytes) = fs::read(&path) else { continue };
+                #[derive(Deserialize)]
+                struct Header {
+                    target: String,
+                    version: u32,
+                    ok: bool,
+                }
+                let Ok(h) = serde_json::from_slice::<Header>(&bytes) else {
+                    continue;
+                };
+                if h.ok
+                    && h.version == 1
+                    && Label::parse(&h.target).is_ok()
+                    && path == report_path(&local, &h.target)
+                {
+                    targets.push(h.target);
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.to_string()),
+    }
+    targets.sort();
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"version":1,"ok":true,"targets":targets})
+        );
+    } else if targets.is_empty() {
+        println!("No recorded builds. Run anneal build TARGET, then anneal explain TARGET.");
+    } else {
+        for target in targets {
+            println!("anneal explain '{target}'");
+        }
+    }
+    Ok(0)
 }
 
 pub fn show(root: &Path, target: &str, trust: bool, json: bool) -> Result<i32, String> {

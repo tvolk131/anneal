@@ -19,6 +19,7 @@ Anneal provides a pre-1.0 polyglot build system with these capabilities.
   its own writable state. [Shared budgets](agents-and-ci.md) and
   [automatic retention](retention.md) are opt-in.
 - [First-run setup](onboarding.md), [verification plans](plan.md),
+  [affected verification, history and retry](verify.md),
   [targeted Cargo tests](cargo-check.md), [sharding](sharding.md), `check`, `doctor`
   and [build explanations](explain.md) support local and CI workflows.
 - Linux uses Bubblewrap and macOS uses Seatbelt with different enforcement

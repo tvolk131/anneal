@@ -330,6 +330,7 @@ pub fn run(root: &Path, dry_run: bool, pin_toolchains: bool) -> Result<i32, Stri
     }
 
     if emitted_python {
+        notes.push(r#"To package a Python library, set wheel = "example-0.1.0-py3-none-any.whl" in python_workspace using the exact filename your backend produces. Run anneal build TARGET --out FILE to inspect a copy."#.into());
         notes.push(
             "python_workspace targets require both `python` (`python3`) and `uv` (`uv`) toolchains (from Nix ANNEAL_TOOLCHAIN_MANIFEST, anneal.toml, or explicit --host-toolchains for local dev; see docs/python.md)".to_owned(),
         );
@@ -1219,7 +1220,7 @@ fn collect_python_sources(root: &Path, rel: &Path, out: &mut Vec<String>) {
                 continue;
             }
             subdirs.push(child_rel);
-        } else if ft.is_file() && s.ends_with(".py") {
+        } else if ft.is_file() && (s.ends_with(".py") || s.ends_with(".pyi") || s == "py.typed") {
             let file_rel = if rel.as_os_str().is_empty() {
                 s.to_owned()
             } else {

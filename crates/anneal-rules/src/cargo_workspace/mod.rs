@@ -21,11 +21,9 @@
 //!   actions still **hit** (early cutoff).
 //! * **Doc tests (`--doc`):** one coarse `cargo test --workspace --doc` action
 //!   capturing `results.txt` with `ANNEAL_TEST_EXIT` when any crate has doctests.
-//! * **Integration tests (`--tests`):** one coarse `cargo test --workspace --tests`
-//!   action capturing `results.txt` with `ANNEAL_TEST_EXIT` when any crate has
-//!   integration tests. Compiling and running integration tests in the same sandbox
-//!   preserves compile-time `env!("CARGO_BIN_EXE_*")`, `env!("CARGO_MANIFEST_DIR")`,
-//!   and workspace fixtures identically on both Linux and macOS.
+//! * **Integration tests:** select the integration binaries with `--test`.
+//!   Where Cargo must resolve eligibility, a single native invocation covers
+//!   units and integrations together. Both paths preserve Cargo fixture paths.
 //!
 //! Only builds, checks and unit test compilation attach `cargo-target` in
 //! `ExecMode::Incremental`. Actions that run test code get fresh sandboxes.
@@ -594,12 +592,12 @@ impl Rule for CargoWorkspace {
                             Some(&bin.name),
                         );
                     }
-                    for test in &c.integration_tests {
+                    for test in c.integration_tests.iter().filter(|t| t.testable) {
                         register(
-                            format!("test:integration:{}:{test}", c.name),
+                            format!("test:integration:{}:{}", c.name, test.name),
                             &c.name,
                             "--test",
-                            Some(test),
+                            Some(&test.name),
                         );
                     }
                 }
@@ -611,7 +609,18 @@ impl Rule for CargoWorkspace {
                     return Ok(());
                 }
 
-                // 1. Collect all unit & bin-unit test targets across the workspace.
+                // Explicit --test names apply to every selected package, including
+                // disabled siblings, and error if required features are inactive.
+                // In those cases let Cargo resolve eligibility and run both kinds
+                // once, preserving workspace feature unification and target cfgs.
+                let tests = || crates.iter().flat_map(|c| &c.integration_tests);
+                let names: BTreeSet<_> = tests().filter(|t| t.testable).map(|t| &t.name).collect();
+                let combined = tests().any(|t| {
+                    (t.testable && !t.required_features.is_empty())
+                        || (!t.testable && names.contains(&t.name))
+                });
+
+                // Collect unit and binary tests for the normal split path.
                 let mut unit_targets = Vec::new();
                 for c in &crates {
                     if c.has_lib_unit_tests {
@@ -653,7 +662,7 @@ impl Rule for CargoWorkspace {
 
                 // Emit ONE coarse unit `test-compile` action → parallel per-binary `test-run`
                 // actions (1x dependency compilation in Hermetic mode + binary early-cutoff).
-                if !unit_targets.is_empty() {
+                if !combined && !unit_targets.is_empty() {
                     let compile_id = format!("cargo_workspace test-compile {label} unit");
                     let body = workspace_unit_compile_body(
                         &unit_targets,
@@ -671,7 +680,7 @@ impl Rule for CargoWorkspace {
                     }
                 }
 
-                // 2. Doc tests: one coarse workspace action when any crate has doctests.
+                // Doc tests: one coarse workspace action when any crate has doctests.
                 if crates.iter().any(|c| c.has_lib_doctests) {
                     let doc = test_action(
                         format!("cargo_workspace test {label} doc"),
@@ -680,18 +689,28 @@ impl Rule for CargoWorkspace {
                     actions.push(doc?.try_build()?);
                 }
 
-                // 3. Integration tests: one coarse workspace action when any crate has
-                // integration tests. Running Cargo directly keeps `env!("CARGO_BIN_EXE_*")`,
-                // `env!("CARGO_MANIFEST_DIR")`, and workspace fixtures working identically on
-                // both Linux and macOS while compiling dependencies once in Hermetic mode.
-                if crates.iter().any(|c| !c.integration_tests.is_empty()) {
-                    let integ = test_action(
-                        format!("cargo_workspace test {label} integration"),
-                        cargo_args("test", None, Some("--tests"), release_flag, &feature_cfg),
+                if !names.is_empty() {
+                    let mut cmd = cargo_args(
+                        "test",
+                        None,
+                        Some("--no-fail-fast"),
+                        release_flag,
+                        &feature_cfg,
                     );
-                    actions.push(integ?.try_build()?);
+                    let kind = if combined {
+                        cmd.push("--tests".into());
+                        "unit+integration"
+                    } else {
+                        for name in names {
+                            cmd.extend(["--test".to_owned(), name.clone()]);
+                        }
+                        "integration"
+                    };
+                    actions.push(
+                        test_action(format!("cargo_workspace test {label} {kind}"), cmd)?
+                            .try_build()?,
+                    );
                 }
-
                 Ok(())
             },
         )?;

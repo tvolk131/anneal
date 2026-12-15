@@ -355,3 +355,213 @@ fn no_implicit_host_fallback() {
         "{error}"
     );
 }
+
+#[test]
+fn root_ancestor_pyproject_does_not_leak_into_sandbox() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src/demo")).unwrap();
+    fs::write(root.join("BUILD"), BUILD).unwrap();
+    fs::write(root.join("src/demo/__init__.py"), "value = 42\n").unwrap();
+    fs::write(
+        root.join("test_demo.py"),
+        r#"
+import demo, sys, unittest
+from pathlib import Path
+
+class Demo(unittest.TestCase):
+    def test_root_isolated(self):
+        self.assertNotEqual(sys.prefix, sys.base_prefix)
+        self.assertFalse(Path("undeclared.py").exists())
+        self.assertFalse(Path(".anneal-python/_uv_boundary").exists())
+        self.assertEqual(demo.value, 42)
+"#,
+    )
+    .unwrap();
+    fs::write(root.join("undeclared.py"), "invalid syntax!").unwrap();
+    fs::write(root.join(".python-version"), "3.11\n").unwrap();
+    fs::write(root.join("uv.toml"), "offline = false\n").unwrap();
+    fs::write(
+        root.join("pyproject.toml"),
+        r#"
+[project]
+name = "demo"
+version = "1.0.0"
+requires-python = ">=3.10"
+
+[build-system]
+requires = ["uv_build>=0.9,<0.12"]
+build-backend = "uv_build"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("uv.lock"),
+        r#"
+version = 1
+revision = 3
+requires-python = ">=3.10"
+
+[[package]]
+name = "demo"
+version = "1.0.0"
+source = { editable = "." }
+"#,
+    )
+    .unwrap();
+
+    // Staging actions under `<root>/.anneal` places `<root>/pyproject.toml`
+    // in the ancestor chain of the sandbox working directory. On macOS
+    // Seatbelt, uv's upward workspace discovery would otherwise fail with
+    // `Operation not permitted (os error 1)` when reading `<root>/pyproject.toml`.
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    let label = Label::parse("//:lib").unwrap();
+    let graph = analyze(root, &exec, &label).unwrap();
+    let actions = demanded_actions(&graph, &label, true);
+    let results = exec.execute_graph(&actions).unwrap();
+    assert!(results.iter().all(|r| r.success()), "{results:#?}");
+    assert_eq!(results[2].test_exit_code, Some(0), "{results:#?}");
+    let wheel = results[1].outputs["wheel"];
+    assert!(exec.cas().get(&wheel).unwrap().unwrap().starts_with(b"PK"));
+
+    // A subpackage under a repo whose root also has a pyproject.toml must stay
+    // isolated from the host root manifest as well.
+    let sub = root.join("sub");
+    fs::create_dir_all(sub.join("src/subpkg")).unwrap();
+    fs::write(
+        sub.join("BUILD"),
+        r#"python_workspace(
+    name = "sub",
+    srcs = ["src/subpkg/__init__.py", "test_sub.py"],
+    test = ["-m", "unittest", "test_sub"],
+)"#,
+    )
+    .unwrap();
+    fs::write(sub.join("src/subpkg/__init__.py"), "tag = 'sub'\n").unwrap();
+    fs::write(
+        sub.join("test_sub.py"),
+        "import subpkg, unittest\nclass T(unittest.TestCase):\n    def test_tag(self): self.assertEqual(subpkg.tag, 'sub')\n",
+    )
+    .unwrap();
+    fs::write(
+        sub.join("pyproject.toml"),
+        r#"
+[project]
+name = "subpkg"
+version = "0.1.0"
+requires-python = ">=3.10"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        sub.join("uv.lock"),
+        r#"
+version = 1
+revision = 3
+requires-python = ">=3.10"
+
+[[package]]
+name = "subpkg"
+version = "0.1.0"
+source = { virtual = "." }
+"#,
+    )
+    .unwrap();
+
+    let sub_label = Label::parse("//sub:sub").unwrap();
+    let sub_graph = analyze(root, &exec, &sub_label).unwrap();
+    let sub_results = exec
+        .execute_graph(&demanded_actions(&sub_graph, &sub_label, true))
+        .unwrap();
+    assert!(sub_results.iter().all(|r| r.success()), "{sub_results:#?}");
+    assert_eq!(sub_results.last().unwrap().test_exit_code, Some(0));
+}
+
+#[test]
+fn declared_uv_workspace_with_members_works_under_root_ancestor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("members/a/src/a")).unwrap();
+    fs::write(
+        root.join("BUILD"),
+        r#"python_workspace(
+    name = "ws",
+    srcs = ["members/a/pyproject.toml", "members/a/src/a/__init__.py", "test_ws.py"],
+    test = ["test_ws.py"],
+)"#,
+    )
+    .unwrap();
+    fs::write(root.join("members/a/src/a/__init__.py"), "x = 7\n").unwrap();
+    fs::write(
+        root.join("members/a/pyproject.toml"),
+        r#"
+[project]
+name = "a"
+version = "0.1.0"
+requires-python = ">=3.10"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("pyproject.toml"),
+        r#"
+[project]
+name = "ws"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = ["a"]
+
+[tool.uv.sources]
+a = { workspace = true }
+
+[tool.uv.workspace]
+members = ["members/*"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("uv.lock"),
+        r#"
+version = 1
+revision = 3
+requires-python = ">=3.10"
+
+[manifest]
+members = [
+    "a",
+    "ws",
+]
+
+[[package]]
+name = "a"
+version = "0.1.0"
+source = { editable = "members/a" }
+
+[[package]]
+name = "ws"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [
+    { name = "a" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "a", editable = "members/a" }]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("test_ws.py"),
+        "import pathlib\nassert pathlib.Path('members/a/src/a/__init__.py').is_file()\n",
+    )
+    .unwrap();
+
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    let label = Label::parse("//:ws").unwrap();
+    let graph = analyze(root, &exec, &label).unwrap();
+    let results = exec
+        .execute_graph(&demanded_actions(&graph, &label, true))
+        .unwrap();
+    assert!(results.iter().all(|r| r.success()), "{results:#?}");
+    assert_eq!(results.last().unwrap().test_exit_code, Some(0));
+}

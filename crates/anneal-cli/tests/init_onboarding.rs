@@ -50,6 +50,8 @@ fn init_scaffolds_offline_python_workspace_and_runs_check_and_test() {
     fs::write(py.join(".anneal-python/ignored.py"), "x = 1\n").unwrap();
 
     fs::write(py.join("README.md"), "# Demo\n").unwrap();
+    fs::write(py.join("src/demo/py.typed"), "").unwrap();
+    fs::write(py.join("src/demo/types.pyi"), "ANSWER: int").unwrap();
     fs::write(py.join("src/demo/__init__.py"), "ANSWER = 42\n").unwrap();
     fs::write(
         py.join("tests/test_demo.py"),
@@ -98,6 +100,14 @@ source = { virtual = "." }
         "{real}"
     );
     let py_build = fs::read_to_string(py.join("BUILD")).unwrap();
+    assert!(
+        real.contains("wheel = ") && real.contains("--out FILE"),
+        "{real}"
+    );
+    assert!(
+        py_build.contains("src/demo/py.typed") && py_build.contains("src/demo/types.pyi"),
+        "{py_build}"
+    );
     assert!(py_build.contains("python_workspace("), "{py_build}");
     assert!(py_build.contains("name = \"demo\""), "{py_build}");
     assert!(py_build.contains("\"README.md\""), "{py_build}");

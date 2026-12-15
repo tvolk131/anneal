@@ -4,13 +4,18 @@
 //! and execution options, and delegates each subcommand to its focused module.
 
 mod cache;
+mod cases;
 mod config;
+mod diagnostics;
+mod discover;
 mod doctor;
 mod explain;
 mod history;
 mod init;
+mod journal;
 mod maintenance;
 mod materialize;
+mod member_tests;
 mod pipeline;
 mod plan;
 mod query;
@@ -20,6 +25,7 @@ mod shard;
 mod test_options;
 mod toolchain_cmd;
 mod tuning;
+mod verify;
 
 use std::path::PathBuf;
 
@@ -29,7 +35,7 @@ use crate::config::{build_config, build_exec_options, ConfigArgs};
 
 /// Anneal — a native-tool-preserving build system.
 #[derive(Parser)]
-#[command(name = "anneal", version, about)]
+#[command(name = "anneal", version, about, mut_subcommands = |cmd| cmd.defer(compact_help))]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -37,17 +43,34 @@ struct Cli {
     config: ConfigArgs,
 }
 
+// Clap propagates global arguments before building each subcommand. Keep
+// them parseable at every depth, with one reference list at the top level.
+fn compact_help(cmd: clap::Command) -> clap::Command {
+    cmd.mut_args(|arg| {
+        if arg.is_global_set() {
+            arg.hide(true)
+        } else {
+            arg
+        }
+    })
+    .mut_subcommands(|sub| sub.defer(compact_help))
+    .before_help("See 'anneal --help' for global options.")
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Inspect developer and workspace settings without opening the store.
     Config {
         #[command(subcommand)]
-        command: ConfigCommand,
+        command: Option<ConfigCommand>,
     },
     /// Build a target: analyze it and run its action graph.
     Build {
         /// The target label, e.g. `//app:app`.
         target: String,
+        /// Export one generated file to a new path, relative to the current directory.
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
         #[arg(long, conflicts_with = "json")]
         explain: bool,
         #[arg(long)]
@@ -59,9 +82,10 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Explain the last successful single-target build in this workspace.
+    /// Explain a successful single-target build, or list recorded targets.
     Explain {
-        target: String,
+        #[arg(required_if_eq("trust", "true"))]
+        target: Option<String>,
         #[arg(long)]
         trust: bool,
         #[arg(long)]
@@ -81,6 +105,9 @@ enum Command {
         check: bool,
     },
     /// Build a target and execute its binary output directly.
+    #[command(
+        after_help = "Quote labels containing brackets, e.g. anneal run '//api:api[bin:ts-export]'"
+    )]
     Run {
         /// The target label, e.g. `//app:app` or `//:anneal`.
         target: String,
@@ -93,6 +120,9 @@ enum Command {
     },
     /// Build a target and summarize its test results. With `--base`, build and
     /// test every target affected since HEAD diverged from the ref.
+    #[command(
+        after_help = "Cargo examples:\n  anneal test '//:app[test:unit:core]' --case tests::round_trip\n  anneal test '//:app[test:integration:server:invoice]'\n  anneal test '//:app[test:bin:server:cli]'\nQuote labels containing brackets. Use anneal plan for suggestions."
+    )]
     Test {
         /// The target label, e.g. `//app:app`. Omit with `--base` to test
         /// every affected target.
@@ -109,6 +139,71 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Describe the workspace or one target, including its dependencies and capabilities.
+    Describe {
+        target: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Find the package and targets owning a workspace-relative file.
+    Owners {
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List direct dependencies of a target.
+    Deps {
+        target: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List direct consumers of a target.
+    Rdeps {
+        target: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show tests affected by a workspace-relative file.
+    TestsFor {
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check, test and build affected targets, or a specific target or pattern.
+    Verify {
+        #[command(flatten)]
+        selection: verify::Selection,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify the workspace and record a comparison baseline.
+    Baseline {
+        #[command(subcommand)]
+        command: BaselineCommand,
+    },
+    /// Repeat the last failed verification steps using current sources.
+    Retry {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the last completed verification in this worktree.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// List recent verification runs in this worktree.
+    History {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show root failures from the last verification.
+    Failures {
+        /// Only regressions from an explicit comparison.
+        #[arg(long)]
+        new: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Recommend verification commands for changed files without running them.
     Plan {
         /// Compare against this revision (defaults to uncommitted changes).
@@ -120,7 +215,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// List the targets affected by changes (the CI oracle).
+    /// List targets affected by working tree edits or a Git comparison.
     Affected {
         /// The git ref to diff against literally (e.g. `origin/main`, a SHA).
         #[arg(long, conflicts_with = "base")]
@@ -284,12 +379,34 @@ enum CacheCommand {
     },
 }
 
+#[derive(Subcommand)]
+enum BaselineCommand {
+    /// Run full verification and save its results, including failures.
+    Create {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 impl Command {
     fn json(&self) -> bool {
         match self {
             Self::Config {
-                command: ConfigCommand::Show { json, .. },
+                command: Some(ConfigCommand::Show { json, .. }),
             }
+            | Self::Baseline {
+                command: BaselineCommand::Create { json },
+            }
+            | Self::Describe { json, .. }
+            | Self::Owners { json, .. }
+            | Self::Deps { json, .. }
+            | Self::Rdeps { json, .. }
+            | Self::TestsFor { json, .. }
+            | Self::Status { json, .. }
+            | Self::History { json, .. }
+            | Self::Failures { json, .. }
+            | Self::Verify { json, .. }
+            | Self::Retry { json, .. }
             | Self::Build { json, .. }
             | Self::Check { json, .. }
             | Self::Test { json, .. }
@@ -331,6 +448,29 @@ fn run(cli: Cli) -> Result<i32, String> {
         Some(dir) => dir.clone(),
         None => std::env::current_dir().map_err(|e| format!("cannot read current dir: {e}"))?,
     };
+    match &cli.command {
+        Command::Describe { target, json } => {
+            return discover::show(&root, "describe", target.as_deref(), *json)
+        }
+        Command::Owners { path, json } => {
+            return discover::show(&root, "owners", Some(path), *json)
+        }
+        Command::Deps { target, json } => {
+            return discover::show(&root, "deps", Some(target), *json)
+        }
+        Command::Rdeps { target, json } => {
+            return discover::show(&root, "rdeps", Some(target), *json)
+        }
+        Command::TestsFor { path, json } => {
+            return discover::show(&root, "tests-for", Some(path), *json)
+        }
+        Command::Status { json } => return journal::show(&root, journal::View::Status, *json),
+        Command::History { json } => return journal::show(&root, journal::View::History, *json),
+        Command::Failures { new, json } => {
+            return journal::show(&root, journal::View::Failures(*new), *json)
+        }
+        _ => {}
+    }
     if let Command::Plan { base, since, json } = &cli.command {
         return plan::show(&root, base.as_deref(), since.as_deref(), *json);
     }
@@ -340,16 +480,25 @@ fn run(cli: Cli) -> Result<i32, String> {
         json,
     } = &cli.command
     {
-        return explain::show(&root, target, *trust, *json);
+        return match target {
+            Some(target) => explain::show(&root, target, *trust, *json),
+            None => explain::list(&root, *json),
+        };
     }
     let config = build_config(&cli.config)?;
     let settings = match &cli.command {
+        Command::Config { command: None } => {
+            return settings::resolve(&root, &cli.config, &config)?.show(false, false)
+        }
         Command::Config {
-            command: ConfigCommand::Show { explain, json },
+            command: Some(ConfigCommand::Show { explain, json }),
         } => {
             return settings::resolve(&root, &cli.config, &config)?.show(*explain, *json);
         }
-        Command::Build { .. }
+        Command::Verify { .. }
+        | Command::Retry { .. }
+        | Command::Baseline { .. }
+        | Command::Build { .. }
         | Command::Test { .. }
         | Command::Check { .. }
         | Command::Doctor { .. }
@@ -371,14 +520,32 @@ fn run(cli: Cli) -> Result<i32, String> {
             materialize::stage(&target, &root, &config, &opts, check)
         }
         Command::Build {
-            target, explain, ..
+            target,
+            out,
+            explain,
+            ..
         } => {
             opts.explain = explain;
-            pipeline::build(&target, &config, &root, &opts)
+            pipeline::build(&target, out.as_deref(), &config, &root, &opts)
         }
         Command::Check { target, .. } => pipeline::check(&target, &config, &root, &opts),
         Command::Doctor { target, .. } => doctor::run(target.as_deref(), &root, &config, &opts),
-        Command::Config { .. } | Command::Plan { .. } | Command::Explain { .. } => {
+        Command::Verify { selection, .. } => {
+            verify::run(&root, &config, &opts, verify::Request::Verify(selection))
+        }
+        Command::Retry { .. } => verify::run(&root, &config, &opts, verify::Request::Retry),
+        Command::Baseline { .. } => verify::run(&root, &config, &opts, verify::Request::Baseline),
+        Command::History { .. }
+        | Command::Status { .. }
+        | Command::Failures { .. }
+        | Command::Describe { .. }
+        | Command::Owners { .. }
+        | Command::Deps { .. }
+        | Command::Rdeps { .. }
+        | Command::TestsFor { .. }
+        | Command::Config { .. }
+        | Command::Plan { .. }
+        | Command::Explain { .. } => {
             unreachable!("handled before loading execution options")
         }
         Command::Run { target, bin, args } => {

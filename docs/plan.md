@@ -46,13 +46,16 @@ loaded `TargetGraph`.
 
 ## Prioritized runnable suggestions
 
-For a direct edit limited to Rust library sources in one explicitly listed
-Cargo workspace member, the first suggestion runs that member's library tests.
-For example, changing `crates/sim/src/lib.rs` in package `world-sim` can yield
-`anneal test '//:app[test:unit:world-sim]'`. The shortcut requires a conventional
-`src/lib.rs`. It skips wildcard member discovery, edits spanning multiple members
-and changes to manifests or binary entry points. Use it for initial feedback.
-Other members and integration tests may still depend on the edited library.
+For Rust source edits in explicitly listed Cargo members, the plan suggests
+focused library, binary and integration tests, including downstream consumers
+via local path dependencies. Direct edits come first. For example, changing
+`crates/sim/src/lib.rs` in package `world-sim` can yield
+`anneal test '//:app[test:unit:world-sim]'` and an integration test from
+a dependent package. Multiple changed members can contribute suggestions.
+The helper reads manifests without running Cargo. Wildcard members, manifest
+edits, nonstandard layouts and ambiguous paths can disable suggestions.
+It skips disabled and feature-gated tests. Use [`anneal verify --quick`](verify.md)
+for early feedback and `anneal verify` for the wider affected scope.
 
 The plan retains the broader verification commands in this order.
 

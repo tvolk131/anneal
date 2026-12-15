@@ -61,6 +61,12 @@ state stay separate.
 
 ## Short feedback loops
 
+- [`anneal verify`](verify.md) runs affected checks, tests and builds together.
+  Use `anneal verify --quick` for focused feedback, `anneal retry` after a
+  failure and `anneal status` to inspect the last recorded verification.
+- `anneal describe`, `owners`, `deps`, `rdeps` and `tests-for` inspect targets,
+  generated routes and relevant tests without running builds.
+
 - [`anneal plan --json`](plan.md) lists affected targets, dependency paths and
   suggested commands for uncommitted changes. Use `--base origin/master` on
   a branch. Each suggestion includes an argument array for direct execution.
@@ -116,9 +122,9 @@ With `--json`, build, check and test print a single JSON document on stdout.
 Check the exit status and the top-level `ok` field. Version 1 action records
 include `action`, `code`, `cache` (`local`, `remote` or `none`), process and
 test exit codes, and available failure details. Codes include `ok`,
-`dependency_failed`, `action_failed` and `test_failed`. Native Rust diagnostics
-include a best-effort `diagnostics` array with compiler error codes, messages
-and primary locations parsed from text. Parsed test failures may include case
+`dependency_failed`, `action_failed` and `test_failed`. The best-effort `diagnostics` array parses Rust compiler errors and panics,
+Python exceptions, TypeScript diagnostics and Node failures. The `cases` field
+reports recognized libtest, unittest and TAP or Node case counts. Parsed test failures may include case
 names. The `summary` counts executed, skipped and local or remote hits.
 When enabled, `remote` reports action downloads, uploads, misses, errors,
 blob counts and byte totals. Several actions can use the same blob.

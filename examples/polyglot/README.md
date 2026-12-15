@@ -57,7 +57,7 @@ anneal --workspace-root examples/polyglot build //...
 anneal --workspace-root examples/polyglot test //...
 
 # 3. Run the compiled Rust service binary directly via subtarget selection
-anneal --workspace-root examples/polyglot run //api:api[bin:api-server] -- --health
+anneal --workspace-root examples/polyglot run '//api:api[bin:api-server]' -- --health
 
 # 4. Keep //api:api (and its dependents) warm/incremental even on a clean tree
 anneal --workspace-root examples/polyglot build //release:bundle --incremental //api:api

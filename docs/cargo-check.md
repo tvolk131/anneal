@@ -19,6 +19,16 @@ dependencies, environment and Rust flags. In incremental mode it shares the
 workspace's managed Cargo target directory. In hermetic mode it has no writable
 state carried over from an earlier run. Ordinary builds and tests skip the check.
 
+## Run the workspace suite
+
+Ordinary suites run unit binaries separately and select integration binaries
+by name with `--test`. A failing unit case no longer runs a second time under
+the integration label. If an integration test requires features, or a disabled
+sibling shares a selected name, Cargo resolves eligibility in one combined
+`--workspace --tests --no-fail-fast` action. This keeps native feature and
+target selection intact with coarser caching and retries for those suites.
+Doctests keep their own action.
+
 ## Run one test binary
 
 For a workspace member whose Cargo package name is `api-server`, use the
