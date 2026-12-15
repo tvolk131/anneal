@@ -19,6 +19,10 @@ observations of tool choice. We cannot separate the effect of project
 configuration from prior cache state or conclude that explaining cache
 policy caused a particular choice.
 
+The [polyglot adoption study](agent-polyglot.md) asks agents to set up
+Anneal explicitly, then gives fresh agents ordinary maintenance tasks
+in the resulting repositories.
+
 ## What actually ran
 
 | Edit | ripgrep actions reused in r2 and r3 | Test actions reused | more-itertools actions reused in p2 | Test actions reused |
