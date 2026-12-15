@@ -13,7 +13,7 @@ use anneal_query::affected_explained;
 use anneal_rules::{builtin_rules, AttrValue};
 use serde::Serialize;
 
-/// Run a read-only discovery command (`describe`, `owners`, `deps`, `rdeps`, `tests-for`).
+/// Run a read-only discovery command (`describe`, `owners`, `deps`, `rdeps`).
 pub fn show(root: &Path, command: &str, subject: Option<&str>, json: bool) -> Result<i32, String> {
     if !root.is_dir() {
         return Err(format!("missing workspace directory {}", root.display()));
@@ -37,11 +37,6 @@ pub fn show(root: &Path, command: &str, subject: Option<&str>, json: bool) -> Re
             let target = subject.ok_or_else(|| "rdeps requires a target label".to_owned())?;
             let report = build_rdeps(root, target)?;
             emit(&report, json, print_rdeps)?;
-        }
-        "tests-for" => {
-            let path = subject.ok_or_else(|| "tests-for requires a file path".to_owned())?;
-            let report = build_tests_for(root, path)?;
-            emit(&report, json, print_tests_for)?;
         }
         other => return Err(format!("unknown discovery command {other:?}")),
     }
@@ -458,10 +453,31 @@ fn build_owners(root: &Path, raw_path: &str) -> Result<OwnersReport, String> {
     })
 }
 
-fn build_tests_for(root: &Path, raw_path: &str) -> Result<TestsForReport, String> {
+pub fn tests_for(
+    root: &Path,
+    raw_path: &str,
+    line: Option<u32>,
+    json: bool,
+) -> Result<i32, String> {
+    if !root.is_dir() {
+        return Err(format!("missing workspace directory {}", root.display()));
+    }
+    let report = build_tests_for(root, raw_path, line)?;
+    emit(&report, json, print_tests_for)?;
+    Ok(0)
+}
+
+fn build_tests_for(
+    root: &Path,
+    raw_path: &str,
+    line: Option<u32>,
+) -> Result<TestsForReport, String> {
     let (rel_path, rel_str) = normalize_workspace_path(root, raw_path)?;
     let query_path = query_path_for(root, &rel_path);
     let graph = load_graph(root)?;
+    if line.is_some() && !graph.is_empty() {
+        return Err("--line filters native coverage in projects without declared targets".into());
+    }
     let pkg = anneal_query::owner(root, &query_path);
     let (affected, explanations) =
         affected_explained(root, &graph, std::slice::from_ref(&query_path));
@@ -556,7 +572,7 @@ fn build_tests_for(root: &Path, raw_path: &str) -> Result<TestsForReport, String
 
     Ok(TestsForReport {
         native: if graph.is_empty() {
-            crate::native::discover(root, &[rel_path])
+            crate::native::discover_at(root, &[rel_path], line)
         } else {
             Vec::new()
         },

@@ -5,6 +5,8 @@ three agents consulted Anneal. Two used a file-specific query. The clearest
 new behavior came from ripgrep, where the agent looked up tests for a
 source file, checked the plan and ran the suggested Cargo commands. All
 six sessions kept execution in the project's native tools.
+The [repeated verification experiment](agent-repeat.md) examines runner
+choice when agents have three checkpoints and primed local caches.
 
 ## What changed
 
@@ -96,6 +98,41 @@ and labels those guesses as heuristics. On replay, the first suggestion
 caught all five variations and passed after each restoration. These controls
 were used to tune the ranking. They provide regression coverage and leave
 generalization to other projects unmeasured.
+
+## Follow-up with recorded coverage
+
+I collected [per-test coverage](../plan.md#find-tests-that-exercised-a-line)
+on the unmodified Click and Vue trees. With a build based on `8bcefb8`
+plus coverage support, I changed one behavior at a time, queried
+`anneal tests-for PATH --line N --json` and ran the first suggested
+`argv` in the project. I then restored the source and ran the same
+command again. This was a separate control with no agent sessions.
+
+| Recorded source and line | Change | First recommendation | Broken | Restored |
+| --- | --- | --- | --- | --- |
+| Click `src/click/types.py:425` | Change the ISO separator in the default list from T to XX | pytest on `tests/test_basic.py` | 1 failed | 59 passed |
+| Click `src/click/_compat.py:489` | Return ANSI escape sequences unchanged | Full pytest suite | 40 failed | 738 passed, 22 skipped, 1 expected failure |
+| Vue `packages/shared/src/domAttrConfig.ts:14` | Drop readonly from the boolean attributes | Four Vitest files | 3 failed | 83 passed |
+| Vue `packages/shared/src/domAttrConfig.ts:33` | Treat the empty string as absent | Two Vitest files | 2 failed | 29 passed |
+
+For Click, pytest 8.3.5, pytest-cov 6.1.1 and coverage.py 7.18.0
+produced a 58 MiB JSON report with test contexts. Line 425 is where
+Python executes the list assignment. The string literals span several
+lines without individual hits. Sixteen modules reached the ANSI line,
+so Anneal retained the full suite. This exercise used the project's
+virtual environment with `PYTHONPATH=src` and the host shell. A setup
+run under the Nix shell had 24 pager failures. The unchanged full suite
+passed in the host shell before collecting the report used here.
+
+For Vue, I ran Vitest 2.1.1 with V8 coverage separately for
+`normalizeProp.spec.ts`, `patchAttrs.spec.ts`, `ssrElement.spec.ts` and
+`ssrRenderAttrs.spec.ts` in the unit project. I set each LCOV test name
+to that test's path and concatenated the reports. All four loaded the
+attribute table. Only the runtime DOM and server renderer tests reached
+the selected return statement. The sample deliberately includes relevant
+tests and leaves most of Vue unmeasured. These results show that recorded
+hits can recover callers across packages. They cannot establish that the
+focused command finds every regression.
 
 ## Opting into managed execution
 

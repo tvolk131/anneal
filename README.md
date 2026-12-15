@@ -7,7 +7,9 @@ It reuses exact local results and preserves selected native-tool state between b
 
 In an existing project, start with `anneal describe` or `anneal plan`.
 With no declared targets, they [suggest native test commands](docs/onboarding.md#before-you-add-build-files)
-without installing dependencies or writing build files.
+without installing dependencies or writing build files. With
+[per-test coverage](docs/plan.md#find-tests-that-exercised-a-line), use
+`anneal tests-for <path> --line <number>` to find tests that exercised a line.
 
 Anneal is under active development. The repository contains both working software and
 designs for later product stages; this README is the authoritative summary of what the
@@ -80,7 +82,7 @@ anneal history [--json]
 anneal failures [--new] [--json]
 anneal describe [<target|pattern>] [--json]
 anneal owners <path> [--json]
-anneal tests-for <path> [--json]
+anneal tests-for <path> [--line <number>] [--json]
 anneal deps <target> [--json]
 anneal rdeps <target> [--json]
 anneal build <target|pattern> [--json|--explain] [--out FILE]

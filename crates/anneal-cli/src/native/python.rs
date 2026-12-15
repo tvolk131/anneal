@@ -5,9 +5,14 @@ use std::path::{Component, Path, PathBuf};
 use std::{fs, io::Read};
 use toml::Value;
 
-use super::Test;
+use super::{coverage, Test};
 
-pub(super) fn suggest(dir: &Path, changed: &[PathBuf]) -> Vec<Test> {
+pub(super) fn suggest(
+    dir: &Path,
+    changed: &[PathBuf],
+    line: Option<u32>,
+    evidence: &mut Option<coverage::Coverage>,
+) -> Vec<Test> {
     let Some(doc) = read_pyproject(dir) else {
         return Vec::new();
     };
@@ -46,16 +51,33 @@ pub(super) fn suggest(dir: &Path, changed: &[PathBuf]) -> Vec<Test> {
     if changed.is_empty() {
         return vec![full()];
     }
+    if pt {
+        *evidence = coverage::find(dir, changed, line, coverage::Format::Pytest, |path| {
+            safe_rel(Path::new(path)).is_some() && runnable(dir, path, pt, start, &tps)
+        });
+    }
     let rels: BTreeSet<_> = changed
         .iter()
         .filter_map(|p| safe_rel(p))
         .filter(|r| walk(dir, r, None))
         .collect();
-    let edited: Vec<_> = rels
+    let edited: BTreeSet<_> = rels
         .iter()
         .filter(|r| runnable(dir, r, pt, start, &tps))
         .cloned()
         .collect();
+    if let Some(paths) = evidence
+        .as_ref()
+        .and_then(|c| c.targets(changed, &edited, 4))
+    {
+        let mut argv = vec!["pytest".to_owned()];
+        argv.extend(paths);
+        return vec![
+            Test::new(argv, "pytest files selected using coverage.json"),
+            full(),
+        ];
+    }
+    let edited: Vec<_> = edited.into_iter().collect();
     if let Some(cmd) = target_cmd(dir, pt, start, &edited, None) {
         return vec![cmd, full()];
     }
@@ -524,6 +546,10 @@ fn target_cmd(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    fn suggest(dir: &Path, changed: &[PathBuf]) -> Vec<Test> {
+        super::suggest(dir, changed, None, &mut None)
+    }
 
     fn write(root: &Path, rel: &str, body: &str) {
         let path = root.join(rel);

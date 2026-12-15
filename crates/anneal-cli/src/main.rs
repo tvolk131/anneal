@@ -210,6 +210,9 @@ enum Command {
     /// Find native tests or declared test targets for a file.
     TestsFor {
         path: String,
+        /// Filter native coverage evidence to one line in the recorded source.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        line: Option<u32>,
         #[arg(long)]
         json: bool,
     },
@@ -565,8 +568,8 @@ fn run(cli: Cli) -> Result<i32, String> {
         Command::Rdeps { target, json } => {
             return discover::show(&root, "rdeps", Some(target), *json)
         }
-        Command::TestsFor { path, json } => {
-            return discover::show(&root, "tests-for", Some(path), *json)
+        Command::TestsFor { path, line, json } => {
+            return discover::tests_for(&root, path, *line, *json)
         }
         Command::Status { json } => return journal::show(&root, journal::View::Status, *json),
         Command::History { json } => return journal::show(&root, journal::View::History, *json),

@@ -1,0 +1,16 @@
+{"session": "r2", "pair": 1, "runner": "native", "seconds": 4.88, "total": 1111}
+{"session": "r2", "pair": 1, "runner": "anneal", "seconds": 0.172, "total": 1111}
+{"session": "r2", "pair": 2, "runner": "anneal", "seconds": 0.093, "total": 1111}
+{"session": "r2", "pair": 2, "runner": "native", "seconds": 3.978, "total": 1111}
+{"session": "r2", "pair": 3, "runner": "native", "seconds": 3.864, "total": 1111}
+{"session": "r2", "pair": 3, "runner": "anneal", "seconds": 0.099, "total": 1111}
+{"session": "r2", "pair": 4, "runner": "anneal", "seconds": 0.109, "total": 1111}
+{"session": "r2", "pair": 4, "runner": "native", "seconds": 3.974, "total": 1111}
+{"session": "p2", "pair": 1, "runner": "native", "seconds": 5.996, "total": 867}
+{"session": "p2", "pair": 1, "runner": "anneal", "seconds": 6.069, "total": 867}
+{"session": "p2", "pair": 2, "runner": "anneal", "seconds": 5.635, "total": 867}
+{"session": "p2", "pair": 2, "runner": "native", "seconds": 5.051, "total": 867}
+{"session": "p2", "pair": 3, "runner": "native", "seconds": 5.093, "total": 867}
+{"session": "p2", "pair": 3, "runner": "anneal", "seconds": 5.512, "total": 867}
+{"session": "p2", "pair": 4, "runner": "anneal", "seconds": 5.247, "total": 867}
+{"session": "p2", "pair": 4, "runner": "native", "seconds": 5.125, "total": 867}

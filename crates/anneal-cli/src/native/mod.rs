@@ -1,6 +1,7 @@
 //! Advice for a repository without declared targets. This module only renders
 //! commands. In particular, package scripts are never evaluated by discovery.
 
+mod coverage;
 mod python;
 mod web;
 
@@ -13,6 +14,8 @@ pub(crate) struct Project {
     manifest: PathBuf,
     cwd: PathBuf,
     tests: Vec<Test>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coverage: Option<coverage::Coverage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     managed: Option<Managed>,
     notes: Vec<String>,
@@ -80,6 +83,10 @@ fn cargo(dir: &Path, changed: &[PathBuf]) -> Vec<Test> {
 }
 
 pub(crate) fn discover(root: &Path, changed: &[PathBuf]) -> Vec<Project> {
+    discover_at(root, changed, None)
+}
+
+pub(crate) fn discover_at(root: &Path, changed: &[PathBuf], line: Option<u32>) -> Vec<Project> {
     let mut projects = Vec::new();
     for candidate in crate::init::projects(root) {
         let rel = &candidate.dir;
@@ -91,10 +98,11 @@ pub(crate) fn discover(root: &Path, changed: &[PathBuf]) -> Vec<Project> {
         if !changed.is_empty() && local.is_empty() {
             continue;
         }
+        let mut coverage = None;
         let mut tests = match candidate.manifest {
             "Cargo.toml" if candidate.starter.is_some() => cargo(&dir, &local),
-            "pyproject.toml" => python::suggest(&dir, &local),
-            "package.json" => web::suggest(&dir, &local),
+            "pyproject.toml" => python::suggest(&dir, &local, line, &mut coverage),
+            "package.json" => web::suggest(&dir, &local, line, &mut coverage),
             _ => Vec::new(),
         };
         if tests.is_empty() && candidate.starter.is_none() && !rel.as_os_str().is_empty() {
@@ -125,12 +133,24 @@ pub(crate) fn discover(root: &Path, changed: &[PathBuf]) -> Vec<Project> {
                 verify: format!("anneal verify {target}"),
             }
         });
+        let mut notes = candidate.notes;
+        if coverage.is_some() {
+            notes.push(
+                "Historical coverage can be stale or incomplete. Confirm with the project suite."
+                    .into(),
+            );
+        } else if let Some(n) = line {
+            notes.push(format!(
+                "No usable per-test coverage for line {n}. Showing file suggestions."
+            ));
+        }
         projects.push(Project {
             manifest: rel.join(candidate.manifest),
             cwd,
             tests,
             managed,
-            notes: candidate.notes,
+            coverage,
+            notes,
         });
     }
     projects
@@ -153,6 +173,20 @@ pub(crate) fn print(projects: &[Project]) {
                 ""
             };
             println!("  {}  # {}{caveat}", test.command, test.reason);
+        }
+        if let Some(c) = &p.coverage {
+            let location = c.line.map(|n| format!(":{n}")).unwrap_or_default();
+            println!("  Recorded in {}", c.report);
+            for link in &c.matches {
+                println!(
+                    "    {}{}  →  {}  ({} {} hit)",
+                    link.source,
+                    location,
+                    link.test,
+                    link.lines,
+                    if link.lines == 1 { "line" } else { "lines" }
+                );
+            }
         }
         for note in &p.notes {
             println!("  note: {note}");

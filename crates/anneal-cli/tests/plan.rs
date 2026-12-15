@@ -996,3 +996,212 @@ fn filename_matches_are_hints_and_never_replace_the_broader_suite() {
         .contains("packages/shared/__tests__"));
     assert!(ok(root, &["plan"]).contains("may miss"));
 }
+
+#[test]
+fn pytest_contexts_map_distinct_lines_and_keep_edited_tests() {
+    let repo = init_repo();
+    let root = repo.path();
+    write_file(
+        root,
+        "app/pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths=['tests']",
+    );
+    for file in [
+        "src/types.py",
+        "tests/test_basic.py",
+        "tests/test_types.py",
+        "tests/test_other.py",
+    ] {
+        write_file(root, &format!("app/{file}"), "");
+    }
+    git_ok(root, &["add", "."]);
+    git_ok(root, &["commit", "-qm", "baseline"]);
+    write_file(
+        root,
+        "app/coverage.json",
+        r#"{
+        "files": {
+            "src/types.py": {"contexts":{
+                "1":["","tests/test_basic.py::test_date[\u00a3]|run","tests/test_basic.py::test_other|setup"],
+                "2":["tests/test_basic.py::test_date|run","tests/test_other.py::TestAPI::test_date|run"],
+                "3":[""]
+            }},
+            "src/other.py":{"contexts":{"1":["tests/test_types.py::test_id|run"]}}
+        }
+    }"#,
+    );
+    write_file(root, "app/src/types.py", "# edited");
+    let query = |n| {
+        ok_json(
+            root,
+            &["tests-for", "app/src/types.py", "--line", n, "--json"],
+        )
+    };
+    let one = query("1");
+    let p = &one["native"][0];
+    assert_eq!(p["coverage"]["line"], 1);
+    assert_eq!(
+        p["coverage"]["matches"],
+        serde_json::json!([{"source":"src/types.py","test":"tests/test_basic.py","lines":1}])
+    );
+    assert_eq!(
+        strings(&p["tests"][0]["argv"]),
+        ["pytest", "tests/test_basic.py"]
+    );
+    assert_eq!(
+        p["tests"][0]["command"],
+        "(cd app && pytest tests/test_basic.py)"
+    );
+    assert_eq!(strings(&p["tests"][1]["argv"]), ["pytest"]);
+    assert!(query("3")["native"][0]["coverage"].is_null());
+    assert!(
+        !anneal(root, &["tests-for", "app/src/types.py", "--line", "0"])
+            .status
+            .success()
+    );
+    let plan = ok_json(root, &["plan", "--json"]);
+    let p = &plan["native"][0];
+    assert_eq!(p["coverage"]["matches"][0]["lines"], 2);
+    assert_eq!(
+        strings(&p["tests"][0]["argv"]),
+        ["pytest", "tests/test_basic.py", "tests/test_other.py"]
+    );
+    write_file(root, "app/tests/test_types.py", "# edit");
+    let plan = ok_json(root, &["plan", "--since", "HEAD", "--json"]);
+    assert_eq!(
+        strings(&plan["native"][0]["tests"][0]["argv"]),
+        [
+            "pytest",
+            "tests/test_basic.py",
+            "tests/test_other.py",
+            "tests/test_types.py"
+        ]
+    );
+    assert!(ok(root, &["tests-for", "app/src/types.py", "--line", "1"])
+        .contains("src/types.py:1  →  tests/test_basic.py  (1 line hit)"));
+    assert!(!root.join(".anneal").exists());
+    assert!(!root.join("app/.anneal").exists());
+}
+
+#[test]
+fn lcov_links_consumers_across_packages_only_on_positive_hits() {
+    let repo = init_repo();
+    let root = repo.path();
+    write_file(
+        root,
+        "package.json",
+        r#"{"scripts":{"test":"vitest","pretest":"touch RAN"}}"#,
+    );
+    let source = "packages/shared/src/types.ts";
+    let test = "packages/render/__tests__/attrs.spec.ts";
+    write_file(root, source, "");
+    write_file(root, test, "");
+    git_ok(root, &["add", "."]);
+    git_ok(root, &["commit", "-qm", "base"]);
+    write_file(root, source, "// edited");
+    let record = format!("TN:{test}\nSF:{source}\nDA:1,0\nDA:2,5,checksum\nend_of_record\n");
+    write_file(
+        root,
+        "coverage/lcov.info",
+        &format!("{record}{record}TN:\nSF:{source}\nDA:1,2\nend_of_record\n"),
+    );
+    let plan = ok_json(root, &["plan", "--base", "HEAD", "--json"]);
+    let p = &plan["native"][0];
+    assert_eq!(
+        p["coverage"]["matches"],
+        serde_json::json!([{"source":source,"test":test,"lines":1}])
+    );
+    assert_eq!(
+        strings(&p["tests"][0]["argv"]),
+        ["npm", "run", "test", "--", "--run", test]
+    );
+    assert_eq!(
+        strings(&p["tests"][1]["argv"]),
+        ["npm", "run", "test", "--", "--run"]
+    );
+    let missed = ok_json(root, &["tests-for", source, "--line", "1", "--json"]);
+    assert!(missed["native"][0]["coverage"].is_null());
+    assert!(ok(root, &["tests-for", source, "--line", "1"]).contains("No usable per-test coverage"));
+    write_file(root, "unmapped.ts", "// new");
+    let partial = ok_json(root, &["plan", "--json"]);
+    assert_eq!(
+        strings(&partial["native"][0]["tests"][0]["argv"]),
+        ["npm", "run", "test", "--", "--run"]
+    );
+    assert_eq!(partial["native"][0]["coverage"], p["coverage"]);
+    for bad in [
+        record.replace("end_of_record", ""),
+        record.replace(test, "../outside.test.ts"),
+        record.replace(test, "gone.test.ts"),
+        record.replace(test, "--watch.spec.ts"),
+    ] {
+        write_file(root, "coverage/lcov.info", &bad);
+        assert!(ok_json(root, &["tests-for", source, "--json"])["native"][0]["coverage"].is_null());
+    }
+    assert!(!root.join("RAN").exists());
+    assert!(!root.join(".anneal").exists());
+}
+
+#[test]
+fn native_coverage_falls_back_on_bad_or_excessive_data_and_ignores_links() {
+    let repo = init_repo();
+    let root = repo.path();
+    write_file(root, "pyproject.toml", "[tool.pytest.ini_options]");
+    write_file(root, "src/module.py", "");
+    let report = |n| {
+        let names: Vec<_> = (0..n)
+            .map(|i| {
+                let file = format!("tests/test_{i}.py");
+                write_file(root, &file, "");
+                format!("{file}::test|run")
+            })
+            .collect();
+        serde_json::json!({"files":{"src/module.py":{"contexts":{"1":names}}}}).to_string()
+    };
+    let query = || ok_json(root, &["tests-for", "src/module.py", "--json"])["native"][0].clone();
+    write_file(root, "coverage.json", &report(5));
+    assert_eq!(strings(&query()["tests"][0]["argv"]), ["pytest"]);
+    assert_eq!(query()["coverage"]["matches"].as_array().unwrap().len(), 5);
+    for data in [
+        report(65),
+        report(1).replace("tests/", "../tests/"),
+        "{".into(),
+        r#"{"files":{"src/module.py":{"executed_lines":[1]}}}"#.into(),
+    ] {
+        write_file(root, "coverage.json", &data);
+        assert!(query()["coverage"].is_null());
+    }
+    let path = root.join("coverage.json");
+    fs::File::create(&path)
+        .unwrap()
+        .set_len((64 << 20) + 1)
+        .unwrap();
+    assert!(query()["coverage"].is_null());
+    fs::remove_file(&path).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    write_file(outside.path(), "coverage.json", &report(1));
+    std::os::unix::fs::symlink(outside.path().join("coverage.json"), &path).unwrap();
+    assert!(query()["coverage"].is_null());
+    fs::remove_file(&path).unwrap();
+    write_file(root, "coverage.json", &report(1));
+    fs::remove_file(root.join("tests/test_0.py")).unwrap();
+    std::os::unix::fs::symlink(
+        outside.path().join("coverage.json"),
+        root.join("tests/test_0.py"),
+    )
+    .unwrap();
+    assert!(query()["coverage"].is_null());
+    write_file(
+        root,
+        "BUILD",
+        "genrule(name='t', outs=['x'], cmd='touch x')",
+    );
+    assert!(ok_json(root, &["tests-for", "src/module.py", "--json"])
+        .get("native")
+        .is_none());
+    assert!(
+        !anneal(root, &["tests-for", "src/module.py", "--line", "1"])
+            .status
+            .success()
+    );
+}

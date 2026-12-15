@@ -37,6 +37,69 @@ uses project metadata and test layout. Files outside a project, dynamic
 configuration, generated inputs and cross-project imports can require
 additional tests. Explicit BUILD declarations take precedence once present.
 
+## Find tests that exercised a line
+
+With no declared targets, `tests-for` and `plan` read existing per-test
+coverage relative to each project's manifest. A source file can map to a
+test anywhere in that project, including another JavaScript package.
+
+```sh
+anneal tests-for src/click/types.py
+anneal tests-for src/click/types.py --line 425 --json
+anneal plan
+```
+
+The optional `native[].coverage` object gives the report path, requested
+`line` if any, and `matches`. Each match has a project-relative `source`,
+a runnable `test` file and a count of distinct `lines` hit. Line numbers
+start at one and refer to the recorded revision. Anneal cannot tell if
+lines have moved. A hit may only reflect module initialization. Refresh
+reports after substantial changes and confirm with the broader suite.
+
+**Python.** With pytest-cov installed in your project's environment,
+run the following from the directory containing `pyproject.toml`. Substitute
+the package you want to measure for `click`.
+
+```sh
+pytest --cov=click --cov-context=test --cov-report=
+coverage json --show-contexts -o coverage.json
+```
+
+Anneal reads the test file before `::` in pytest node IDs in
+`files[source].contexts`. Empty contexts and aggregate line counts
+cannot identify the test. Only existing pytest modules in the project's
+test paths can be selected.
+
+**JavaScript and TypeScript.** Anneal reads `coverage/lcov.info` for
+scripts that take file filters. Each record needs a `TN:` with the
+project-relative test filename, a project-relative `SF:` source and
+positive `DA:` counts. A typical combined Vitest report leaves `TN:`
+blank. If collecting separate reports, label each with the test that
+produced it before combining them. For example, from the project root
+with Vitest and a coverage provider installed, use the following for
+two individual tests. Check that each filter runs exactly one file.
+
+```sh
+set -e
+tmp=$(mktemp -d)
+for spec in tests/client.spec.ts tests/render.spec.ts; do
+  pnpm exec vitest run --coverage --coverage.reporter=lcovonly \
+    --coverage.reportsDirectory="$tmp/report" "$spec"
+  sed "s#^TN:.*#TN:$spec#" "$tmp/report/lcov.info" >> "$tmp/combined.info"
+done
+mkdir -p coverage
+cp "$tmp/combined.info" coverage/lcov.info
+```
+
+These collection examples run project code and replace the named reports.
+Anneal only reads them. It keeps the project suite available and adds a
+focused command when the mapping covers the changed sources and fits
+within four pytest modules or eight JavaScript test files, including
+directly edited tests. A partial mapping can still be displayed. With no
+usable hits, the usual suggestions remain. Reports over 64 MiB, symlinks,
+missing test files and mappings over 64 source/test pairs are skipped.
+The declared graph, verification scope and cache keys are unaffected.
+
 ## Selecting changes
 
 - **Default (no flag):** inspects the dirty working tree (staged, unstaged, and
@@ -48,7 +111,8 @@ additional tests. Explicit BUILD declarations take precedence once present.
   files.
 
 `--base` and `--since` are mutually exclusive. If there are no changed files,
-`anneal plan` exits 0 with an empty plan without loading `BUILD` files.
+`anneal plan` exits 0 with no affected targets. In an unconfigured project
+it can still show native suite commands.
 
 ## Ownership, chains, and workspace-wide fallback
 

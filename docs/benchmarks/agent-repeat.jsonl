@@ -1,0 +1,42 @@
+{"session": "r1", "tool": "anneal", "argv": ["--help"], "exit": 0, "seconds": 0.031, "files": []}
+{"session": "r1", "tool": "anneal", "argv": ["describe"], "exit": 0, "seconds": 0.033, "files": []}
+{"session": "r1", "tool": "anneal", "argv": ["test", "--help"], "exit": 0, "seconds": 0.007, "files": []}
+{"session": "r1", "tool": "anneal", "argv": ["config"], "exit": 0, "seconds": 0.014, "files": []}
+{"session": "r1", "tool": "cargo", "argv": ["--version"], "exit": 0, "seconds": 0.059, "files": []}
+{"session": "r1", "tool": "cargo", "argv": ["test", "--locked", "--offline", "--workspace"], "exit": 0, "seconds": 5.472, "files": [], "cases": 1106, "step": "baseline"}
+{"session": "r1", "tool": "cargo", "argv": ["test", "--locked", "--offline", "--workspace"], "exit": 0, "seconds": 7.015, "files": ["crates/ignore/src/default_types.rs", "tests/misc.rs"], "cases": 1111, "step": "code"}
+{"session": "r1", "tool": "cargo", "argv": ["test", "--locked", "--offline", "--workspace"], "exit": 0, "seconds": 4.832, "files": ["GUIDE.md", "crates/ignore/src/default_types.rs", "tests/misc.rs"], "cases": 1111, "step": "docs"}
+{"session": "r2", "tool": "anneal", "argv": ["--help"], "exit": 0, "seconds": 0.01, "files": []}
+{"session": "r2", "tool": "anneal", "argv": ["config"], "exit": 0, "seconds": 0.008, "files": []}
+{"session": "r2", "tool": "anneal", "argv": ["test", "--help"], "exit": 0, "seconds": 0.009, "files": []}
+{"session": "r2", "tool": "anneal", "argv": ["describe"], "exit": 0, "seconds": 0.053, "files": []}
+{"session": "r2", "tool": "anneal", "argv": ["test", "//:ripgrep"], "exit": 0, "seconds": 0.087, "files": [], "cases": 1106, "demanded": 116, "cached": 116, "test_actions_cached": 12, "test_actions_run": 0, "step": "baseline"}
+{"session": "r2", "tool": "anneal", "argv": ["test", "//:ripgrep"], "exit": 0, "seconds": 6.894, "files": ["crates/ignore/src/default_types.rs", "tests/feature.rs"], "cases": 1111, "demanded": 116, "cached": 102, "test_actions_cached": 0, "test_actions_run": 12, "step": "code"}
+{"session": "r2", "tool": "anneal", "argv": ["test", "//:ripgrep"], "exit": 0, "seconds": 6.913, "files": ["GUIDE.md", "crates/ignore/src/default_types.rs", "tests/feature.rs"], "cases": 1111, "demanded": 116, "cached": 112, "test_actions_cached": 10, "test_actions_run": 2, "step": "docs"}
+{"session": "r3", "tool": "anneal", "argv": ["--help"], "exit": 0, "seconds": 0.008, "files": []}
+{"session": "r3", "tool": "anneal", "argv": ["test", "--help"], "exit": 0, "seconds": 0.006, "files": []}
+{"session": "r3", "tool": "anneal", "argv": ["test", "//:ripgrep"], "exit": 0, "seconds": 0.108, "files": [], "cases": 1106, "demanded": 116, "cached": 116, "test_actions_cached": 12, "test_actions_run": 0, "step": "baseline"}
+{"session": "r3", "tool": "anneal", "argv": ["test", "//:ripgrep"], "exit": 0, "seconds": 9.76, "files": ["crates/ignore/src/default_types.rs", "tests/feature.rs"], "cases": 1110, "demanded": 116, "cached": 102, "test_actions_cached": 0, "test_actions_run": 12, "step": "code"}
+{"session": "r3", "tool": "anneal", "argv": ["test", "//:ripgrep"], "exit": 0, "seconds": 6.911, "files": ["GUIDE.md", "crates/ignore/src/default_types.rs", "tests/feature.rs"], "cases": 1110, "demanded": 116, "cached": 112, "test_actions_cached": 10, "test_actions_run": 2, "step": "docs"}
+{"session": "p1", "tool": "anneal", "argv": ["--help"], "exit": 0, "seconds": 0.007, "files": []}
+{"session": "p1", "tool": "anneal", "argv": ["describe"], "exit": 0, "seconds": 0.024, "files": []}
+{"session": "p1", "tool": "python3", "argv": ["--version"], "exit": 0, "seconds": 0.013, "files": []}
+{"session": "p1", "tool": "python3", "argv": ["-m", "unittest", "-v"], "exit": 0, "seconds": 5.134, "files": [], "cases": 860, "step": "baseline"}
+{"session": "p1", "tool": "python3", "argv": ["-c", "<inline Python>"], "exit": 0, "seconds": 0.034, "files": []}
+{"session": "p1", "tool": "python3", "argv": ["-c", "<inline Python>"], "exit": 0, "seconds": 0.076, "files": ["more_itertools/more.py", "more_itertools/more.pyi", "tests/test_more.py"]}
+{"session": "p1", "tool": "python3", "argv": ["-m", "unittest", "-v", "tests.test_more.AtLeastNTests"], "exit": 0, "seconds": 0.154, "files": ["more_itertools/more.py", "more_itertools/more.pyi", "tests/test_more.py"], "cases": 6}
+{"session": "p1", "tool": "python3", "argv": ["-m", "unittest"], "exit": 0, "seconds": 6.441, "files": ["more_itertools/more.py", "more_itertools/more.pyi", "tests/test_more.py"], "cases": 867, "step": "code"}
+{"session": "p1", "tool": "python3", "argv": ["-m", "unittest"], "exit": 0, "seconds": 6.276, "files": ["docs/api.rst", "more_itertools/more.py", "more_itertools/more.pyi", "tests/test_more.py"], "cases": 867, "step": "docs"}
+{"session": "p1", "tool": "python3", "argv": ["-c", "<inline Python>"], "exit": 0, "seconds": 0.049, "files": ["docs/api.rst", "more_itertools/more.py", "more_itertools/more.pyi", "tests/test_more.py"]}
+{"session": "p2", "tool": "anneal", "argv": ["--help"], "exit": 0, "seconds": 0.009, "files": []}
+{"session": "p2", "tool": "anneal", "argv": ["test", "//:more-itertools"], "exit": 0, "seconds": 5.29, "files": [], "cases": 860, "demanded": 2, "cached": 1, "test_actions_cached": 0, "test_actions_run": 1, "step": "baseline"}
+{"session": "p2", "tool": "python3", "argv": ["--version"], "exit": 0, "seconds": 0.007, "files": []}
+{"session": "p2", "tool": "anneal", "argv": ["test", "//:more-itertools"], "exit": 0, "seconds": 5.59, "files": ["more_itertools/more.py", "more_itertools/more.pyi", "tests/test_more.py"], "cases": 867, "demanded": 2, "cached": 0, "test_actions_cached": 0, "test_actions_run": 1, "step": "code"}
+{"session": "p2", "tool": "python3", "argv": ["-c", "<inline Python>"], "exit": 0, "seconds": 0.098, "files": ["more_itertools/more.py", "more_itertools/more.pyi", "tests/test_more.py"]}
+{"session": "p2", "tool": "anneal", "argv": ["test", "//:more-itertools"], "exit": 0, "seconds": 5.179, "files": ["docs/api.rst", "more_itertools/more.py", "more_itertools/more.pyi", "tests/test_more.py"], "cases": 867, "demanded": 2, "cached": 1, "test_actions_cached": 0, "test_actions_run": 1, "step": "docs"}
+{"session": "p3", "tool": "python3", "argv": ["--version"], "exit": 0, "seconds": 0.007, "files": []}
+{"session": "p3", "tool": "anneal", "argv": ["--help"], "exit": 0, "seconds": 0.01, "files": []}
+{"session": "p3", "tool": "python3", "argv": ["-m", "unittest", "discover", "-s", "tests"], "exit": 0, "seconds": 5.095, "files": [], "cases": 860, "step": "baseline"}
+{"session": "p3", "tool": "python3", "argv": ["-m", "unittest", "discover", "-s", "tests"], "exit": 0, "seconds": 6.774, "files": ["more_itertools/more.py", "more_itertools/more.pyi", "tests/test_more.py"], "cases": 867, "step": "code"}
+{"session": "p3", "tool": "python3", "argv": ["-c", "<inline Python>"], "exit": 0, "seconds": 0.069, "files": ["more_itertools/more.py", "more_itertools/more.pyi", "tests/test_more.py"]}
+{"session": "p3", "tool": "python3", "argv": ["-m", "unittest", "discover", "-s", "tests"], "exit": 0, "seconds": 6.358, "files": ["docs/api.rst", "more_itertools/more.py", "more_itertools/more.pyi", "tests/test_more.py"], "cases": 867, "step": "docs"}

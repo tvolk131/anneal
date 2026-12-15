@@ -28,6 +28,11 @@ broader suite before relying on the result. Unsupported managed setups can
 still have useful native tests, including pytest in a project with a
 registry-backed uv lockfile.
 
+If you already collect [per-test coverage](plan.md#find-tests-that-exercised-a-line),
+`tests-for` and `plan` can use it to find tests in other modules and packages.
+For example, `anneal tests-for src/lib.py --line 42` looks up line 42 in
+the recorded source. Discovery never runs a coverage collector.
+
 ## Adopt one directory
 
 For an eligible project, review the proposed BUILD declarations before

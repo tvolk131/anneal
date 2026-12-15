@@ -8,7 +8,7 @@ use serde_json::Value;
 
 const EXTS: &str = "ts tsx mts cts js jsx mjs cjs";
 
-use super::Test;
+use super::{coverage, Test};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Focus {
@@ -23,7 +23,12 @@ struct Script<'a> {
     focus: Focus,
 }
 
-pub(super) fn suggest(dir: &Path, changed: &[PathBuf]) -> Vec<Test> {
+pub(super) fn suggest(
+    dir: &Path,
+    changed: &[PathBuf],
+    line: Option<u32>,
+    evidence: &mut Option<coverage::Coverage>,
+) -> Vec<Test> {
     let ok = dir.is_dir()
         && safe_meta(dir, "package.json").is_some_and(|m| m.is_file() && m.len() <= 1 << 20);
     let Some(pkg) = ok
@@ -57,11 +62,10 @@ pub(super) fn suggest(dir: &Path, changed: &[PathBuf]) -> Vec<Test> {
         return out;
     }
     let (mut files, mut dirs) = (BTreeSet::new(), BTreeSet::new());
-    let mut edited = false;
+    let mut edited = BTreeSet::new();
     for rel in changed.iter().take(64).filter_map(|p| sanitize_rel(p)) {
         if is_test(&rel) && is_file(dir, &rel) {
-            edited = true;
-            files.insert(rel);
+            edited.insert(rel);
         } else if let Some((t, is_dir)) = find_related(dir, &rel) {
             if is_dir {
                 dirs.insert(t);
@@ -70,9 +74,27 @@ pub(super) fn suggest(dir: &Path, changed: &[PathBuf]) -> Vec<Test> {
             }
         }
     }
-    if focus != Focus::None && !files.is_empty() && files.len() <= 8 {
-        let t: Vec<String> = files.into_iter().collect();
-        push(&t, format!("focused tests via `{name}`"), !edited);
+    if focus != Focus::None {
+        *evidence = coverage::find(dir, changed, line, coverage::Format::Lcov, |path| {
+            sanitize_rel(Path::new(path)).is_some() && is_test(path) && is_file(dir, path)
+        });
+    }
+    let covered = evidence
+        .as_ref()
+        .and_then(|c| c.targets(changed, &edited, 8));
+    if let Some(targets) = covered {
+        push(
+            &targets,
+            format!("tests selected using coverage/lcov.info via `{name}`"),
+            false,
+        );
+    } else if focus != Focus::None {
+        let guessed = edited.is_empty();
+        files.extend(edited);
+        if !files.is_empty() && files.len() <= 8 {
+            let t: Vec<String> = files.into_iter().collect();
+            push(&t, format!("focused tests via `{name}`"), guessed);
+        }
     }
     if focus == Focus::FilesAndDirs && !dirs.is_empty() && dirs.len() <= 4 {
         let t: Vec<String> = dirs.into_iter().collect();
@@ -282,6 +304,10 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    fn suggest(dir: &Path, changed: &[PathBuf]) -> Vec<Test> {
+        super::suggest(dir, changed, None, &mut None)
+    }
+
     fn touch(root: &Path, rel: &str, body: &str) {
         let p = root.join(rel);
         if let Some(parent) = p.parent() {
@@ -378,6 +404,19 @@ mod tests {
                 vec!["npm", "run", "test", "--", "--run"],
             ]
         );
+
+        touch(tmp.path(), "src/view.spec.ts", "");
+        let changed = ["src/math.ts", "src/view.spec.ts"];
+        let commands = argvs(tmp.path(), &changed);
+        assert_eq!(&commands[0][5..], ["src/math.test.ts", "src/view.spec.ts"]);
+        touch(tmp.path(), "src/api.spec.ts", "");
+        touch(
+            tmp.path(),
+            "coverage/lcov.info",
+            "TN:src/api.spec.ts\nSF:src/math.ts\nDA:4,1\nend_of_record\n",
+        );
+        let commands = argvs(tmp.path(), &changed);
+        assert_eq!(&commands[0][5..], ["src/api.spec.ts", "src/view.spec.ts"]);
 
         let y = tempdir().unwrap();
         touch(y.path(), "package.json", r#"{"scripts":{"test":"jest"}}"#);
