@@ -62,6 +62,7 @@ mod rustc_cache;
 mod sandbox;
 mod scheduler;
 mod staging;
+mod test_vendor;
 /// Trust plumbing (DESIGN.md §2.4, §2.8): enforcement grades, computed cache
 /// tiers, and cache-entry provenance.
 mod trust;

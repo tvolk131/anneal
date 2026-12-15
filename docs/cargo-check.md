@@ -74,11 +74,49 @@ commands that both compile and run tests. A wrapper connection failure can
 otherwise look like a failed test and persist after the machine recovers.
 
 
-## Private target copies on Linux
+## Measuring a source edit
+
+Run the same selection after an edit with `-v` to see the time spent on
+analysis, preparing the sandbox, running Cargo and cleaning up.
+
+```sh
+anneal test -v '//:rust[test:unit:api-server]' --case tests::rejects_empty_request
+```
+
+Check that the test actually ran. A fully cached invocation only reports
+front-end time. For an executed test, `materialize` includes preparing
+dependencies, `run` includes compilation and the test itself, and `teardown`
+includes removing the sandbox. Actions may overlap. The normal JSON report
+and `--write-timings` sharding format stay unchanged.
+
+## Opting into reuse for tests
 
 ```python
 cargo_workspace(name = "rust", warm_tests = True)
 ```
+
+The default is off. This option applies to incremental Cargo test commands.
+Hermetic execution keeps its usual isolated inputs.
+
+### Private package trees on macOS
+
+For workspaces with a lockfile and no checked-in `vendor/`, the first eligible
+test stages the fetched packages and keeps a single disposable vendor directory
+in the worktree's [warm storage](retention.md). A later test can move it into
+its fresh sandbox. Seatbelt denies writes to these packages. Every test gets
+fresh sources, scratch space and a fresh `target/`. No previous build is needed.
+If the directory is already in use, another test stages a private copy.
+
+Anneal compares the exact package paths and tree digests and checks a sorted
+inventory of names, file identities, sizes, modes and nanosecond timestamps
+recorded before Cargo ran. Changes, missing records and unsupported trees
+such as symlinks cause fresh staging. This is a metadata check for a trusted
+local filesystem. Use a filesystem with reliable change timestamps such as
+APFS. Keep the option off if tests write to vendored sources or disk space
+for one expanded dependency set per checkout is a concern. See the
+[source edit benchmark](benchmarks/test-seed.md#source-edits-on-macos).
+
+### Private target copies on Linux
 
 This opt-in lets incremental selected tests, integration tests and doctests
 start with a **private copy** of an existing Cargo target after a matching
@@ -90,6 +128,6 @@ Use this only if tests work independently of what was previously built
 under `target/`. Old artifacts can be visible to the test. A large target can
 cost substantial temporary space and I/O on filesystems without cheap copies.
 The default stays off. Missing or drifted inputs, symlinks in the target,
-unsupported input layouts or a failed copy cause a fresh run. Hermetic
-execution and macOS use fresh sandboxes. Linux has a stable in-sandbox path
+unsupported input layouts or a failed copy cause a fresh run.
+Linux has a stable in-sandbox path
 for paths embedded by Cargo and rustc. See the [measurement](benchmarks/test-seed.md).

@@ -9,7 +9,7 @@ use anneal_action::Action;
 use anneal_analysis::{ActionGraph, Analyzer};
 use anneal_core::{Configuration, Digest, Label};
 use anneal_exec::materialize::MaterializeStore;
-use anneal_exec::{ActionResult, LocalExecutor};
+use anneal_exec::{ActionResult, LocalExecutor, PhaseTimings};
 use anneal_loader::{load_closure, load_workspace, TargetGraph};
 use anneal_rules::{builtin_rules, ArtifactSource};
 use anneal_store::Store;
@@ -43,7 +43,7 @@ fn locked_exec(
         .lock()
         .map_err(|e| format!("acquiring workspace lock: {e}"))?;
     let mut exec = LocalExecutor::with_store_guard(store.clone(), guard.clone());
-    if opts.test.write_timings.is_some() {
+    if opts.test.write_timings.is_some() || (opts.verbose && !opts.json) {
         exec = exec.record_timings();
     }
     if let Some(j) = opts.machine_jobs {
@@ -165,9 +165,9 @@ fn demanded_for(pipeline: &Pipeline, include_tests: bool) -> (Vec<Action>, usize
 }
 
 /// Independent actions overlap, so their durations need not sum to wall time.
-fn print_build_timings(exec: &LocalExecutor, frontend: std::time::Duration) {
+fn print_phase_timings(timings: &[PhaseTimings], frontend: std::time::Duration) {
     println!("timing  load and analyze {frontend:.2?}");
-    for t in exec.take_timings() {
+    for t in timings {
         println!(
             "timing  {}  total {:.2?}  materialize {:.2?}  restore {:.2?}  run {:.2?}  capture {:.2?}  save {:.2?}  teardown {:.2?}",
             t.action, t.total, t.materialize, t.restore, t.run, t.capture, t.save, t.teardown
@@ -189,12 +189,9 @@ pub fn build(
         return build_pattern(target, config, root, opts, false);
     }
     let started = Instant::now();
-    let mut pipeline = analyze_target(target, config, root, opts)?;
+    let pipeline = analyze_target(target, config, root, opts)?;
     let (actions, pruned) = demanded_for(&pipeline, /*include_tests*/ false);
     let frontend = started.elapsed();
-    if opts.verbose {
-        pipeline.exec = pipeline.exec.record_timings();
-    }
     let observer = ProgressObserver::new(opts.verbose, opts.json);
     let results = pipeline
         .exec
@@ -214,7 +211,7 @@ pub fn build(
         return Ok(json_results(&pipeline.exec, &actions, &results, false));
     }
     if opts.verbose {
-        print_build_timings(&pipeline.exec, frontend);
+        print_phase_timings(&pipeline.exec.take_timings(), frontend);
     }
 
     let (failed, skipped) = failure_counts(&results);
@@ -303,11 +300,6 @@ fn build_pattern(
     }
     let actions: Vec<Action> = by_name.into_values().collect();
     let frontend = started.elapsed();
-    let exec = if opts.verbose {
-        exec.record_timings()
-    } else {
-        exec
-    };
     let observer = ProgressObserver::new(opts.verbose, opts.json);
     let results = exec
         .execute_graph_observed(&actions, &|action, result| observer.observe(action, result))
@@ -317,7 +309,7 @@ fn build_pattern(
         return Ok(json_results(&exec, &actions, &results, false));
     }
     if opts.verbose {
-        print_build_timings(&exec, frontend);
+        print_phase_timings(&exec.take_timings(), frontend);
     }
 
     let (failed, skipped) = failure_counts(&results);
@@ -488,17 +480,18 @@ pub fn test(
     root: &Path,
     opts: &ExecOptions,
 ) -> Result<i32, String> {
+    let started = Instant::now();
     if is_target_pattern(target) {
         let (graph, labels) = resolve_target_pattern(root, target)?;
-        return test_targets(Some((&graph, &labels)), target, config, root, opts);
+        return test_targets(Some((&graph, &labels)), target, config, root, opts, started);
     }
-    let started = Instant::now();
     let pipeline = analyze_single(target, config, root, opts, true)?;
     let (actions, _) = demanded_for(&pipeline, /*include_tests*/ true);
     let mut actions = opts.test.select(actions)?;
     let pruned = pipeline.actions.len().saturating_sub(actions.len());
     let case = opts.test.case.as_deref();
     crate::test_options::apply_case(&mut actions, case)?;
+    let frontend = started.elapsed();
     let observer = ProgressObserver::new(opts.verbose, opts.json);
     let results = pipeline
         .exec
@@ -509,9 +502,13 @@ pub fn test(
     collect_test_owners(&mut owners, &pipeline.graph, &pipeline.label);
     crate::test_options::verify_case(&pipeline.exec, &actions, &results, case)?;
     record_tests(&pipeline.exec, &owners, &actions, &results, case)?;
-    opts.test.write(Some(&pipeline.exec), &actions)?;
+    let timings = pipeline.exec.take_timings();
+    opts.test.write(&timings, &actions)?;
     if opts.json {
         return Ok(json_results(&pipeline.exec, &actions, &results, true));
+    }
+    if opts.verbose {
+        print_phase_timings(&timings, frontend);
     }
     let mut passed = 0usize;
     let mut failed = 0usize;
@@ -554,6 +551,7 @@ pub fn test_affected(
     root: &Path,
     opts: &ExecOptions,
 ) -> Result<i32, String> {
+    let started = Instant::now();
     let (base_desc, changed) = change_set(Some(base), None, root)?;
     if changed.is_empty() {
         return empty_tests(opts, format!("no changes since {base_desc}"));
@@ -573,7 +571,14 @@ pub fn test_affected(
         return empty_tests(opts, format!("no affected targets since {base_desc}"));
     }
     eprintln!("{} affected target(s) since {base_desc}", affected.len());
-    test_targets(Some((&graph, &affected)), &base_desc, config, root, opts)
+    test_targets(
+        Some((&graph, &affected)),
+        &base_desc,
+        config,
+        root,
+        opts,
+        started,
+    )
 }
 
 fn test_targets(
@@ -582,6 +587,7 @@ fn test_targets(
     config: &Configuration,
     root: &Path,
     opts: &ExecOptions,
+    frontend_started: Instant,
 ) -> Result<i32, String> {
     let registry = builtin_rules();
     let (store, _guard, exec) = locked_exec(root, opts)?;
@@ -673,6 +679,7 @@ fn test_targets(
         opts.test.select(by_name.into_values().collect())?
     };
     crate::test_options::apply_case(&mut actions, case.as_deref())?;
+    let frontend = frontend_started.elapsed();
     if !opts.json {
         println!(
             "{} demanded action(s) across {} target(s) ({scope_desc})",
@@ -689,9 +696,13 @@ fn test_targets(
     observer.flush();
     crate::test_options::verify_case(&exec, &actions, &results, case.as_deref())?;
     record_tests(&exec, &owners, &actions, &results, case.as_deref())?;
-    opts.test.write(Some(&exec), &actions)?;
+    let timings = exec.take_timings();
+    opts.test.write(&timings, &actions)?;
     if opts.json {
         return Ok(json_results(&exec, &actions, &results, true));
+    }
+    if opts.verbose {
+        print_phase_timings(&timings, frontend);
     }
     let (failed_actions, skipped) = failure_counts(&results);
     let remote_hits = results.iter().filter(|r| r.remote_cache_hit).count();
@@ -1160,12 +1171,19 @@ pub fn retry_failed(
     root: &Path,
     opts: &ExecOptions,
 ) -> Result<i32, String> {
-    test_targets(None, "previous failures", config, root, opts)
+    test_targets(
+        None,
+        "previous failures",
+        config,
+        root,
+        opts,
+        Instant::now(),
+    )
 }
 
 fn empty_tests(opts: &ExecOptions, message: String) -> Result<i32, String> {
     opts.test.select(Vec::new())?;
-    opts.test.write(None, &[])?;
+    opts.test.write(&[], &[])?;
     if opts.json {
         println!(
             "{}",

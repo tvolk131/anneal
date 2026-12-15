@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anneal_action::Action;
-use anneal_exec::{ActionResult, LocalExecutor, Terminal, TEST_RESULT_OUTPUT};
+use anneal_exec::{ActionResult, LocalExecutor, PhaseTimings, Terminal, TEST_RESULT_OUTPUT};
 
 use super::pipeline::{is_test_action, read_test_result};
 
@@ -57,7 +57,7 @@ impl TestOptions {
         Ok(anneal_exec::demanded(&actions, &terminals))
     }
 
-    pub fn write(&self, exec: Option<&LocalExecutor>, actions: &[Action]) -> Result<(), String> {
+    pub fn write(&self, records: &[PhaseTimings], actions: &[Action]) -> Result<(), String> {
         let Some(path) = &self.write_timings else {
             return Ok(());
         };
@@ -66,11 +66,10 @@ impl TestOptions {
             .filter(|a| is_test_action(a))
             .map(Action::name)
             .collect();
-        let timings: BTreeMap<_, _> = exec
-            .into_iter()
-            .flat_map(LocalExecutor::take_timings)
+        let timings: BTreeMap<_, _> = records
+            .iter()
             .filter(|t| names.contains(t.action.as_str()))
-            .map(|t| (t.action, t.total.as_millis().max(1)))
+            .map(|t| (t.action.as_str(), t.total.as_millis().max(1)))
             .collect();
         let parent = path
             .parent()

@@ -339,6 +339,65 @@ fn two_cargo_workspaces_sharing_a_crate_get_distinct_fetch_names_and_same_cache_
     assert_eq!(unpack_key("a"), unpack_key("b"));
 }
 
+fn seed_crate_archive(
+    root: &std::path::Path,
+    exec: &LocalExecutor,
+    name: &str,
+    patch: u8,
+) -> anneal_core::Digest {
+    let base = format!("{name}-1.0.{patch}");
+    let dir = root.join(&base);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        format!("[package]\nname = {name:?}\nversion = \"1.0.{patch}\"\nedition = \"2021\"\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/lib.rs"),
+        format!("pub const VALUE: u8 = {patch}; // {name}\n"),
+    )
+    .unwrap();
+    let tar = std::process::Command::new("tar")
+        .current_dir(root)
+        .env("COPYFILE_DISABLE", "1")
+        .args(["czf", "-", &base])
+        .output()
+        .unwrap();
+    assert!(tar.status.success());
+    exec.cas().put(&tar.stdout).unwrap()
+}
+
+fn write_two_dep_lock(
+    ws: &std::path::Path,
+    left: anneal_core::Digest,
+    patch: u8,
+    right: anneal_core::Digest,
+) {
+    std::fs::write(
+        ws.join("Cargo.lock"),
+        format!(
+            r#"version = 4
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = ["left", "right"]
+[[package]]
+name = "left"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "{left}"
+[[package]]
+name = "right"
+version = "1.0.{patch}"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "{right}"
+"#
+        ),
+    )
+    .unwrap();
+}
+
 /// Seed the fixed-output cache so the real scheduler, tar, and offline Cargo
 /// run even in lanes without registry access.
 #[test]
@@ -348,32 +407,9 @@ fn package_trees_reuse_unchanged_pins_and_recover_independently() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let exec = LocalExecutor::new(root.join(".anneal")).unwrap().jobs(4);
-    let archive = |name: &str, patch: u8| {
-        let base = format!("{name}-1.0.{patch}");
-        let dir = root.join(&base);
-        fs::create_dir_all(dir.join("src")).unwrap();
-        fs::write(
-            dir.join("Cargo.toml"),
-            format!("[package]\nname = {name:?}\nversion = \"1.0.{patch}\"\nedition = \"2021\"\n"),
-        )
-        .unwrap();
-        fs::write(
-            dir.join("src/lib.rs"),
-            format!("pub const VALUE: u8 = {patch}; // {name}\n"),
-        )
-        .unwrap();
-        let tar = std::process::Command::new("tar")
-            .current_dir(root)
-            .env("COPYFILE_DISABLE", "1")
-            .args(["czf", "-", &base])
-            .output()
-            .unwrap();
-        assert!(tar.status.success());
-        exec.cas().put(&tar.stdout).unwrap()
-    };
-    let left = archive("left", 0);
-    let first = archive("right", 0);
-    let second = archive("right", 1);
+    let left = seed_crate_archive(root, &exec, "left", 0);
+    let first = seed_crate_archive(root, &exec, "right", 0);
+    let second = seed_crate_archive(root, &exec, "right", 1);
     let broken = exec.cas().put(b"truncated archive").unwrap();
     let ws = root.join("ws");
     fs::create_dir_all(ws.join("src")).unwrap();
@@ -427,28 +463,7 @@ right = "1"
             format!("[env]\nSETTING = {setting:?}\n"),
         )
         .unwrap();
-        fs::write(
-            ws.join("Cargo.lock"),
-            format!(
-                r#"version = 4
-[[package]]
-name = "app"
-version = "0.1.0"
-dependencies = ["left", "right"]
-[[package]]
-name = "left"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "{left}"
-[[package]]
-name = "right"
-version = "1.0.{patch}"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "{right}"
-"#
-            ),
-        )
-        .unwrap();
+        write_two_dep_lock(&ws, left, patch, right);
         let graph = load_package(root, "ws", &registry).unwrap();
         let analyzed = Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
             .analyze(&label)
@@ -512,5 +527,184 @@ checksum = "{right}"
     assert!(exec.cas().remove_blob(&child).unwrap());
     assert_eq!(run(1, second, "b"), (false, true, true));
     assert!(exec.cas().has(&child));
+    assert!(!ws.join("vendor").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn package_trees_warm_tests_reuse_mac_vendor() {
+    use anneal_core::{Digest, ExecMode};
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap().jobs(4);
+    let left = seed_crate_archive(root, &exec, "left", 0);
+    let first = seed_crate_archive(root, &exec, "right", 0);
+    let second = seed_crate_archive(root, &exec, "right", 1);
+
+    let ws = root.join("ws");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(
+        ws.join("BUILD"),
+        "cargo_workspace(name = \"ws\", warm_tests = True)\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [dependencies]\nleft = \"1\"\nright = \"1\"\n",
+    )
+    .unwrap();
+
+    let registry = builtin_rules();
+    let cfg = Configuration::new(
+        Platform::new("host", "host"),
+        AxisValues {
+            exec_mode: ExecMode::Incremental,
+            ..Default::default()
+        },
+    );
+    let label = Label::parse("//ws:ws[test:unit:app]").unwrap();
+
+    let run =
+        |run_id: u32, patch: u8, right: Digest, expected_sum: u8, expected_ino: Option<u64>| {
+            write_two_dep_lock(&ws, left, patch, right);
+            fs::write(
+                ws.join("src/lib.rs"),
+                format!(
+                    r#"
+pub const RUN: u32 = {run_id};
+pub const SUM: u8 = left::VALUE + right::VALUE;
+
+#[cfg(test)]
+mod tests {{
+    use std::fs;
+    use std::io::ErrorKind;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+
+    #[test]
+    fn vendor_isolation_and_reuse() {{
+        assert_eq!(super::RUN, {run_id});
+        assert_eq!(super::SUM, {expected_sum});
+        assert_eq!(fs::read_dir("vendor").unwrap().count(), 2);
+        assert!(Path::new("vendor/right-1.0.{patch}").is_dir());
+        let expected_ino: Option<u64> = {expected_ino:?};
+        if let Some(ino) = expected_ino {{
+            assert_eq!(
+                fs::metadata("vendor/left-1.0.0/src/lib.rs").unwrap().ino(),
+                ino
+            );
+        }}
+        for err in [
+            fs::write("vendor/left-1.0.0/Cargo.toml", "changed").unwrap_err(),
+            fs::write("vendor/left-1.0.0/extra", "changed").unwrap_err(),
+            fs::create_dir("vendor/undeclared").unwrap_err(),
+        ] {{
+            assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        }}
+        assert!(!Path::new("target/test-leak").exists());
+        assert!(!Path::new("scratch-leak").exists());
+        fs::create_dir_all("target").unwrap();
+        fs::write("target/test-leak", "leaked").unwrap();
+        fs::write("scratch-leak", "leaked").unwrap();
+    }}
+}}
+"#
+                ),
+            )
+            .unwrap();
+
+            let graph = load_package(root, "ws", &registry).unwrap();
+            let analyzed = Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+                .analyze(&label)
+                .unwrap();
+            let actions = anneal_analysis::demanded_actions(&analyzed, &label, true);
+            let test_idx = actions
+                .iter()
+                .position(|a| a.is_test())
+                .expect("test action");
+            let test_action = &actions[test_idx];
+            assert!(test_action.states().is_empty());
+            assert_eq!(
+                test_action
+                    .env()
+                    .get("ANNEAL_TEST_VENDOR")
+                    .map(String::as_str),
+                Some("1")
+            );
+            let results = exec.execute_graph(&actions).unwrap();
+            for r in &results {
+                assert!(r.success(), "{:?}", r.failure_output);
+            }
+            let test = &results[test_idx];
+            assert_eq!(
+                test.test_exit_code,
+                Some(0),
+                "{}",
+                String::from_utf8_lossy(
+                    &exec
+                        .cas()
+                        .get(&test.outputs[anneal_exec::TEST_RESULT_OUTPUT])
+                        .unwrap()
+                        .unwrap()
+                )
+            );
+            assert!(
+                !results[test_idx].cache_hit,
+                "changed source must execute test"
+            );
+        };
+
+    let cached_vendor = || {
+        let mut slots: Vec<_> = fs::read_dir(root.join(".anneal/local/warm"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.join("vendor").is_dir())
+            .collect();
+        assert_eq!(slots.len(), 1, "expected one warm vendor slot: {slots:?}");
+        let slot = slots.pop().unwrap();
+        let entries: Vec<_> = fs::read_dir(&slot)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, ["vendor"]);
+        slot.join("vendor")
+    };
+
+    // 1. Cold run populates .anneal/local/warm/<key>/vendor.
+    run(1, 0, first, 0, None);
+    let vendor = cached_vendor();
+    let cached_left = vendor.join("left-1.0.0/src/lib.rs");
+    let ino1 = fs::metadata(&cached_left).unwrap().ino();
+
+    // 2. Changed source reuses the exact same vendor inode, stays read-only in
+    //    Seatbelt, and sees no target/scratch leaked from run 1.
+    run(2, 0, first, 0, Some(ino1));
+    assert_eq!(fs::metadata(&cached_left).unwrap().ino(), ino1);
+
+    // 3. A same-length edit with restored mode and mtime changes ctime.
+    let modified = fs::metadata(&cached_left).unwrap().modified().unwrap();
+    fs::set_permissions(&cached_left, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&cached_left, "pub const VALUE: u8 = 9; // left\n").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&cached_left)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    fs::set_permissions(&cached_left, fs::Permissions::from_mode(0o444)).unwrap();
+    run(3, 0, first, 0, None);
+    assert_eq!(
+        fs::read_to_string(&cached_left).unwrap(),
+        "pub const VALUE: u8 = 0; // left\n"
+    );
+
+    // 4. Repinning right replaces the cached vendor tree and tests against 1.0.1.
+    run(4, 1, second, 1, None);
+    assert!(vendor.join("right-1.0.1").is_dir());
+    assert!(!vendor.join("right-1.0.0").exists());
     assert!(!ws.join("vendor").exists());
 }

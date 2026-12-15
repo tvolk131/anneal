@@ -805,6 +805,13 @@ impl LocalExecutor {
         )
     }
 
+    fn reuse_vendor(&self, action: &Action, reuse: Reuse) -> bool {
+        self.warm_reuse
+            && !self.retain_sandboxes
+            && reuse == Reuse::IfAvailable
+            && crate::test_vendor::enabled(action)
+    }
+
     fn prepare_sandbox(
         &self,
         action: &Action,
@@ -826,7 +833,13 @@ impl LocalExecutor {
         });
         let fresh_inputs = Self::private_test(action)
             || owner.is_some_and(|state| state.access == StateAccess::Mutate);
-        let prepared = staging::prepare_at(&self.guard, action, root, fresh_inputs)?;
+        let prepared = staging::prepare_at(
+            &self.guard,
+            action,
+            root,
+            fresh_inputs,
+            self.reuse_vendor(action, reuse),
+        )?;
         let t_materialize = started.elapsed();
 
         for state in action.read_states().chain(owner) {
@@ -1040,6 +1053,9 @@ impl LocalExecutor {
         };
 
         let teardown_start = Instant::now();
+        if let Some(stamp) = prepared.vendor_stamp {
+            let _ = crate::test_vendor::put_back(&self.guard, &prepared.cwd, stamp);
+        }
         if !self.retain_sandboxes {
             let _ = fs::remove_dir_all(&prepared.root);
         }
@@ -1411,7 +1427,7 @@ impl LocalExecutor {
         if root.exists() {
             fs::remove_dir_all(&root)?;
         }
-        let prepared = staging::prepare_at(&self.guard, action, root, false)?;
+        let prepared = staging::prepare_at(&self.guard, action, root, false, false)?;
 
         let sandbox_spec = SandboxSpec {
             mode: action.execution_mode(),

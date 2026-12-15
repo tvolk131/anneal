@@ -124,8 +124,10 @@ Builds and tests share dependencies through the default per-user store.
 When several checkouts need the same crate at once, Anneal coordinates
 [downloads and extraction](docs/sandboxing.md#concurrent-package-downloads-and-extraction)
 and [compiler misses](docs/sandboxing.md#concurrent-compiler-misses).
-Each checkout keeps its own writable Cargo target. Linux workspaces can opt
-into [private test copies](docs/cargo-check.md#private-target-copies-on-linux).
+Each checkout keeps its own writable Cargo target. Use `anneal test -v` to
+see where time goes after an edit. [With `warm_tests = True`](docs/cargo-check.md#opting-into-reuse-for-tests),
+macOS tests can reuse a private read-only package tree and Linux tests can
+start from private copies of a matching Cargo target.
 The optional
 [`vendor_proc_macro_inputs` declaration](docs/sandboxing.md#procedural-macro-inputs)
 can reduce recompilation after edits if you know which workspace files macros

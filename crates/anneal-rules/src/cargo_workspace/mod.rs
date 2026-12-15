@@ -188,6 +188,7 @@ impl Rule for CargoWorkspace {
             "CARGO_INCREMENTAL",
             "RUSTFLAGS",
             "ANNEAL_CARGO_BUILD_EPOCH",
+            "ANNEAL_TEST_VENDOR",
             "ANNEAL_MACRO_CONTEXT",
             "ANNEAL_VENDOR_MACRO_CONTEXT",
             "ANNEAL_VENDOR_MACRO_INPUTS",
@@ -341,12 +342,20 @@ impl Rule for CargoWorkspace {
         };
         // Linux keeps a stable /work path across sandboxes. For opted-in
         // tests the executor treats this grant as a private seed only.
-        let seed_tests =
-            ctx.attrs().bool_opt("warm_tests")?.unwrap_or(false) && cfg!(target_os = "linux");
+        let warm_tests = ctx.attrs().bool_opt("warm_tests")?.unwrap_or(false) && incremental;
+        let seed_tests = warm_tests && cfg!(target_os = "linux");
+        let reuse_vendor = warm_tests && cfg!(target_os = "macos") && !vendor.is_empty();
         let test_action = |name, command| {
             workspace_action(name, command)
                 .mutate_state_opt(target_state.as_ref().filter(|_| seed_tests))
-                .map(ActionBuilder::test_action)
+                .map(|builder| {
+                    if reuse_vendor {
+                        builder.env("ANNEAL_TEST_VENDOR", "1")
+                    } else {
+                        builder
+                    }
+                    .test_action()
+                })
         };
         let compile_action =
             |name, command| workspace_action(name, command).mutate_state_opt(target_state.as_ref());

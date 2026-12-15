@@ -246,7 +246,7 @@ fn wrap(action: &Action, spec: &SandboxSpec) -> Result<Command, SandboxError> {
 
     let mut cmd = match spec.mode {
         ExecutionMode::Sealed => {
-            let profile = macos_profile(action, spec);
+            let profile = macos_profile(action, spec).map_err(process_hardening_error)?;
             let mut cmd = Command::new("/usr/bin/sandbox-exec");
             cmd.arg("-p").arg(profile).arg("--").arg(program).args(args);
             cmd
@@ -262,7 +262,7 @@ fn wrap(action: &Action, spec: &SandboxSpec) -> Result<Command, SandboxError> {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_profile(action: &Action, spec: &SandboxSpec) -> String {
+fn macos_profile(action: &Action, spec: &SandboxSpec) -> io::Result<String> {
     let mut read_paths = Vec::new();
     let mut write_paths = Vec::new();
 
@@ -375,6 +375,13 @@ fn macos_profile(action: &Action, spec: &SandboxSpec) -> String {
 
     append_path_rule(&mut profile, "file-read*", &read_paths);
     append_path_rule(&mut profile, "file-write*", &write_paths);
+    if crate::test_vendor::enabled(action) {
+        let vendor = spec.cwd.canonicalize()?.join("vendor");
+        profile.push_str(&format!(
+            "(deny file-write* (subpath {}))\n",
+            sbpl_string(&vendor)
+        ));
+    }
     // Cargo searches the parents of a standalone package for a workspace.
     // With a local store the real checkout is an ancestor of the staged tree.
     // Hide those host manifests even from stat, as in Linux's mount namespace.
@@ -388,7 +395,7 @@ fn macos_profile(action: &Action, spec: &SandboxSpec) -> String {
         }
         profile.push_str(")\n");
     }
-    profile
+    Ok(profile)
 }
 
 #[cfg(target_os = "macos")]

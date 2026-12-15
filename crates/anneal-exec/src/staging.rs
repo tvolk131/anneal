@@ -31,6 +31,8 @@ pub(crate) struct PreparedSandbox {
     pub home: PathBuf,
     /// Canonical `TMPDIR` for the action.
     pub tmp: PathBuf,
+    /// Pre-execution signature for the checkout-local macOS package tree.
+    pub vendor_stamp: Option<Digest>,
     /// Relative input path -> host directory exposed only via a read-only bind.
     pub tree_mounts: BTreeMap<PathBuf, PathBuf>,
 }
@@ -43,9 +45,23 @@ pub(crate) fn prepare_at(
     action: &Action,
     root: PathBuf,
     fresh_inputs: bool,
+    reuse_vendor: bool,
 ) -> Result<PreparedSandbox, ExecError> {
-    let prepared = layout(guard, action, root)?;
-    materialize_inputs(guard.store().cas(), action, &prepared.cwd, fresh_inputs)?;
+    let mut prepared = layout(guard, action, root)?;
+    if reuse_vendor {
+        prepared.vendor_stamp = crate::test_vendor::take(guard, action, &prepared.cwd)?;
+    }
+    materialize_inputs(
+        guard.store().cas(),
+        action,
+        &prepared.cwd,
+        fresh_inputs,
+        prepared.vendor_stamp.is_some(),
+    )?;
+    if reuse_vendor && prepared.vendor_stamp.is_none() {
+        prepared.vendor_stamp =
+            crate::test_vendor::signature(action, &prepared.cwd.join("vendor")).ok();
+    }
     Ok(prepared)
 }
 
@@ -107,6 +123,7 @@ pub(crate) fn layout(
         tree_mounts.insert(PathBuf::from("vendor"), guard.tree_set_mount(&packages)?);
     }
     Ok(PreparedSandbox {
+        vendor_stamp: None,
         tree_mounts,
         root,
         cwd,
@@ -132,9 +149,10 @@ fn materialize_inputs(
     action: &Action,
     cwd: &Path,
     fresh_inputs: bool,
+    vendor_restored: bool,
 ) -> Result<(), ExecError> {
     for input in action.inputs().values() {
-        if mount_tree(action, input) {
+        if mount_tree(action, input) || (vendor_restored && input.path.starts_with("vendor")) {
             continue;
         }
         let digest = input_digest(input)?;
