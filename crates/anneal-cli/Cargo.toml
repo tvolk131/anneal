@@ -9,6 +9,7 @@ name = "anneal"
 path = "src/main.rs"
 
 [dependencies]
+cow-core.workspace = true
 anneal-core = { path = "../anneal-core" }
 anneal-loader = { path = "../anneal-loader" }
 anneal-analysis = { path = "../anneal-analysis" }

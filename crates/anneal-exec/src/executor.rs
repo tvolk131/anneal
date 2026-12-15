@@ -21,7 +21,7 @@ use anneal_action::{
 use anneal_cas::Cas;
 use anneal_core::{Digest, Sha512Digest};
 use anneal_store::{
-    Provenance, Recovered, Store, StoredResult, Verify, WarmManifest, WorkspaceGuard,
+    ProducerClaim, Provenance, Recovered, Store, StoredResult, Verify, WarmManifest, WorkspaceGuard,
 };
 
 use crate::error::ExecError;
@@ -81,7 +81,26 @@ pub struct ActionResult {
     pub failure_output: Option<String>,
 }
 
+enum LocalLookup {
+    Hit(ActionResult),
+    // Lock failures and timeouts permit duplicate work.
+    Miss(Option<ProducerClaim>),
+}
+
 impl ActionResult {
+    fn cached(stored: StoredResult, remote_cache_hit: bool) -> Self {
+        Self {
+            exit_code: stored.exit_code,
+            test_exit_code: stored.test_exit_code,
+            outputs: stored.outputs,
+            cache_hit: true,
+            remote_cache_hit,
+            provenance: stored.provenance,
+            skipped_dependency: None,
+            failure_output: None,
+        }
+    }
+
     /// Whether the action succeeded (exit code 0). A skipped action did not.
     pub fn success(&self) -> bool {
         self.exit_code == 0
@@ -404,13 +423,25 @@ fn snapshot_slot_key(state_key: &Digest, path: &std::path::Path) -> Digest {
 }
 
 /// Derive the warm-directory key for an action with a state owner (`Produce` or `Mutate`).
-/// Includes any `Read` phase-separated state keys so a change to a read state (e.g.,
-/// `cargo-vendor`) cold-populates a fresh warm dir with the new read state.
+/// Read states and mounted trees bypass per-file sync. A change to either
+/// must start a fresh warm directory, even if the new files have older mtimes.
 pub(crate) fn warm_dir_key(action: &Action) -> Digest {
     let owner = action
         .state_owner()
         .expect("warm_dir_key requires a state owner (Produce or Mutate)");
     let mut read_keys: Vec<Digest> = action.read_states().map(|s| s.key).collect();
+    for input in action
+        .inputs()
+        .values()
+        .filter(|i| staging::mount_tree(action, i))
+    {
+        if let InputSource::Blob(digest) = &input.source {
+            let mut key = b"anneal-tree-mount-v1\n".to_vec();
+            key.extend_from_slice(digest.as_bytes());
+            key.extend_from_slice(input.path.as_os_str().as_encoded_bytes());
+            read_keys.push(Digest::of(&key));
+        }
+    }
     if read_keys.is_empty() {
         return owner.key;
     }
@@ -425,9 +456,34 @@ pub(crate) fn warm_dir_key(action: &Action) -> Digest {
 }
 
 impl LocalExecutor {
-    /// Materialize → (optionally restore snapshot) → run → capture → (optionally save
-    /// snapshot). The shared core of cached execution and verification. The sandbox
-    /// at `root` is recreated fresh each call.
+    /// A claim only schedules work. Both lookups use the caller's full cache
+    /// policy, including tree completeness and provenance where applicable.
+    /// Keep the claim until local publication, never through remote upload.
+    fn lookup_or_claim(
+        &self,
+        claim_key: Option<Digest>,
+        lookup: impl Fn() -> io::Result<Option<StoredResult>>,
+    ) -> Result<LocalLookup, ExecError> {
+        if let Some(stored) = lookup()? {
+            return Ok(LocalLookup::Hit(ActionResult::cached(stored, false)));
+        }
+        let Some(key) = claim_key else {
+            return Ok(LocalLookup::Miss(None));
+        };
+        let claim = self
+            .guard
+            .claim_producer_cancellable(&key, Duration::from_secs(10), is_cancelled)
+            .ok();
+        if is_cancelled() {
+            return Err(ExecError::Cancelled);
+        }
+        // A peer can publish even if we timed out or acquired immediately.
+        Ok(match lookup()? {
+            Some(stored) => LocalLookup::Hit(ActionResult::cached(stored, false)),
+            None => LocalLookup::Miss(claim),
+        })
+    }
+
     /// Execute a fixed-output (FOD) fetch (§FOD): a network-permitted action whose single
     /// declared output is pinned to `expected`.
     ///
@@ -457,23 +513,42 @@ impl LocalExecutor {
         let out_name = action.outputs().keys().next().unwrap().clone();
         let key = action_digest(action);
 
-        // Cache hit check (local store first, then remote cache if configured):
-        // - SHA-256 pins directly address the CAS blob.
-        // - SHA-512 SRI pins resolve through the action cache (verified against CAS).
+        // Match the local cache identity. SHA-256 pins can share a blob
+        // across mirrors and output names. SHA-512 needs the action record
+        // mapping its pin to a SHA-256 CAS digest.
+        let claim_key = match expected {
+            ExpectedHash::Sha256(pin) => {
+                Digest::of(format!("anneal-fetch-sha256-v1:{pin}").as_bytes())
+            }
+            ExpectedHash::Sha512(_) => key,
+        };
+        let claim = match self.lookup_or_claim(Some(claim_key), || match expected {
+            ExpectedHash::Sha256(pin) => Ok(self.cas().has(&pin).then(|| StoredResult {
+                exit_code: 0,
+                test_exit_code: None,
+                outputs: BTreeMap::from([(out_name.clone(), pin)]),
+                provenance: Some(self.provenance_for(action)),
+            })),
+            ExpectedHash::Sha512(_) => {
+                let stored = self
+                    .store
+                    .actions()
+                    .lookup_verified(&key, self.cas(), Verify::Stats)?
+                    .filter(|s| s.exit_code == 0 && s.outputs.contains_key(&out_name));
+                if stored.is_some() {
+                    self.store
+                        .actions()
+                        .touch_if_older(&key, Duration::from_secs(86_400));
+                }
+                Ok(stored)
+            }
+        })? {
+            LocalLookup::Hit(hit) => return Ok(hit),
+            LocalLookup::Miss(claim) => claim,
+        };
+
         match expected {
             ExpectedHash::Sha256(expected_digest) => {
-                if self.store.cas().has(&expected_digest) {
-                    return Ok(ActionResult {
-                        exit_code: 0,
-                        test_exit_code: None,
-                        outputs: BTreeMap::from([(out_name, expected_digest)]),
-                        cache_hit: true,
-                        remote_cache_hit: false,
-                        provenance: Some(self.provenance_for(action)),
-                        skipped_dependency: None,
-                        failure_output: None,
-                    });
-                }
                 if let Some(remote) = &self.remote {
                     match remote.fetch_blob(self.store.cas(), &expected_digest) {
                         Ok(true) => {
@@ -499,27 +574,6 @@ impl LocalExecutor {
                 }
             }
             ExpectedHash::Sha512(expected_512) => {
-                if let Some(stored) =
-                    self.store
-                        .actions()
-                        .lookup_verified(&key, self.store.cas(), Verify::Stats)?
-                {
-                    if stored.outputs.contains_key(&out_name) {
-                        self.store
-                            .actions()
-                            .touch_if_older(&key, std::time::Duration::from_secs(86_400));
-                        return Ok(ActionResult {
-                            exit_code: stored.exit_code,
-                            test_exit_code: stored.test_exit_code,
-                            outputs: stored.outputs,
-                            cache_hit: true,
-                            remote_cache_hit: false,
-                            provenance: stored.provenance,
-                            skipped_dependency: None,
-                            failure_output: None,
-                        });
-                    }
-                }
                 if let Some(remote) = &self.remote {
                     match remote.fetch_action(&key, action, self.store.cas(), false) {
                         Ok(Some(stored)) => {
@@ -531,16 +585,7 @@ impl LocalExecutor {
                                     .is_some_and(|b| Sha512Digest::of(&b) == expected_512);
                                 if verified {
                                     self.guard.actions().insert(&key, &stored)?;
-                                    return Ok(ActionResult {
-                                        exit_code: stored.exit_code,
-                                        test_exit_code: stored.test_exit_code,
-                                        outputs: stored.outputs,
-                                        cache_hit: true,
-                                        remote_cache_hit: true,
-                                        provenance: stored.provenance,
-                                        skipped_dependency: None,
-                                        failure_output: None,
-                                    });
+                                    return Ok(ActionResult::cached(stored, true));
                                 }
                                 eprintln!(
                                     "warning: remote cache SHA-512 FOD mismatch for {}; falling back to upstream",
@@ -560,127 +605,77 @@ impl LocalExecutor {
             }
         }
 
-        // Miss, native fetch: download in-process (rustls + embedded Mozilla roots),
-        // verify against `expected` before admitting to the CAS.
-        if let Some(url) = &action.fetch_url() {
+        // Native fetches verify the pin before admitting any bytes. Command
+        // fetches capture to the CAS first under their actual SHA-256 digest.
+        let result = if let Some(url) = action.fetch_url() {
             let bytes = fetch::download(url).map_err(|error| ExecError::Fetch {
                 action: action.name().to_owned(),
                 error,
             })?;
-            let provenance = self.provenance_for(action);
-            let cas_digest = match expected {
-                ExpectedHash::Sha256(exp) => {
-                    let actual = Digest::of(&bytes);
-                    if actual != exp {
-                        return Err(ExecError::FixedOutputMismatch {
-                            expected: ExpectedHash::Sha256(exp),
-                            actual: ExpectedHash::Sha256(actual),
-                        });
-                    }
-                    let d = self.store.cas().put(&bytes)?;
-                    if let Some(remote) = &self.remote {
-                        if let Err(msg) = remote.upload_blob(self.store.cas(), &d) {
-                            eprintln!(
-                                "warning: remote cache FOD upload failed for {} ({msg})",
-                                action.name()
-                            );
-                        }
-                    }
-                    d
-                }
-                ExpectedHash::Sha512(exp) => {
-                    let actual = Sha512Digest::of(&bytes);
-                    if actual != exp {
-                        return Err(ExecError::FixedOutputMismatch {
-                            expected: ExpectedHash::Sha512(exp),
-                            actual: ExpectedHash::Sha512(actual),
-                        });
-                    }
-                    let d = self.store.cas().put(&bytes)?;
-                    let stored = StoredResult {
-                        exit_code: 0,
-                        test_exit_code: None,
-                        outputs: BTreeMap::from([(out_name.clone(), d)]),
-                        provenance: Some(provenance.clone()),
-                    };
-                    self.guard.actions().insert(&key, &stored)?;
-                    if let Some(remote) = &self.remote {
-                        if let Err(msg) =
-                            remote.upload_action(&key, action, &stored, self.store.cas())
-                        {
-                            eprintln!(
-                                "warning: remote cache FOD upload failed for {} ({msg})",
-                                action.name()
-                            );
-                        }
-                    }
-                    d
-                }
+            let actual = match expected {
+                ExpectedHash::Sha256(_) => ExpectedHash::Sha256(Digest::of(&bytes)),
+                ExpectedHash::Sha512(_) => ExpectedHash::Sha512(Sha512Digest::of(&bytes)),
             };
-            return Ok(ActionResult {
+            if actual != expected {
+                return Err(ExecError::FixedOutputMismatch { expected, actual });
+            }
+            let digest = self.cas().put(&bytes)?;
+            ActionResult {
                 exit_code: 0,
                 test_exit_code: None,
-                outputs: BTreeMap::from([(out_name, cas_digest)]),
+                outputs: BTreeMap::from([(out_name.clone(), digest)]),
                 cache_hit: false,
                 remote_cache_hit: false,
-                provenance: Some(provenance),
+                provenance: Some(self.provenance_for(action)),
                 skipped_dependency: None,
                 failure_output: None,
-            });
-        }
-
-        // Miss, command form: fetch in a sandbox (network permitted by capability).
-        let result = self.run_core(action, self.sandbox_root(&key), Reuse::Cold, false)?;
-        if result.exit_code != 0 {
-            return Ok(result);
-        }
-        let actual_cas = result
-            .outputs
-            .get(&out_name)
-            .copied()
-            .expect("a successful run captured the single declared output");
-        match expected {
-            ExpectedHash::Sha256(exp) => {
-                if actual_cas != exp {
-                    return Err(ExecError::FixedOutputMismatch {
-                        expected: ExpectedHash::Sha256(exp),
-                        actual: ExpectedHash::Sha256(actual_cas),
-                    });
-                }
-                if let Some(remote) = &self.remote {
-                    if let Err(msg) = remote.upload_blob(self.store.cas(), &actual_cas) {
-                        eprintln!(
-                            "warning: remote cache FOD upload failed for {} ({msg})",
-                            action.name()
-                        );
-                    }
-                }
             }
-            ExpectedHash::Sha512(exp) => {
-                let bytes = self.store.cas().get(&actual_cas)?.unwrap_or_default();
-                let actual = Sha512Digest::of(&bytes);
-                if actual != exp {
-                    return Err(ExecError::FixedOutputMismatch {
-                        expected: ExpectedHash::Sha512(exp),
-                        actual: ExpectedHash::Sha512(actual),
-                    });
+        } else {
+            let result = self.run_core(action, self.sandbox_root(&key), Reuse::Cold, false)?;
+            if !result.success() {
+                return Ok(result);
+            }
+            let digest = result.outputs[&out_name];
+            let actual = match expected {
+                ExpectedHash::Sha256(_) => ExpectedHash::Sha256(digest),
+                ExpectedHash::Sha512(_) => {
+                    let bytes = self
+                        .cas()
+                        .get(&digest)?
+                        .ok_or_else(|| ExecError::MissingOutput(out_name.clone()))?;
+                    ExpectedHash::Sha512(Sha512Digest::of(&bytes))
                 }
-                let stored = StoredResult {
-                    exit_code: 0,
-                    test_exit_code: None,
-                    outputs: result.outputs.clone(),
-                    provenance: result.provenance.clone(),
-                };
-                self.guard.actions().insert(&key, &stored)?;
-                if let Some(remote) = &self.remote {
-                    if let Err(msg) = remote.upload_action(&key, action, &stored, self.store.cas())
-                    {
-                        eprintln!(
-                            "warning: remote cache FOD upload failed for {} ({msg})",
-                            action.name()
-                        );
-                    }
-                }
+            };
+            if actual != expected {
+                return Err(ExecError::FixedOutputMismatch { expected, actual });
+            }
+            result
+        };
+
+        let record = if matches!(expected, ExpectedHash::Sha512(_)) {
+            let stored = StoredResult {
+                exit_code: 0,
+                test_exit_code: None,
+                outputs: result.outputs.clone(),
+                provenance: result.provenance.clone(),
+            };
+            self.guard.actions().insert(&key, &stored)?;
+            Some(stored)
+        } else {
+            None
+        };
+        drop(claim);
+
+        if let Some(remote) = &self.remote {
+            let upload = match record {
+                Some(stored) => remote.upload_action(&key, action, &stored, self.cas()),
+                None => remote.upload_blob(self.cas(), &result.outputs[&out_name]),
+            };
+            if let Err(msg) = upload {
+                eprintln!(
+                    "warning: remote cache FOD upload failed for {} ({msg})",
+                    action.name()
+                );
             }
         }
         Ok(result)
@@ -743,7 +738,7 @@ impl LocalExecutor {
                 .any(|path| snapshots.has(&snapshot_slot_key(&owner.key, path))),
         });
         let fresh_inputs = owner.is_some_and(|state| state.access == StateAccess::Mutate);
-        let prepared = staging::prepare_at(self.store.cas(), action, root, fresh_inputs)?;
+        let prepared = staging::prepare_at(&self.guard, action, root, fresh_inputs)?;
         let t_materialize = started.elapsed();
 
         for state in action.read_states().chain(owner) {
@@ -769,18 +764,25 @@ impl LocalExecutor {
         reuse: Reuse,
     ) -> Result<crate::process::CommandOutput, ExecError> {
         let session = self.compiler_session(action, prepared, reuse);
-        run_command(
+        let output = run_command(
             action,
             &SandboxSpec {
                 mode: action.execution_mode(),
                 root: &prepared.root,
                 cwd: &prepared.cwd,
+                tree_mounts: &prepared.tree_mounts,
                 home: &prepared.home,
                 tmp: &prepared.tmp,
                 env: action.env(),
                 rustc_cache: session.as_ref().map(|session| session.mount()),
             },
-        )
+        )?;
+        if output.exit_code == 0 {
+            if let Some(session) = session {
+                session.share_outputs(self.store.cas(), &self.rustc_cache_stats);
+            }
+        }
+        Ok(output)
     }
 
     fn run_core(
@@ -973,6 +975,7 @@ impl LocalExecutor {
                         executable_inputs.insert(input.path.clone());
                     }
                 }
+                ArtifactKind::Tree if staging::mount_tree(action, input) => continue,
                 ArtifactKind::Tree => {
                     for (rel, file_digest) in
                         anneal_snapshot::tree::files_under(self.store.cas(), d, &input.path)?
@@ -1023,7 +1026,7 @@ impl LocalExecutor {
             let m = Instant::now();
             let _ = fs::remove_dir_all(warm_dir.join(".home"));
             let _ = fs::remove_dir_all(warm_dir.join(".tmp"));
-            let prepared = staging::layout(action, warm_dir.clone())?;
+            let prepared = staging::layout(&self.guard, action, warm_dir.clone())?;
             warm::sync_with_executables(
                 self.store.cas(),
                 &prepared.cwd,
@@ -1214,12 +1217,13 @@ impl LocalExecutor {
         if root.exists() {
             fs::remove_dir_all(&root)?;
         }
-        let prepared = staging::prepare_at(self.store.cas(), action, root, false)?;
+        let prepared = staging::prepare_at(&self.guard, action, root, false)?;
 
         let sandbox_spec = SandboxSpec {
             mode: action.execution_mode(),
             root: &prepared.root,
             cwd: &prepared.cwd,
+            tree_mounts: &prepared.tree_mounts,
             home: &prepared.home,
             tmp: &prepared.tmp,
             env: action.env(),
@@ -1343,12 +1347,24 @@ impl Executor for LocalExecutor {
             && matches!(action.execution_mode(), ExecutionMode::Sealed);
 
         let verify_macros = self.checks_macro_inputs(action);
+        let mut extraction_claim = None;
         if cacheable && !verify_macros {
-            if let Some(stored) =
-                self.store
-                    .actions()
-                    .lookup_verified(&key, self.store.cas(), Verify::Stats)?
-            {
+            let claim_key = action.is_local_extraction().then_some(key);
+            match self.lookup_or_claim(claim_key, || {
+                let Some(stored) =
+                    self.store
+                        .actions()
+                        .lookup_verified(&key, self.cas(), Verify::Stats)?
+                else {
+                    return Ok(None);
+                };
+                // An interrupted or incomplete package record must not
+                // pass the child check vacuously with no declared tree.
+                if action.is_local_extraction()
+                    && (stored.exit_code != 0 || !stored.outputs.keys().eq(action.outputs().keys()))
+                {
+                    return Ok(None);
+                }
                 let trees_ok = stored.outputs.iter().all(|(name, digest)| {
                     if action.output_kind(name) == ArtifactKind::Tree {
                         anneal_snapshot::tree::has_all_blobs(self.store.cas(), digest)
@@ -1377,17 +1393,12 @@ impl Executor for LocalExecutor {
                     self.store
                         .actions()
                         .touch_if_older(&key, std::time::Duration::from_secs(86_400));
-                    return Ok(ActionResult {
-                        exit_code: stored.exit_code,
-                        test_exit_code: stored.test_exit_code,
-                        outputs: stored.outputs,
-                        cache_hit: true,
-                        remote_cache_hit: false,
-                        provenance: stored.provenance,
-                        skipped_dependency: None,
-                        failure_output: None,
-                    });
+                    return Ok(Some(stored));
                 }
+                Ok(None)
+            })? {
+                LocalLookup::Hit(hit) => return Ok(hit),
+                LocalLookup::Miss(claim) => extraction_claim = claim,
             }
 
             // Local miss: consult remote cache for actions that do not need to
@@ -1398,16 +1409,7 @@ impl Executor for LocalExecutor {
                     {
                         Ok(Some(stored)) => {
                             self.guard.actions().insert(&key, &stored)?;
-                            return Ok(ActionResult {
-                                exit_code: stored.exit_code,
-                                test_exit_code: stored.test_exit_code,
-                                outputs: stored.outputs,
-                                cache_hit: true,
-                                remote_cache_hit: true,
-                                provenance: stored.provenance,
-                                skipped_dependency: None,
-                                failure_output: None,
-                            });
+                            return Ok(ActionResult::cached(stored, true));
                         }
                         Ok(None) => {}
                         Err(msg) => {
@@ -1496,6 +1498,7 @@ impl Executor for LocalExecutor {
                 provenance: result.provenance.clone(),
             };
             self.guard.actions().insert(&key, &stored)?;
+            drop(extraction_claim);
             if let Some(remote) = &self.remote {
                 if let Err(msg) = remote.upload_action(&key, action, &stored, self.store.cas()) {
                     eprintln!(

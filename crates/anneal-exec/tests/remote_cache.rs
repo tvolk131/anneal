@@ -237,6 +237,22 @@ fn remote_cache_uploads_promotable_file_and_tree_and_serves_fresh_executor() {
     assert!(client
         .upload_action(&key, &action, &stored, &producer_cas)
         .unwrap());
+    // A local extraction must skip both transfers, even with a matching
+    // promotable entry already available on the server.
+    let local = support::shell_action("unpack", "exit 99")
+        .output("bin", "out.bin")
+        .output_tree("dist", "dist")
+        .local_extraction()
+        .build();
+    assert_eq!(action_digest(&local), key);
+    assert!(!client
+        .upload_action(&key, &local, &stored, &producer_cas)
+        .unwrap());
+    assert!(client
+        .fetch_action(&key, &local, &producer_cas, false)
+        .unwrap()
+        .is_none());
+    assert_eq!(server.state.gets.load(Ordering::Relaxed), 0);
     // Uploaded: file_digest + tree child blob + tree manifest blob + action entry = 4 PUTs.
     assert_eq!(server.put_count(), 4);
 

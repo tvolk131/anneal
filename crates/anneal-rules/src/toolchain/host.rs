@@ -217,6 +217,15 @@ fn find_on_host_path(tool: &str, include_std_bins: bool) -> Option<PathBuf> {
     for dir in dirs {
         let candidate = dir.join(tool);
         if candidate.is_file() {
+            // Host POSIX discovery only exposes system libraries. A Nix
+            // shell (even via a profile symlink) can need an undeclared
+            // interpreter on Linux or shared libraries on macOS.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if include_std_bins
+                && fs::canonicalize(&candidate).is_ok_and(|p| p.starts_with("/nix/store"))
+            {
+                continue;
+            }
             return Some(candidate);
         }
     }

@@ -309,6 +309,13 @@ impl ActionBuilder {
         self
     }
 
+    /// Cache the extracted tree locally. The compressed input can already
+    /// travel via the remote cache, so avoid a transfer for each expanded file.
+    pub fn local_extraction(mut self) -> Self {
+        self.action.local_extraction = true;
+        self
+    }
+
     pub fn timeout_ms(mut self, timeout_ms: u64) -> Self {
         self.action.timeout_ms = timeout_ms;
         self

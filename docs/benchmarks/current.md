@@ -1,5 +1,10 @@
 # Current benchmark findings
 
+For the December 14 Linux ARM64 runs, see [Linux CLI benchmarks](linux.md).
+They cover `fd`, concurrent checkouts, dependency updates, disk usage and
+the polyglot release pipeline. The measurements below use macOS and different
+workloads. The APFS storage results depend on copy-on-write support.
+
 > **Status:** Engineering measurements, refreshed December 11, 2026 on macOS arm64 (release build of `anneal-bench`, Nix toolchain manifest, `CARGO_INCREMENTAL=0`).
 > Results are indicative rather than release guarantees and should be refreshed when the
 > executor, snapshot protocol, or benchmark environment changes materially.
@@ -63,7 +68,15 @@ It does not support “every incremental Anneal build must beat native Cargo.”
 already the lower bound for a wrapped cache miss except where Anneal can avoid work outside or
 inside that invocation.
 
-With `anneal-rustc-wrapper`, a machine-wide shared `store/`, and bidirectional APFS/Btrfs CoW cloning, Anneal now also wins on **changed workspaces, independent repositories, git worktrees, and cold CI runners** without ever transporting or sharing mutable `target/` directories.
+With `anneal-rustc-wrapper` and a shared store, separate workspaces can reuse
+compiled dependencies while keeping mutable `target/` directories private.
+Measure both the workspaces and the store before drawing conclusions about disk
+usage. The Linux measurements include a [before-and-after comparison](linux.md#per-package-extraction)
+of private vendor copies and shared read-only packages. A separate
+[concurrent build experiment](linux.md#concurrent-compiler-misses) starts
+three checkouts with an empty compiler cache. The
+[empty store experiment](linux.md#concurrent-builds-with-an-empty-store)
+also starts without any package downloads or extracted files.
 
 ## Required reporting
 

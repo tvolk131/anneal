@@ -21,7 +21,27 @@ docker_args=(
   -w /work
 )
 
-if [[ -n "${ANNEAL_TOOLCHAIN_MANIFEST:-}" || "${ANNEAL_LINUX_TEST_PATH:-}" == *"/nix/"* ]]; then
+if [[ "${ANNEAL_LINUX_NIX:-0}" == 1 ]]; then
+  # A Darwin Nix store cannot supply Linux executables. Resolve the locked
+  # flake inside Docker and give the test container read-only access to it.
+  nix_volume="${ANNEAL_LINUX_NIX_VOLUME:-anneal-linux-sandbox-nix}"
+  nix_image="nixos/nix@sha256:c6d705b3a31501522d4492c4c136d785618a593ea0f30a6be1cbf3e5d8e0fc90"
+  resolved="$(docker run --rm -v "$nix_volume:/nix" \
+    -v "$repo/flake.nix:/src/flake.nix:ro" -v "$repo/flake.lock:/src/flake.lock:ro" \
+    -w /src "$nix_image" nix --extra-experimental-features 'nix-command flakes' \
+    --option sandbox false develop --command printenv ANNEAL_TOOLCHAIN_MANIFEST PATH)"
+  # The dev shell prints a greeting before the two requested variables.
+  ANNEAL_TOOLCHAIN_MANIFEST="$(printf '%s\n' "$resolved" | tail -2 | head -1)"
+  ANNEAL_LINUX_TEST_PATH="${resolved##*$'\n'}:/usr/bin:/bin"
+  if [[ "$ANNEAL_TOOLCHAIN_MANIFEST" != /nix/store/*-anneal-toolchains.json || \
+        "$ANNEAL_LINUX_TEST_PATH" != /nix/store/* ]]; then
+    echo "Could not resolve the Linux toolchain from nix develop" >&2
+    exit 1
+  fi
+  # Cargo searches CARGO_HOME/bin for subcommands before PATH. Hide the
+  # base image's rustup proxies so fmt and clippy use the pinned toolchain.
+  docker_args+=(-v "$nix_volume:/nix:ro" --tmpfs /usr/local/cargo/bin)
+elif [[ -n "${ANNEAL_TOOLCHAIN_MANIFEST:-}" || "${ANNEAL_LINUX_TEST_PATH:-}" == *"/nix/"* ]]; then
   docker_args+=(-v /nix:/nix:ro)
 fi
 

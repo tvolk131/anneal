@@ -29,7 +29,7 @@ Status labels:
 | Trust, tiers, and provenance | **Available** | Enforcement grades, local/promotable cache tiers, cache-entry provenance, and `--require-enforced` are implemented and enforced at the remote-cache boundary: only `Promotable` entries upload, downloaded blobs are SHA-256 verified before local CAS admission, and `--require-enforced` rejects weakly-enforced remote provenance. `--explain-trust` CLI remains planned. |
 | Persistent state model | **Partial** | Typed phase-separated (`Produce`/`Read`) and attested interleaved (`Mutate`) state lower to decoupled `StateAttachment`s on `Action`, independent of `CachePolicy`; actions can attach multiple `Read` states alongside one owned state (`Produce` or `Mutate`), with per-path snapshot slots and Hermetic enforcement forbidding `Mutate`. `Read` state keys enter action identity; `Produce`/`Mutate` owners currently cap at the local tier. Single-producer structural enforcement remains planned. |
 | Analysis-time tool queries | **Partial** | `QuerySpec` provides sealed, network-denied queries with stable roots, captured stdout, and CAS-backed caching. `cargo_workspace` uses it for authoritative `cargo metadata --no-deps` discovery when an executor is wired (with a query-free manifest fallback). Queries cannot yet read phase-separated state or consume generated artifacts. |
-| `cargo_workspace` | **Partial** | Builds coarse Cargo workspaces (including Anneal itself via root `BUILD`), maintains warm `target/` state, discovers workspace targets via `cargo metadata --no-deps`, splits coarse workspace unit/binary test compilation (`--lib`/`--bins`) from parallel per-binary first-class test execution, runs coarse workspace doc and integration tests (`--doc` / `--tests`, preserving `CARGO_BIN_EXE_*` and `CARGO_MANIFEST_DIR` on both Linux and macOS), supports `features` / `all_features` / `no_default_features`, list-or-dict `data` routing, fixed-output crates.io acquisition assembled once into phase-separated `cargo-vendor` state (preserving existing `.cargo/config.toml` settings), declared native libraries, and Rust flag axes. Exposes `ArtifactKind::Executable` binaries and libraries as both default outputs and profile-free named subtargets (`[bin:<name>]`, `[bins]`, `[lib:<crate>]`, `[libs]`). Preserves Cargo fingerprint/`target/` reuse while setting `CARGO_INCREMENTAL=0` for reproducibility, and layers an automatic `anneal-rustc-wrapper` (`RUSTC_WRAPPER` over a per-action Unix socket) per-crate compiler cache backed by the local CAS and remote cache (HTTP / GHA v2) so independent workspaces and cold CI runners share compiled vendored crates without `.cargo-lock` contention. Missing pieces include separately addressable tests, generated lockfiles, and non-crates.io acquisition. |
+| `cargo_workspace` | **Partial** | Builds coarse Cargo workspaces (including Anneal itself via root `BUILD`), maintains warm `target/` state, discovers workspace targets via `cargo metadata --no-deps`, splits coarse workspace unit/binary test compilation (`--lib`/`--bins`) from parallel per-binary first-class test execution, runs coarse workspace doc and integration tests (`--doc` / `--tests`, preserving `CARGO_BIN_EXE_*` and `CARGO_MANIFEST_DIR` on both Linux and macOS), supports `features` / `all_features` / `no_default_features`, list-or-dict `data` routing, fixed-output crates.io downloads with parallel [per-package extraction](docs/sandboxing.md#cargo-package-trees) and shared read-only Linux mounts (preserving existing `.cargo/config.toml` settings), declared native libraries, and Rust flag axes. Exposes `ArtifactKind::Executable` binaries and libraries as both default outputs and profile-free named subtargets (`[bin:<name>]`, `[bins]`, `[lib:<crate>]`, `[libs]`). Preserves Cargo fingerprint/`target/` reuse while setting `CARGO_INCREMENTAL=0` for reproducibility, and layers an automatic `anneal-rustc-wrapper` (`RUSTC_WRAPPER` over a per-action Unix socket) per-crate compiler cache backed by the local CAS and remote cache (HTTP / GHA v2) so independent workspaces and cold CI runners share compiled vendored crates without `.cargo-lock` contention. Missing pieces include separately addressable tests, generated lockfiles, and non-crates.io acquisition. |
 | `pnpm_workspace` | **Partial** | Supports single- and multi-package (`pnpm-workspace.yaml`) workspaces with manifest-only `install` inputs and per-member `node_modules` state slots (including explicit absent slots for zero-dep members), fetches external npm tarballs pinned to `pnpm-lock.yaml` SHA-512 SRI integrity hashes via target-scoped fixed-output downloads (sharing FOD cache entries across targets), performs frozen offline installs into phase-separated `node_modules`/`.pnpm-store` state, runs declared `test`/`build` scripts (requiring declared `outputs`/`output_dirs` on `build` scripts, exposing each build script as a `[<script>]` subtarget, with optional `deterministic = True` caching and `output_dirs` tree outputs), parses TAP v13/v14 and `node --test` structured test failures, and supports list-or-dict `data` routing. Lifecycle/native-build actions and a cross-machine portable pnpm store remain planned. |
 | `nickel_eval` | **Available** | Exports a Nickel source (plus optional multi-file imported `srcs`) to a selected supported format and exposes it to downstream rules with configuration-invariant caching. |
 | Generic, fetch, packaging, and routing rules | **Available** | `filegroup`, `alias`, `genrule` (`outs`, directory `out_dirs`, list-or-dict `deps`, `toolchains`, opt-in `deterministic = True`), `command_test` (first-class test action pruned on `build`, demanded on `test` / `test --base`), `http_file` / `http_archive` (native SHA-256/SHA-512 fixed-output downloads exporting `File` or extracted `Tree` providers with optional `strip_prefix`), `tar_pkg` (reproducible `.tar` / `.tar.gz` release archives with list-or-dict `deps` path remapping and executable permission preservation), and daemonless `oci_image` (pure-Rust CAS-to-CAS deterministic OCI Image Layout + Docker `manifest.json` `.oci.tar` assembly supporting `base` layering, `entrypoint`/`cmd`/`env`/`workdir`/`user`/`labels`/`exposed_ports`/`tag`, structurally `Enforced` and `Promotable`) compose cleanly through `.bzl` macros. |
@@ -69,7 +69,7 @@ anneal affected [--since <git-ref> | --base <git-ref>] [--format <labels|json>] 
 anneal why [--all] <from> <to>
 anneal why <target> --since <git-ref>
 anneal materialize [<target>] [--check|--list|--clean] [--force]
-anneal cache stats
+anneal cache stats [--physical]
 anneal cache gc [--dry-run] [--max-bytes <SIZE>] [--max-age-days <DAYS>] [--prune-warm]
 anneal cache serve [--bind <ADDR>] [--dir <DIR>] [--bearer-token <TOKEN>] [--read-only] [--max-bytes <SIZE>]
 anneal init [--dry-run] [--pin-toolchains]
@@ -109,12 +109,47 @@ nix build .#toolchain-manifest
 Keep `anneal-rustc-wrapper` beside `anneal` and rebuild both when upgrading. The
 wrapper tracks potential procedural macro consumers even with `ANNEAL_RUSTC_CACHE=0`.
 Without it, Cargo builds start with an empty `target/` on action misses.
-Builds and tests can share unchanged dependencies automatically. The optional
+Builds and tests share dependencies through the default per-user store.
+When several checkouts need the same crate at once, Anneal coordinates
+[downloads and extraction](docs/sandboxing.md#concurrent-package-downloads-and-extraction)
+and [compiler misses](docs/sandboxing.md#concurrent-compiler-misses).
+Each checkout keeps its own writable Cargo target. The optional
 [`vendor_proc_macro_inputs` declaration](docs/sandboxing.md#procedural-macro-inputs)
 can reduce recompilation after edits if you know which workspace files macros
 read while compiling vendored dependencies. To check a declaration, run
 `anneal build //app:ws --verify-macro-inputs` before and after editing a suspected
 input. Anneal [checks incremental builds automatically in CI](docs/sandboxing.md#checking-vendor-macro-inputs).
+
+### Sharing compiler artifacts on disk
+
+Anneal and Cargo Cow use the same `cow-core` library for filesystem clones,
+capability checks, verified replacement and disk accounting. Anneal keeps its
+own wrapper, sandbox, cache keys, store and garbage collector. No Cargo Cow
+installation or daemon is required.
+
+Set `ANNEAL_DEDUP_MACRO_OUTPUTS=1` to try sharing identical library outputs
+from procedural macro consumers during incremental builds. This requires the
+compiler cache socket and a filesystem that supports clones between the store
+and the warm tree. The macro consumer still compiles. After Cargo succeeds,
+Anneal checks private `.rlib` and `.rmeta` files in standard debug and release
+layouts. The first occurrence seeds a local blob. A later match is cloned,
+compared byte for byte and installed with the original mode and modification
+time. The build summary counts replacements separately from cache hits.
+Unreferenced blobs are eligible for normal GC. This feature defaults off
+because hashing and verification add reads, especially on slow disks.
+
+Run `anneal cache stats --physical` to scan the entire store together with
+this workspace's warm trees. The scan counts hard links once and excludes
+directory metadata. On APFS it estimates combined usage and overlap using
+clone IDs. Partially diverged clones can make the estimate too high. Linux
+reports allocated blocks and leaves physical usage unknown. These figures
+cover a single workspace's warm trees even when many workspaces use the store.
+
+The source of `third_party/cow-core` lives under `crates/cow-core` in Cargo Cow.
+Run `python3 scripts/sync-cow-core.py` to verify the checked-in SHA-256 pin.
+Use `--check-source /path/to/cargo-cow` to compare both checkouts, or
+`--update /path/to/cargo-cow` to import a reviewed change and refresh the pin.
+Run both workspaces' tests after updating.
 
 The macOS CI lane also sets `ANNEAL_NETWORK_TESTS=1`. To run the pinned external
 dependency checks after building the wrapper:
@@ -129,6 +164,25 @@ between builds and tests, edits, a revert and snapshot restoration. The pnpm tes
 runs a Markdown formatter with 52 locked npm packages and
 compares its output with independent fresh installs after edits, a revert, and a
 dependency downgrade. Tests marked `#[ignore]` still require `--ignored`.
+
+### Linux validation from Docker Desktop
+
+Run `./scripts/test-linux-sandbox-docker.sh` for the focused Bubblewrap checks.
+For the full suite, including network fixtures and the ignored transitive fetch,
+resolve the locked Linux dev shell in a Docker volume. This also works on a Mac.
+
+```sh
+ANNEAL_LINUX_NIX=1 ANNEAL_LINUX_SANDBOX_COMMAND='
+  set -e
+  cargo build --locked -p anneal-rustc-wrapper
+  ANNEAL_NETWORK_TESTS=1 cargo test --locked --workspace --no-fail-fast -- --include-ignored
+' ./scripts/test-linux-sandbox-docker.sh
+```
+
+Use a trusted checkout. The test container runs privileged to create nested Linux
+namespaces. It mounts the repository and the Linux Nix store read-only. Docker
+keeps the Nix, Cargo and compilation caches in named volumes between runs.
+See the [Linux benchmark procedure](docs/benchmarks/linux.md) for native comparisons.
 
 ## Documentation map
 

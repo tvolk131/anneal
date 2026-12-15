@@ -106,9 +106,8 @@ impl ExpectedHash {
 
 /// How an action accesses a persistent native-tool state tree.
 ///
-/// Decoupled from [`CachePolicy`] so an action can attach multiple states (e.g., reading
-/// a phase-separated vendor tree while mutating an interleaved `target/` tree) and choose
-/// cacheability independently.
+/// Decoupled from [`CachePolicy`] so an action can attach multiple states
+/// and choose cacheability independently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StateAccess {
     /// Sole producer of a phase-separated state tree: populates `paths` and saves the
@@ -406,6 +405,8 @@ pub struct Action {
     /// code on [`ActionResult::test_exit_code`], and reports action exit 0 so
     /// failing tests are recorded data rather than graph-aborting build errors.
     pub(crate) is_test: bool,
+    /// Local placement hint. Does not affect the command or action identity.
+    pub(crate) local_extraction: bool,
 }
 
 impl Action {
@@ -436,6 +437,7 @@ impl Action {
                 oci_spec: None,
                 zip_extract_spec: None,
                 is_test: false,
+                local_extraction: false,
             },
             toolchain_order: Vec::new(),
         }
@@ -481,6 +483,11 @@ impl Action {
     /// The axes this action's cache key depends on (drives trimming, §6.2).
     pub fn consumed_axes(&self) -> &BTreeSet<Axis> {
         &self.consumed_axes
+    }
+
+    /// Whether this action expands an archive into a local-only tree cache.
+    pub fn is_local_extraction(&self) -> bool {
+        self.local_extraction
     }
 
     pub fn timeout_ms(&self) -> u64 {

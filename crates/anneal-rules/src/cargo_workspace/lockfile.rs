@@ -1,10 +1,10 @@
 //! `Cargo.lock` dependency parsing, fixed-output crates.io fetch actions,
 //! repo `.cargo/config.toml` preservation/merging, and offline vendor-tree
-//! assembly (`cargo-vendor` phase-separated state).
+//! assembly from independent immutable package trees.
 
 use std::path::{Path, PathBuf};
 
-use anneal_action::{Action, ActionBuilder, Toolchain};
+use anneal_action::{Action, Toolchain};
 use anneal_core::{Digest, Label};
 
 use crate::context::RuleContext;
@@ -12,16 +12,12 @@ use crate::rule::RuleError;
 
 const CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
-/// Sandbox-relative input path where the merged `.cargo/config.toml` is staged
-/// for the `vendor` action.
-pub(super) const MERGED_CARGO_CONFIG_INPUT: &str = ".anneal-cargo/config.toml";
-
 /// One crates.io dependency pinned by `Cargo.lock`: its name, version, and the SHA-256
 /// of its `.crate` tarball (the lockfile `checksum`, which is also the fixed-output pin).
 pub(super) struct LockDep {
     pub(super) name: String,
     pub(super) version: String,
-    pub(super) checksum: String,
+    pub(super) checksum: Digest,
 }
 
 impl LockDep {
@@ -30,22 +26,6 @@ impl LockDep {
     pub(super) fn base(&self) -> String {
         format!("{}-{}", self.name, self.version)
     }
-}
-
-/// The `cargo-vendor` phase-separated state shard: `(runtime, merged config digest, sorted crate pins)`.
-pub(super) fn vendor_state_shard(
-    runtime: &Toolchain,
-    config_digest: &Digest,
-    deps: &[LockDep],
-) -> Vec<String> {
-    let mut shard = vec![runtime.identity().to_owned(), config_digest.to_hex()];
-    let mut pins: Vec<String> = deps
-        .iter()
-        .map(|d| format!("{}={}={}", d.name, d.version, d.checksum))
-        .collect();
-    pins.sort();
-    shard.extend(pins);
-    shard
 }
 
 /// Read any existing repository `.cargo/config.toml` (or legacy `.cargo/config`),
@@ -163,10 +143,29 @@ pub(super) fn fetch_plan(ctx: &RuleContext) -> Result<Option<Vec<LockDep>>, Rule
                  Cargo.lock (regenerate with a current cargo, or vendor the workspace)"
                 ))
             })?;
+        // The archive stem is a single path component in both the unpack
+        // sandbox and every consumer. Reject ambiguous package paths early.
+        if name.is_empty()
+            || version.is_empty()
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
+            || !version
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b".-+_".contains(&c))
+        {
+            return Err(RuleError::Message(format!(
+                "invalid registry package {name:?} {version:?} in Cargo.lock"
+            )));
+        }
         deps.push(LockDep {
             name: name.to_owned(),
             version: version.to_owned(),
-            checksum: checksum.to_owned(),
+            checksum: Digest::from_hex(checksum).map_err(|e| {
+                RuleError::Message(format!(
+                    "{name} {version}: invalid checksum hex in Cargo.lock: {e}"
+                ))
+            })?,
         });
     }
     Ok((!deps.is_empty()).then_some(deps))
@@ -183,12 +182,6 @@ pub(super) fn fetch_action_name(label: &Label, dep: &LockDep) -> String {
 
 /// A fixed-output fetch (§FOD) for one crate, performed natively by the executor.
 pub(super) fn fetch_action(label: &Label, dep: &LockDep) -> Result<Action, RuleError> {
-    let expected = Digest::from_hex(&dep.checksum).map_err(|e| {
-        RuleError::Message(format!(
-            "{} {}: invalid checksum hex in Cargo.lock: {e}",
-            dep.name, dep.version
-        ))
-    })?;
     let base = dep.base();
     let url = format!("https://static.crates.io/crates/{}/{base}.crate", dep.name);
     let output_path = PathBuf::from(format!(".anneal/fetch/{base}.crate"));
@@ -196,46 +189,45 @@ pub(super) fn fetch_action(label: &Label, dep: &LockDep) -> Result<Action, RuleE
         Action::builder(fetch_action_name(label, dep), Vec::<String>::new())
             .output("crate", output_path)
             .platform_independent()
-            .fetch(url, expected)
+            .fetch(url, dep.checksum)
             .try_build()?,
     )
 }
 
-/// Add each fetched `.crate` as an input at `.anneal-crates/<base>.crate`.
-pub(super) fn with_crates(
-    mut builder: ActionBuilder,
+/// One sandbox per pin. Only this package's directory is captured, so a
+/// failed extraction cannot publish a partial tree or touch another package.
+/// The scheduler resolves the archive to its digest before cache lookup.
+pub(super) fn unpack_action(
     label: &Label,
-    deps: &[LockDep],
-) -> ActionBuilder {
-    for dep in deps {
-        let base = dep.base();
-        builder = builder.dependency_input(
-            format!("crate:{base}"),
-            format!(".anneal-crates/{base}.crate"),
-            fetch_action_name(label, dep),
-            "crate",
-        );
-    }
-    builder
-}
-
-/// The fetch-mode vendor-assembly prelude: extract each fetched `.crate` into `vendor/`
-/// with `.cargo-checksum.json` and install the merged `.cargo/config.toml`.
-pub(super) fn assembly_prelude(deps: &[LockDep]) -> String {
-    let mut s = String::from("mkdir -p vendor .cargo\n");
-    for dep in deps {
-        let base = dep.base();
-        s.push_str(&format!("tar xzf .anneal-crates/{base}.crate -C vendor\n"));
-        s.push_str(&format!(
-            "printf '%s' '{{\"files\":{{}},\"package\":\"{}\"}}' > vendor/{base}/.cargo-checksum.json\n",
-            dep.checksum
-        ));
-    }
-    s.push_str(&format!(
-        "chmod u+w .cargo/config.toml 2>/dev/null || true\n\
-         cat {MERGED_CARGO_CONFIG_INPUT} > .cargo/config.toml\n"
+    dep: &LockDep,
+    runtime: &Toolchain,
+) -> Result<Action, RuleError> {
+    let base = dep.base();
+    let output = format!("vendor/{base}");
+    let checksum = dep.checksum;
+    // The materializer creates the output parent. Cargo checks the package
+    // checksum against Cargo.lock, and Anneal tracks every file in the tree.
+    let command = super::shell_cmd(&format!(
+        "tar xzf archive.crate -C vendor\n\
+         test -d '{output}' && test ! -L '{output}' || exit 1\n\
+         test -f '{output}/Cargo.toml'\n\
+         test ! -L '{output}/.cargo-checksum.json' && test ! -e '{output}/.cargo-checksum.json' || exit 1\n\
+         printf '%s' '{{\"files\":{{}},\"package\":\"{checksum}\"}}' > '{output}/.cargo-checksum.json'\n"
     ));
-    s
+    Ok(
+        Action::builder(format!("cargo_workspace unpack {label} {base}"), command)
+            .toolchain(runtime.clone())
+            .dependency_input(
+                "archive",
+                "archive.crate",
+                fetch_action_name(label, dep),
+                "crate",
+            )
+            .output_tree("package", output)
+            .local_extraction()
+            .platform_independent()
+            .try_build()?,
+    )
 }
 
 #[cfg(test)]

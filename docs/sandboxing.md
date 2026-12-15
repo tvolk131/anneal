@@ -32,6 +32,73 @@ Declared outputs are captured only from their declared paths. Missing or unexpec
 handled according to the action's output contract; output path identity still has a known digest
 gap tracked in [`TODO.md`](../TODO.md).
 
+### Cargo package trees
+
+With a committed `Cargo.lock` and no checked-in `vendor/`, each registry
+archive feeds a separate extraction action. Anneal checks the download
+against the lockfile SHA-256. The scheduler can unpack independent archives
+concurrently within the normal job limit. Each extraction uses a separate
+sandbox and produces one tree containing the package and its Cargo checksum
+file. A failed extraction skips dependent builds. Successful siblings remain
+reusable. The compressed archive is eligible for remote transfer. Anneal
+keeps expanded package results local to avoid a transfer per source file.
+
+The package key includes its path, archive digest, extraction command and
+runtime. Workspace labels and unrelated pins do not affect it. The merged
+`.cargo/config.toml` belongs to the consuming Cargo action. The lockfile and
+merged config also partition private Cargo state. In fetch mode, routed
+`data` cannot occupy `vendor/` or `.cargo/`.
+
+In fetch mode, sealed Linux builds mount one read-only `vendor/` directory.
+Its key covers the sorted package directory names and their tree digests.
+Only the selected packages are visible. Checkouts with the same set share
+`store/trees/set-<digest>/root`, published by atomic rename. Changing a pin
+requires linking a new directory from the cached files. Unchanged packages
+keep their extraction results. The membership index sits outside the mount
+so exclusive GC can drop a view when any member is no longer live.
+
+Package digests and paths enter the warm key because these files bypass
+per-file synchronization. macOS places files privately using APFS clones
+when available. Both platforms keep writable Cargo `target/` directories private.
+
+### Concurrent package downloads and extraction
+
+Processes sharing the local store coordinate fixed-output fetches and Cargo
+package extractions. A local hit needs no producer lock. On a miss, the executor
+claims one key and repeats the same cache lookup before doing work.
+
+- A SHA-256 download uses the pinned digest, so even two mirrors can share
+  the file. Each caller retains its own logical output name.
+- A SHA-512 download uses the fetch action key. The producer verifies the
+  integrity pin and publishes the mapping to the SHA-256 blob. Matching npm
+  fetches can reuse that mapping across target labels.
+- A Cargo extraction uses the resolved action key. The executor checks the
+  declared tree outputs, their child blobs and the requesting build's
+  provenance requirements again after waiting.
+
+The producer releases its claim after local publication, before uploading to
+a remote cache. Failure or process exit also releases the claim. Another
+worker can retry. A cancelled waiter stops waiting. After 10 seconds or a
+locking error, a worker can repeat work under the usual verification rules.
+These locks coordinate processes on the same filesystem, not remote clients.
+
+### Concurrent compiler misses
+
+Independent builds using the same local store and `anneal-rustc-wrapper`
+coordinate cache misses automatically. Local hits take no producer lock.
+On a miss, one process claims the lookup key and checks the cache again.
+The first key identifies a dependency list. Each wrapper hashes its own
+inputs to derive the second key before reusing any compiler output. Both
+lookups retain the usual provenance checks.
+
+The wrapper holds its miss connection open through compilation and publication.
+A failed or killed wrapper releases the claim when its socket closes. The
+server waits at most 120 seconds for that close. A competing lookup waits
+up to 10 seconds per key, then checks for a result and can compile independently.
+Lock errors also allow duplicate work. Exclusive GC removes idle lock files.
+The CLI's peer count includes dependency-list lookups, so it can differ from
+the number of crate hits.
+
 ## 3. Linux sealed execution
 
 Linux sealed actions run through Bubblewrap. The prepared `/work` tree, private home/temp paths,
@@ -102,7 +169,7 @@ is a required input to a script, so the external graph test also repeats the ent
 and script in an empty store.
 
 When restoring a Cargo `target/` snapshot without a committed input manifest, Anneal gives
-every declared source a private inode and a fresh modification time. An old CAS timestamp
+each mutable workspace source a private inode and a fresh modification time. An old CAS timestamp
 could otherwise make Cargo skip an edited file or `build.rs` input. This can recompile
 unchanged local crates on recovery. Ordinary warm builds still refresh only changed inputs.
 
@@ -219,20 +286,19 @@ parallel.
 Consumers do not access the mutable warm directory. They restore a committed local snapshot
 into a fresh sandbox.
 
-## 8. State-key and lifecycle limitations
+## 8. State keys and cleanup
 
-The current state key is rule-scoped and includes rule-provided shard values such as toolchain,
-lockfile, platform, configuration axes, state kind, and attestation epoch. It does not
-independently include complete workspace/package/target identity. Byte-identical workspace
-copies can therefore collide if the shard does not otherwise distinguish them. This is
-Priority 0 hardening work.
+State keys include the declaring target and rule-provided shard values such as
+toolchain, lockfile, platform, configuration axes, state kind and attestation
+epoch. A single action may read several phase-separated states and own one
+mutable state. The store serializes updates to a shared warm directory.
 
-The action model currently carries one state tree per action. Phase-separated single-producer
-uniqueness is not structurally complete, and every snapshot owner is conservatively capped at
-the local trust tier.
-
-No store garbage collection or `anneal clean` command exists. Warm directories, snapshots,
-action results, and CAS blobs can grow without bound.
+`anneal cache gc` removes unreferenced tree views and abandoned staging
+directories before sweeping CAS blobs. Shared-store builds hold a read lock
+for the lifetime of their mounts. GC needs the exclusive lock, so it waits for
+those builds. A tree view does not keep its manifest or child blobs alive.
+Use `anneal cache gc --dry-run --prune-warm` to preview cleanup of all
+warm directories, including vendor copies created by previous versions.
 
 ## 9. Private and shared local snapshots
 

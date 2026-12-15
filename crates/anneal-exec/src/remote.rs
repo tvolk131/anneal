@@ -589,6 +589,9 @@ impl RemoteCache {
         cas: &Cas,
         require_enforced: bool,
     ) -> Result<Option<StoredResult>, String> {
+        if action.is_local_extraction() {
+            return Ok(None);
+        }
         let mut resp = match self.config.backend {
             RemoteCacheBackend::Http => {
                 let url = self.action_url(key);
@@ -722,7 +725,7 @@ impl RemoteCache {
         result: &StoredResult,
         cas: &Cas,
     ) -> Result<bool, String> {
-        if self.config.read_only || result.exit_code != 0 {
+        if action.is_local_extraction() || self.config.read_only || result.exit_code != 0 {
             return Ok(false);
         }
         let promotable = result

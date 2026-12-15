@@ -106,3 +106,37 @@ fn fixed_output_enables_the_network_capability() {
     let plain = support::shell_action("plain", "true").build();
     assert!(!plain.allows_network(), "network is off by default");
 }
+
+#[test]
+fn sha512_command_publishes_only_the_verified_result() {
+    use anneal_action::ExpectedHash;
+    use anneal_core::Sha512Digest;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let exec = LocalExecutor::new(tmp.path()).unwrap();
+    let make = |pin| {
+        support::shell_action("fetch", "printf package > out")
+            .output("archive", "out")
+            .fixed_output_hash(ExpectedHash::Sha512(Sha512Digest::of(pin)))
+            .build()
+    };
+    let wrong = make(b"different");
+    let right = make(b"package");
+    for _ in 0..2 {
+        assert!(matches!(
+            exec.execute(&wrong),
+            Err(ExecError::FixedOutputMismatch { .. })
+        ));
+        assert!(exec
+            .store()
+            .actions()
+            .lookup(&anneal_action::action_digest(&wrong))
+            .unwrap()
+            .is_none());
+    }
+    let first = exec.execute(&right).unwrap();
+    assert!(first.success() && !first.cache_hit);
+    assert_eq!(first.outputs["archive"], Digest::of(b"package"));
+    let hit = exec.execute(&right).unwrap();
+    assert!(hit.cache_hit && hit.outputs == first.outputs);
+}

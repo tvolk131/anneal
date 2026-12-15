@@ -298,6 +298,7 @@
             # General build/dev utilities
             git
             jq
+            python3
           ])
           ++ lib.optionals pkgs.stdenv.isLinux (with pkgs; [
             bubblewrap

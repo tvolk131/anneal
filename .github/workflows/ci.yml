@@ -18,6 +18,9 @@ jobs:
       # Formatting and clippy lint anneal's own Rust — no sandbox or toolchain
       # manifest needed (these don't run anneal actions). `-D warnings` makes the
       # gate real; the workspace allows `result_large_err` (see root Cargo.toml).
+      - name: Check vendored cow-core
+        run: nix develop --command python3 scripts/sync-cow-core.py
+
       - name: rustfmt
         run: nix develop --command cargo fmt --check
 

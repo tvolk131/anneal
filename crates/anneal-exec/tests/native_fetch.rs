@@ -222,3 +222,78 @@ fn sha512_native_fetch_verifies_caches_and_rejects_mismatch() {
         other => panic!("expected Sha512 FixedOutputMismatch, got {other:?}"),
     }
 }
+
+#[test]
+fn concurrent_pinned_downloads_retry_a_bad_producer_and_publish_once() {
+    use anneal_core::Sha512Digest;
+    use anneal_store::Store;
+    use std::sync::Barrier;
+
+    for sha512 in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let bytes = b"the requested package";
+        // Exactly two requests can succeed at the transport layer. The first
+        // must fail verification. All but one of the rest must use the cache.
+        let (base, server) = serve(vec![
+            http_response("200 OK", b"bad package"),
+            http_response("200 OK", bytes),
+        ]);
+        let start = Barrier::new(6);
+        let results = thread::scope(|scope| {
+            let workers: Vec<_> = (0..6)
+                .map(|i| {
+                    let store =
+                        Store::open_split(root.join("store"), root.join(i.to_string())).unwrap();
+                    let guard = store.lock().unwrap();
+                    let exec = LocalExecutor::with_store_guard(store, guard);
+                    let builder = Action::builder(format!("fetch {i}"), Vec::<String>::new());
+                    let name = if sha512 {
+                        "tgz".to_owned()
+                    } else {
+                        format!("crate{i}")
+                    };
+                    let action = if sha512 {
+                        builder
+                            .output(&name, "pkg.tgz")
+                            .fetch_sha512(format!("{base}/pkg"), Sha512Digest::of(bytes))
+                    } else {
+                        // Different mirrors and logical output names share a CAS pin.
+                        builder
+                            .output(&name, "pkg.crate")
+                            .fetch(format!("{base}/mirror{i}"), Digest::of(bytes))
+                    }
+                    .build();
+                    let start = &start;
+                    scope.spawn(move || {
+                        start.wait();
+                        let result = exec.execute(&action)?;
+                        assert!(result.success() && !result.remote_cache_hit);
+                        assert_eq!(result.outputs[&name], Digest::of(bytes));
+                        assert_eq!(
+                            exec.cas().get(&result.outputs[&name]).unwrap().unwrap(),
+                            bytes
+                        );
+                        assert!(!exec.cas().has(&Digest::of(b"bad package")));
+                        Ok::<_, ExecError>(result.cache_hit)
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|w| w.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let mut counts = [0; 3];
+        for result in results {
+            match result {
+                Err(ExecError::FixedOutputMismatch { .. }) => counts[0] += 1,
+                Ok(false) => counts[1] += 1,
+                Ok(true) => counts[2] += 1,
+                Err(e) => panic!("unexpected fetch failure: {e}"),
+            }
+        }
+        assert_eq!(counts, [1, 1, 4]);
+        assert_eq!(server.join().unwrap(), 2);
+    }
+}

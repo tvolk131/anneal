@@ -9,6 +9,8 @@
 //!     format              # layout-version marker (the import gate)
 //!     objects/            # CAS blobs
 //!     actions/            # action-cache entries
+//!     claims/             # disposable producer locks, swept by exclusive GC
+//!     trees/              # disposable read-only views derived from CAS manifests
 //!     snapshots/          # snapshot index (manifests and contents are blobs)
 //!   local/                # never leaves this machine
 //!     digest-cache        # (path, mtime, size, ctime, inode) → digest memo
@@ -32,10 +34,9 @@
 //! is immutable-once-published, and consumers fail open on absence. Mutators
 //! serialize on one immortal `flock(LOCK_EX)` acquired through
 //! [`Store::lock`] → [`WorkspaceGuard`] — the write capability. In-process
-//! granularity lives *under* that coarse lock: same-warm-key owners serialize
-//! on a per-key mutex held by an RAII [`WarmHandle`]. The in-process locks are
-//! sound because the flock exists; there are deliberately no per-key lock
-//! files (a lock GC could delete breaks `flock` mutual exclusion).
+//! warm owners serialize on an RAII [`WarmHandle`]. Split stores also have a
+//! shared build lock. Per-key producer claims live under it and are swept
+//! only while GC holds the exclusive store lock.
 //!
 //! ## Crash safety (§3)
 //!
@@ -47,7 +48,9 @@
 //! The `ANNEAL_CRASH_AFTER` hook in `anneal-core` pins all of it by test.
 
 mod action_cache;
+mod claims;
 mod gc;
+mod trees;
 mod trust;
 mod warm;
 
@@ -64,6 +67,7 @@ use anneal_core::Digest;
 use anneal_snapshot::SnapshotStore;
 
 pub use action_cache::{parse_entry, serialize_entry, ActionCache, ActionEntryMeta, StoredResult};
+pub use claims::ProducerClaim;
 pub use gc::{GcPolicy, GcReport, StoreStats};
 pub use trust::{CacheTier, EnforcementGrade, Provenance};
 pub use warm::{WarmEntry, WarmManifest};
@@ -744,6 +748,13 @@ mod tests {
             b"shared-crate-rlib"
         );
 
+        let src = tmp.path().join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("lib"), b"shared-crate-rlib").unwrap();
+        let manifest = anneal_snapshot::tree::capture(repo_a.cas(), &src).unwrap();
+        let view = guard_a.tree_mount(&manifest).unwrap();
+        assert_eq!(view, guard_b.tree_mount(&manifest).unwrap());
+
         // GC refuses to run under a shared-store read lock (`lock()`).
         let err = guard_a.gc(&GcPolicy::default()).unwrap_err();
         assert!(
@@ -752,11 +763,22 @@ mod tests {
         );
 
         drop(guard_a);
+        let probe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(shared_store.join("lock"))
+            .unwrap();
+        assert!(matches!(
+            probe.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        assert!(view.join("lib").is_file());
         drop(guard_b);
 
         // Once both builds finish, `lock_exclusive_store()` acquires LOCK_EX and runs GC.
         let gc_guard = repo_a.lock_exclusive_store().unwrap();
         let report = gc_guard.gc(&GcPolicy::default()).unwrap();
-        assert_eq!(report.blobs_removed, 1);
+        assert_eq!(report.blobs_removed, 2);
+        assert!(!view.exists());
     }
 }

@@ -199,3 +199,129 @@ fn failed_action_reports_exit_code_and_is_not_cached() {
     assert!(!again.cache_hit);
     assert_eq!(again.exit_code, 3);
 }
+
+#[test]
+fn concurrent_labels_extract_an_identical_archive_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = LocalExecutor::new(dir.path()).unwrap().jobs(4);
+    let archive = exec.cas().put(b"same").unwrap();
+    let actions: Vec<_> = (0..8)
+        .map(|i| {
+            support::shell_action(
+                format!("unpack {i}"),
+                "mkdir package && cat archive > package/file",
+            )
+            .source_input("archive", "archive", archive)
+            .output_tree("tree", "package")
+            .local_extraction()
+            .build()
+        })
+        .collect();
+    let results = exec.execute_graph(&actions).unwrap();
+    assert!(results
+        .iter()
+        .all(|r| r.success() && r.outputs == results[0].outputs));
+    assert_eq!(results.iter().filter(|r| !r.cache_hit).count(), 1);
+}
+
+#[test]
+fn independent_processes_repair_interrupted_and_incomplete_extractions() {
+    use anneal_store::Store;
+    use std::process::{Command, Stdio};
+
+    const WORKER: &str = "ANNEAL_TEST_EXTRACT";
+    if let Ok(package) = std::env::var(WORKER) {
+        let id = std::process::id();
+        let root = std::env::current_dir().unwrap();
+        let store =
+            Store::open_split(root.join("shared"), root.join(format!("local-{id}"))).unwrap();
+        let guard = store.lock().unwrap();
+        let exec = LocalExecutor::with_store_guard(store, guard);
+        let archive = exec.cas().put(package.as_bytes()).unwrap();
+        // Identical command and path, different resolved archive digests.
+        let action = support::shell_action(
+            format!("unpack {id}"),
+            "sleep 0.1 && mkdir package && tr a-z A-Z < archive > package/file",
+        )
+        .source_input("archive", "archive", archive)
+        .output_tree("tree", "package")
+        .local_extraction()
+        .build();
+        let r = exec.execute(&action).unwrap();
+        assert!(r.success(), "{r:?}");
+        let tree = r.outputs["tree"];
+        let files = anneal_snapshot::tree::files_under(exec.cas(), &tree, std::path::Path::new(""))
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        let data = exec.cas().get(&files[0].1).unwrap().unwrap();
+        assert_eq!(data, package.to_uppercase().as_bytes());
+        if !r.cache_hit {
+            println!("produced {package}");
+        }
+        return;
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let worker = |package: &str| {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.current_dir(temp.path())
+            .args([
+                "--exact",
+                "independent_processes_repair_interrupted_and_incomplete_extractions",
+                "--nocapture",
+            ])
+            .env(WORKER, package)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    };
+    // Abort with the tree in the CAS and the action entry still unpublished.
+    let crash = worker("alpha")
+        .env("ANNEAL_CRASH_AFTER", "action-insert")
+        .output()
+        .unwrap();
+    assert!(!crash.status.success());
+    assert!(
+        String::from_utf8_lossy(&crash.stderr).contains("crash injection at `action-insert`"),
+        "{crash:?}"
+    );
+    let race = || {
+        let children = ["alpha", "beta", "alpha", "beta"].map(|name| worker(name).spawn().unwrap());
+        let mut log = String::new();
+        for child in children {
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            log.push_str(&String::from_utf8(out.stdout).unwrap());
+        }
+        [
+            log.matches("produced alpha").count(),
+            log.matches("produced beta").count(),
+        ]
+    };
+    assert_eq!(race(), [1, 1]);
+    let store = Store::open_split(temp.path().join("shared"), temp.path().join("driver")).unwrap();
+    assert!(store.cas().remove_blob(&Digest::of(b"ALPHA")).unwrap());
+    assert_eq!(race(), [1, 0]);
+}
+
+#[test]
+fn missing_tree_record_is_rebuilt_even_when_claims_are_unavailable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let exec = LocalExecutor::new(tmp.path()).unwrap();
+    let action = support::shell_action("unpack", "mkdir package && echo good > package/file")
+        .output_tree("tree", "package")
+        .local_extraction()
+        .build();
+    // A non-directory at the lock location simulates a filesystem error.
+    std::fs::write(exec.store().store_root().join("claims"), b"").unwrap();
+    let key = anneal_action::action_digest(&action);
+    let first = exec.execute(&action).unwrap();
+    assert!(first.success() && !first.cache_hit);
+    let mut partial = exec.store().actions().lookup(&key).unwrap().unwrap();
+    partial.outputs.clear();
+    exec.store().actions().insert(&key, &partial).unwrap();
+    let repair = exec.execute(&action).unwrap();
+    assert!(repair.success() && !repair.cache_hit);
+    assert_eq!(repair.outputs, first.outputs);
+    assert!(exec.execute(&action).unwrap().cache_hit);
+}

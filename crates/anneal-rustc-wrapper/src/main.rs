@@ -59,7 +59,9 @@ enum Request {
         stdout: String,
         stderr: String,
     },
-    Skipped,
+    Skipped {
+        artifacts: Vec<PathBuf>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -321,7 +323,6 @@ fn cache_invocation(
             return Some((sock_path, parsed));
         }
     }
-    let _ = send_skipped(&sock_path);
     None
 }
 
@@ -345,13 +346,20 @@ fn compile(
             }
         });
     let cache = cache_invocation(rustc_args, cwd, normalize, context_key.is_some());
-    if let Some((socket, parsed)) = &cache {
-        if let Some(hit) = fetch_compilation(socket, parsed) {
+    // Keep a miss socket alive through compilation AND publication. It is
+    // close-on-exec, so even an interrupted wrapper releases its claim.
+    let _claim = match cache
+        .as_ref()
+        .and_then(|(socket, parsed)| fetch_compilation(socket, parsed))
+    {
+        Some(Lookup::Hit(hit)) => {
             let _ = io::stdout().write_all(hit.stdout.as_bytes());
             let _ = io::stderr().write_all(hit.stderr.as_bytes());
             return 0;
         }
-    }
+        Some(Lookup::Miss(connection)) => Some(connection),
+        None => None,
+    };
     let output = match Command::new(rustc).args(rustc_args).output() {
         Ok(output) => output,
         Err(error) => {
@@ -366,6 +374,17 @@ fn compile(
                 dep_info.display()
             );
             return 1;
+        }
+    }
+    if cache.is_none() {
+        if let Ok(socket) = env::var("ANNEAL_RUSTC_CACHE_SOCK") {
+            let artifacts = if output.status.success() && context_key.is_some() {
+                library_outputs(rustc_args, dep_info)
+            } else {
+                Vec::new()
+            };
+            // Wait until the parent has queued the paths before Cargo exits.
+            let _ = send_rpc::<StoreResponse>(&socket, &Request::Skipped { artifacts });
         }
     }
     let _ = io::stdout().write_all(&output.stdout);
@@ -384,26 +403,37 @@ fn compile(
     0
 }
 
-fn fetch_compilation(sock_path: &str, parsed: &ParsedInvocation) -> Option<FetchResponse> {
-    // Level 1: look up previously recorded dep-info path list for `k1`.
-    let manifest = rpc_manifest(sock_path, &parsed.k1).ok()?;
+enum Lookup {
+    Hit(FetchResponse),
+    Miss(UnixStream),
+}
+
+fn fetch_compilation(sock_path: &str, parsed: &ParsedInvocation) -> Option<Lookup> {
+    let (manifest, connection) = rpc_manifest(sock_path, &parsed.k1).ok()?;
     if !manifest.ok || manifest.dep_paths.is_empty() {
-        return None;
+        return Some(Lookup::Miss(connection));
     }
+    drop(connection);
+    // A shared K1 only supplies paths. Every waiter hashes its own files
+    // and environment before it can reuse a peer's K2 result.
     let key = compute_k2(
         &parsed.k1,
         &manifest.dep_paths,
         &parsed.cwd.canon,
         parsed.out_dir_env.as_deref(),
     )?;
-    rpc_fetch(
+    let (hit, connection) = rpc_fetch(
         sock_path,
         &key,
         &parsed.out_dir.to_string_lossy(),
         &parsed.cwd.canon_str,
     )
-    .ok()
-    .filter(|hit| hit.ok)
+    .ok()?;
+    Some(if hit.ok {
+        Lookup::Hit(hit)
+    } else {
+        Lookup::Miss(connection)
+    })
 }
 
 fn parse_invocation(
@@ -828,7 +858,7 @@ fn store_compilation(
         stdout: norm_stdout,
         stderr: norm_stderr,
     };
-    let _: StoreResponse = send_rpc(sock_path, &req).ok()?;
+    let _: (StoreResponse, _) = send_rpc(sock_path, &req).ok()?;
     Some(())
 }
 
@@ -986,7 +1016,10 @@ fn collect_dir_hashes(
     Ok(())
 }
 
-fn send_rpc<Resp: for<'de> Deserialize<'de>>(sock_path: &str, req: &Request) -> io::Result<Resp> {
+fn send_rpc<Resp: for<'de> Deserialize<'de>>(
+    sock_path: &str,
+    req: &Request,
+) -> io::Result<(Resp, UnixStream)> {
     let mut stream = UnixStream::connect(sock_path)?;
     let mut payload = serde_json::to_vec(req)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
@@ -997,15 +1030,21 @@ fn send_rpc<Resp: for<'de> Deserialize<'de>>(sock_path: &str, req: &Request) -> 
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line)?;
-    serde_json::from_str(&line)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    let response = serde_json::from_str(&line)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    Ok((response, reader.into_inner()))
 }
 
-fn rpc_manifest(sock_path: &str, k1: &str) -> io::Result<ManifestResponse> {
+fn rpc_manifest(sock_path: &str, k1: &str) -> io::Result<(ManifestResponse, UnixStream)> {
     send_rpc(sock_path, &Request::Manifest { k1: k1.to_owned() })
 }
 
-fn rpc_fetch(sock_path: &str, k2: &str, out_dir: &str, cwd: &str) -> io::Result<FetchResponse> {
+fn rpc_fetch(
+    sock_path: &str,
+    k2: &str,
+    out_dir: &str,
+    cwd: &str,
+) -> io::Result<(FetchResponse, UnixStream)> {
     send_rpc(
         sock_path,
         &Request::Fetch {
@@ -1016,13 +1055,24 @@ fn rpc_fetch(sock_path: &str, k2: &str, out_dir: &str, cwd: &str) -> io::Result<
     )
 }
 
-fn send_skipped(sock_path: &str) -> io::Result<()> {
-    let mut stream = UnixStream::connect(sock_path)?;
-    let mut payload = serde_json::to_vec(&Request::Skipped)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    payload.push(b'\n');
-    stream.write_all(&payload)?;
-    stream.flush()
+/// Only report standard library outputs for the invocation that just ran.
+/// The parent independently checks target ownership and path shape.
+fn library_outputs(args: &[String], dep_info: &Path) -> Vec<PathBuf> {
+    if !flag_values(args, "--crate-type").any(|kind| matches!(kind, "lib" | "rlib")) {
+        return Vec::new();
+    }
+    let Some(stem) = dep_info.file_stem().and_then(|s| s.to_str()) else {
+        return Vec::new();
+    };
+    flag_values(args, "--emit")
+        .flat_map(|kinds| kinds.split(','))
+        .filter_map(|kind| match kind {
+            "link" => Some("rlib"),
+            "metadata" => Some("rmeta"),
+            _ => None,
+        })
+        .map(|ext| dep_info.with_file_name(format!("lib{stem}.{ext}")))
+        .collect()
 }
 
 /// Environment variables that are ephemeral, launcher-specific, or already

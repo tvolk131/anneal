@@ -90,7 +90,7 @@ pub struct ConfigArgs {
     /// `<workspace>/.anneal/`.
     #[arg(long, global = true, value_name = "DIR|local")]
     pub store_dir: Option<PathBuf>,
-    /// Verbose output: show every cached fetch action and full test failure logs.
+    /// Show individual cached fetches, build phase timings, and full test failure logs.
     #[arg(short, long, global = true)]
     pub verbose: bool,
 }

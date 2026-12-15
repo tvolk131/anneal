@@ -214,7 +214,19 @@ fn run_binary_bytes(bytes: &[u8]) -> String {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let out = Command::new(&bin).output().expect("exec built binary");
+    // A concurrent fork in another test can briefly inherit fs::write's
+    // descriptor until exec closes it. Only retry a refused spawn, never a
+    // binary that actually ran (its output is the correctness check).
+    let mut command = Command::new(&bin);
+    let mut result = command.output();
+    for delay_ms in [1, 2, 4, 8, 16, 32] {
+        if !matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(delay_ms));
+        result = command.output();
+    }
+    let out = result.expect("exec built binary");
     assert!(
         out.status.success(),
         "binary failed: {}",
@@ -299,16 +311,33 @@ fn crates_io_graph_matches_clean_builds_across_edits_revert_and_snapshot_restore
     let analyzed = Analyzer::new(&graph, &registry, &config, root, exec.cas())
         .analyze(&label)
         .unwrap();
+    // Direct warm runs bypass the scheduler. Resolve their immutable package
+    // inputs against this fixture's unchanged lockfile, just as the graph did.
+    let resolved = |mut action: anneal_action::Action| {
+        action
+            .resolve_outputs_with(|producer, name| {
+                initial
+                    .iter()
+                    .zip(&results)
+                    .find(|(a, _)| a.name() == producer)
+                    .and_then(|(_, r)| r.outputs.get(name).copied())
+            })
+            .unwrap();
+        action
+    };
     let tests = analyzed
         .actions()
         .find(|action| action.name().starts_with("cargo_workspace test-compile"))
         .unwrap();
+    let tests = &resolved(tests.clone());
     exec.take_timings();
     let compiled = exec.run_warm_uncached(tests, false).unwrap();
     assert!(compiled.success(), "{:?}", compiled.failure_output);
     let after_tests = exec.rustc_cache_stats();
     assert!(after_tests.skipped - primed.skipped <= 2);
-    let rebuilt = exec.run_warm_uncached(&initial[build], false).unwrap();
+    let rebuilt = exec
+        .run_warm_uncached(&resolved(initial[build].clone()), false)
+        .unwrap();
     assert!(rebuilt.success(), "{:?}", rebuilt.failure_output);
     assert_eq!(rebuilt.outputs, results[build].outputs);
     assert_eq!(
@@ -329,6 +358,7 @@ fn crates_io_graph_matches_clean_builds_across_edits_revert_and_snapshot_restore
             .into_iter()
             .find(|action| action.name() == initial[build].name())
             .unwrap();
+        let action = resolved(action);
         let before = exec.rustc_cache_stats();
         let result = exec.run_warm_uncached(&action, false).unwrap();
         assert!(result.success(), "{:?}", result.failure_output);

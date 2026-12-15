@@ -99,10 +99,7 @@ fn generate_lockfile(ws: &Path) {
     );
 }
 
-#[test]
-fn verify_vendor_macro_inputs_detects_an_omitted_file_before_running_the_binary() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
+fn make_macro_repo(root: &Path) -> PathBuf {
     make_rust_repo(root, "app", "app");
     let workspace = root.join("app");
     let reader = workspace.join("vendor/reader");
@@ -137,6 +134,100 @@ fn verify_vendor_macro_inputs_detects_an_omitted_file_before_running_the_binary(
     )
     .unwrap();
     generate_lockfile(&workspace);
+    workspace
+}
+
+#[test]
+fn macro_dedup_compiles_before_sharing_and_respects_input_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let first = tmp.path().join("a");
+    let second = tmp.path().join("b");
+    let store = tmp.path().join("store");
+    make_macro_repo(&first);
+    make_macro_repo(&second);
+    let build = |root: &Path, value: &str, edit: usize, enabled: bool| {
+        let workspace = root.join("app");
+        fs::write(workspace.join("schema.txt"), value).unwrap();
+        // Force the outer action and the conservative macro context to change.
+        fs::write(workspace.join("other.txt"), edit.to_string()).unwrap();
+        let invoke = |operation| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_anneal"));
+            command
+                .env("ANNEAL_STORE_DIR", &store)
+                .env("ANNEAL_RUSTC_WRAPPER", wrapper_bin_path())
+                .env("ANNEAL_RUSTC_CACHE", "1")
+                .env(
+                    "ANNEAL_DEDUP_MACRO_OUTPUTS",
+                    if enabled { "1" } else { "0" },
+                )
+                .env("ANNEAL_RUSTC_CACHE_DEBUG", "1")
+                .args(["--workspace-root"])
+                .arg(root)
+                .args([operation, "//app:ws[bin:app]", "--exec-mode", "incremental"]);
+            if std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none() {
+                command.env("ANNEAL_HOST_TOOLCHAINS", "1");
+            }
+            command.output().unwrap()
+        };
+        let output = invoke("build");
+        assert!(output.status.success(), "{output:?}");
+        let run = invoke("run");
+        assert!(
+            run.status.success()
+                && String::from_utf8_lossy(&run.stdout).contains(&format!("ran-{value}")),
+            "{run:?}"
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .any(|line| line.contains("op=skipped")
+                    && line.contains("libshared_core-")
+                    && line.contains(".rlib")),
+            "expected a fresh macro consumer compile: {output:?}"
+        );
+        stdout.contains("rustc dedup:")
+    };
+    assert!(!build(&first, "first", 0, false));
+    assert!(!build(&first, "first", 1, true));
+    let supported =
+        cow_core::probe_cow_support(tmp.path(), tmp.path()).unwrap() == cow_core::CloneKind::Cloned;
+    assert_eq!(build(&second, "first", 2, true), supported);
+    #[cfg(target_os = "macos")]
+    {
+        // Verify actual shared blocks across workspaces, independently of telemetry.
+        let library = |root: &Path| {
+            let mut dirs = vec![root.join(".anneal/local/warm")];
+            while let Some(path) = dirs.pop() {
+                for entry in fs::read_dir(path).unwrap() {
+                    let entry = entry.unwrap();
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    if entry.file_type().unwrap().is_dir() {
+                        dirs.push(entry.path());
+                    } else if name.starts_with("libshared_core-") && name.ends_with(".rlib") {
+                        return entry.path();
+                    }
+                }
+            }
+            panic!("missing shared_core library under {}", root.display());
+        };
+        let a = library(&first);
+        let b = library(&second);
+        let (allocated, private, id) = cow_core::apfs_allocation(&a).unwrap();
+        assert!(allocated > private);
+        assert_eq!(id, cow_core::apfs_allocation(&b).unwrap().2);
+        assert_eq!(fs::read(&a).unwrap(), fs::read(&b).unwrap());
+    }
+    build(&second, "second", 3, true);
+    assert!(!build(&second, "first", 4, false));
+}
+
+#[test]
+fn verify_vendor_macro_inputs_detects_an_omitted_file_before_running_the_binary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let workspace = make_macro_repo(root);
     let declare = |files: &str| {
         fs::write(
             workspace.join("BUILD"),
@@ -341,7 +432,7 @@ fn separate_repos_share_rustc_crates_via_cow_and_prune_warm_without_evicting_sha
         String::from_utf8_lossy(&b1.stderr)
     );
     assert!(
-        b1_out.contains("rustc cache:") && b1_out.contains("crate hit(s)"),
+        compiler_hits(&b1_out) > 0,
         "expected cross-repo rustc cache hit in repo_b; stdout:\n{b1_out}"
     );
     if cfg!(target_os = "macos") {
@@ -359,6 +450,22 @@ fn separate_repos_share_rustc_crates_via_cow_and_prune_warm_without_evicting_sha
         stats_out.contains("(shared)") && stats_out.contains("anneal local:"),
         "expected split store stats output; stdout:\n{stats_out}"
     );
+
+    assert!(!stats_out.contains("disk scan"));
+    let scan = anneal_with_shared_store(&repo_a, &shared_store, &["cache", "stats", "--physical"]);
+    let text = String::from_utf8_lossy(&scan.stdout);
+    assert!(
+        scan.status.success() && text.contains("hard links counted once"),
+        "{scan:?}"
+    );
+    if cfg!(target_os = "macos") {
+        assert!(
+            text.contains("APFS estimate") && text.contains("store/warm overlap"),
+            "{text}"
+        );
+    } else {
+        assert!(text.contains("physical    unknown"), "{text}");
+    }
 
     // 4. `anneal cache gc --warm-max-age-days 0` frees Repo A's local warm tree
     //    WITHOUT evicting the shared CAS crates!
@@ -401,7 +508,7 @@ fn separate_repos_share_rustc_crates_via_cow_and_prune_warm_without_evicting_sha
         String::from_utf8_lossy(&a2.stderr)
     );
     assert!(
-        a2_out.contains("rustc cache:") && a2_out.contains("crate hit(s)"),
+        compiler_hits(&a2_out) > 0,
         "expected instant rustc cache recovery after warm-dir prune; stdout:\n{a2_out}"
     );
 }
@@ -446,5 +553,61 @@ fn separate_repos_build_concurrently_on_shared_store_lock_sh() {
         o2.status.success(),
         "repo_b failed:\n{}",
         String::from_utf8_lossy(&o2.stderr)
+    );
+}
+
+fn compiler_hits(stdout: &str) -> usize {
+    stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("rustc cache: "))
+        .and_then(|line| line.split_whitespace().next()?.parse().ok())
+        .unwrap_or(0)
+}
+
+#[test]
+fn concurrent_rustc_misses_recheck_each_workspaces_own_inputs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shared = tmp.path().join("store");
+    let mut jobs = Vec::new();
+    for i in 0..4 {
+        let root = tmp.path().join(format!("repo{i}"));
+        let bin = format!("app{i}");
+        make_rust_repo(&root, "app", &bin);
+        // All four wrappers see the same primary source and flags. Only the
+        // second-level dep-info hash can distinguish the two include files.
+        let src = root.join("app/vendor/shared_core/src");
+        fs::write(
+            src.join("lib.rs"),
+            "pub fn double(x: i32) -> i32 { x * include!(\"factor.rs\") }\n",
+        )
+        .unwrap();
+        let factor = 2 + (i % 2);
+        fs::write(src.join("factor.rs"), factor.to_string()).unwrap();
+        jobs.push((root, bin, factor));
+    }
+    let handles: Vec<_> = jobs
+        .into_iter()
+        .map(|(root, bin, factor)| {
+            let shared = shared.clone();
+            thread::spawn(move || {
+                let build = anneal_with_shared_store(&root, &shared, &["build", "//app:ws"]);
+                assert!(build.status.success(), "{build:?}");
+                let run = anneal_with_shared_store(&root, &shared, &["run", "//app:ws", "--"]);
+                assert!(run.status.success(), "{run:?}");
+                let expected = format!("{bin}:{}", factor * 21);
+                assert!(
+                    String::from_utf8_lossy(&run.stdout)
+                        .lines()
+                        .any(|s| s == expected),
+                    "{run:?}"
+                );
+                compiler_hits(&String::from_utf8_lossy(&build.stdout))
+            })
+        })
+        .collect();
+    let hits: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+    assert_eq!(
+        hits, 2,
+        "each distinct include file should compile exactly once"
     );
 }

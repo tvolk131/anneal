@@ -6,7 +6,7 @@ use anneal_store::GcPolicy;
 
 use crate::config::{open_workspace_store, ExecOptions};
 
-pub fn stats(root: &Path, opts: &ExecOptions) -> Result<i32, String> {
+pub fn stats(root: &Path, opts: &ExecOptions, physical: bool) -> Result<i32, String> {
     let store = open_workspace_store(root, opts.store_dir.as_deref())?;
     let stats = store
         .stats()
@@ -34,6 +34,33 @@ pub fn stats(root: &Path, opts: &ExecOptions) -> Result<i32, String> {
         format_bytes(stats.warm_dirs_bytes)
     );
     println!("  total      {}", format_bytes(stats.total_bytes));
+    if physical {
+        let usage = cow_core::measure_disk_usage(
+            &[store.local_root().join("warm")],
+            Some(store.store_root()),
+            None,
+        );
+        println!(
+            "  disk scan (whole store + this workspace's warm trees, hard links counted once)"
+        );
+        if usage.incomplete {
+            println!("    allocated   unknown (incomplete scan)");
+        } else {
+            println!(
+                "    allocated   {} before clone sharing",
+                format_bytes(usage.allocated())
+            );
+        }
+        if let Some(bytes) = usage.estimated_physical() {
+            println!("    physical    ~{} (APFS estimate)", format_bytes(bytes));
+            println!(
+                "    store/warm overlap  ~{}",
+                format_bytes(usage.cache_overlap)
+            );
+        } else {
+            println!("    physical    unknown (requires complete APFS allocation data)");
+        }
+    }
     Ok(0)
 }
 

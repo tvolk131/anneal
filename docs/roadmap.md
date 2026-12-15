@@ -24,7 +24,7 @@ Anneal currently provides a usable pre-1.0 polyglot build system:
   mark-and-sweep `anneal cache gc`;
 - a trust-enforced HTTP remote cache (`--remote-cache`, `Promotable`-only upload, SHA-256
   verify-before-admit, `--require-enforced` provenance floor, fail-open);
-- managed warm state and phase-separated state (`cargo-vendor`, `node_modules`) for native tools;
+- immutable Cargo package trees, private warm `target/` directories and phase-separated pnpm `node_modules` state;
 - focus-cone execution based on local Git status;
 - `anneal run`, `anneal test --base`, `anneal affected --base --explain --format json`, and
   `anneal why [--all]`;

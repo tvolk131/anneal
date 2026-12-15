@@ -165,7 +165,11 @@ enum ToolchainCommand {
 #[derive(Subcommand)]
 enum CacheCommand {
     /// Show counts and byte sizes of CAS blobs, action entries, snapshots, and warm trees.
-    Stats,
+    Stats {
+        /// Scan this workspace's warm trees and the whole store for shared disk blocks.
+        #[arg(long)]
+        physical: bool,
+    },
     /// Garbage-collect unreferenced blobs and (optionally) age/size-bounded cache entries.
     Gc {
         /// Show what would be removed without deleting anything.
@@ -280,7 +284,7 @@ fn run(cli: Cli) -> Result<i32, String> {
             all,
         } => query::why(&from, to.as_deref(), since.as_deref(), all, &root),
         Command::Cache { command } => match command {
-            CacheCommand::Stats => cache::stats(&root, &opts),
+            CacheCommand::Stats { physical } => cache::stats(&root, &opts, physical),
             CacheCommand::Gc {
                 dry_run,
                 max_bytes,

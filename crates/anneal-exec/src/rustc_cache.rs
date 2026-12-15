@@ -12,11 +12,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -24,7 +24,8 @@ use anneal_action::{Action, ExecutionMode};
 use anneal_cas::LinkKind;
 use anneal_core::{Digest, DigestHasher};
 use anneal_store::{
-    CacheTier, EnforcementGrade, Provenance, Store, StoredResult, Verify, WorkspaceGuard,
+    CacheTier, EnforcementGrade, ProducerClaim, Provenance, Store, StoredResult, Verify,
+    WorkspaceGuard,
 };
 use serde_json::{json, Value};
 
@@ -43,20 +44,26 @@ static SOCKET_NONCE: AtomicU64 = AtomicU64::new(0);
 pub struct RustcCacheStats {
     pub hits: u64,
     pub remote_hits: u64,
+    /// Cache lookups satisfied by a peer after an initial local miss.
+    pub peer_reuses: u64,
     pub misses: u64,
     pub stores: u64,
     pub skipped: u64,
     pub cow_clones: u64,
+    /// Byte-identical macro consumer outputs replaced after compilation.
+    pub shared_artifacts: u64,
 }
 
 #[derive(Default)]
 pub(crate) struct RustcCacheStatsInner {
     pub hits: AtomicU64,
     pub remote_hits: AtomicU64,
+    pub peer_reuses: AtomicU64,
     pub misses: AtomicU64,
     pub stores: AtomicU64,
     pub skipped: AtomicU64,
     pub cow_clones: AtomicU64,
+    pub shared_artifacts: AtomicU64,
 }
 
 impl RustcCacheStatsInner {
@@ -64,10 +71,12 @@ impl RustcCacheStatsInner {
         RustcCacheStats {
             hits: self.hits.load(Ordering::Relaxed),
             remote_hits: self.remote_hits.load(Ordering::Relaxed),
+            peer_reuses: self.peer_reuses.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
             stores: self.stores.load(Ordering::Relaxed),
             skipped: self.skipped.load(Ordering::Relaxed),
             cow_clones: self.cow_clones.load(Ordering::Relaxed),
+            shared_artifacts: self.shared_artifacts.load(Ordering::Relaxed),
         }
     }
 }
@@ -94,15 +103,81 @@ pub(crate) struct SocketPaths {
     pub guest: PathBuf,
 }
 
+type Candidates = Arc<Mutex<BTreeSet<PathBuf>>>;
+
+/// Accept only hashed library names under Cargo's standard target layouts.
+/// Never resolve a guest-supplied path against the host filesystem here.
+fn library_relative(guest: &str, cwd: &Path) -> Option<PathBuf> {
+    let relative = Path::new(guest).strip_prefix(cwd).ok()?;
+    let (name, ext) = relative.file_name()?.to_str()?.rsplit_once('.')?;
+    let (krate, hash) = name.strip_prefix("lib")?.rsplit_once('-')?;
+    if !matches!(ext, "rlib" | "rmeta")
+        || krate.is_empty()
+        || !krate.chars().all(|c| c.is_alphanumeric() || c == '_')
+        || hash.len() != 16
+        || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let parent = relative.parent()?.to_str()?;
+    let parts: Vec<_> = parent.split('/').collect();
+    match parts.as_slice() {
+        ["target", "debug" | "release", "deps"] => {}
+        ["target", "debug" | "release", "build", package, unit, "out"]
+            if *unit == hash
+                && !package.is_empty()
+                && package
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-')) => {}
+        _ => return None,
+    }
+    Some(relative.to_owned())
+}
+
+fn share_outputs(cas: &anneal_cas::Cas, cwd: &Path, paths: &BTreeSet<PathBuf>) -> u64 {
+    if paths.is_empty() || !cas.supports_sharing(cwd) {
+        return 0;
+    }
+    paths
+        .iter()
+        .filter(|path| {
+            let file = cwd.join(path);
+            let Some(parent) = file.parent() else {
+                return false;
+            };
+            // The command has exited and the warm owner lock is still held.
+            // Reject symlinks at every level, including the artifact itself.
+            fs::canonicalize(parent).is_ok_and(|p| p == parent)
+                && cas.dedup_artifact(&file).unwrap_or(false)
+        })
+        .count() as u64
+}
+
 /// Active per-action `RUSTC_WRAPPER` Unix socket server. Shuts down and unlinks
 /// the socket automatically when dropped.
 pub(crate) struct RustcCacheSession {
     mount: RustcCacheMount,
+    host_cwd: PathBuf,
+    candidates: Option<Candidates>,
     shutdown: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl RustcCacheSession {
+    pub fn share_outputs(&self, cas: &anneal_cas::Cas, stats: &RustcCacheStatsInner) {
+        let Some(candidates) = &self.candidates else {
+            return;
+        };
+        if let Ok(paths) = candidates.lock() {
+            if fs::canonicalize(&self.host_cwd).is_ok_and(|cwd| cwd == self.host_cwd) {
+                stats.shared_artifacts.fetch_add(
+                    share_outputs(cas, &self.host_cwd, &paths),
+                    Ordering::Relaxed,
+                );
+            }
+        }
+    }
+
     pub fn mount(&self) -> &RustcCacheMount {
         &self.mount
     }
@@ -214,6 +289,7 @@ pub(crate) fn start_session(
 ) -> Option<RustcCacheSession> {
     let rust_tc = action.toolchains().get("rust")?;
     let mut session = RustcCacheSession {
+        host_cwd: host_cwd.to_owned(),
         mount: RustcCacheMount {
             wrapper_guest_path: if cfg!(target_os = "linux") {
                 PathBuf::from("/tmp/.anneal-rustc-wrapper")
@@ -229,6 +305,7 @@ pub(crate) fn start_session(
         },
         shutdown: Arc::new(AtomicBool::new(false)),
         handle: None,
+        candidates: None,
     };
     if !allow_cache || std::env::var("ANNEAL_RUSTC_CACHE").ok().as_deref() == Some("0") {
         return Some(session);
@@ -264,7 +341,16 @@ pub(crate) fn start_session(
         warm_state: false,
     };
 
+    if action.has_interleaved_mutation()
+        && action
+            .state_owner()
+            .is_some_and(|state| state.paths.iter().any(|p| p == Path::new("target")))
+        && std::env::var("ANNEAL_DEDUP_MACRO_OUTPUTS").as_deref() == Ok("1")
+    {
+        session.candidates = Some(Default::default());
+    }
     let ctx = Arc::new(ServerCtx {
+        candidates: session.candidates.clone(),
         host_cwd: host_cwd.to_path_buf(),
         guest_cwd: guest_cwd.to_path_buf(),
         store,
@@ -293,6 +379,7 @@ pub(crate) fn start_session(
 }
 
 struct ServerCtx {
+    candidates: Option<Candidates>,
     host_cwd: PathBuf,
     guest_cwd: PathBuf,
     store: Store,
@@ -323,13 +410,26 @@ fn handle_connection(mut stream: UnixStream, ctx: &ServerCtx) -> std::io::Result
     };
     let op = req.get("op").and_then(Value::as_str).unwrap_or("");
     let debug = std::env::var("ANNEAL_RUSTC_CACHE_DEBUG").ok().as_deref() == Some("1");
+    let mut claim = None;
     let resp = match op {
         "skipped" => {
             ctx.stats.skipped.fetch_add(1, Ordering::Relaxed);
-            return Ok(());
+            if let (Some(queue), Some(files)) = (&ctx.candidates, req["artifacts"].as_array()) {
+                if let Ok(mut paths) = queue.lock() {
+                    for file in files.iter().take(2) {
+                        if let Some(path) = file
+                            .as_str()
+                            .and_then(|s| library_relative(s, &ctx.guest_cwd))
+                        {
+                            paths.insert(path);
+                        }
+                    }
+                }
+            }
+            json!({ "ok": true })
         }
-        "manifest" => handle_manifest(&req, ctx),
-        "fetch" => handle_fetch(&req, ctx),
+        "manifest" => handle_manifest(&req, ctx, &mut claim),
+        "fetch" => handle_fetch(&req, ctx, &mut claim),
         "store" => handle_store(&req, ctx),
         _ => json!({ "ok": false }),
     };
@@ -339,39 +439,67 @@ fn handle_connection(mut stream: UnixStream, ctx: &ServerCtx) -> std::io::Result
     let mut bytes = serde_json::to_vec(&resp).unwrap_or_else(|_| b"{\"ok\":false}".to_vec());
     bytes.push(b'\n');
     stream.write_all(&bytes)?;
-    stream.flush()
+    stream.flush()?;
+    // On a miss, the wrapper keeps this connection open until its separate
+    // Store RPC completes. EOF covers errors, early exits and SIGKILL alike.
+    // A hit never holds a claim while Cargo or rustc is running.
+    if claim.is_some() && resp["ok"] == false {
+        stream.set_read_timeout(Some(Duration::from_secs(120)))?;
+        let _ = reader.read(&mut [0]);
+    }
+    Ok(())
 }
 
-fn handle_manifest(req: &Value, ctx: &ServerCtx) -> Value {
+/// Fast path is lock-free. Only a miss competes to produce this key. Always
+/// recheck under the claim, including when a peer finished just before we
+/// tried to lock. A timeout or filesystem error permits redundant work.
+fn lookup_or_claim<T>(
+    ctx: &ServerCtx,
+    key: &Digest,
+    claim: &mut Option<ProducerClaim>,
+    decode: impl Fn(&StoredResult) -> Option<T>,
+) -> Option<(StoredResult, T, bool)> {
+    let local = || {
+        ctx.store
+            .actions()
+            .lookup_verified(key, ctx.store.cas(), Verify::Stats)
+            .ok()
+            .flatten()
+            .filter(|s| provenance_ok(s, ctx.require_enforced))
+            .and_then(|s| decode(&s).map(|metadata| (s, metadata)))
+    };
+    if let Some((stored, metadata)) = local() {
+        return Some((stored, metadata, false));
+    }
+    *claim = ctx.guard.claim_producer(key, Duration::from_secs(10)).ok();
+    if let Some((stored, metadata)) = local() {
+        // Let other waiters restore in parallel with this one.
+        *claim = None;
+        ctx.stats.peer_reuses.fetch_add(1, Ordering::Relaxed);
+        return Some((stored, metadata, false));
+    }
+    let stored = ctx
+        .remote
+        .as_ref()?
+        .fetch_stored_result(key, ctx.store.cas(), ctx.require_enforced)
+        .ok()??;
+    let metadata = decode(&stored)?;
+    let _ = ctx.guard.actions().insert(key, &stored);
+    *claim = None;
+    Some((stored, metadata, true))
+}
+
+fn handle_manifest(req: &Value, ctx: &ServerCtx, claim: &mut Option<ProducerClaim>) -> Value {
     let Some(k1) = req.get("k1").and_then(Value::as_str) else {
         return json!({ "ok": false });
     };
     let key = manifest_cache_key(k1);
-
-    // 1. Local lookup.
-    if let Ok(Some(stored)) =
-        ctx.store
-            .actions()
-            .lookup_verified(&key, ctx.store.cas(), Verify::Stats)
-    {
-        if let Some(paths) = decode_manifest_paths(&ctx.store, &stored) {
-            ctx.store.actions().touch_if_older(&key, LRU_TOUCH_INTERVAL);
-            return json!({ "ok": true, "dep_paths": paths });
-        }
+    if let Some((_, paths, _)) = lookup_or_claim(ctx, &key, claim, |stored| {
+        decode_manifest_paths(&ctx.store, stored)
+    }) {
+        ctx.store.actions().touch_if_older(&key, LRU_TOUCH_INTERVAL);
+        return json!({ "ok": true, "dep_paths": paths });
     }
-
-    // 2. Remote lookup (so cold CI runners can discover dep paths for K2!).
-    if let Some(remote) = &ctx.remote {
-        if let Ok(Some(stored)) =
-            remote.fetch_stored_result(&key, ctx.store.cas(), ctx.require_enforced)
-        {
-            if let Some(paths) = decode_manifest_paths(&ctx.store, &stored) {
-                let _ = ctx.guard.actions().insert(&key, &stored);
-                return json!({ "ok": true, "dep_paths": paths });
-            }
-        }
-    }
-
     ctx.stats.misses.fetch_add(1, Ordering::Relaxed);
     json!({ "ok": false })
 }
@@ -382,7 +510,7 @@ fn decode_manifest_paths(store: &Store, stored: &StoredResult) -> Option<Vec<Str
     serde_json::from_slice(&bytes).ok()
 }
 
-fn handle_fetch(req: &Value, ctx: &ServerCtx) -> Value {
+fn handle_fetch(req: &Value, ctx: &ServerCtx, claim: &mut Option<ProducerClaim>) -> Value {
     let Some(k2) = req.get("k2").and_then(Value::as_str) else {
         return json!({ "ok": false });
     };
@@ -398,43 +526,11 @@ fn handle_fetch(req: &Value, ctx: &ServerCtx) -> Value {
     };
 
     let key = entry_cache_key(k2);
-    let mut from_remote = false;
-    let stored = match ctx
-        .store
-        .actions()
-        .lookup_verified(&key, ctx.store.cas(), Verify::Stats)
-    {
-        Ok(Some(s)) if provenance_ok(&s, ctx.require_enforced) => Some(s),
-        _ => {
-            if let Some(remote) = &ctx.remote {
-                match remote.fetch_stored_result(&key, ctx.store.cas(), ctx.require_enforced) {
-                    Ok(Some(s)) => {
-                        let _ = ctx.guard.actions().insert(&key, &s);
-                        from_remote = true;
-                        Some(s)
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        }
-    };
-
-    let Some(stored) = stored else {
-        ctx.stats.misses.fetch_add(1, Ordering::Relaxed);
-        return json!({ "ok": false });
-    };
-
-    let Some(meta_digest) = stored.outputs.get("__meta__") else {
-        ctx.stats.misses.fetch_add(1, Ordering::Relaxed);
-        return json!({ "ok": false });
-    };
-    let Ok(Some(meta_bytes)) = ctx.store.cas().get(meta_digest) else {
-        ctx.stats.misses.fetch_add(1, Ordering::Relaxed);
-        return json!({ "ok": false });
-    };
-    let Ok(meta): Result<Value, _> = serde_json::from_slice(&meta_bytes) else {
+    let Some((stored, meta, from_remote)) = lookup_or_claim(ctx, &key, claim, |stored| {
+        let digest = stored.outputs.get("__meta__")?;
+        let bytes = ctx.store.cas().get(digest).ok()??;
+        serde_json::from_slice::<Value>(&bytes).ok()
+    }) else {
         ctx.stats.misses.fetch_add(1, Ordering::Relaxed);
         return json!({ "ok": false });
     };
@@ -717,6 +813,86 @@ fn translate_sandbox_path(guest_path: &str, guest_cwd: &Path, host_cwd: &Path) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharing_is_confined_to_private_cargo_libraries() {
+        let guest = Path::new("/work");
+        let lib = "liba-0123456789abcdef.rlib";
+        let selected = library_relative(&format!("/work/target/debug/deps/{lib}"), guest).unwrap();
+        assert!(library_relative(
+            "/work/target/release/build/pkg/0123456789abcdef/out/liba-0123456789abcdef.rmeta",
+            guest
+        )
+        .is_some());
+        for bad in [
+            format!("/work/target/debug/../{lib}"),
+            format!("/tmp/target/debug/deps/{lib}"),
+            format!("/work/target/debug/build/pkg/123456789abcdef0/out/{lib}"),
+            format!("/work/src/{lib}"),
+            format!("/work/target/debug/deps/{lib}.so"),
+            "/work/target/debug/deps/liba.rlib".to_owned(),
+        ] {
+            assert!(library_relative(&bad, guest).is_none(), "{bad}");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let cas = anneal_cas::Cas::open(root.join("store")).unwrap();
+        let outside = root.join("outside");
+        fs::create_dir_all(outside.join("debug/deps")).unwrap();
+        fs::write(outside.join("debug/deps").join(lib), vec![42; 8192]).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("target")).unwrap();
+        assert_eq!(share_outputs(&cas, &root, &BTreeSet::from([selected])), 0);
+        assert!(cas.list_blobs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn disconnect_without_publication_releases_manifest_and_entry_claims() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path().join(".anneal")).unwrap();
+        let ctx = ServerCtx {
+            candidates: None,
+            host_cwd: tmp.path().to_owned(),
+            guest_cwd: "/work".into(),
+            guard: store.lock().unwrap(),
+            store,
+            remote: None,
+            require_enforced: false,
+            entry_provenance: Provenance {
+                platform: trust::host_platform(),
+                grade: EnforcementGrade::Enforced,
+                tier: CacheTier::Promotable,
+                warm_state: false,
+            },
+            stats: Default::default(),
+        };
+        for (req, key) in [
+            (json!({"op":"manifest","k1":"x"}), manifest_cache_key("x")),
+            (
+                json!({"op":"fetch","k2":"y","cwd":"/work","out_dir":"/work/target"}),
+                entry_cache_key("y"),
+            ),
+        ] {
+            thread::scope(|scope| {
+                let (mut client, server) = UnixStream::pair().unwrap();
+                let worker = scope.spawn(|| handle_connection(server, &ctx));
+                writeln!(client, "{req}").unwrap();
+                let mut response = String::new();
+                BufReader::new(&client).read_line(&mut response).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&response).unwrap(),
+                    json!({"ok":false})
+                );
+                assert!(matches!(
+                    ctx.guard.claim_producer(&key, Duration::ZERO),
+                    Err(e) if e.kind() == std::io::ErrorKind::TimedOut
+                ));
+                // A failed rustc exits without issuing a Store RPC.
+                drop(client);
+                worker.join().unwrap().unwrap();
+                ctx.guard.claim_producer(&key, Duration::ZERO).unwrap();
+            });
+        }
+    }
 
     #[test]
     fn warm_macro_context_shares_commands_but_tracks_inputs_and_state() {

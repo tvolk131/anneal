@@ -66,6 +66,8 @@ pub(crate) struct SandboxSpec<'a> {
     pub mode: ExecutionMode,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub root: &'a Path,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub tree_mounts: &'a BTreeMap<PathBuf, PathBuf>,
     pub cwd: &'a Path,
     pub home: &'a Path,
     pub tmp: &'a Path,
@@ -457,10 +459,18 @@ fn wrap(action: &Action, spec: &SandboxSpec) -> Result<Command, SandboxError> {
                 .arg(synthetic_etc.join("group"))
                 .arg("/etc/group");
 
-            for input in action.inputs().values().filter(|input| !input.writable) {
+            let cwd = guest_cwd(spec);
+            for input in action
+                .inputs()
+                .values()
+                .filter(|i| !i.writable && !crate::staging::mount_tree(action, i))
+            {
                 cmd.arg("--ro-bind")
                     .arg(spec.cwd.join(&input.path))
-                    .arg(guest_cwd(spec).join(&input.path));
+                    .arg(cwd.join(&input.path));
+            }
+            for (path, source) in spec.tree_mounts {
+                cmd.arg("--ro-bind").arg(source).arg(cwd.join(path));
             }
 
             for toolchain in action.toolchains().values() {

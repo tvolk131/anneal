@@ -38,9 +38,9 @@
 //!   vendor`); `source_tree` materializes them and cargo reads them offline. No fetch.
 //! * **Fetch mode** — no committed `vendor/`, but a `Cargo.lock` lists crates.io deps.
 //!   Each crate becomes a target-scoped **fixed-output fetch** (`CachePolicy::FixedOutput`)
-//!   pinned to its lockfile checksum, and a single phase-separated `vendor` action
-//!   unpacks every `.crate` tarball once into `vendor/` and merges `[source.crates-io]`
-//!   onto any existing repository `.cargo/config.toml`.
+//!   pinned to its lockfile checksum, and an independently cacheable
+//!   extraction action. Cargo receives immutable package trees under `vendor/`
+//!   and a separate merged `.cargo/config.toml` input.
 //!
 //! # Native libraries (`native_libs`)
 //!
@@ -59,10 +59,7 @@ use std::path::{Path, PathBuf};
 use anneal_action::{Action, ActionBuilder, Toolchain};
 use anneal_core::{Axis, Coverage, DebugInfo, ExecMode, Lto, OptLevel, Sanitizer, ALL_AXES};
 
-use self::lockfile::{
-    assembly_prelude, fetch_action, fetch_plan, merged_cargo_config_digest, vendor_state_shard,
-    with_crates, MERGED_CARGO_CONFIG_INPUT,
-};
+use self::lockfile::{fetch_action, fetch_plan, merged_cargo_config_digest, unpack_action};
 use self::metadata::workspace_crates;
 use crate::axis::{configure_axis_action, AxisFlagMap, FlagSink};
 use crate::context::RuleContext;
@@ -81,10 +78,7 @@ use crate::toolchain::{
 const IGNORED_DIRS: &[&str] = &["target", ".git", ".anneal"];
 const CARGO_BUILD_EPOCH: u32 = 3;
 
-/// In fetch mode we exclude `.cargo/` from raw source inputs because the `vendor`
-/// action owns `.cargo/config.toml` (merging any existing repository `.cargo/config.toml`
-/// with the vendored-sources replacement so user settings are preserved without a
-/// read-only input collision).
+/// Fetch mode stages a single merged config alongside the package trees.
 const FETCH_IGNORED_DIRS: &[&str] = &["target", ".git", ".anneal", ".cargo"];
 
 const SCHEMA: &[AttrSchema] = &[
@@ -220,6 +214,10 @@ impl Rule for CargoWorkspace {
             workspace_crates(ctx, &toolchain, &env, &sources)
         })?;
 
+        let merged_config = fetch_deps
+            .as_ref()
+            .map(|_| merged_cargo_config_digest(ctx))
+            .transpose()?;
         let incremental = ctx.config().axes().exec_mode == ExecMode::Incremental;
         let target_state = if !incremental {
             None
@@ -227,7 +225,7 @@ impl Rule for CargoWorkspace {
             Some(ctx.declare_state(PersistentStateDecl {
                 namespace: "cargo-target",
                 shard: diagnostics::time("cargo_workspace.state_shard", || {
-                    target_state_shard(
+                    let mut shard = target_state_shard(
                         &toolchain,
                         &runtime,
                         &native_libs,
@@ -235,7 +233,11 @@ impl Rule for CargoWorkspace {
                         &feature_cfg,
                         &user_env,
                         ctx,
-                    )
+                    );
+                    if let Some(digest) = merged_config {
+                        shard.push(format!("vendor-config={digest}"));
+                    }
+                    shard
                 }),
                 kind: StateKind::Interleaved {
                     concurrency: Concurrency::Exclusive,
@@ -271,55 +273,50 @@ impl Rule for CargoWorkspace {
             })?;
             env.insert("ANNEAL_VENDOR_MACRO_INPUTS".to_owned(), encoded);
         }
+        // Dependencies have separate graph edges and cache keys. The merged
+        // config belongs to this workspace and never enters an unpack key.
+        let mut actions = Vec::new();
+        let mut vendor = Vec::new();
+        let mut sources = sources;
+        if let (Some(deps), Some(config)) = (fetch_deps, merged_config) {
+            // The old state attachment reserved these paths. Preserve that
+            // boundary so routed data cannot shadow a package or the config.
+            if let Some(input) = data
+                .iter()
+                .find(|a| a.path.starts_with("vendor") || a.path.starts_with(".cargo"))
+            {
+                return Err(RuleError::Message(format!(
+                    "cargo_workspace: data path {} overlaps the offline vendor tree or Cargo configuration", input.path.display()
+                )));
+            }
+            sources.push(Artifact {
+                path: ".cargo/config.toml".into(),
+                source: ArtifactSource::Source(config),
+                kind: anneal_action::ArtifactKind::File,
+            });
+            diagnostics::time(
+                "cargo_workspace.fetch_actions",
+                || -> Result<(), RuleError> {
+                    for dep in deps {
+                        actions.push(fetch_action(&label, &dep)?);
+                        let unpack = unpack_action(&label, &dep, &runtime)?;
+                        vendor.push((
+                            unpack.outputs()["package"].clone(),
+                            unpack.name().to_owned(),
+                        ));
+                        actions.push(unpack);
+                    }
+                    Ok(())
+                },
+            )?;
+        }
         let setup = CargoActionEnv {
+            vendor: &vendor,
             toolchain: &toolchain,
             runtime: &runtime,
             native_libs: &native_libs,
             env: &env,
         };
-
-        let mut actions = Vec::new();
-
-        // --- fixed-output fetch actions + phase-separated vendor assembly (fetch mode) ---
-        let mut vendor_state = None;
-        diagnostics::time(
-            "cargo_workspace.fetch_actions",
-            || -> Result<(), RuleError> {
-                if let Some(deps) = &fetch_deps {
-                    let config_digest = merged_cargo_config_digest(ctx)?;
-                    for dep in deps {
-                        actions.push(fetch_action(&label, dep)?);
-                    }
-                    let state = ctx.declare_state(PersistentStateDecl {
-                        namespace: "cargo-vendor",
-                        shard: vendor_state_shard(&runtime, &config_digest, deps),
-                        kind: StateKind::PhaseSeparated,
-                        paths: vec![PathBuf::from("vendor"), PathBuf::from(".cargo")],
-                    })?;
-                    let vendor = with_crates(
-                        Action::builder(
-                            format!("cargo_workspace vendor {label}"),
-                            shell_cmd(&assembly_prelude(deps)),
-                        )
-                        .toolchain(runtime.clone())
-                        .source_input(
-                            MERGED_CARGO_CONFIG_INPUT,
-                            MERGED_CARGO_CONFIG_INPUT,
-                            config_digest,
-                        )
-                        .platform_independent()
-                        .configured(ctx.config().clone(), Vec::new()),
-                        &label,
-                        deps,
-                    )
-                    .produce_state(&state)?
-                    .try_build()?;
-                    actions.push(vendor);
-                    vendor_state = Some(state);
-                }
-                Ok(())
-            },
-        )?;
 
         // --- coarse build action ---
         let mut provided: Vec<Artifact> = Vec::new();
@@ -447,7 +444,6 @@ impl Rule for CargoWorkspace {
                 }
                 actions.push(
                     configure_axis_action(build, ctx.config(), &axis_map, &[Axis::OptLevel])
-                        .read_state_opt(vendor_state.as_ref())?
                         .mutate_state_opt(target_state.as_ref())?
                         .try_build()?,
                 );
@@ -520,7 +516,6 @@ impl Rule for CargoWorkspace {
                     }
                     let compile =
                         configure_axis_action(compile, ctx.config(), &axis_map, &[Axis::OptLevel])
-                            .read_state_opt(vendor_state.as_ref())?
                             .mutate_state_opt(target_state.as_ref())?;
                     actions.push(compile.try_build()?);
 
@@ -545,7 +540,6 @@ impl Rule for CargoWorkspace {
                     .test_action();
                     let doc =
                         configure_axis_action(doc, ctx.config(), &axis_map, &[Axis::OptLevel])
-                            .read_state_opt(vendor_state.as_ref())?
                             .mutate_state_opt(target_state.as_ref())?;
                     actions.push(doc.try_build()?);
                 }
@@ -575,7 +569,6 @@ impl Rule for CargoWorkspace {
                     .test_action();
                     let integ =
                         configure_axis_action(integ, ctx.config(), &axis_map, &[Axis::OptLevel])
-                            .read_state_opt(vendor_state.as_ref())?
                             .mutate_state_opt(target_state.as_ref())?;
                     actions.push(integ.try_build()?);
                 }
@@ -726,6 +719,7 @@ fn shell_single_quote(s: &str) -> String {
 }
 
 struct CargoActionEnv<'a> {
+    vendor: &'a [(PathBuf, String)],
     toolchain: &'a Toolchain,
     runtime: &'a Toolchain,
     native_libs: &'a [Toolchain],
@@ -736,6 +730,9 @@ fn cargo_builder(name: String, command: Vec<String>, setup: &CargoActionEnv) -> 
     let mut builder = Action::builder(name, command)
         .toolchain(setup.toolchain.clone())
         .toolchain(setup.runtime.clone());
+    for (path, producer) in setup.vendor {
+        builder = builder.dependency_tree_input(path.to_string_lossy(), path, producer, "package");
+    }
     for lib in setup.native_libs {
         builder = builder.toolchain(lib.clone());
     }

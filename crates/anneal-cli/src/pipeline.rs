@@ -110,6 +110,17 @@ fn demanded_for(pipeline: &Pipeline, include_tests: bool) -> (Vec<Action>, usize
     (demanded, pruned)
 }
 
+/// Independent actions overlap, so their durations need not sum to wall time.
+fn print_build_timings(exec: &LocalExecutor, frontend: std::time::Duration) {
+    println!("timing  load and analyze {frontend:.2?}");
+    for t in exec.take_timings() {
+        println!(
+            "timing  {}  total {:.2?}  materialize {:.2?}  restore {:.2?}  run {:.2?}  capture {:.2?}  save {:.2?}  teardown {:.2?}",
+            t.action, t.total, t.materialize, t.restore, t.run, t.capture, t.save, t.teardown
+        );
+    }
+}
+
 /// Analyze and execute a target (or target pattern like `//...`, `//pkg/...`, `//pkg:all`).
 pub fn build(
     target: &str,
@@ -121,14 +132,21 @@ pub fn build(
         return build_pattern(target, config, root, opts);
     }
     let started = Instant::now();
-    let pipeline = analyze_target(target, config, root, opts)?;
+    let mut pipeline = analyze_target(target, config, root, opts)?;
     let (actions, pruned) = demanded_for(&pipeline, /*include_tests*/ false);
+    let frontend = started.elapsed();
+    if opts.verbose {
+        pipeline.exec = pipeline.exec.record_timings();
+    }
     let observer = ProgressObserver::new(opts.verbose);
     let results = pipeline
         .exec
         .execute_graph_observed(&actions, &|action, result| observer.observe(action, result))
         .map_err(|e| e.to_string())?;
     observer.flush();
+    if opts.verbose {
+        print_build_timings(&pipeline.exec, frontend);
+    }
 
     let (failed, skipped) = failure_counts(&results);
     let remote_hits = results.iter().filter(|r| r.remote_cache_hit).count();
@@ -194,11 +212,20 @@ fn build_pattern(
         }
     }
     let actions: Vec<Action> = by_name.into_values().collect();
+    let frontend = started.elapsed();
+    let exec = if opts.verbose {
+        exec.record_timings()
+    } else {
+        exec
+    };
     let observer = ProgressObserver::new(opts.verbose);
     let results = exec
         .execute_graph_observed(&actions, &|action, result| observer.observe(action, result))
         .map_err(|e| e.to_string())?;
     observer.flush();
+    if opts.verbose {
+        print_build_timings(&exec, frontend);
+    }
 
     let (failed, skipped) = failure_counts(&results);
     let remote_hits = results.iter().filter(|r| r.remote_cache_hit).count();
@@ -539,10 +566,11 @@ fn test_targets(
 }
 
 /// Observes action completion events, collapsing repetitive cached fixed-output
-/// fetches into a single compact summary line unless `verbose` is enabled.
+/// fetches and archive extractions unless `verbose` is enabled.
 pub struct ProgressObserver {
     verbose: bool,
     cached_fetches: AtomicUsize,
+    cached_extractions: AtomicUsize,
 }
 
 impl ProgressObserver {
@@ -550,13 +578,20 @@ impl ProgressObserver {
         ProgressObserver {
             verbose,
             cached_fetches: AtomicUsize::new(0),
+            cached_extractions: AtomicUsize::new(0),
         }
     }
 
     pub fn observe(&self, action: &Action, result: &ActionResult) {
-        if !self.verbose && result.cache_hit && result.success() && action.fetch_url().is_some() {
-            self.cached_fetches.fetch_add(1, Ordering::Relaxed);
-            return;
+        if !self.verbose && result.cache_hit && result.success() {
+            if action.fetch_url().is_some() {
+                self.cached_fetches.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            if action.is_local_extraction() {
+                self.cached_extractions.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
         }
         print_action_status(action, result);
     }
@@ -565,6 +600,10 @@ impl ProgressObserver {
         let n = self.cached_fetches.swap(0, Ordering::Relaxed);
         if n > 0 {
             println!("  CACHED  {n} fixed-output fetch action(s)");
+        }
+        let n = self.cached_extractions.swap(0, Ordering::Relaxed);
+        if n > 0 {
+            println!("  CACHED  {n} archive extraction(s)");
         }
     }
 }
@@ -593,9 +632,20 @@ pub fn print_action_status(action: &Action, result: &ActionResult) {
 
 fn print_remote_telemetry(exec: &LocalExecutor, local_hits: usize, remote_hits: usize) {
     let rc = exec.rustc_cache_stats();
-    if rc.hits > 0 {
+    if rc.shared_artifacts > 0 {
+        println!(
+            "rustc dedup: {} identical macro consumer artifact(s) shared after compilation",
+            rc.shared_artifacts
+        );
+    }
+    if rc.hits > 0 || rc.misses > 0 || rc.stores > 0 {
         let remote_note = if rc.remote_hits > 0 {
             format!(" ({} remote)", rc.remote_hits)
+        } else {
+            String::new()
+        };
+        let peers = if rc.peer_reuses > 0 {
+            format!(", {} lookup(s) satisfied by peers", rc.peer_reuses)
         } else {
             String::new()
         };
@@ -605,7 +655,7 @@ fn print_remote_telemetry(exec: &LocalExecutor, local_hits: usize, remote_hits: 
             String::new()
         };
         println!(
-            "rustc cache: {} crate hit(s){remote_note}, {} miss(es), {} stored{cow_note}",
+            "rustc cache: {} crate hit(s){remote_note}, {} miss(es), {} stored{cow_note}{peers}",
             rc.hits, rc.misses, rc.stores
         );
     }

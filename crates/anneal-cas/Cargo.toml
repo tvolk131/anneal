@@ -5,11 +5,8 @@ edition.workspace = true
 description = "Content-addressed store: put/get/has plus hardlink materialization."
 
 [dependencies]
+cow-core.workspace = true
 anneal-core = { path = "../anneal-core" }
-
-# clonefile(2) on macOS/APFS and ioctl(FICLONE) on Linux Btrfs/XFS.
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

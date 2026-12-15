@@ -400,7 +400,19 @@ fn make_test_zip(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
 
 #[test]
 fn http_file_executable_and_http_archive_zip_work_end_to_end() {
-    let tool_bytes = b"#!/bin/sh\necho tool-ran-ok\n".to_vec();
+    // Execute the files directly to exercise the mode bits. A sealed Linux
+    // action with a Nix runtime has the declared sh but no host /bin/sh.
+    let shell = std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST")
+        .map(|path| {
+            let manifest: serde_json::Value =
+                serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            manifest["toolchains"]["posix-runtime"]["tools"]["sh"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .unwrap_or_else(|| "/bin/sh".to_owned());
+    let tool_bytes = format!("#!{shell}\necho tool-ran-ok\n").into_bytes();
     let tool_sha256 = Digest::of(&tool_bytes).to_hex();
 
     let zip_bytes = make_test_zip(&[
@@ -408,7 +420,7 @@ fn http_file_executable_and_http_archive_zip_work_end_to_end() {
         ("pkg-2.0/msg.txt", b"from-zip-v2\n", 0o10_0644),
         (
             "pkg-2.0/bin/greet.sh",
-            b"#!/bin/sh\necho zip-exec-ok\n",
+            format!("#!{shell}\necho zip-exec-ok\n").as_bytes(),
             0o10_0755,
         ),
     ]);

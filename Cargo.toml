@@ -3,6 +3,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "third_party/cow-core",
     "crates/anneal-core",
     "crates/anneal-cas",
     "crates/anneal-store",
@@ -18,6 +19,9 @@ members = [
     "crates/anneal-bench",
     "crates/anneal-rustc-wrapper",
 ]
+
+[workspace.dependencies]
+cow-core = { path = "third_party/cow-core", version = "=0.1.0" }
 
 # Shared package metadata, inherited by members via `field.workspace = true`.
 [workspace.package]

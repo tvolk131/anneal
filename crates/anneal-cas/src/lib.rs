@@ -62,6 +62,15 @@ pub enum LinkKind {
     Copied,
 }
 
+impl From<cow_core::CloneKind> for LinkKind {
+    fn from(kind: cow_core::CloneKind) -> Self {
+        match kind {
+            cow_core::CloneKind::Cloned => Self::Cloned,
+            cow_core::CloneKind::Copied => Self::Copied,
+        }
+    }
+}
+
 /// Metadata for one blob stored in the CAS, returned by [`Cas::list_blobs`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlobMeta {
@@ -425,26 +434,13 @@ impl Cas {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        let kind = cow_clone_or_copy(&src, dest)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = match (writable, executable) {
-                (true, true) => 0o755,
-                (true, false) => 0o644,
-                (false, true) => 0o555,
-                (false, false) => 0o444,
-            };
-            fs::set_permissions(dest, fs::Permissions::from_mode(mode))?;
-        }
-        #[cfg(not(unix))]
-        let _ = (writable, executable);
-        // `clonefile(2)` preserves the CAS blob's original mtime; refresh the
-        // cloned inode's mtime to `now` (metadata-only, keeps CoW extents shared)
-        // so Cargo's `.fingerprint` never treats a freshly cloned `.rlib` as older
-        // than `Cargo.toml` or `build.rs` outputs.
-        fs::File::open(dest)?.set_modified(SystemTime::now())?;
-        Ok(kind)
+        let mode = match (writable, executable) {
+            (true, true) => 0o755,
+            (true, false) => 0o644,
+            (false, true) => 0o555,
+            (false, false) => 0o444,
+        };
+        cow_core::clone_writable(&src, dest, mode, true).map(Into::into)
     }
 
     /// Ingest a freshly produced file `src` into the CAS using a copy-on-write
@@ -452,19 +448,46 @@ impl Cas {
     /// first build), hashing the **private cloned temp file** before atomically
     /// committing it so CAS immutability holds even if `src` is later mutated.
     pub fn put_file_cow(&self, src: &Path) -> io::Result<(Digest, LinkKind)> {
+        self.ingest_cow(src, true)
+            .map(|(digest, kind, _)| (digest, kind))
+    }
+
+    /// Check once per batch before reading artifacts on a non-reflink volume.
+    pub fn supports_sharing(&self, dir: &Path) -> bool {
+        matches!(
+            cow_core::probe_cow_support(&self.objects, dir),
+            Ok(cow_core::CloneKind::Cloned)
+        )
+    }
+
+    /// Intern an idle, private build output without creating a cache record.
+    /// A first occurrence seeds the CAS. Only a verified duplicate is replaced.
+    /// The caller must own the directory and exclude writers throughout.
+    pub fn dedup_artifact(&self, src: &Path) -> io::Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let original = fs::symlink_metadata(src)?;
+        if !original.is_file()
+            || original.nlink() != 1
+            || original.mode() & 0o7111 != 0
+            || original.len() == 0
+        {
+            return Ok(false);
+        }
+        let (digest, _, existed) = self.ingest_cow(src, false)?;
+        if !existed {
+            return Ok(false);
+        }
+        cow_core::share_identical(&self.blob_path(&digest), src, &original)
+    }
+
+    fn ingest_cow(&self, src: &Path, allow_copy: bool) -> io::Result<(Digest, LinkKind, bool)> {
         fs::create_dir_all(&self.objects)?;
         let nonce = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp = self
             .objects
             .join(format!(".tmp.cow.{}.{}", std::process::id(), nonce));
 
-        let kind = match cow_clone_or_copy(src, &tmp) {
-            Ok(k) => k,
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                return Err(e);
-            }
-        };
+        let kind = cow_core::transfer(src, &tmp, allow_copy)?.into();
 
         // Stream-hash the private clone (immune to TOCTOU races on `src` and
         // bounded RAM even for 100+ MiB `.rlib`s).
@@ -477,27 +500,24 @@ impl Cas {
         };
 
         let path = self.blob_path(&digest);
-        if path.exists() {
-            let _ = fs::remove_file(&tmp);
-            return Ok((digest, kind));
-        }
-        let shard = path.parent().expect("blob path always has a shard parent");
-        if let Err(e) = fs::create_dir_all(shard) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
-        anneal_core::crash_point("blob-put");
-        match fs::rename(&tmp, &path) {
-            Ok(()) => Ok((digest, kind)),
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                if path.exists() {
-                    Ok((digest, kind))
-                } else {
-                    Err(e)
-                }
+        let commit = || -> io::Result<bool> {
+            if path.exists() {
+                return Ok(true);
             }
-        }
+            fs::create_dir_all(path.parent().expect("blob has a shard parent"))?;
+            anneal_core::crash_point("blob-put");
+            // Publish exclusively so concurrent identical compiles converge
+            // on the same donor. Both names are private to the CAS.
+            match fs::hard_link(&tmp, &path) {
+                Ok(()) => Ok(false),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(true),
+                Err(_) if allow_copy => fs::rename(&tmp, &path).map(|_| false),
+                Err(e) => Err(e),
+            }
+        };
+        let result = commit();
+        let _ = fs::remove_file(&tmp);
+        result.map(|existed| (digest, kind, existed))
     }
 
     /// Enumerate all committed blobs currently in the CAS. Ignores temp files
@@ -709,41 +729,10 @@ fn load_digest_cache(path: &Path) -> DigestCache {
 /// write to the input COWs, so the store blob is never mutated.
 #[cfg(target_os = "macos")]
 fn place_blob(src: &Path, dest: &Path) -> io::Result<LinkKind> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let to_cstring = |p: &Path| {
-        CString::new(p.as_os_str().as_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))
-    };
-    let src_c = to_cstring(src)?;
-    let dst_c = to_cstring(dest)?;
-
-    // SAFETY: both arguments are valid NUL-terminated paths; flags 0 is the default.
-    let rc = unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) };
-    if rc == 0 {
-        set_read_only(dest)?;
-        return Ok(LinkKind::Cloned);
-    }
-
-    let err = io::Error::last_os_error();
-    match err.raw_os_error() {
-        // Not a CoW volume, or a different filesystem: fall back to a copy.
-        Some(libc::ENOTSUP) | Some(libc::EXDEV) | Some(libc::ENOSYS) => {
-            fs::copy(src, dest)?;
-            set_read_only(dest)?;
-            Ok(LinkKind::Copied)
-        }
-        _ => Err(err),
-    }
-}
-
-/// Mark a freshly-placed input read-only. Safe on a clone/copy (distinct inode); it
-/// does not affect the store blob.
-#[cfg(target_os = "macos")]
-fn set_read_only(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o444))
+    let kind = cow_core::transfer(src, dest, true)?;
+    fs::set_permissions(dest, fs::Permissions::from_mode(0o444))?;
+    Ok(kind.into())
 }
 
 /// Linux/other: hardlink (shared inode), copy across filesystems. The shared inode is
@@ -775,75 +764,52 @@ fn hash_file_streaming(path: &Path) -> io::Result<Digest> {
     Ok(hasher.finalize())
 }
 
-/// Copy-on-write clone `src` to a brand-new file at `dest` (distinct inode sharing
-/// physical extents), falling back to `fs::copy` on filesystems without reflinks.
-/// Never hardlinks.
-#[cfg(target_os = "macos")]
-fn cow_clone_or_copy(src: &Path, dest: &Path) -> io::Result<LinkKind> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let to_cstring = |p: &Path| {
-        CString::new(p.as_os_str().as_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))
-    };
-    let src_c = to_cstring(src)?;
-    let dst_c = to_cstring(dest)?;
-
-    // SAFETY: both arguments are valid NUL-terminated paths; flags 0 is default.
-    let rc = unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) };
-    if rc == 0 {
-        return Ok(LinkKind::Cloned);
-    }
-    let err = io::Error::last_os_error();
-    match err.raw_os_error() {
-        Some(libc::ENOTSUP) | Some(libc::EXDEV) | Some(libc::ENOSYS) => {
-            fs::copy(src, dest)?;
-            Ok(LinkKind::Copied)
-        }
-        _ => Err(err),
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn cow_clone_or_copy(src: &Path, dest: &Path) -> io::Result<LinkKind> {
-    use std::os::unix::io::AsRawFd;
-
-    let src_file = fs::File::open(src)?;
-    let dst_file = fs::File::create(dest)?;
-    // SAFETY: both fds are open valid descriptors for the duration of the ioctl.
-    let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), libc::FICLONE, src_file.as_raw_fd()) };
-    if rc == 0 {
-        return Ok(LinkKind::Cloned);
-    }
-    let err = io::Error::last_os_error();
-    drop(dst_file);
-    match err.raw_os_error() {
-        Some(libc::EOPNOTSUPP)
-        | Some(libc::ENOTTY)
-        | Some(libc::EXDEV)
-        | Some(libc::EINVAL)
-        | Some(libc::ENOSYS)
-        | Some(libc::EPERM) => {
-            fs::copy(src, dest)?;
-            Ok(LinkKind::Copied)
-        }
-        _ => {
-            let _ = fs::remove_file(dest);
-            Err(err)
-        }
-    }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn cow_clone_or_copy(src: &Path, dest: &Path) -> io::Result<LinkKind> {
-    fs::copy(src, dest)?;
-    Ok(LinkKind::Copied)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dedup_seeds_only_on_cow_and_never_aliases_writable_outputs() {
+        use std::os::unix::fs::{symlink, MetadataExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cas = Cas::open(root.join("store")).unwrap();
+        let data = vec![1; 131072];
+        let first = root.join("first.rlib");
+        let second = root.join("second.rlib");
+        fs::write(&first, &data).unwrap();
+        fs::write(&second, &data).unwrap();
+        let alias = root.join("alias");
+        symlink(&first, &alias).unwrap();
+        assert!(!cas.dedup_artifact(&alias).unwrap());
+        fs::remove_file(&alias).unwrap();
+        fs::hard_link(&first, &alias).unwrap();
+        assert!(!cas.dedup_artifact(&first).unwrap());
+        fs::remove_file(&alias).unwrap();
+        assert!(cas.list_blobs().unwrap().is_empty());
+        if !cas.supports_sharing(root) {
+            assert!(cas.dedup_artifact(&first).is_err());
+            assert!(cas.list_blobs().unwrap().is_empty());
+            assert_eq!(fs::read(first).unwrap(), data);
+            return;
+        }
+        assert!(!cas.dedup_artifact(&first).unwrap());
+        let before = second.metadata().unwrap();
+        assert!(cas.dedup_artifact(&second).unwrap());
+        let after = second.metadata().unwrap();
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        assert_ne!(after.ino(), before.ino());
+        assert_eq!(after.nlink(), 1);
+        assert_eq!(cas.list_blobs().unwrap().len(), 1);
+        let digest = Digest::of(&data);
+        fs::write(&second, b"edit").unwrap();
+        assert_eq!(fs::read(&first).unwrap(), data);
+        assert_eq!(cas.get(&digest).unwrap().unwrap(), data);
+        // An existing blob with a matching name but different bytes must never win.
+        fs::write(cas.blob_path(&digest), vec![2; data.len()]).unwrap();
+        assert!(!cas.dedup_artifact(&first).unwrap());
+        assert_eq!(fs::read(first).unwrap(), data);
+    }
 
     #[test]
     fn put_get_round_trip_and_addressing() {

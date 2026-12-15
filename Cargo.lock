@@ -96,7 +96,7 @@ name = "anneal-cas"
 version = "0.0.0"
 dependencies = [
  "anneal-core",
- "libc",
+ "cow-core",
  "tempfile",
 ]
 
@@ -114,6 +114,7 @@ dependencies = [
  "anneal-store",
  "anneal-test",
  "clap",
+ "cow-core",
  "libc",
  "serde_json",
  "tempfile",
@@ -572,6 +573,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec182b0ca2f35d8fc196cf3404988fd8b8c739a4d270ff118a398feb0cbec1ca"
 dependencies = [
  "unicode-segmentation",
+]
+
+[[package]]
+name = "cow-core"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
 ]
 
 [[package]]

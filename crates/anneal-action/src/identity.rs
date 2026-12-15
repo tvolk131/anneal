@@ -12,7 +12,8 @@
 //!
 //! **Deliberately excluded from identity** (each has a test pinning it):
 //! the action *name* (graph plumbing, not work description), `mirror_to_tree`
-//! (a `materialize` affordance, not build identity), `timeout_ms` (changes
+//! (a `materialize` affordance, not build identity), `local_extraction`
+//! (a transfer hint for expanded archives), `timeout_ms` (changes
 //! failure behavior, not outputs), `snapshot_key`/`snapshot_shared`
 //! (accelerators — §1.4: they may change cost, never output).
 //!
@@ -701,6 +702,15 @@ mod tests {
             )
             .build();
         assert_eq!(action_digest(&plain), action_digest(&routed));
+    }
+
+    #[test]
+    fn local_extraction_is_excluded_from_the_key() {
+        let action = || Action::builder("a", ["./t"]).output_tree("tree", "tree");
+        assert_eq!(
+            action_digest(&action().build()),
+            action_digest(&action().local_extraction().build())
+        );
     }
 
     #[test]

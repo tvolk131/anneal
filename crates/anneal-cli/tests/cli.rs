@@ -26,6 +26,25 @@ fn workspace(build: &str) -> tempfile::TempDir {
 }
 
 #[test]
+fn verbose_build_times_executed_actions_only() {
+    let ws = workspace(
+        "genrule(name = \"gen\", outs = [\"out.txt\"], cmd = \"echo hi > $(OUTS)\", deterministic = True)\n",
+    );
+    for (target, cached) in [("//pkg:gen", false), ("//pkg:gen", true), ("//...", true)] {
+        let out = anneal(ws.path(), &["build", "-v", target]);
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(stdout.contains("timing  load and analyze"), "{stdout}");
+        assert_eq!(
+            stdout.contains("timing  genrule //pkg:gen"),
+            !cached,
+            "{stdout}"
+        );
+        assert_eq!(stdout.contains("CACHED"), cached, "{stdout}");
+    }
+}
+
+#[test]
 fn build_runs_the_graph_and_caches() {
     // Caching is the `deterministic = True` opt-in (an arbitrary command is
     // NonCacheable by default — the engine cannot assume its purity).

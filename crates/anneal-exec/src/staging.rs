@@ -16,9 +16,10 @@ use std::path::{Path, PathBuf};
 
 use anneal_cas::Cas;
 use anneal_core::Digest;
+use anneal_store::WorkspaceGuard;
 
 use crate::error::ExecError;
-use anneal_action::{Action, ArtifactKind, InputSource};
+use anneal_action::{Action, ArtifactKind, Input, InputSource};
 
 /// A prepared sandbox: directories created and inputs materialized, ready to run.
 pub(crate) struct PreparedSandbox {
@@ -30,27 +31,42 @@ pub(crate) struct PreparedSandbox {
     pub home: PathBuf,
     /// Canonical `TMPDIR` for the action.
     pub tmp: PathBuf,
+    /// Relative input path -> host directory exposed only via a read-only bind.
+    pub tree_mounts: BTreeMap<PathBuf, PathBuf>,
 }
 
 /// Create a fresh sandbox at `root` and materialize all declared inputs into it.
 /// The caller owns the directory naming (a nonce for normal actions, a stable name
 /// for snapshot-based ones).
 pub(crate) fn prepare_at(
-    cas: &Cas,
+    guard: &WorkspaceGuard,
     action: &Action,
     root: PathBuf,
     fresh_inputs: bool,
 ) -> Result<PreparedSandbox, ExecError> {
-    let prepared = layout(action, root)?;
-    materialize_inputs(cas, action, &prepared.cwd, fresh_inputs)?;
+    let prepared = layout(guard, action, root)?;
+    materialize_inputs(guard.store().cas(), action, &prepared.cwd, fresh_inputs)?;
     Ok(prepared)
 }
 
-/// Compute the sandbox layout and create its directories (`cwd`, `HOME`, `TMPDIR`, and
-/// declared-output parents) **without** materializing inputs. `prepare_at` is this plus
-/// input materialization; the warm-reuse path uses `layout` alone and then syncs only the
-/// changed inputs in place (see `warm`).
-pub(crate) fn layout(action: &Action, root: PathBuf) -> Result<PreparedSandbox, ExecError> {
+/// Only sealed Linux actions can enforce a read-only directory mount.
+/// Routed data remains in the ordinary per-file warm sync, where changed
+/// files must have fresh mtimes for the inner build tool.
+pub(crate) fn mount_tree(action: &Action, input: &Input) -> bool {
+    cfg!(target_os = "linux")
+        && action.execution_mode() == anneal_action::ExecutionMode::Sealed
+        && input.kind == ArtifactKind::Tree
+        && !input.writable
+        && !input.mirror_to_tree
+}
+
+/// Create the sandbox directories and prepare read-only mounts for both
+/// fresh and warm runs. Warm reuse then syncs only changed workspace files.
+pub(crate) fn layout(
+    guard: &WorkspaceGuard,
+    action: &Action,
+    root: PathBuf,
+) -> Result<PreparedSandbox, ExecError> {
     // Joining a bare "." would append a CurDir component that `create_dir_all`
     // rejects, so treat the default working directory as the root itself.
     let cwd = if action.working_directory() == Path::new(".") {
@@ -73,7 +89,25 @@ pub(crate) fn layout(action: &Action, root: PathBuf) -> Result<PreparedSandbox, 
         }
     }
 
+    let mut tree_mounts = BTreeMap::new();
+    // Cargo fetch mode reserves the entire vendor directory for package
+    // trees. Other dependency inputs may share a parent with writable files.
+    let mut packages = BTreeMap::new();
+    for input in action.inputs().values().filter(|i| mount_tree(action, i)) {
+        let digest = input_digest(input)?;
+        if action.env().contains_key("ANNEAL_CARGO_BUILD_EPOCH")
+            && input.path.parent() == Some(Path::new("vendor"))
+        {
+            packages.insert(PathBuf::from(input.path.file_name().unwrap()), *digest);
+        } else {
+            tree_mounts.insert(input.path.clone(), guard.tree_mount(digest)?);
+        }
+    }
+    if !packages.is_empty() {
+        tree_mounts.insert(PathBuf::from("vendor"), guard.tree_set_mount(&packages)?);
+    }
     Ok(PreparedSandbox {
+        tree_mounts,
         root,
         cwd,
         home,
@@ -81,7 +115,18 @@ pub(crate) fn layout(action: &Action, root: PathBuf) -> Result<PreparedSandbox, 
     })
 }
 
-/// Materialize all declared inputs of `action` into `cwd` (hardlink/clone from the CAS).
+/// The scheduler resolves all producer outputs before staging.
+fn input_digest(input: &Input) -> Result<&Digest, ExecError> {
+    match &input.source {
+        InputSource::Blob(digest) => Ok(digest),
+        InputSource::Output { action, name } => Err(ExecError::UnresolvedInput {
+            action: action.clone(),
+            output: name.clone(),
+        }),
+    }
+}
+
+/// Place all inputs that are not mounted directly from the store.
 fn materialize_inputs(
     cas: &Cas,
     action: &Action,
@@ -89,17 +134,10 @@ fn materialize_inputs(
     fresh_inputs: bool,
 ) -> Result<(), ExecError> {
     for input in action.inputs().values() {
-        // Inputs must be resolved to blobs before reaching the materializer; the
-        // graph executor guarantees this. An unresolved Output is a caller error.
-        let digest = match &input.source {
-            InputSource::Blob(digest) => digest,
-            InputSource::Output { action, name } => {
-                return Err(ExecError::UnresolvedInput {
-                    action: action.clone(),
-                    output: name.clone(),
-                })
-            }
-        };
+        if mount_tree(action, input) {
+            continue;
+        }
+        let digest = input_digest(input)?;
         let dest = cwd.join(&input.path);
         match input.kind {
             ArtifactKind::File if !input.writable && !fresh_inputs => {

@@ -392,6 +392,12 @@ impl WorkspaceGuard {
             }
         }
 
+        // Drop derived tree hardlinks before sweeping their CAS blobs.
+        if !policy.dry_run {
+            self.sweep_claims()?;
+            self.sweep_tree_mounts(|d| refcounts.contains_key(d))?;
+        }
+
         // Sweep unreferenced CAS blobs last.
         for blob in &blobs {
             if !refcounts.contains_key(&blob.digest) {
@@ -592,6 +598,7 @@ mod tests {
         fs::write(tree_src.join("sub/app.js"), b"console.log('tree')").unwrap();
         let tree_digest = anneal_snapshot::tree::capture(store.cas(), &tree_src).unwrap();
         let tree_child = Digest::of(b"console.log('tree')");
+        let mount = guard.tree_mount(&tree_digest).unwrap();
 
         guard
             .actions()
@@ -623,6 +630,7 @@ mod tests {
         let report = guard.gc(&GcPolicy::default()).unwrap();
         assert_eq!(report.blobs_removed, 1);
         assert!(store.cas().has(&tree_digest));
+        assert!(mount.join("sub/app.js").is_file());
         assert!(
             store.cas().has(&tree_child),
             "tree manifest child blob must be kept"
