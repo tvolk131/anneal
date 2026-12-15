@@ -1,5 +1,8 @@
 # What do agents build when asked to adopt Anneal?
 
+The [follow-up study](agent-polyglot-setup.md) repeats these 15 sessions
+with native setup and tests removing generated files from Git.
+
 We ran 15 independent Neon sessions across three projects. For each
 project one agent received an open request to adopt Anneal. Another
 received the same request with guidance to consolidate duplicated

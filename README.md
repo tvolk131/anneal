@@ -17,6 +17,8 @@ Commit the sources and generators. Route generated files directly into
 consumers through `deps` or `data`. Leave the outputs out of Git.
 Managed builds need no checkout preparation. Use [`anneal setup`](docs/materialize.md)
 for ignored copies needed by your editor or native tools.
+The [polyglot setup study](docs/benchmarks/agent-polyglot-setup.md)
+shows how this worked in cmark, FastAPI and ipywidgets.
 
 Anneal is under active development. The repository contains both working software and
 designs for later product stages; this README is the authoritative summary of what the
