@@ -30,7 +30,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use anneal_core::Digest;
+use anneal_core::{Digest, DigestHasher};
 
 use crate::Recovered;
 
@@ -74,7 +74,62 @@ pub struct WarmManifest {
     entries: BTreeMap<PathBuf, WarmEntry>,
 }
 
+/// Check a private tree for drift. Reject links and unsupported entries.
+fn inventory(path: &Path, hash: &mut DigestHasher, depth: usize) -> io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::symlink_metadata(path)?;
+    if depth > 128 || !(m.is_dir() || (depth != 0 && m.is_file() && m.nlink() == 1)) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    for field in [
+        m.dev(),
+        m.ino(),
+        m.mode() as u64,
+        m.size(),
+        m.mtime() as u64,
+        m.mtime_nsec() as u64,
+    ] {
+        hash.update(&field.to_le_bytes());
+    }
+    // Renaming the top-level directory changes only its own ctime.
+    if depth != 0 {
+        hash.update(&m.ctime().to_le_bytes());
+        hash.update(&m.ctime_nsec().to_le_bytes());
+    }
+    let mut bytes = if m.is_file() { m.len() } else { 0 };
+    if m.is_dir() {
+        let mut names = fs::read_dir(path)?
+            .map(|e| e.map(|e| e.file_name()))
+            .collect::<io::Result<Vec<_>>>()?;
+        names.sort_unstable();
+        hash.update(&(names.len() as u64).to_le_bytes());
+        for name in names {
+            hash.update(name.as_encoded_bytes());
+            hash.update(&[0]);
+            bytes = bytes.saturating_add(inventory(&path.join(name), hash, depth + 1)?);
+        }
+    }
+    Ok(bytes)
+}
+
 impl WarmManifest {
+    /// Bound the number of saved compilations to one per selected test binary.
+    pub fn test_checkpoint_key(owner: &str) -> Digest {
+        Digest::of(format!("anneal-test-compile-v1\0{owner}").as_bytes())
+    }
+
+    /// Include a private tree in an existing validity stamp.
+    pub fn hash_tree(root: &Path, hash: &mut DigestHasher) -> io::Result<u64> {
+        inventory(root, hash, 0)
+    }
+
+    /// Independent stamp and logical file bytes for safe local retention.
+    pub fn private_inventory(root: &Path) -> io::Result<(Digest, u64)> {
+        let mut hash = DigestHasher::new();
+        let bytes = Self::hash_tree(root, &mut hash)?;
+        Ok((hash.finalize(), bytes))
+    }
+
     pub fn new(owner: impl Into<String>, entries: BTreeMap<PathBuf, WarmEntry>) -> Self {
         WarmManifest {
             owner: owner.into(),

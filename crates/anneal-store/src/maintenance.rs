@@ -8,13 +8,16 @@ use crate::{GcPolicy, GcReport, Store};
 
 pub(crate) const DAY: Duration = Duration::from_secs(86_400);
 
-/// All limits are opt-in. The byte target applies only to shared cache data.
-/// Warm trees can be removed only by setting an explicit local age limit.
+/// All limits are opt-in. `max_bytes` applies only to shared cache data.
+/// Warm trees can be removed only by setting an explicit local age limit,
+/// except saved selected Cargo test checkpoints which also honor
+/// `test_max_bytes`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MaintenancePolicy {
     pub max_bytes: Option<u64>,
     pub max_age: Option<Duration>,
     pub warm_max_age: Option<Duration>,
+    pub test_max_bytes: Option<u64>,
 }
 
 impl Store {
@@ -23,11 +26,12 @@ impl Store {
     /// another build. An admitted pass runs synchronously under exclusive GC locks.
     pub fn try_maintain(&self, policy: &MaintenancePolicy) -> io::Result<Option<GcReport>> {
         let cache = policy.max_bytes.is_some() || policy.max_age.is_some();
-        let warm = policy.warm_max_age.is_some();
+        let warm = policy.warm_max_age.is_some() || policy.test_max_bytes.is_some();
         if !cache && !warm {
             return Ok(None);
         }
         if policy.max_bytes == Some(0)
+            || policy.test_max_bytes == Some(0)
             || [policy.max_age, policy.warm_max_age]
                 .into_iter()
                 .flatten()
@@ -65,7 +69,97 @@ impl Store {
             warm_max_age: if warm { policy.warm_max_age } else { None },
             ..GcPolicy::default()
         };
-        guard.gc_inner(&limits, true).map(Some)
+        let mut report = if cache || limits.warm_max_age.is_some() {
+            guard.gc_inner(&limits, true)?
+        } else {
+            GcReport::default()
+        };
+        if let Some(budget) = policy.test_max_bytes.filter(|_| warm) {
+            guard.trim_test_checkpoints(budget, &mut report)?;
+        }
+        Ok(Some(report))
+    }
+}
+
+impl crate::WorkspaceGuard {
+    // This budget is independent of shared CAS accounting and never visits
+    // other checkouts. The guard holds exclusive store and worktree locks.
+    fn trim_test_checkpoints(&self, budget: u64, report: &mut GcReport) -> io::Result<()> {
+        let root = self.store().local_root();
+        let warm = root.join("warm");
+        let metadata = root.join("warm-meta");
+        for dir in [&warm, &metadata] {
+            if !fs::symlink_metadata(dir)?.is_dir() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+        let mut candidates = Vec::new();
+        let mut size = 0u64;
+        for entry in fs::read_dir(metadata)? {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name.len() != 16
+                || !name.bytes().all(|b| b.is_ascii_hexdigit())
+                || !entry.file_type()?.is_dir()
+            {
+                continue;
+            }
+            let meta = entry.path();
+            let inputs = meta.join("inputs");
+            let Ok(file) = fs::symlink_metadata(&inputs) else {
+                continue;
+            };
+            if !file.is_file() || fs::read_dir(&meta)?.count() != 1 {
+                continue;
+            }
+            let Ok(modified) = file.modified() else {
+                continue;
+            };
+            let crate::Recovered::Clean(record) = crate::warm::load_warm_manifest(&inputs)? else {
+                continue;
+            };
+            let tree = warm.join(&name);
+            if !record.owner().starts_with("cargo_workspace test ")
+                || name != crate::WarmManifest::test_checkpoint_key(record.owner()).to_hex()[..16]
+                || record.entry(Path::new("target")).is_none()
+                || record
+                    .entry(Path::new("target/debug/incremental"))
+                    .is_none()
+            {
+                continue;
+            }
+            // A clean manifest alone cannot rule out foreign files added
+            // later. Require the original inventory, including file identities.
+            let Some(expected) = record.entry(Path::new("target/debug")) else {
+                continue;
+            };
+            let Ok((actual, bytes)) = crate::WarmManifest::private_inventory(&tree) else {
+                continue;
+            };
+            if actual != expected.digest {
+                continue;
+            }
+            let bytes = bytes.saturating_add(file.len());
+            size = size.saturating_add(bytes);
+            candidates.push((modified, tree, inputs, bytes));
+        }
+        candidates.sort_unstable();
+        for (_, tree, inputs, bytes) in candidates {
+            if size <= budget {
+                break;
+            }
+            // Invalidate before deleting contents. Never recursively remove
+            // the metadata directory, which only needs its one commit file.
+            fs::remove_file(&inputs)?;
+            fs::remove_dir(inputs.parent().unwrap())?;
+            fs::remove_dir_all(tree)?;
+            report.warm_dirs_removed += 1;
+            report.warm_bytes_freed = report.warm_bytes_freed.saturating_add(bytes);
+            size = size.saturating_sub(bytes);
+        }
+        Ok(())
     }
 }
 
@@ -93,10 +187,11 @@ fn stamp(path: &Path) -> io::Result<()> {
 mod tests {
     use std::collections::BTreeMap;
     use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
     use std::time::SystemTime;
 
     use super::*;
-    use crate::{Digest, StoredResult, WarmManifest};
+    use crate::{Digest, StoredResult, WarmEntry, WarmManifest};
 
     fn age(path: &Path) {
         fs::File::open(path)
@@ -481,5 +576,312 @@ mod tests {
         assert!(!store.store_root().join(".last-auto-gc").exists());
         assert!(store.try_maintain(&policy).unwrap().is_none());
         assert!(store.lock().is_ok());
+    }
+
+    fn test_checkpoint_key(owner: &str) -> Digest {
+        Digest::of(format!("anneal-test-compile-v1\0{owner}").as_bytes())
+    }
+
+    fn checkpoint_entries(paths: &[&str]) -> BTreeMap<PathBuf, WarmEntry> {
+        paths
+            .iter()
+            .map(|path| {
+                (
+                    PathBuf::from(path),
+                    WarmEntry {
+                        digest: Digest::of(path.as_bytes()),
+                        mtime_nanos: 0,
+                        size: 0,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn save_test_checkpoint(
+        store: &Store,
+        owner: &str,
+        payload_len: usize,
+        age_offset: Duration,
+    ) -> Digest {
+        let key = test_checkpoint_key(owner);
+        let guard = store.lock().unwrap();
+        let handle = guard.warm(&key);
+        let txn = handle.lock();
+        let inc = txn.warm_dir().join("incremental");
+        fs::create_dir_all(&inc).unwrap();
+        fs::write(inc.join("query"), vec![b'x'; payload_len]).unwrap();
+        let mut entries =
+            checkpoint_entries(&["target", "target/debug", "target/debug/incremental"]);
+        entries.get_mut(Path::new("target/debug")).unwrap().digest =
+            WarmManifest::private_inventory(&txn.warm_dir()).unwrap().0;
+        txn.commit(&WarmManifest::new(owner, entries)).unwrap();
+        fs::File::open(store.warm_manifest_path(&key))
+            .unwrap()
+            .set_modified(SystemTime::now() - age_offset)
+            .unwrap();
+        key
+    }
+
+    #[test]
+    fn test_checkpoint_budget_evicts_oldest_first_on_local_warm_schedule() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let orphan = store.cas().put(b"shared-orphan").unwrap();
+        age_entry(&store, "objects", orphan);
+
+        // Zero budget is rejected before locking, stamping, or deleting.
+        assert!(store
+            .try_maintain(&MaintenancePolicy {
+                test_max_bytes: Some(0),
+                ..Default::default()
+            })
+            .is_err());
+        assert!(!store.local_root().join(".last-auto-warm-gc").exists());
+        assert!(!store.store_root().join(".last-auto-gc").exists());
+
+        let oldest = save_test_checkpoint(
+            &store,
+            "cargo_workspace test //pkg:a[test:unit:a]",
+            2000,
+            Duration::from_secs(300),
+        );
+        let middle = save_test_checkpoint(
+            &store,
+            "cargo_workspace test //pkg:b[test:unit:b]",
+            2000,
+            Duration::from_secs(200),
+        );
+        let newest = save_test_checkpoint(
+            &store,
+            "cargo_workspace test //pkg:c[test:unit:c]",
+            2000,
+            Duration::from_secs(100),
+        );
+        let size =
+            |key: &Digest| 2000u64 + fs::metadata(store.warm_manifest_path(key)).unwrap().len();
+        let oldest_size = size(&oldest);
+        let budget = size(&middle) + size(&newest);
+        let policy = MaintenancePolicy {
+            test_max_bytes: Some(budget),
+            ..Default::default()
+        };
+
+        // Busy workspace skips without stamping or evicting.
+        let guard = store.lock().unwrap();
+        assert!(store.try_maintain(&policy).unwrap().is_none());
+        assert!(!store.local_root().join(".last-auto-warm-gc").exists());
+        assert!(store.warm_dir(&oldest).exists());
+        drop(guard);
+
+        let report = store.try_maintain(&policy).unwrap().unwrap();
+        assert_eq!(report.warm_dirs_removed, 1);
+        assert_eq!(report.warm_bytes_freed, oldest_size);
+        assert!(!store.warm_dir(&oldest).exists());
+        assert!(!store.warm_manifest_path(&oldest).exists());
+        assert!(store.warm_dir(&middle).exists());
+        assert!(store.warm_dir(&newest).exists());
+
+        // Shared store is untouched and only the local warm stamp is updated.
+        assert!(store.cas().has(&orphan));
+        assert!(!store.store_root().join(".last-auto-gc").exists());
+        assert!(store.local_root().join(".last-auto-warm-gc").is_file());
+        assert!(store.try_maintain(&policy).unwrap().is_none());
+
+        // Next local schedule evicts down to one checkpoint.
+        age(&store.local_root().join(".last-auto-warm-gc"));
+        let report = store
+            .try_maintain(&MaintenancePolicy {
+                test_max_bytes: Some(size(&newest)),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.warm_dirs_removed, 1);
+        assert!(!store.warm_dir(&middle).exists());
+        assert!(store.warm_dir(&newest).exists());
+    }
+
+    #[test]
+    fn test_checkpoint_budget_preserves_unrecognized_or_modified_slots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let warm = store.local_root().join("warm");
+        let meta = store.local_root().join("warm-meta");
+        let save = |name: &str| {
+            let owner = format!("cargo_workspace test //pkg:{name}[test:unit:x]");
+            let key = save_test_checkpoint(&store, &owner, 4000, 3 * DAY);
+            (store.warm_dir(&key), store.warm_manifest_path(&key))
+        };
+        let (valid, _) = save("valid");
+        let other = save_test_checkpoint(&store, "cargo_workspace build //pkg:app", 4000, 3 * DAY);
+        let mut keep = vec![store.warm_dir(&other)];
+        for name in [
+            "wrong-owner",
+            "missing-target",
+            "missing-inc",
+            "legacy",
+            "torn",
+            "uncommitted",
+            "orphan",
+        ] {
+            let (tree, inputs) = save(name);
+            let text = fs::read_to_string(&inputs).unwrap();
+            match name {
+                "wrong-owner" => fs::write(&inputs, text.replace(name, "other")).unwrap(),
+                "torn" => fs::write(&inputs, format!("{text}torn line\n")).unwrap(),
+                "uncommitted" => fs::remove_file(inputs).unwrap(),
+                "orphan" => {
+                    fs::remove_dir_all(tree).unwrap();
+                    keep.push(inputs);
+                    continue;
+                }
+                _ => {
+                    let path = match name {
+                        "missing-target" => "target",
+                        "missing-inc" => "target/debug/incremental",
+                        _ => "target/debug",
+                    };
+                    let lines: Vec<_> = text
+                        .lines()
+                        .filter(|l| l.rsplit('\t').next() != Some(path))
+                        .collect();
+                    fs::write(inputs, lines.join("\n")).unwrap();
+                }
+            }
+            keep.push(tree);
+        }
+
+        let foreign = [
+            warm.join("keep.txt"),
+            meta.join("keep.txt"),
+            warm.join("0000000000000000"),
+            save("extra-meta").1.with_file_name("extra"),
+            save("drift").0.join("incremental/keep"),
+        ];
+        for file in &foreign {
+            fs::write(file, b"keep").unwrap();
+        }
+        let links = [
+            warm.join("link"),
+            save("linked").0,
+            save("record").1,
+            save("inner").0.join("link"),
+        ];
+        fs::remove_dir_all(&links[1]).unwrap();
+        fs::remove_file(&links[2]).unwrap();
+        for link in &links {
+            symlink(&foreign[0], link).unwrap();
+        }
+
+        let report = store
+            .try_maintain(&MaintenancePolicy {
+                test_max_bytes: Some(1),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.warm_dirs_removed, 1);
+        assert!(!valid.exists());
+        for path in keep {
+            assert!(path.exists(), "{}", path.display());
+        }
+        for file in foreign {
+            assert_eq!(fs::read(file).unwrap(), b"keep");
+        }
+        for link in links {
+            assert!(link.is_symlink());
+        }
+    }
+
+    #[test]
+    fn test_checkpoint_budget_is_independent_of_shared_max_bytes_and_warm_max_age() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = tmp.path().join("shared");
+        let a = Store::open_split(&shared, tmp.path().join("a")).unwrap();
+        let b = Store::open_split(&shared, tmp.path().join("b")).unwrap();
+
+        let cp_a_old =
+            save_test_checkpoint(&a, "cargo_workspace test //pkg:a-old[unit]", 3000, 3 * DAY);
+        let cp_a_new = save_test_checkpoint(
+            &a,
+            "cargo_workspace test //pkg:a-new[unit]",
+            3000,
+            Duration::from_secs(60),
+        );
+        let cp_b = save_test_checkpoint(&b, "cargo_workspace test //pkg:b[unit]", 3000, 3 * DAY);
+        let other_warm = Digest::of(b"regular-warm");
+        old_warm_tree(&a, other_warm);
+
+        // Shared max_bytes alone never evicts test checkpoints (even aged ones).
+        let shared_only = a
+            .try_maintain(&MaintenancePolicy {
+                max_bytes: Some(1),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(shared_only.warm_dirs_removed, 0);
+        assert!(a.warm_dir(&cp_a_old).exists());
+        assert!(!a.local_root().join(".last-auto-warm-gc").exists());
+
+        // Add an aged shared action whose bytes fit inside shared max_bytes,
+        // even though surviving local test checkpoint bytes exceed shared max_bytes.
+        let blob = a.cas().put(&[b's'; 100]).unwrap();
+        age_entry(&a, "objects", blob);
+        let action_key = Digest::of(b"shared-action");
+        {
+            let guard = a.lock().unwrap();
+            guard
+                .actions()
+                .insert(
+                    &action_key,
+                    &StoredResult {
+                        exit_code: 0,
+                        test_exit_code: None,
+                        outputs: BTreeMap::from([("out".to_owned(), blob)]),
+                        provenance: None,
+                    },
+                )
+                .unwrap();
+            age_entry(&a, "actions", action_key);
+        }
+        age(&shared.join(".last-auto-gc"));
+
+        let new_size = 3000u64 + fs::metadata(a.warm_manifest_path(&cp_a_new)).unwrap().len();
+        let report = a
+            .try_maintain(&MaintenancePolicy {
+                max_bytes: Some(1000),
+                test_max_bytes: Some(new_size),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.warm_dirs_removed, 1);
+        assert_eq!(report.actions_removed, 0);
+        assert_eq!(report.blobs_removed, 0);
+        assert!(!a.warm_dir(&cp_a_old).exists());
+        assert!(a.warm_dir(&cp_a_new).exists());
+        assert!(a.warm_dir(&other_warm).exists());
+        assert!(a.actions().lookup(&action_key).unwrap().is_some());
+        assert!(b.warm_dir(&cp_b).exists());
+
+        // Substituted local warm root symlink fails safely without deleting outside state.
+        let outside = tmp.path().join("outside-root");
+        fs::create_dir_all(&outside).unwrap();
+        let survivor = outside.join("keep");
+        fs::write(&survivor, b"keep").unwrap();
+        let c = Store::open(tmp.path().join("c")).unwrap();
+        let warm_root = c.local_root().join("warm");
+        fs::remove_dir(&warm_root).unwrap();
+        symlink(&outside, &warm_root).unwrap();
+        assert!(c
+            .try_maintain(&MaintenancePolicy {
+                test_max_bytes: Some(1),
+                ..Default::default()
+            })
+            .is_err());
+        assert!(warm_root.is_symlink());
+        assert_eq!(fs::read(&survivor).unwrap(), b"keep");
     }
 }

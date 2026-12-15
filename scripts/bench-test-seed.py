@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import runpy
+import subprocess
 import sys
 import tempfile
 import time
@@ -27,7 +28,13 @@ def main():
         action="store_true",
         help="macOS: alternate source edits after priming the private vendor tree",
     )
+    parser.add_argument(
+        "--recover", action="store_true",
+        help="with --incremental, introduce a syntax error before each measured fix",
+    )
     args = parser.parse_args()
+    if args.recover and not args.incremental:
+        parser.error("--recover requires --incremental")
     if args.rounds < 1:
         parser.error("--rounds must be positive")
     if args.incremental and not args.binary.resolve().with_name("anneal-rustc-wrapper").is_file():
@@ -45,6 +52,7 @@ def main():
     os.environ.update(RUSTC_WRAPPER="", GIT_CONFIG_GLOBAL=os.devnull)
     with tempfile.TemporaryDirectory() as scratch:
         tmp = Path(scratch)
+        os.environ["XDG_CONFIG_HOME"] = str(tmp / "config")
         os.environ["ANNEAL_STORE_DIR"] = str(tmp / "store")
         bench["prepare"](tmp, ["alpha"], False)
         tree = tmp / "alpha"
@@ -55,11 +63,15 @@ def main():
             source = tree / "src/lib.rs"
             original = source.read_text()
 
+        local = tree / ".anneal" / "config.toml"
+        local.parent.mkdir(exist_ok=True)
+
         def configure(enabled):
-            policy = f"warm_tests={enabled}"
-            if args.incremental:
-                policy = f"warm_tests={sys.platform == 'darwin'}, incremental_tests={enabled}"
-            (tree / "BUILD").write_text(f'cargo_workspace(name="ws", {policy})\n')
+            warm = sys.platform == "darwin" if args.incremental else enabled
+            local.write_text(
+                f"[cargo]\nwarm_tests={str(warm).lower()}\n"
+                f"incremental_tests={str(args.incremental and enabled).lower()}\n"
+            )
 
         if args.edits or args.incremental:
             for enabled in (False, True):
@@ -70,6 +82,18 @@ def main():
                 configure(seeded)
                 cases = [None]
                 if args.incremental:
+                    if args.recover:
+                        source.write_text(original + f"\nfn broken_{i}( {{\n")
+                        broken = subprocess.run(
+                            [*cli, *selection, "--case", "current"],
+                            cwd=tree, text=True, capture_output=True, timeout=600,
+                        )
+                        if broken.returncode != 1 or not any(
+                            a["cache"] == "none" and a.get("test_exit")
+                            and "unclosed delimiter" in a.get("message", "")
+                            for a in json.loads(broken.stdout)["actions"]
+                        ):
+                            raise RuntimeError(broken.stdout[-2000:] + broken.stderr[-500:])
                     source.write_text(
                         original
                         + f'\nfn edited() -> usize {{ {i} }}\n'
@@ -97,6 +121,7 @@ def main():
                                 round=i,
                                 seeded=seeded,
                                 **({"case": case} if case else {}),
+                                **({"after_error": case == "changed"} if args.recover else {}),
                                 seconds=round(elapsed, 3),
                                 **result["rustc"],
                             )

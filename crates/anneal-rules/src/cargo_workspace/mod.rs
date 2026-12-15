@@ -190,6 +190,7 @@ impl Rule for CargoWorkspace {
             "RUSTFLAGS",
             "ANNEAL_CARGO_BUILD_EPOCH",
             "ANNEAL_TEST_VENDOR",
+            "ANNEAL_TEST_SEED",
             "ANNEAL_INCREMENTAL_TEST",
             "ANNEAL_MACRO_CONTEXT",
             "ANNEAL_VENDOR_MACRO_CONTEXT",
@@ -344,22 +345,37 @@ impl Rule for CargoWorkspace {
         };
         // Linux keeps a stable /work path across sandboxes. For opted-in
         // tests the executor treats this grant as a private seed only.
-        let warm_tests = ctx.attrs().bool_opt("warm_tests")?.unwrap_or(false) && incremental;
+        let warm_tests = ctx.attrs().bool_opt("warm_tests")?.unwrap_or(false);
+        let options = ctx.cargo_tests;
         let incremental_test = incremental
             && !release
-            && ctx.attrs().bool_opt("incremental_tests")?.unwrap_or(false)
+            && options
+                .incremental_tests
+                .or(ctx.attrs().bool_opt("incremental_tests")?)
+                .unwrap_or(false)
             && ctx
                 .requested_subtarget()
                 .is_some_and(|s| s.starts_with("test:"));
         // Selected incremental tests own a separate compiler cache. Never
         // import the build target or grant these tests access to its state.
-        let seed_tests = warm_tests && cfg!(target_os = "linux") && !incremental_test;
-        let reuse_vendor = warm_tests && cfg!(target_os = "macos") && !vendor.is_empty();
+        let seed_tests = incremental
+            && options.seed_test_target.unwrap_or(warm_tests)
+            && cfg!(target_os = "linux")
+            && !incremental_test;
+        let reuse_vendor = incremental
+            && options.reuse_vendor.unwrap_or(warm_tests)
+            && cfg!(target_os = "macos")
+            && !vendor.is_empty();
         let test_action = |name, command| {
             workspace_action(name, command)
                 .mutate_state_opt(target_state.as_ref().filter(|_| seed_tests))
                 .map(|builder| {
-                    let builder = if reuse_vendor {
+                    // Mutate-state grants are excluded from action identity.
+                    // A private target can be visible to a test, so partition
+                    // verdicts from tests requiring an empty starting target.
+                    let builder = if seed_tests {
+                        builder.env("ANNEAL_TEST_SEED", "1")
+                    } else if reuse_vendor {
                         builder.env("ANNEAL_TEST_VENDOR", "1")
                     } else {
                         builder

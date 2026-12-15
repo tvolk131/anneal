@@ -35,7 +35,7 @@ pub(crate) fn selected(action: &Action) -> bool {
 /// Bound storage to one checkpoint per selected binary, even when pins or
 /// compilation settings change. A slot name never establishes validity.
 pub(crate) fn key(compile: &Action) -> Digest {
-    Digest::of(format!("anneal-test-compile-v1\0{}", compile.name()).as_bytes())
+    WarmManifest::test_checkpoint_key(compile.name())
 }
 
 const INCREMENTAL: &str = "target/debug/incremental";
@@ -43,7 +43,7 @@ const INCREMENTAL: &str = "target/debug/incremental";
 /// Bind the filesystem inventory and saved revision to the current compiler
 /// inputs. Only Rust sources may change across an incremental compilation.
 /// rustc owns invalidation within the query graph, never Cargo fingerprints.
-fn stamp(slot: &Path, compile: &Action, revision: Digest) -> io::Result<Digest> {
+fn stamp(compile: &Action, revision: Digest) -> DigestHasher {
     let mut hash = DigestHasher::new();
     hash.update(revision.as_bytes());
     hash.update(
@@ -58,8 +58,7 @@ fn stamp(slot: &Path, compile: &Action, revision: Digest) -> io::Result<Digest> 
         hash.update(arg.as_bytes());
         hash.update(&[0]);
     }
-    warm::inventory(slot, &mut hash, 0)?;
-    Ok(hash.finalize())
+    hash
 }
 
 fn restore_linked(compile: &Action, old: &WarmManifest, slot: &Path, cwd: &Path) -> io::Result<()> {
@@ -107,7 +106,101 @@ fn detach_objects(dir: &Path, depth: usize) -> io::Result<()> {
     Ok(())
 }
 
-fn save(txn: &WarmTxn<'_>, compile: &Action, cwd: &Path, linked: bool) -> io::Result<()> {
+/// rustc keeps the previous session alongside the new one. Record the
+/// completed sessions before compiling so we never have to infer ordering
+/// from rustc's private filename encoding, mtimes or the wall clock.
+type Sessions = BTreeMap<PathBuf, BTreeMap<String, PathBuf>>;
+
+fn sessions(root: &Path) -> io::Result<Sessions> {
+    let mut units = BTreeMap::new();
+    if !root.symlink_metadata()?.is_dir() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    for unit in fs::read_dir(root)? {
+        let unit = unit?;
+        if !unit.file_type()?.is_dir() {
+            continue;
+        }
+        let mut completed = BTreeMap::new();
+        for entry in fs::read_dir(unit.path())? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let Some((prefix, hash)) = name.rsplit_once('-') else {
+                continue;
+            };
+            let valid = |s: &str, len| {
+                s.len() == len
+                    && s.bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            };
+            let mut parts = prefix.split('-');
+            if parts.next() != Some("s")
+                || !parts.next().is_some_and(|s| valid(s, 10))
+                || !parts.next().is_some_and(|s| valid(s, 7))
+                || parts.next().is_some()
+                || !valid(hash, 25)
+            {
+                continue;
+            }
+            let lock = unit.path().join(format!("{prefix}.lock"));
+            if lock
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == 0 && m.nlink() == 1)
+                && ["dep-graph.bin", "work-products.bin"].iter().all(|file| {
+                    entry
+                        .path()
+                        .join(file)
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.is_file())
+                })
+            {
+                completed.insert(name, lock);
+            }
+        }
+        units.insert(PathBuf::from(unit.file_name()), completed);
+    }
+    Ok(units)
+}
+
+fn trim_sessions(root: &Path, before: &Sessions) -> io::Result<()> {
+    for (unit, current) in sessions(root)? {
+        let Some(old) = before.get(&unit) else {
+            continue;
+        };
+        if current
+            .keys()
+            .filter(|name| !old.contains_key(*name))
+            .count()
+            != 1
+        {
+            continue;
+        }
+        for (name, lock) in &current {
+            if !old.contains_key(name) || current.values().filter(|l| *l == lock).count() != 1 {
+                continue;
+            }
+            let guard = fs::File::open(lock)?;
+            if guard.try_lock().is_ok() {
+                fs::remove_dir_all(root.join(&unit).join(name))?;
+                fs::remove_file(lock)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn save(
+    txn: &WarmTxn<'_>,
+    compile: &Action,
+    cwd: &Path,
+    linked: bool,
+    prior: Option<&Sessions>,
+) -> io::Result<()> {
     let slot = txn.warm_dir();
     fs::create_dir(&slot)?;
     for dir in ["target", "target/debug", INCREMENTAL] {
@@ -117,6 +210,11 @@ fn save(txn: &WarmTxn<'_>, compile: &Action, cwd: &Path, linked: bool) -> io::Re
     }
     let inc = slot.join("incremental");
     fs::rename(cwd.join(INCREMENTAL), &inc)?;
+    // Only prune the private copy after a successful compilation. Unknown
+    // layouts retain all sessions. Prune before detaching hard links.
+    if let Some(prior) = prior {
+        let _ = trim_sessions(&inc, prior);
+    }
     detach_objects(&inc, 0)?;
     let mut entries = BTreeMap::new();
     if linked && warm::copy_private(&cwd.join("target"), &slot.join("target")).is_ok() {
@@ -134,7 +232,11 @@ fn save(txn: &WarmTxn<'_>, compile: &Action, cwd: &Path, linked: bool) -> io::Re
         fs::remove_dir_all(slot.join("target"))?;
     }
     let revision = action_digest(compile);
-    entries.insert(PathBuf::from("target"), stamp(&slot, compile, revision)?);
+    let (inventory, _) = WarmManifest::private_inventory(&slot)?;
+    let mut hash = stamp(compile, revision);
+    hash.update(inventory.as_bytes());
+    entries.insert(PathBuf::from("target"), hash.finalize());
+    entries.insert(PathBuf::from("target/debug"), inventory);
     entries.insert(PathBuf::from(INCREMENTAL), revision);
     txn.commit(&WarmManifest::record(compile.name(), cwd, &entries)?)
 }
@@ -152,7 +254,18 @@ pub(crate) fn run(
     let clean = match &previous {
         Ok(Recovered::Clean(old)) => old.entry(Path::new(INCREMENTAL)).and_then(|revision| {
             let expected = old.entry(Path::new("target"))?;
-            let actual = stamp(&slot, compile, revision.digest).ok()?;
+            let mut hash = stamp(compile, revision.digest);
+            if let Some(inventory) = old.entry(Path::new("target/debug")) {
+                let (actual, _) = WarmManifest::private_inventory(&slot).ok()?;
+                if inventory.digest != actual {
+                    return None;
+                }
+                hash.update(actual.as_bytes());
+            } else {
+                // Legacy checkpoints predate separate retention fingerprints.
+                WarmManifest::hash_tree(&slot, &mut hash).ok()?;
+            }
+            let actual = hash.finalize();
             (actual == expected.digest).then_some((old, revision.digest))
         }),
         _ => None,
@@ -168,16 +281,27 @@ pub(crate) fn run(
             fs::remove_dir_all(cwd.join("target"))?;
         }
     }
-    if txn.begin().is_err() {
-        return Ok((execute(test)?, "checkpoint skipped"));
-    }
+    // A broken edit must not poison a previous successful compilation.
+    // Clone into the fresh sandbox when cheap. Otherwise consume the old
+    // checkpoint transactionally, without copying hundreds of MiB.
+    let mut consumed = false;
     if clean.is_some() {
+        let dest = cwd.join(INCREMENTAL);
         fs::create_dir_all(cwd.join("target/debug"))?;
-        fs::rename(slot.join("incremental"), cwd.join(INCREMENTAL))?;
+        let source = slot.join("incremental");
+        if warm::clone_private(&source, &dest).is_err() {
+            if dest.symlink_metadata().is_ok() {
+                fs::remove_dir_all(&dest)?;
+            }
+            if txn.begin().is_err() {
+                return Ok((execute(test)?, "checkpoint skipped"));
+            }
+            fs::rename(source, dest)?;
+            consumed = true;
+        }
     }
-    if slot.symlink_metadata().is_ok() {
-        fs::remove_dir_all(&slot)?;
-    }
+    let inc = cwd.join(INCREMENTAL);
+    let prior = clean.and_then(|_| sessions(&inc).ok());
     let output = execute(compile)?;
     let status = if clean.is_some() {
         "incremental"
@@ -191,7 +315,9 @@ pub(crate) fn run(
         test.command().iter().any(|arg| arg == "--") && guard.store().cas().supports_sharing(cwd);
     // Failure to checkpoint is a missed optimization. The original compiled
     // outputs are still in place and no test output is ever saved.
-    let saved = save(txn, compile, cwd, linked).is_ok();
+    let saved = (consumed || txn.begin().is_ok())
+        && (!slot.try_exists().unwrap_or(true) || fs::remove_dir_all(&slot).is_ok())
+        && save(txn, compile, cwd, linked, prior.as_ref()).is_ok();
     Ok((
         execute(test)?,
         if saved { status } else { "checkpoint skipped" },
@@ -230,6 +356,45 @@ mod tests {
     }
 
     #[test]
+    fn prune_only_superseded_unlocked_sessions_after_success() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let create = |unit: &str, n: u32| {
+            let prefix = format!("s-{n:010}-0000000");
+            let dir = root.join(unit).join(format!("{prefix}-{}", "a".repeat(25)));
+            fs::create_dir_all(&dir).unwrap();
+            for name in ["dep-graph.bin", "work-products.bin"] {
+                fs::write(dir.join(name), b"ok").unwrap();
+            }
+            let lock = root.join(unit).join(format!("{prefix}.lock"));
+            fs::write(&lock, []).unwrap();
+            (dir, lock)
+        };
+        let (old, lock) = create("edited", 3);
+        let (unchanged, _) = create("unchanged", 3);
+        let (busy, busy_lock) = create("edited", 4);
+        let guard = fs::File::open(busy_lock).unwrap();
+        guard.try_lock().unwrap();
+        let (ambiguous, _) = create("ambiguous", 1);
+        let unknown = root.join("edited/s-unknown");
+        fs::create_dir(&unknown).unwrap();
+        std::os::unix::fs::symlink(
+            &unchanged,
+            root.join("edited/s-0000000005-0000000-aaaaaaaaaaaaaaaaaaaaaaaaa"),
+        )
+        .unwrap();
+        let prior = sessions(root).unwrap();
+        let (new, _) = create("edited", 1);
+        create("ambiguous", 2);
+        create("ambiguous", 3);
+        trim_sessions(root, &prior).unwrap();
+        assert!(!old.exists() && !lock.exists());
+        for keep in [new, unchanged, busy, ambiguous, unknown] {
+            assert!(keep.is_dir(), "{}", keep.display());
+        }
+    }
+
+    #[test]
     fn case_reuse_is_private_and_edits_restore_only_compiler_state() {
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::open(tmp.path().join("store")).unwrap();
@@ -255,7 +420,7 @@ mod tests {
         fs::write(&state, "data").unwrap();
         fs::write(&linked, "original").unwrap();
         fs::hard_link(&state, target.join("object")).unwrap();
-        save(&txn, &compile, &cwd, true).unwrap();
+        save(&txn, &compile, &cwd, true, None).unwrap();
         fs::write(target.join("object"), "test wrote here").unwrap();
         assert_eq!(fs::read(&saved).unwrap(), b"data");
         let exercise = |test: Action, expected: &str, fail_compile: bool| {
@@ -269,7 +434,10 @@ mod tests {
                     assert_eq!(state.exists(), expected == "incremental");
                     assert!(!linked.exists());
                     fs::create_dir_all(state.parent().unwrap()).unwrap();
-                    fs::write(&state, "data").unwrap();
+                    if state.exists() {
+                        assert_eq!(fs::read(&state).unwrap(), b"data");
+                    }
+                    fs::write(&state, if fail_compile { "bad data" } else { "data" }).unwrap();
                     fs::write(&linked, "original").unwrap();
                 } else {
                     assert!(!state.exists());
@@ -300,6 +468,14 @@ mod tests {
         fs::write(&saved, "drift").unwrap();
         exercise(selection("new", "repin", "b"), "cold", false);
         exercise(selection("broken", "repin", "a"), "incremental", true);
-        exercise(selection("fixed", "repin", "a"), "cold", false);
+        let recovery = if cow_core::probe_cow_support(tmp.path(), tmp.path()).unwrap()
+            == cow_core::CloneKind::Cloned
+        {
+            assert_eq!(fs::read(&saved).unwrap(), b"data");
+            "incremental"
+        } else {
+            "cold"
+        };
+        exercise(selection("fixed", "repin", "a"), recovery, false);
     }
 }

@@ -87,6 +87,15 @@ impl SourcePathRecorder {
     }
 }
 
+/// Per-invocation Cargo test preferences. Absent values preserve the
+/// historical BUILD attributes. Resolved behavior enters the action spec.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CargoTestOptions {
+    pub incremental_tests: Option<bool>,
+    pub reuse_vendor: Option<bool>,
+    pub seed_test_target: Option<bool>,
+}
+
 /// Everything a rule may see while analyzing one configured target.
 ///
 /// Capabilities are present **by construction** — the analyzer wires the full set, so a
@@ -125,6 +134,7 @@ pub struct RuleContext<'a> {
     /// `ANNEAL_HOST_TOOLCHAINS=1`). Host-probed toolchains are structurally
     /// capped at `CacheTier::Local` and forbidden under `--require-enforced`.
     host_toolchains: bool,
+    pub(crate) cargo_tests: CargoTestOptions,
 }
 
 impl<'a> RuleContext<'a> {
@@ -159,8 +169,14 @@ impl<'a> RuleContext<'a> {
             state_registry,
             executor: None,
             materialized,
+            cargo_tests: Default::default(),
             host_toolchains: false,
         }
+    }
+
+    pub fn with_cargo_tests(mut self, options: CargoTestOptions) -> Self {
+        self.cargo_tests = options;
+        self
     }
 
     /// Enable explicit opt-in host-probed toolchain discovery for this analysis run.

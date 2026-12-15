@@ -30,61 +30,41 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
+#[cfg(test)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use anneal_cas::Cas;
-use anneal_core::{Digest, DigestHasher};
+use anneal_core::Digest;
 use anneal_store::WarmManifest;
-
-/// Check a private tree for drift. Reject links and unsupported entries.
-pub(crate) fn inventory(path: &Path, hash: &mut DigestHasher, depth: usize) -> io::Result<()> {
-    let m = fs::symlink_metadata(path)?;
-    if depth > 128 || !(m.is_dir() || (depth != 0 && m.is_file() && m.nlink() == 1)) {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    for field in [
-        m.dev(),
-        m.ino(),
-        m.mode() as u64,
-        m.size(),
-        m.mtime() as u64,
-        m.mtime_nsec() as u64,
-    ] {
-        hash.update(&field.to_le_bytes());
-    }
-    // Renaming the top-level directory changes only its own ctime.
-    if depth != 0 {
-        hash.update(&m.ctime().to_le_bytes());
-        hash.update(&m.ctime_nsec().to_le_bytes());
-    }
-    if m.is_dir() {
-        let mut names = fs::read_dir(path)?
-            .map(|e| e.map(|e| e.file_name()))
-            .collect::<io::Result<Vec<_>>>()?;
-        names.sort_unstable();
-        hash.update(&(names.len() as u64).to_le_bytes());
-        for name in names {
-            hash.update(name.as_encoded_bytes());
-            hash.update(&[0]);
-            inventory(&path.join(name), hash, depth + 1)?;
-        }
-    }
-    Ok(())
-}
 
 /// Copy a Cargo target without sharing writable inodes or following links.
 /// Preserve fingerprint mtimes even on filesystems without reflinks.
 pub(crate) fn copy_private(source: &Path, dest: &Path) -> io::Result<()> {
+    copy_tree(source, dest, true)
+}
+
+/// Preserve the last successful checkpoint only when every file can be
+/// cloned. Falling back to copying a large rustc query graph is too costly.
+pub(crate) fn clone_private(source: &Path, dest: &Path) -> io::Result<()> {
+    copy_tree(source, dest, false)
+}
+
+fn copy_tree(source: &Path, dest: &Path, allow_copy: bool) -> io::Result<()> {
     let meta = fs::symlink_metadata(source)?;
     if meta.is_dir() {
         fs::create_dir(dest)?;
         for entry in fs::read_dir(source)? {
             let entry = entry?;
-            copy_private(&entry.path(), &dest.join(entry.file_name()))?;
+            copy_tree(&entry.path(), &dest.join(entry.file_name()), allow_copy)?;
         }
     } else if meta.is_file() {
-        fs::copy(source, dest)?;
+        if allow_copy {
+            fs::copy(source, dest)?;
+        } else {
+            cow_core::transfer(source, dest, false)?;
+            fs::set_permissions(dest, meta.permissions())?;
+        }
     } else {
         return Err(io::Error::other("unsupported Cargo target entry"));
     }

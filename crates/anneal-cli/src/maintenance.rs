@@ -6,27 +6,23 @@ use anneal_store::{MaintenancePolicy, Store};
 
 use crate::cache::parse_byte_size;
 
+const TEST_MAX_BYTES: &str = "ANNEAL_AUTO_GC_TEST_MAX_BYTES";
 const MAX_BYTES: &str = "ANNEAL_AUTO_GC_MAX_BYTES";
 const MAX_AGE: &str = "ANNEAL_AUTO_GC_MAX_AGE_DAYS";
 const WARM_AGE: &str = "ANNEAL_AUTO_GC_WARM_MAX_AGE_DAYS";
 
-pub fn maybe_maintain(store: &Store) {
-    let policy = parse_policy(|name| match std::env::var(name) {
-        Ok(value) => Ok(Some(value)),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(_) => Err(format!("{name} must be valid UTF-8")),
-    });
+pub fn maybe_maintain(store: &Store, policy: &Result<MaintenancePolicy, String>) {
     match policy {
         Err(err) => eprintln!("warning: skipping automatic cache maintenance: {err}"),
         Ok(policy) => {
-            if let Err(err) = store.try_maintain(&policy) {
+            if let Err(err) = store.try_maintain(policy) {
                 eprintln!("warning: automatic cache maintenance failed: {err}");
             }
         }
     }
 }
 
-fn parse_policy(
+pub fn parse_policy(
     env: impl Fn(&str) -> Result<Option<String>, String>,
 ) -> Result<MaintenancePolicy, String> {
     let age = |name: &str| {
@@ -43,17 +39,20 @@ fn parse_policy(
             })
             .transpose()
     };
-    let max_bytes = env(MAX_BYTES)?
-        .map(|value| {
-            let bytes = parse_byte_size(&value).map_err(|e| format!("{MAX_BYTES}: {e}"))?;
-            if bytes == 0 {
-                return Err(format!("{MAX_BYTES} must be positive"));
-            }
-            Ok(bytes)
-        })
-        .transpose()?;
+    let size = |name| {
+        env(name)?
+            .map(|value| {
+                let bytes = parse_byte_size(&value).map_err(|e| format!("{name}: {e}"))?;
+                if bytes == 0 {
+                    return Err(format!("{name} must be positive"));
+                }
+                Ok(bytes)
+            })
+            .transpose()
+    };
     Ok(MaintenancePolicy {
-        max_bytes,
+        max_bytes: size(MAX_BYTES)?,
+        test_max_bytes: size(TEST_MAX_BYTES)?,
         max_age: age(MAX_AGE)?,
         warm_max_age: age(WARM_AGE)?,
     })
@@ -86,6 +85,7 @@ mod tests {
     fn invalid_limit_disables_the_entire_pass() {
         for (name, invalid) in [
             (MAX_BYTES, "0"),
+            (TEST_MAX_BYTES, "0"),
             (MAX_BYTES, "1GBB"),
             (MAX_AGE, "0"),
             (WARM_AGE, "-2"),

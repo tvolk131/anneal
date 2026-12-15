@@ -55,6 +55,8 @@ pub struct ConfigArgs {
         conflicts_with = "exec_mode"
     )]
     pub incremental_targets: Vec<String>,
+    #[command(flatten)]
+    pub preferences: crate::settings::Flags,
     /// Max actions to run concurrently. Defaults to the machine's parallelism.
     /// Scheduling-only — it never affects cache keys or results.
     #[arg(long, global = true, value_name = "N")]
@@ -104,6 +106,8 @@ pub struct ConfigArgs {
 pub struct ExecOptions {
     pub test: crate::test_options::TestOptions,
     pub auto_maintenance: bool,
+    pub maintenance: Result<anneal_store::MaintenancePolicy, String>,
+    pub cargo_tests: anneal_rules::CargoTestOptions,
     pub machine_jobs: Option<std::num::NonZeroUsize>,
     pub json: bool,
     pub explain: bool,
@@ -118,7 +122,10 @@ pub struct ExecOptions {
     pub remote_cache: Option<RemoteCacheConfig>,
 }
 
-pub fn build_exec_options(args: &ConfigArgs) -> Result<ExecOptions, String> {
+pub fn build_exec_options(
+    args: &ConfigArgs,
+    settings: &crate::settings::Resolved,
+) -> Result<ExecOptions, String> {
     if args.verify_macro_inputs
         && args.exec_mode.as_deref().map(parse_exec_mode).transpose()? == Some(ExecMode::Hermetic)
     {
@@ -173,24 +180,16 @@ pub fn build_exec_options(args: &ConfigArgs) -> Result<ExecOptions, String> {
         }
         None => None,
     };
-    let machine_jobs = match args.machine_jobs {
-        Some(n) => Some(n),
-        None => std::env::var_os("ANNEAL_MACHINE_JOBS")
-            .map(|s| {
-                s.to_string_lossy()
-                    .parse()
-                    .map_err(|_| "ANNEAL_MACHINE_JOBS must be a positive integer")
-            })
-            .transpose()?,
-    };
     Ok(ExecOptions {
         test: Default::default(),
         auto_maintenance: true,
-        machine_jobs,
+        machine_jobs: settings.machine_jobs(),
+        cargo_tests: settings.cargo_tests(),
+        maintenance: settings.maintenance(),
         json: false,
         explain: false,
         verify_macro_inputs,
-        jobs: args.jobs,
+        jobs: settings.jobs(),
         require_enforced: args.require_enforced,
         auto_cone: args.exec_mode.is_none()
             && (!args.verify_macro_inputs || !args.incremental_targets.is_empty()),

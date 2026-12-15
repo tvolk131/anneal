@@ -5,6 +5,7 @@ edition.workspace = true
 description = "Execution kernel: scheduler, sandbox, materializer, warm reuse, fixed-output fetch, and the Executor interface."
 
 [dependencies]
+cow-core.workspace = true
 anneal-core = { path = "../anneal-core" }
 anneal-action = { path = "../anneal-action" }
 anneal-cas = { path = "../anneal-cas" }

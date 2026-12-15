@@ -117,7 +117,7 @@ pub(crate) fn signature(action: &Action, dir: &Path) -> io::Result<Digest> {
         hash.update(digest.as_bytes());
     }
     hash.update(b"\0inventory\0");
-    crate::warm::inventory(dir, &mut hash, 0)?;
+    anneal_store::WarmManifest::hash_tree(dir, &mut hash)?;
     Ok(hash.finalize())
 }
 

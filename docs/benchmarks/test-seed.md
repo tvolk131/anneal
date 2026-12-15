@@ -41,10 +41,49 @@ After refining checkpoint validation and handling hard links, a further
 edit intentionally broke the original assertion. The test failed, then
 the fixed edit passed in 11.37 s and another case ran in 2.03 s.
 
-The final checkpoint occupied about 763 MiB of incremental files and
+The original checkpoint occupied about 763 MiB of incremental files and
 109 MiB of linked target files as reported by `du`, in addition to the
 vendor tree. Shared blocks can make the physical cost smaller. Measure
 your own edit loop before enabling this for many binaries or worktrees.
+
+### Recovering from compilation errors
+
+Run the portable fixture with a syntax error immediately before each timed fix.
+
+```sh
+nix develop --command python3 scripts/bench-test-seed.py target/debug/anneal --incremental --recover --rounds 2
+```
+
+The script uses checkout settings and isolates the personal config directory.
+It checks for the expected compiler diagnostic, then measures the passing edit
+and case switch. The failure itself is outside the timer.
+
+On the same large macOS workspace we compared `ec38ee1` with private clone
+recovery and pruning. Both versions used incremental tests. Every edit changed
+the return value and assertion to a new integer to avoid action cache hits.
+Each passing run reused 1,456 dependency actions.
+
+| Measurement | Previous | With recovery and pruning |
+| --- | ---: | ---: |
+| First corrected edit after syntax error | 31.18 s | 10.17 s |
+| Second corrected edit after syntax error | 39.56 s | 13.88 s |
+| Median ordinary edit, 3 alternating pairs | 11.94 s | 11.74 s |
+| Saved rustc state after an ordinary edit | 763 MiB | 385 MiB |
+| Linked target | 109 MiB | 109 MiB |
+
+The corrected edits changed from cold to incremental. Ordinary edits ranged
+from 10.23 to 12.28 seconds before and 9.35 to 12.68 seconds after, so there
+is no clear speed change for successful edits. These are small samples under
+variable load, including overlapping validation in the second recovery pair.
+The disk rows are `du` estimates excluding vendor trees. They do not measure
+physical APFS savings. Recovery depends on private file cloning. Session
+pruning can also work without it.
+
+After adding the independent retention inventory, an upgrade check using
+an existing checkpoint while both platform suites ran took 21.68 seconds
+to recover. A second recovery took 11.94 seconds, followed by an ordinary
+edit at 11.54 seconds and a linked case switch at 2.05 seconds. These were
+unpaired verification runs and are excluded from the table.
 
 ## Source edits on macOS
 

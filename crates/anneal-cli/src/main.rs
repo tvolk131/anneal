@@ -15,9 +15,11 @@ mod pipeline;
 mod plan;
 mod query;
 mod serve;
+mod settings;
 mod shard;
 mod test_options;
 mod toolchain_cmd;
+mod tuning;
 
 use std::path::PathBuf;
 
@@ -37,6 +39,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Inspect developer and workspace settings without opening the store.
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
     /// Build a target: analyze it and run its action graph.
     Build {
         /// The target label, e.g. `//app:app`.
@@ -219,6 +226,17 @@ enum ToolchainCommand {
 }
 
 #[derive(Subcommand)]
+enum ConfigCommand {
+    /// Print effective performance preferences.
+    Show {
+        #[arg(long)]
+        explain: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum CacheCommand {
     /// Show counts and byte sizes of CAS blobs, action entries, snapshots, and warm trees.
     Stats {
@@ -269,7 +287,10 @@ enum CacheCommand {
 impl Command {
     fn json(&self) -> bool {
         match self {
-            Self::Build { json, .. }
+            Self::Config {
+                command: ConfigCommand::Show { json, .. },
+            }
+            | Self::Build { json, .. }
             | Self::Check { json, .. }
             | Self::Test { json, .. }
             | Self::Doctor { json, .. }
@@ -322,7 +343,22 @@ fn run(cli: Cli) -> Result<i32, String> {
         return explain::show(&root, target, *trust, *json);
     }
     let config = build_config(&cli.config)?;
-    let mut opts = build_exec_options(&cli.config)?;
+    let settings = match &cli.command {
+        Command::Config {
+            command: ConfigCommand::Show { explain, json },
+        } => {
+            return settings::resolve(&root, &cli.config, &config)?.show(*explain, *json);
+        }
+        Command::Build { .. }
+        | Command::Test { .. }
+        | Command::Check { .. }
+        | Command::Doctor { .. }
+        | Command::Run { .. }
+        | Command::Stage { .. }
+        | Command::Materialize { .. } => settings::resolve(&root, &cli.config, &config)?,
+        _ => settings::Resolved::default(),
+    };
+    let mut opts = build_exec_options(&cli.config, &settings)?;
     opts.json = cli.command.json();
     if let Command::Test { selection, .. } = &cli.command {
         opts.test = selection.clone();
@@ -342,7 +378,7 @@ fn run(cli: Cli) -> Result<i32, String> {
         }
         Command::Check { target, .. } => pipeline::check(&target, &config, &root, &opts),
         Command::Doctor { target, .. } => doctor::run(target.as_deref(), &root, &config, &opts),
-        Command::Plan { .. } | Command::Explain { .. } => {
+        Command::Config { .. } | Command::Plan { .. } | Command::Explain { .. } => {
             unreachable!("handled before loading execution options")
         }
         Command::Run { target, bin, args } => {

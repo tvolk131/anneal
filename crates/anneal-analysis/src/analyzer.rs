@@ -169,6 +169,7 @@ pub struct Analyzer<'a> {
     materialized: BTreeSet<PathBuf>,
     /// Explicit opt-in to host-probed toolchains (`--host-toolchains`).
     host_toolchains: bool,
+    cargo_tests: anneal_rules::CargoTestOptions,
 }
 
 impl<'a> Analyzer<'a> {
@@ -189,8 +190,14 @@ impl<'a> Analyzer<'a> {
             executor: None,
             cone: None,
             materialized: BTreeSet::new(),
+            cargo_tests: Default::default(),
             host_toolchains: false,
         }
+    }
+
+    pub fn with_cargo_tests(mut self, options: anneal_rules::CargoTestOptions) -> Self {
+        self.cargo_tests = options;
+        self
     }
 
     /// Enable explicit opt-in host-probed toolchain discovery (`--host-toolchains`).
@@ -373,6 +380,7 @@ impl<'a> Analyzer<'a> {
             &self.materialized,
         )
         .with_host_toolchains(self.host_toolchains)
+        .with_cargo_tests(self.cargo_tests)
         .with_requested_subtarget(requested_subtarget);
         let ctx = match self.executor {
             Some(executor) => ctx.with_executor(executor),

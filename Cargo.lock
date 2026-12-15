@@ -139,6 +139,7 @@ dependencies = [
  "anneal-core",
  "anneal-snapshot",
  "anneal-store",
+ "cow-core",
  "flate2",
  "libc",
  "serde_json",

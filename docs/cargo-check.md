@@ -91,10 +91,13 @@ and `--write-timings` sharding format stay unchanged.
 
 ## Incremental compilation for selected tests
 
-For a large Rust crate where you repeatedly edit and run one test binary, try
+For repeated edits to one test binary, try these [developer settings](settings.md)
+in `.anneal/config.toml` or `~/.config/anneal/config.toml`.
 
-```python
-cargo_workspace(name = "rust", incremental_tests = True, warm_tests = True)
+```toml
+[cargo]
+incremental_tests = true
+reuse_vendor = true
 ```
 
 Only `incremental_tests` is required. It applies to selected unit, binary and
@@ -107,8 +110,11 @@ On a miss Anneal creates a fresh sandbox at a stable path. It sets
 tests it moves rustc's incremental directory into private warm storage,
 separating any hard-linked objects. Cargo then runs the selected test in the
 same sandbox. Paths embedded by Cargo stay valid. Test writes never enter the
-checkpoint. Failed compilation leaves no reusable checkpoint. A failed test
-can still reuse a successful compilation on retry.
+checkpoint. A failed compilation never publishes partial state. When every
+rustc file can be privately cloned, the last good checkpoint survives a
+compiler error. Other filesystems move the state into the sandbox, so fixing a
+compiler error may require a cold compile. A failed test can still reuse a
+successful compilation on retry.
 
 Use `anneal test -v` to see which state was available on an executed test.
 
@@ -122,11 +128,15 @@ Use `anneal test -v` to see which state was available on an executed test.
 Case switching benefits most on clone-capable filesystems. When running
 `--case` there, Anneal also saves a private copy of the linked target.
 Changing even one source file rules out reuse of that linked copy. With
-`warm_tests`, macOS can reuse the vendor tree independently. On Linux the
+`reuse_vendor`, macOS can reuse the vendor tree independently. On Linux the
 selected compiler checkpoint takes precedence over importing a build target.
 
 This is a local development option. Each selected binary can keep one
-potentially large checkpoint per checkout, subject to [warm cleanup](retention.md).
+potentially large checkpoint per checkout. After a successful compile Anneal
+drops superseded rustc sessions when it recognizes a single new completed
+session for that crate. Ambiguous layouts remain intact. A personal
+[`cache.test_max_size` budget](retention.md) limits retained checkpoints across
+binaries in each checkout.
 Validation relies on reliable local file identities and change timestamps.
 Incremental outputs can differ byte-for-byte from clean compilations. The
 checkpoint stays local and Anneal caps the test verdict at the local cache
@@ -135,9 +145,15 @@ tier. Use hermetic tests for clean verification. See the
 
 ## Opting into reuse for tests
 
-```python
-cargo_workspace(name = "rust", warm_tests = True)
+In your [developer settings](settings.md) choose the behavior you need.
+
+```toml
+[cargo]
+reuse_vendor = true       # macOS
+seed_test_target = true   # Linux
 ```
+
+`warm_tests = true` sets both. Existing BUILD attributes remain supported.
 
 The default is off. This option applies to incremental Cargo test commands.
 Hermetic execution keeps its usual isolated inputs.

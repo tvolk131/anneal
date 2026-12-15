@@ -37,7 +37,7 @@ fn locked_exec(
 ) -> Result<(Store, anneal_store::WorkspaceGuard, LocalExecutor), String> {
     let store = open_workspace_store(root, opts.store_dir.as_deref())?;
     if opts.auto_maintenance {
-        crate::maintenance::maybe_maintain(&store);
+        crate::maintenance::maybe_maintain(&store, &opts.maintenance);
     }
     let guard = store
         .lock()
@@ -116,6 +116,7 @@ fn analyze_single(
     let analyzer = Analyzer::new(&graph, &registry, config, root, exec.cas())
         .with_executor(&exec)
         .with_materialized_paths(materialized)
+        .with_cargo_tests(opts.cargo_tests)
         .with_host_toolchains(opts.host_toolchains);
     let analyzer = if opts.auto_cone {
         match incremental_cone(root, &graph, &opts.incremental_targets)? {
@@ -261,6 +262,7 @@ fn build_pattern(
     let mut analyzer = Analyzer::new(&graph, &registry, config, root, exec.cas())
         .with_executor(&exec)
         .with_materialized_paths(materialized)
+        .with_cargo_tests(opts.cargo_tests)
         .with_host_toolchains(opts.host_toolchains);
     if opts.auto_cone {
         if let Some(cone) = incremental_cone(root, &graph, &opts.incremental_targets)? {
@@ -631,6 +633,7 @@ fn test_targets(
         let mut analyzer = Analyzer::new(graph, &registry, config, root, exec.cas())
             .with_executor(&exec)
             .with_materialized_paths(materialized.clone())
+            .with_cargo_tests(opts.cargo_tests)
             .with_host_toolchains(opts.host_toolchains);
         if opts.auto_cone {
             if let Some(cone) = incremental_cone(root, graph, &opts.incremental_targets)? {

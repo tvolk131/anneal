@@ -13,12 +13,26 @@ const BUILD_RS: &str = r#"fn main() {
     assert!(!p.join("pkg-marker").exists() && !p.parent().unwrap().join("target/test-marker").exists());
 }"#;
 
-fn run(root: &Path, args: &[&str], code: i32) -> Value {
-    let out = Command::new(env!("CARGO_BIN_EXE_anneal"))
+fn anneal(root: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_anneal"));
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(|k| {
+            k.starts_with("ANNEAL_")
+                && k != "ANNEAL_TOOLCHAIN_MANIFEST"
+                && k != "ANNEAL_RUSTC_WRAPPER"
+        }) {
+            command.env_remove(key);
+        }
+    }
+    command
         .current_dir(root)
         .env("ANNEAL_STORE_DIR", "local")
-        .env_remove("ANNEAL_REMOTE_CACHE")
-        .env_remove("ANNEAL_MACHINE_JOBS")
+        .env("XDG_CONFIG_HOME", root.join(".anneal/personal"));
+    command
+}
+
+fn run(root: &Path, args: &[&str], code: i32) -> Value {
+    let out = anneal(root)
         .args(args)
         .args(["--exec-mode", "incremental", "--json"])
         .output()
@@ -156,11 +170,7 @@ fn cli() {
     )
     .unwrap();
     let check = |mode: &str, opt: &str, expected: Option<&str>| {
-        let out = Command::new(env!("CARGO_BIN_EXE_anneal"))
-            .current_dir(root)
-            .env("ANNEAL_STORE_DIR", "local")
-            .env_remove("ANNEAL_REMOTE_CACHE")
-            .env_remove("ANNEAL_MACHINE_JOBS")
+        let out = anneal(root)
             .args([
                 "--exec-mode",
                 mode,
@@ -186,4 +196,84 @@ fn cli() {
     check("incremental", "debug", Some("incremental"));
     check("incremental", "release", None);
     check("hermetic", "debug", None);
+}
+
+#[test]
+fn local_preferences_override_legacy_attributes_and_partition_verdicts() {
+    let tmp = workspace();
+    let root = tmp.path();
+    let lib = root.join("pkg/src/lib.rs");
+    fs::write(
+        lib,
+        r#"#[test] fn mode() { assert_eq!(env!("CARGO_INCREMENTAL"), "1"); }"#,
+    )
+    .unwrap();
+    let test = ["test", SEL, "--case", "mode"];
+    pass(root, "mode");
+    let local = root.join(".anneal/config.toml");
+    fs::write(&local, "[cargo]\nincremental_tests=false\n").unwrap();
+    assert_eq!(test_row(&run(root, &test, 1))["cache"], "none");
+    fs::write(&local, "[cargo]\nincremental_tests=true\n").unwrap();
+    assert_eq!(test_row(&run(root, &test, 0))["cache"], "local");
+    fs::write(root.join("BUILD"), "cargo_workspace(name='ws')\n").unwrap();
+    pass(root, "mode");
+    fs::write(
+        root.join("anneal.toml"),
+        "[policy]\nallow_incremental_tests=false\n",
+    )
+    .unwrap();
+    run(
+        root,
+        &["test", SEL, "--case", "mode", "--incremental-tests", "true"],
+        1,
+    );
+}
+
+#[test]
+fn checkpoint_budget_drops_only_test_compiler_state() {
+    let tmp = workspace();
+    let root = tmp.path();
+    run(root, &["build", "//:ws"], 0);
+    pass(root, "clean");
+    let warm = root.join(".anneal/local/warm");
+    let slots = || {
+        fs::read_dir(&warm)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect::<Vec<_>>()
+    };
+    let test = slots()
+        .into_iter()
+        .find(|p| p.join("incremental").is_dir())
+        .unwrap();
+    let build = slots()
+        .into_iter()
+        .find(|p| p != &test && p.join("target").is_dir())
+        .unwrap();
+    // Make the checkpoint old enough even on hosts with a recency grace period.
+    let record = root
+        .join(".anneal/local/warm-meta")
+        .join(test.file_name().unwrap())
+        .join("inputs");
+    fs::File::open(record)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(172800))
+        .unwrap();
+    let again = run(
+        root,
+        &[
+            "test",
+            SEL,
+            "--case",
+            "clean",
+            "--auto-gc-test-max-bytes",
+            "1",
+        ],
+        0,
+    );
+    assert_eq!(test_row(&again)["cache"], "local");
+    assert!(!test.exists());
+    assert!(build.join("target").is_dir());
+    pass(root, "dirty");
+    assert!(test.join("incremental").is_dir());
 }

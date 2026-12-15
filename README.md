@@ -125,11 +125,15 @@ When several checkouts need the same crate at once, Anneal coordinates
 [downloads and extraction](docs/sandboxing.md#concurrent-package-downloads-and-extraction)
 and [compiler misses](docs/sandboxing.md#concurrent-compiler-misses).
 Each checkout keeps its own writable Cargo target. Use `anneal test -v` to
-see where time goes after an edit. [With `warm_tests = True`](docs/cargo-check.md#opting-into-reuse-for-tests),
+see where time goes after an edit. Try `anneal --performance-profile auto config show --explain`
+to inspect [developer settings](docs/settings.md) for this machine. Save
+preferences in `.anneal/config.toml` for this checkout or in
+`~/.config/anneal/config.toml` across projects.
+With [test reuse](docs/cargo-check.md#opting-into-reuse-for-tests),
 macOS tests can reuse a private read-only package tree and Linux tests can
 start from private copies of a matching Cargo target.
 For repeated edits to a selected Rust test binary, try
-[`incremental_tests = True`](docs/cargo-check.md#incremental-compilation-for-selected-tests).
+[`--incremental-tests true`](docs/cargo-check.md#incremental-compilation-for-selected-tests).
 It keeps rustc work between edits and can skip relinking when switching cases.
 The optional
 [`vendor_proc_macro_inputs` declaration](docs/sandboxing.md#procedural-macro-inputs)

@@ -1,16 +1,17 @@
 # Cache and warm tree retention
 
 Automatic cleanup is **off by default**. Set any of these environment variables
-for the build commands that should attempt cleanup. Unset all three to turn it
-off again. Choose limits that suit every project using the same store.
+or [personal preferences](settings.md#personal-retention) for builds that should
+attempt cleanup. Choose limits that suit every project using the same store.
 
 | Variable | Effect | Example |
 | --- | --- | --- |
 | `ANNEAL_AUTO_GC_MAX_BYTES` | Evict the oldest eligible actions and snapshots to reduce the cache to a target size. | `20GiB` |
 | `ANNEAL_AUTO_GC_MAX_AGE_DAYS` | Expire old action entries and snapshot slots. | `30` |
 | `ANNEAL_AUTO_GC_WARM_MAX_AGE_DAYS` | Remove old warm trees and commit records in the current worktree. | `7` |
+| `ANNEAL_AUTO_GC_TEST_MAX_BYTES` | Trim the oldest saved Cargo test compiler checkpoints in this checkout. | `8GiB` |
 
-For example, this invocation opts into all three limits.
+For example, this invocation opts into shared cache and local age limits.
 
 ```sh
 ANNEAL_AUTO_GC_MAX_BYTES=20GiB \
@@ -60,8 +61,15 @@ future times. Action cache hits refresh modification times at most once a day,
 so recency is approximate. Reusing a SHA-256 dependency archive by its digest
 also refreshes a retention entry, even when no download is needed. The
 archive itself keeps its original modification time.
-Snapshot slots use their last save time. Warm trees
-expire only when a warm age is configured.
+Snapshot slots use their last save time. The separate test checkpoint target uses the local warm
+schedule and counts file lengths including the commit record. It evicts
+oldest compilations first, even those saved today. Reusing a linked binary
+does not change its compilation time. The test budget leaves ordinary build
+state, vendor trees, other checkouts and the shared store alone. It skips
+modified or incomplete checkpoints and older checkpoints without an
+independent inventory. The next successful recompile records one. Builds
+can exceed the target between passes. A separate warm age limit still
+applies to all managed warm trees.
 
 ## Inspect or clean up manually
 

@@ -17,6 +17,12 @@ anneal check //:anneal
 anneal test '//:anneal[test:unit:anneal-core]'
 ```
 
+To persist that budget across worktrees, put `machine_jobs = 2` in the
+`[execution]` table of `~/.config/anneal/config.toml`. The [automatic profile](settings.md#automatic-profile)
+can estimate a starting point from CPU and memory limits. On a busy HDD,
+start with an explicit low limit because the profile cannot measure contention
+from other VMs.
+
 Use the same positive limit and same store path for all participating processes.
 `--machine-jobs N` overrides the environment for one command. The default
 is unlimited across worktrees. `--jobs N` still controls local action
