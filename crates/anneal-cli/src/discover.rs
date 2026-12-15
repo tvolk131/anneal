@@ -915,6 +915,9 @@ fn shell_arg(value: &str) -> String {
 fn print_describe(report: &DescribeReport) {
     if report.descriptions.is_empty() {
         println!("no targets found");
+        if report.subject.is_none() {
+            println!("Run `anneal init --dry-run` to preview starter BUILD targets without writing files.");
+        }
         return;
     }
     for (idx, desc) in report.descriptions.iter().enumerate() {

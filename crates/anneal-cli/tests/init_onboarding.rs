@@ -36,6 +36,34 @@ fn assert_ok(out: &Output, ctx: &str) -> String {
 }
 
 #[test]
+fn config_only_init_explains_missing_targets_and_preserves_existing_builds() {
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path();
+    fs::write(root.join("pyproject.toml"), "[project]\nname='demo'\n").unwrap();
+    fs::write(
+        root.join("uv.lock"),
+        "[[package]]\nname='dep'\nsource={registry='https://pypi.org/simple'}\n",
+    )
+    .unwrap();
+    let out = assert_ok(&anneal(root, &["describe"]), "empty workspace");
+    assert!(out.contains("anneal init --dry-run"), "{out}");
+    for args in [&["init", "--dry-run"][..], &["init"]] {
+        let out = assert_ok(&anneal(root, args), "config only");
+        assert!(out.contains("unsupported `registry` source"), "{out}");
+        assert!(out.contains("no new BUILD targets"), "{out}");
+        assert!(
+            out.contains("local wheels") && !out.contains("init ok"),
+            "{out}"
+        );
+        assert_eq!(root.join("anneal.toml").exists(), args.len() == 1);
+        assert!(!root.join("BUILD").exists());
+    }
+    fs::write(root.join("BUILD"), "filegroup(name='sources', srcs=[])").unwrap();
+    let out = assert_ok(&anneal(root, &["init"]), "existing build");
+    assert!(out.contains("anneal describe"), "{out}");
+}
+
+#[test]
 fn init_scaffolds_offline_python_workspace_and_runs_check_and_test() {
     let ws = tempfile::tempdir().unwrap();
     let py = ws.path().join("py");

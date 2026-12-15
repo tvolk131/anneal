@@ -37,7 +37,7 @@ const ACTION_IDENTITY_VERSION: &str = "anneal-action-v3";
 /// rules) bumps this and invalidates every derived entry. The string is
 /// historical — it began as the sandbox-backend version — and its value is
 /// pinned by the golden-digest test.
-pub const EXECUTION_CONTRACT_VERSION: &str = "anneal-sandbox-7";
+pub const EXECUTION_CONTRACT_VERSION: &str = "anneal-sandbox-8";
 
 /// The complete identity-relevant projection of an [`Action`]. Field-for-field
 /// documentation lives on [`Action`]; the rule here is *totality*: if a field
@@ -761,7 +761,7 @@ mod tests {
             .build();
         assert_eq!(
             action_digest(&action).to_hex(),
-            "41483008494766f0816defe3aa21b74b1cedab88ccc3118a73e9272cfb69c8fb"
+            "24dc4249f78b59538a1173003f719bde030647f82827e89b2975d5bc0696967b"
         );
     }
 

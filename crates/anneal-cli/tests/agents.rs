@@ -79,6 +79,40 @@ fn package(root: &Path) {
 }
 
 #[test]
+fn cargo_reads_staged_config_without_discovering_host_parents() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("project");
+    fs::create_dir_all(root.join(".cargo")).unwrap();
+    package(&root);
+    fs::create_dir(root.join(".git")).unwrap();
+    fs::create_dir(tmp.path().join(".cargo")).unwrap();
+    fs::write(tmp.path().join(".cargo/config"), "[invalid").unwrap();
+    fs::write(
+        root.join(".cargo/config.toml"),
+        "[env]\nANNEAL_FIXTURE = 'staged'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"#[test] fn config() {
+            assert_eq!(env!("ANNEAL_FIXTURE"), "staged");
+            let cwd = std::env::current_dir().unwrap();
+            assert!(!cwd.ancestors().any(|p| p.join(".git").exists()));
+        }"#,
+    )
+    .unwrap();
+    let report = json(
+        cli(&root, &["test", "//:x[test:unit:x]"]).output().unwrap(),
+        0,
+    );
+    assert!(report["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["cases"]["total"] == 1));
+}
+
+#[test]
 fn doctor_check_and_diagnostics_for_standalone_cargo_package() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

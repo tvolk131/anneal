@@ -4,6 +4,8 @@ Ten fresh Gemini 4 Neon sessions completed five paired tasks. Both groups
 finished all five tasks. The clearest gains were in the evidence agents could
 collect directly, especially for the release archive and inherited Python
 project. The trials do not show a general productivity or speed improvement.
+A [follow-up study](agent-adoption.md) let agents choose their tools in
+existing repositories without Anneal configuration.
 
 ## Method
 

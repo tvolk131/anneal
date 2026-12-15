@@ -10,6 +10,11 @@ Preview what `anneal init` plans to create before writing anything:
 anneal init --dry-run
 ```
 
+If the preview reports no new BUILD targets, check the detection notes.
+`anneal.toml` alone defines no targets. Run `anneal describe` to see
+existing targets or `anneal rules` for help writing a BUILD file.
+[First-use trials](benchmarks/agent-adoption.md) cover ripgrep, Click and Vue.
+
 Write the starter files and validate the workspace:
 
 ```sh
@@ -35,6 +40,12 @@ A directory with a valid `Cargo.toml` receives `cargo_workspace(name = "<name>")
 `cargo_workspace` runs Cargo with `--offline --locked`. If `Cargo.lock` (and `vendor/`) is missing, `anneal init` still scaffolds the target and prints a note to run `cargo generate-lockfile` before `anneal check` or `anneal build`. If `Cargo.lock` contains Git dependencies without `vendor/`, `anneal init` points to [pinned Git archives](cargo-git.md). See [Cargo check and test selection](cargo-check.md) for daily commands.
 
 ### pnpm workspaces (`pnpm_workspace`)
+
+For a project with an exact `packageManager` pin, run `anneal doctor TARGET`
+with the proposed label after initialization. It warns about a version mismatch
+when the selected pnpm installation exposes standard package metadata. A
+launcher such as Corepack can hide the installed version. Use a Node toolchain
+that supplies the requested pnpm version because the install runs offline.
 
 A directory with both `package.json` and `pnpm-lock.yaml` (and not inside an ancestor pnpm workspace) receives a `pnpm_workspace` target.
 

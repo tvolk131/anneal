@@ -385,19 +385,23 @@ fn macos_profile(action: &Action, spec: &SandboxSpec) -> io::Result<String> {
             sbpl_string(&vendor)
         ));
     }
-    // Cargo searches the parents of a standalone package for a workspace.
-    // With a local store the real checkout is an ancestor of the staged tree.
-    // Hide those host manifests even from stat, as in Linux's mount namespace.
+    // A local store puts the sandbox under the checkout. Tools that walk
+    // ancestors must not discover the host Git repository or Cargo config
+    // through the general metadata allowance. Keep staged paths visible.
+    let root = std::fs::canonicalize(spec.root).unwrap_or_else(|_| spec.root.to_owned());
+    let mut markers = vec![".git"];
     if action.toolchains().contains_key("rust") {
-        let root = std::fs::canonicalize(spec.root).unwrap_or_else(|_| spec.root.to_owned());
-        profile.push_str("(deny file-read-metadata (with errno ENOENT)");
-        for parent in root.ancestors().skip(1) {
+        markers.extend(["Cargo.toml", ".cargo/config", ".cargo/config.toml"]);
+    }
+    profile.push_str("(deny file-read-metadata (with errno ENOENT)");
+    for parent in root.ancestors().skip(1) {
+        for name in &markers {
             profile.push_str(" (literal ");
-            profile.push_str(&sbpl_string(&parent.join("Cargo.toml")));
+            profile.push_str(&sbpl_string(&parent.join(name)));
             profile.push(')');
         }
-        profile.push_str(")\n");
     }
+    profile.push_str(")\n");
     Ok(profile)
 }
 

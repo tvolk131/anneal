@@ -194,7 +194,7 @@ fn immediate_child_dirs(root: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-fn parse_exact_semver(raw: &str) -> Option<String> {
+pub(crate) fn parse_exact_semver(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     let ver = trimmed.strip_prefix("==").unwrap_or(trimmed).trim();
     let mut parts = ver.split('.');
@@ -243,6 +243,7 @@ pub fn run(root: &Path, dry_run: bool, pin_toolchains: bool) -> Result<i32, Stri
     let mut pnpm_roots: Vec<PathBuf> = Vec::new();
     let mut python_roots: Vec<PathBuf> = Vec::new();
     let mut emitted_python = false;
+    let mut existing_build = false;
 
     for rel in candidate_dirs {
         let dir = if rel.as_os_str().is_empty() {
@@ -255,6 +256,7 @@ pub fn run(root: &Path, dry_run: bool, pin_toolchains: bool) -> Result<i32, Stri
         } else {
             rel.join("BUILD")
         };
+        existing_build |= is_regular_file(&dir.join("BUILD"));
         let mut stanzas = Vec::new();
         let mut used_names = BTreeSet::new();
 
@@ -339,6 +341,7 @@ pub fn run(root: &Path, dry_run: bool, pin_toolchains: bool) -> Result<i32, Stri
     // Always offer a starter `anneal.toml` at workspace root.
     planned.insert(PathBuf::from("anneal.toml"), starter_anneal_toml());
 
+    let mut creates_build = false;
     let mut created = 0usize;
     let mut skipped = 0usize;
     for (rel, content) in &planned {
@@ -350,6 +353,7 @@ pub fn run(root: &Path, dry_run: bool, pin_toolchains: bool) -> Result<i32, Stri
             skipped += 1;
             continue;
         }
+        creates_build |= rel.ends_with("BUILD");
         if dry_run {
             println!("  would create  {}", rel.display());
             for line in content.lines() {
@@ -421,7 +425,17 @@ pub fn run(root: &Path, dry_run: bool, pin_toolchains: bool) -> Result<i32, Stri
     }
 
     println!("Use anneal rules RULE --examples for BUILD syntax and anneal config paths for local settings.");
-    if dry_run {
+    if !creates_build {
+        let mode = if dry_run { "init (dry-run)" } else { "init" };
+        println!("{mode} — no new BUILD targets. anneal.toml alone defines no targets.");
+        if existing_build {
+            println!("Run `anneal describe` to see targets in existing BUILD files.");
+        } else {
+            println!(
+                "Review the notes above or use `anneal rules` to define a BUILD target manually."
+            );
+        }
+    } else if dry_run {
         println!(
             "init (dry-run): would create {created} file(s), skipped {skipped} existing file(s)"
         );
@@ -1106,7 +1120,7 @@ fn inspect_python_dir(dir: &Path, rel: &Path, notes: &mut Vec<String>) -> Option
                 .map(String::as_str)
                 .unwrap_or("unknown");
             notes.push(format!(
-                "skipped python_workspace in `{loc}`: uv.lock package `{pkg_name}` uses unsupported `{unsupported_kind}` source (python_workspace runs offline with UV_OFFLINE=1 / UV_NO_INDEX=1 / --no-build; see anneal rules python_workspace --examples)"
+                "skipped python_workspace in `{loc}`: uv.lock package `{pkg_name}` uses unsupported `{unsupported_kind}` source. Keep using the project’s own test runner or lock dependencies as local wheels for offline builds (see anneal rules python_workspace --examples)"
             ));
             return None;
         }
