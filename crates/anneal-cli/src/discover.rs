@@ -81,6 +81,8 @@ struct GeneratedRoute {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct DescribeReport {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    native: Vec<crate::native::Project>,
     version: u32,
     ok: bool,
     command: &'static str,
@@ -183,6 +185,8 @@ struct TestRecommendation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct TestsForReport {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    native: Vec<crate::native::Project>,
     version: u32,
     ok: bool,
     command: &'static str,
@@ -285,6 +289,11 @@ fn build_describe(root: &Path, subject: Option<&str>) -> Result<DescribeReport, 
     }
 
     Ok(DescribeReport {
+        native: if subject.is_none() && graph.is_empty() {
+            crate::native::discover(root, &[])
+        } else {
+            Vec::new()
+        },
         version: 1,
         ok: true,
         command: "describe",
@@ -546,6 +555,11 @@ fn build_tests_for(root: &Path, raw_path: &str) -> Result<TestsForReport, String
     let tests: Vec<TestRecommendation> = candidates.into_iter().map(|(_, _, rec)| rec).collect();
 
     Ok(TestsForReport {
+        native: if graph.is_empty() {
+            crate::native::discover(root, &[rel_path])
+        } else {
+            Vec::new()
+        },
         version: 1,
         ok: true,
         command: "tests-for",
@@ -913,6 +927,11 @@ fn shell_arg(value: &str) -> String {
 }
 
 fn print_describe(report: &DescribeReport) {
+    if !report.native.is_empty() {
+        crate::native::print(&report.native);
+        println!("Use `anneal plan` for Git changes or `anneal tests-for PATH` for one file.");
+        return;
+    }
     if report.descriptions.is_empty() {
         println!("no targets found");
         if report.subject.is_none() {
@@ -1040,6 +1059,11 @@ fn print_owners(report: &OwnersReport) {
 }
 
 fn print_tests_for(report: &TestsForReport) {
+    if !report.native.is_empty() {
+        println!("tests-for {}", report.path);
+        crate::native::print(&report.native);
+        return;
+    }
     if report.workspace_wide {
         println!(
             "tests-for {} (unowned; workspace-wide fallback)",

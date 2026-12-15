@@ -2,6 +2,60 @@
 
 `anneal init` scans an existing repository (the workspace root and subdirectories up to depth 2) and scaffolds starter `BUILD` files and `anneal.toml` without overwriting existing files.
 
+## Before you add BUILD files
+
+From the project root, try these read-only commands with the project's
+usual development environment active.
+
+```sh
+anneal describe
+anneal tests-for src/lib.rs
+anneal plan
+anneal plan --json
+```
+
+If the workspace has no declared targets, Anneal looks for Cargo, Python
+and JavaScript manifests using the same directory boundaries as `init`.
+It suggests commands to run yourself. Review scripts and use the project's
+normal dependency setup. Running a suggested command directly uses your
+shell environment and the native tool's own caches. It creates no Anneal
+verification record.
+
+`describe` gives an overview. `tests-for` takes a workspace-relative file
+even in a clean checkout. `plan` uses Git changes and also gives an overview
+when the tree is clean. A focused command is a starting point. Run the
+broader suite before relying on the result. Unsupported managed setups can
+still have useful native tests, including pytest in a project with a
+registry-backed uv lockfile.
+
+## Adopt one directory
+
+For an eligible project, review the proposed BUILD declarations before
+opting into sandboxed execution. For example, for a Cargo project under
+`api` with package name `service`, run the following from the repository root.
+
+```sh
+anneal init --dry-run --only api
+anneal init --only api
+anneal doctor //api:service
+anneal verify //api:service
+```
+
+`--only DIR` selects one detected directory, including all starter rules
+sharing its BUILD file. Use `.` for the root. This can create the root
+`anneal.toml` and the selected BUILD file. It leaves sibling directories
+alone and rejects nested workspace members without a starter of their own.
+Toolchain pinning is a separate workspace-wide operation. Once targets
+exist, discovery and planning use the declared graph for the workspace.
+Add remaining packages explicitly when ready.
+
+Proposed labels describe what initialization can write. Review lockfiles,
+test scripts, and toolchain pins before verifying. Managed verification
+runs the declared actions with sandboxing, stores run history and can reuse
+eligible results. Compare the cache counts from two verification runs.
+For details about a specific build, run `anneal build //api:service` and
+then [`anneal explain --trust //api:service`](explain.md).
+
 ## Quick start
 
 Preview what `anneal init` plans to create before writing anything:

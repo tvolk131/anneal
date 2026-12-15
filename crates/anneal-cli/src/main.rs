@@ -18,6 +18,7 @@ mod journal;
 mod maintenance;
 mod materialize;
 mod member_tests;
+mod native;
 mod pipeline;
 mod plan;
 mod python_inputs;
@@ -182,7 +183,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Describe the workspace or one target, including its dependencies and capabilities.
+    /// Discover native tests without setup, or describe configured targets.
     Describe {
         target: Option<String>,
         #[arg(long)]
@@ -206,7 +207,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Show tests affected by a workspace-relative file.
+    /// Find native tests or declared test targets for a file.
     TestsFor {
         path: String,
         #[arg(long)]
@@ -247,7 +248,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Recommend verification commands for changed files without running them.
+    /// Recommend native tests or Anneal verification for Git changes without running them.
     Plan {
         /// Compare against this revision (defaults to uncommitted changes).
         #[arg(long, conflicts_with = "base")]
@@ -311,6 +312,9 @@ enum Command {
     },
     /// Non-destructively scaffold starter `BUILD` file(s) and `anneal.toml`.
     Init {
+        /// Scaffold only this detected directory (use . for the root) plus root config.
+        #[arg(long, value_name = "DIR", conflicts_with = "pin_toolchains")]
+        only: Option<PathBuf>,
         /// Preview files that would be created without writing anything.
         #[arg(long)]
         dry_run: bool,
@@ -734,7 +738,8 @@ fn run(cli: Cli) -> Result<i32, String> {
         Command::Init {
             dry_run,
             pin_toolchains,
-        } => init::run(&root, dry_run, pin_toolchains),
+            only,
+        } => init::run(&root, dry_run, pin_toolchains, only.as_deref()),
         Command::Toolchain { command } => match command {
             ToolchainCommand::Add {
                 preset,

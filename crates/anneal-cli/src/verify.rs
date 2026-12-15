@@ -122,7 +122,7 @@ impl Scope {
             }
             if !files.is_empty() && affected.targets.is_empty() {
                 return Err(
-                    "changed files have no verification targets. Check BUILD declarations".into(),
+                    "changed files have no verification targets. Check BUILD declarations or use `anneal plan` for native test suggestions".into(),
                 );
             }
             scope.changed = files;

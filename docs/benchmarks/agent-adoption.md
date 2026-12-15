@@ -25,6 +25,9 @@ project's own commands. Count whether agents run a relevant suggested test
 and whether it catches a seeded regression. A help lookup alone is weak
 evidence of adoption.
 
+The [repeat with native suggestions](agent-native.md) includes independent
+checks of which recommended commands caught seeded regressions.
+
 ## Design
 
 Six fresh Gemini 4 Neon sessions (provider reported `gemini-4-neon-high`)

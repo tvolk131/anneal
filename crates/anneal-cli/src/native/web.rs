@@ -1,0 +1,483 @@
+//! Read-only JS/TS test suggestions for unconfigured repositories.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use serde_json::Value;
+
+const EXTS: &str = "ts tsx mts cts js jsx mjs cjs";
+
+use super::Test;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    None,
+    Files,
+    FilesAndDirs,
+}
+
+struct Script<'a> {
+    name: &'a str,
+    flag: Option<&'static str>,
+    focus: Focus,
+}
+
+pub(super) fn suggest(dir: &Path, changed: &[PathBuf]) -> Vec<Test> {
+    let ok = dir.is_dir()
+        && safe_meta(dir, "package.json").is_some_and(|m| m.is_file() && m.len() <= 1 << 20);
+    let Some(pkg) = ok
+        .then(|| fs::read_to_string(dir.join("package.json")).ok())
+        .flatten()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+    else {
+        return Vec::new();
+    };
+    let Some(Script { name, flag, focus }) = pick_script(&pkg) else {
+        return Vec::new();
+    };
+    let pm = detect_pm(dir, &pkg);
+    let mut out: Vec<Test> = Vec::new();
+    let mut push = |targets: &[String], why: String, heuristic: bool| {
+        let mut argv = vec![pm.into(), "run".into(), name.to_owned()];
+        if pm == "npm" && (flag.is_some() || !targets.is_empty()) {
+            argv.push("--".into());
+        }
+        if let Some(f) = flag {
+            argv.push(f.into());
+        }
+        argv.extend(targets.iter().cloned());
+        let mut test = Test::new(argv, &why);
+        test.heuristic = heuristic;
+        out.push(test);
+    };
+    if changed.is_empty() {
+        let s = if flag.is_some() { " (one-shot)" } else { "" };
+        push(&[], format!("package.json `{name}`{s}"), false);
+        return out;
+    }
+    let (mut files, mut dirs) = (BTreeSet::new(), BTreeSet::new());
+    let mut edited = false;
+    for rel in changed.iter().take(64).filter_map(|p| sanitize_rel(p)) {
+        if is_test(&rel) && is_file(dir, &rel) {
+            edited = true;
+            files.insert(rel);
+        } else if let Some((t, is_dir)) = find_related(dir, &rel) {
+            if is_dir {
+                dirs.insert(t);
+            } else {
+                files.insert(t);
+            }
+        }
+    }
+    if focus != Focus::None && !files.is_empty() && files.len() <= 8 {
+        let t: Vec<String> = files.into_iter().collect();
+        push(&t, format!("focused tests via `{name}`"), !edited);
+    }
+    if focus == Focus::FilesAndDirs && !dirs.is_empty() && dirs.len() <= 4 {
+        let t: Vec<String> = dirs.into_iter().collect();
+        push(&t, format!("related package tests via `{name}`"), true);
+    }
+    push(&[], format!("project script `{name}`"), false);
+    out
+}
+
+fn detect_pm(dir: &Path, pkg: &Value) -> &'static str {
+    let head = pkg
+        .get("packageManager")
+        .and_then(Value::as_str)
+        .and_then(|s| s.trim().split('@').next());
+    if let Some(pm) =
+        head.and_then(|h| ["pnpm", "yarn", "bun", "npm"].into_iter().find(|p| *p == h))
+    {
+        return pm;
+    }
+    [
+        ("pnpm-lock.yaml", "pnpm"),
+        ("yarn.lock", "yarn"),
+        ("bun.lock", "bun"),
+        ("bun.lockb", "bun"),
+        ("package-lock.json", "npm"),
+        ("npm-shrinkwrap.json", "npm"),
+        ("pnpm-workspace.yaml", "pnpm"),
+    ]
+    .into_iter()
+    .find_map(|(file, pm)| is_file(dir, file).then_some(pm))
+    .unwrap_or("npm")
+}
+
+fn pick_script(pkg: &Value) -> Option<Script<'_>> {
+    let scripts = pkg.get("scripts")?.as_object()?;
+    ["test:unit", "test-unit", "test", "unit"]
+        .into_iter()
+        .find_map(|name| {
+            let (flag, focus) = classify(scripts.get(name)?.as_str()?)?;
+            Some(Script { name, flag, focus })
+        })
+}
+
+fn classify(cmd: &str) -> Option<(Option<&'static str>, Focus)> {
+    let t = cmd.trim();
+    if t.is_empty() || t.to_ascii_lowercase().contains("no test specified") {
+        return None;
+    }
+    if ["&&", "||", "$(", ";", "|", "`", ">", "<", "\n", "\r"]
+        .iter()
+        .any(|m| t.contains(m))
+    {
+        return Some((None, Focus::None));
+    }
+    let toks: Vec<&str> = t.split_ascii_whitespace().collect();
+    let env = |x: &&str| {
+        *x == "cross-env" || *x == "env" || (x.contains('=') && !x.starts_with(['-', '=']))
+    };
+    let i = toks.iter().position(|x| !env(x))?;
+    let (bin, args) = (toks[i].rsplit('/').next().unwrap_or(""), &toks[i + 1..]);
+    let has = |xs: &[&str]| args.iter().any(|a| xs.contains(a));
+    // A watch-only script may reject additional flags or wait forever in CI.
+    if has(&[
+        "watch",
+        "--watch",
+        "--watchAll",
+        "--watch=true",
+        "--watchAll=true",
+        "-w",
+    ]) {
+        return None;
+    }
+    match bin {
+        "vitest" => {
+            if matches!(
+                args.first().copied(),
+                Some("bench" | "typecheck" | "init" | "list")
+            ) {
+                return None;
+            }
+            let oneshot =
+                args.first() == Some(&"run") || has(&["--run", "--no-watch", "--watch=false"]);
+            Some(((!oneshot).then_some("--run"), Focus::FilesAndDirs))
+        }
+        "jest" => Some((None, Focus::FilesAndDirs)),
+        "bun" if args.first() == Some(&"test") => Some((None, Focus::FilesAndDirs)),
+        "node" if has(&["--test"]) => Some((None, Focus::Files)),
+        _ => Some((None, Focus::None)),
+    }
+}
+
+fn sanitize_rel(path: &Path) -> Option<String> {
+    const SKIP: &str = "node_modules .git .anneal dist build coverage";
+    let mut parts = Vec::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => continue,
+            Component::Normal(seg) => {
+                let s = seg.to_str()?;
+                let bad = s.is_empty()
+                    || has_word(SKIP, s)
+                    || s.chars().any(|ch| {
+                        ch.is_control() || ch.is_whitespace() || "`$;|&<>\\'\"*?!~".contains(ch)
+                    });
+                if bad {
+                    return None;
+                }
+                parts.push(s);
+            }
+            _ => return None,
+        }
+    }
+    (!parts.is_empty() && !parts[0].starts_with('-')).then(|| parts.join("/"))
+}
+
+fn is_test(rel: &str) -> bool {
+    let p = Path::new(rel);
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| has_word(EXTS, e))
+        && p.file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.ends_with(".test") || s.ends_with(".spec"))
+}
+
+fn find_related(dir: &Path, rel: &str) -> Option<(String, bool)> {
+    let p = Path::new(rel);
+    let (mut tdir, mut cur) = (None, p.parent());
+    while let Some(anc) = cur {
+        let Some(s) = anc.to_str().filter(|s| !s.is_empty()) else {
+            break;
+        };
+        tdir = tdir.or_else(|| {
+            ["__tests__", "tests", "test"]
+                .into_iter()
+                .map(|d| format!("{s}/{d}"))
+                .find(|c| is_dir(dir, c))
+        });
+        if is_file(dir, &format!("{s}/package.json")) {
+            return tdir
+                .or_else(|| is_dir(dir, &format!("{s}/src")).then(|| s.to_owned()))
+                .map(|d| (d, true));
+        }
+        cur = anc.parent();
+    }
+    if let Some(d) = tdir {
+        return Some((d, true));
+    }
+    let (ext, stem) = (p.extension()?.to_str()?, p.file_stem()?.to_str()?);
+    if !has_word(EXTS, ext) && !matches!(ext, "vue" | "svelte") {
+        return None;
+    }
+    let par = p.parent().and_then(Path::to_str).unwrap_or("");
+    for (k, e) in [
+        ("spec", ext),
+        ("test", ext),
+        ("spec", "ts"),
+        ("test", "ts"),
+        ("spec", "js"),
+        ("test", "js"),
+    ] {
+        let cand = if par.is_empty() {
+            format!("{stem}.{k}.{e}")
+        } else {
+            format!("{par}/{stem}.{k}.{e}")
+        };
+        if has_word(EXTS, e) && is_file(dir, &cand) {
+            return Some((cand, false));
+        }
+    }
+    None
+}
+
+fn has_word(list: &str, needle: &str) -> bool {
+    list.split(' ').any(|w| w == needle)
+}
+
+fn is_file(root: &Path, rel: &str) -> bool {
+    safe_meta(root, rel).is_some_and(|m| m.is_file())
+}
+
+fn is_dir(root: &Path, rel: &str) -> bool {
+    safe_meta(root, rel).is_some_and(|m| m.is_dir())
+}
+
+fn safe_meta(root: &Path, rel: &str) -> Option<fs::Metadata> {
+    let (mut cur, mut last) = (root.to_path_buf(), None);
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::CurDir => continue,
+            Component::Normal(seg) => {
+                cur.push(seg);
+                let meta = fs::symlink_metadata(&cur).ok()?;
+                if meta.file_type().is_symlink() {
+                    return None;
+                }
+                last = Some(meta);
+            }
+            _ => return None,
+        }
+    }
+    last
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn touch(root: &Path, rel: &str, body: &str) {
+        let p = root.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(p, body).unwrap();
+    }
+
+    fn argvs(dir: &Path, changed: &[&str]) -> Vec<Vec<String>> {
+        let paths: Vec<PathBuf> = changed.iter().map(PathBuf::from).collect();
+        suggest(dir, &paths).into_iter().map(|t| t.argv).collect()
+    }
+
+    #[test]
+    fn vue_core_scripts_overview_focused_and_related() {
+        let tmp = tempdir().unwrap();
+        touch(
+            tmp.path(),
+            "package.json",
+            r#"{
+                "packageManager": "pnpm@9.15.4",
+                "scripts": {
+                    "test": "vitest",
+                    "test-unit": "vitest --project unit",
+                    "test-e2e": "vitest --project e2e",
+                    "test-dts": "pnpm test-dts-only",
+                    "test-coverage": "vitest --project unit --coverage"
+                }
+            }"#,
+        );
+        touch(tmp.path(), "pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+        touch(
+            tmp.path(),
+            "packages/reactivity/package.json",
+            r#"{"name":"@vue/reactivity"}"#,
+        );
+        touch(
+            tmp.path(),
+            "packages/reactivity/src/ref.ts",
+            "export const r = 1;\n",
+        );
+        touch(tmp.path(), "packages/reactivity/__tests__/ref.spec.ts", "");
+
+        assert_eq!(
+            argvs(tmp.path(), &[]),
+            vec![vec!["pnpm", "run", "test-unit", "--run"]]
+        );
+        assert_eq!(suggest(tmp.path(), &[]).len(), 1);
+
+        assert_eq!(
+            argvs(tmp.path(), &["packages/reactivity/__tests__/ref.spec.ts"]),
+            vec![
+                vec![
+                    "pnpm",
+                    "run",
+                    "test-unit",
+                    "--run",
+                    "packages/reactivity/__tests__/ref.spec.ts"
+                ],
+                vec!["pnpm", "run", "test-unit", "--run"],
+            ]
+        );
+
+        assert_eq!(
+            argvs(tmp.path(), &["packages/reactivity/src/ref.ts"]),
+            vec![
+                vec![
+                    "pnpm",
+                    "run",
+                    "test-unit",
+                    "--run",
+                    "packages/reactivity/__tests__"
+                ],
+                vec!["pnpm", "run", "test-unit", "--run"],
+            ]
+        );
+    }
+
+    #[test]
+    fn test_only_vitest_sibling_and_other_package_managers() {
+        let tmp = tempdir().unwrap();
+        touch(
+            tmp.path(),
+            "package.json",
+            r#"{"scripts":{"test":"vitest"}}"#,
+        );
+        touch(tmp.path(), "package-lock.json", "{}");
+        touch(tmp.path(), "src/math.ts", "");
+        touch(tmp.path(), "src/math.test.ts", "");
+        assert_eq!(
+            argvs(tmp.path(), &["src/math.ts"]),
+            vec![
+                vec!["npm", "run", "test", "--", "--run", "src/math.test.ts"],
+                vec!["npm", "run", "test", "--", "--run"],
+            ]
+        );
+
+        let y = tempdir().unwrap();
+        touch(y.path(), "package.json", r#"{"scripts":{"test":"jest"}}"#);
+        touch(y.path(), "yarn.lock", "");
+        touch(y.path(), "src/app.spec.tsx", "");
+        assert_eq!(
+            argvs(y.path(), &["src/app.spec.tsx"]),
+            vec![
+                vec!["yarn", "run", "test", "src/app.spec.tsx"],
+                vec!["yarn", "run", "test"]
+            ]
+        );
+
+        let vrun = tempdir().unwrap();
+        touch(
+            vrun.path(),
+            "package.json",
+            r#"{"packageManager":"pnpm@9.0.0","scripts":{"test":"vitest run"}}"#,
+        );
+        assert_eq!(argvs(vrun.path(), &[]), vec![vec!["pnpm", "run", "test"]]);
+    }
+
+    #[test]
+    fn rejects_unsafe_paths_placeholders_and_compound_injection() {
+        let tmp = tempdir().unwrap();
+        touch(
+            tmp.path(),
+            "package.json",
+            r#"{"scripts":{"test":"vitest"}}"#,
+        );
+        touch(tmp.path(), "pnpm-lock.yaml", "");
+        touch(tmp.path(), "-evil.spec.ts", "");
+        assert_eq!(
+            argvs(
+                tmp.path(),
+                &[
+                    "-evil.spec.ts",
+                    "./--config=evil.js",
+                    "../escape.spec.ts",
+                    "/abs/a.spec.ts",
+                    "a;rm.spec.ts",
+                    "node_modules/pkg/a.spec.ts",
+                    "missing.spec.ts",
+                ]
+            ),
+            vec![vec!["pnpm", "run", "test", "--run"]]
+        );
+
+        let stub = tempdir().unwrap();
+        touch(
+            stub.path(),
+            "package.json",
+            r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#,
+        );
+        assert!(argvs(stub.path(), &[]).is_empty());
+
+        let compound = tempdir().unwrap();
+        touch(
+            compound.path(),
+            "package.json",
+            r#"{"scripts":{"test":"pnpm build && vitest run"}}"#,
+        );
+        touch(compound.path(), "pnpm-lock.yaml", "");
+        touch(compound.path(), "src/a.spec.ts", "");
+        assert_eq!(
+            argvs(compound.path(), &["src/a.spec.ts"]),
+            vec![vec!["pnpm", "run", "test"]]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_symlink_traversal() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        touch(outside.path(), "real.spec.ts", "");
+        touch(
+            tmp.path(),
+            "package.json",
+            r#"{"scripts":{"test":"vitest"}}"#,
+        );
+        touch(tmp.path(), "pnpm-lock.yaml", "");
+        symlink(
+            outside.path().join("real.spec.ts"),
+            tmp.path().join("link.spec.ts"),
+        )
+        .unwrap();
+        assert_eq!(
+            argvs(tmp.path(), &["link.spec.ts"]),
+            vec![vec!["pnpm", "run", "test", "--run"]]
+        );
+
+        let sym_pkg = tempdir().unwrap();
+        symlink(
+            tmp.path().join("package.json"),
+            sym_pkg.path().join("package.json"),
+        )
+        .unwrap();
+        assert!(argvs(sym_pkg.path(), &[]).is_empty());
+    }
+}

@@ -50,16 +50,44 @@ struct Member {
 /// Direct edits rank ahead of downstream local path-dependency consumers.
 /// Returns an empty list for unsupported, unsafe, or uncertain shapes.
 pub fn suggest(root: &Path, target: &Label, changed: &[PathBuf]) -> Vec<String> {
-    suggest_inner(root, target, changed).unwrap_or_default()
+    let base = target.base();
+    ranked_tests(root, Path::new(target.package()), changed)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(_, kind, member, name)| match kind {
+            TestKind::Unit => format!("{base}[test:unit:{member}]"),
+            TestKind::Bin => format!("{base}[test:bin:{member}:{name}]"),
+            TestKind::Integration => format!("{base}[test:integration:{member}:{name}]"),
+        })
+        .filter(|s| Label::parse(s).is_ok())
+        .collect()
 }
 
-fn suggest_inner(root: &Path, target: &Label, changed: &[PathBuf]) -> Option<Vec<String>> {
+/// Native commands share the selector ranking without inventing target labels.
+pub(crate) fn native(dir: &Path, changed: &[PathBuf]) -> Vec<(Vec<String>, bool)> {
+    ranked_tests(dir, Path::new(""), changed)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(distance, kind, member, name)| {
+            let mut args = vec!["-p".into(), member];
+            match kind {
+                TestKind::Unit => args.push("--lib".into()),
+                TestKind::Bin => args.extend(["--bin".into(), name]),
+                TestKind::Integration => args.extend(["--test".into(), name]),
+            }
+            (args, distance > 0)
+        })
+        .collect()
+}
+
+type RankedTest = (usize, TestKind, String, String);
+
+fn ranked_tests(root: &Path, pkg_rel: &Path, changed: &[PathBuf]) -> Option<Vec<RankedTest>> {
     if changed.is_empty() {
         return None;
     }
 
     let root_canon = root.canonicalize().ok()?;
-    let pkg_rel = Path::new(target.package());
     let ws_dir = root.join(pkg_rel).canonicalize().ok()?;
     if ws_dir != join_rel(&root_canon, pkg_rel) {
         return None;
@@ -137,37 +165,13 @@ fn suggest_inner(root: &Path, target: &Label, changed: &[PathBuf]) -> Option<Vec
         add_all_member_targets(idx, &members[idx], dist, &mut candidates);
     }
 
-    let base = target.base();
-    let mut ranked = Vec::with_capacity(candidates.len());
-    for ((kind, idx, target_name), dist) in candidates {
-        let member_name = members[idx].name.as_str();
-        let selector = match kind {
-            TestKind::Unit => format!("{base}[test:unit:{member_name}]"),
-            TestKind::Bin => format!("{base}[test:bin:{member_name}:{target_name}]"),
-            TestKind::Integration => {
-                format!("{base}[test:integration:{member_name}:{target_name}]")
-            }
-        };
-        if Label::parse(&selector).is_ok() {
-            ranked.push((dist, kind, member_name, target_name, selector));
-        }
-    }
-
-    ranked.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.cmp(b.2))
-            .then_with(|| a.3.cmp(&b.3))
-    });
-
-    let mut out = Vec::with_capacity(ranked.len());
-    let mut seen = BTreeSet::new();
-    for (_, _, _, _, selector) in ranked {
-        if seen.insert(selector.clone()) {
-            out.push(selector);
-        }
-    }
-    Some(out)
+    // Candidate keys are unique and member names were validated above.
+    let mut ranked: Vec<_> = candidates
+        .into_iter()
+        .map(|((kind, idx, name), distance)| (distance, kind, members[idx].name.clone(), name))
+        .collect();
+    ranked.sort();
+    Some(ranked)
 }
 
 fn collect_explicit_members(root_manifest: &Value) -> Option<Vec<PathBuf>> {

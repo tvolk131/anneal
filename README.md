@@ -5,6 +5,10 @@ such as Cargo, pnpm, uv, and Nickel through an explicit target and action graph,
 generated files between them, and runs declared actions inside sandboxed boundaries.
 It reuses exact local results and preserves selected native-tool state between builds.
 
+In an existing project, start with `anneal describe` or `anneal plan`.
+With no declared targets, they [suggest native test commands](docs/onboarding.md#before-you-add-build-files)
+without installing dependencies or writing build files.
+
 Anneal is under active development. The repository contains both working software and
 designs for later product stages; this README is the authoritative summary of what the
 current tree implements. Update the matrix when a feature's availability changes.

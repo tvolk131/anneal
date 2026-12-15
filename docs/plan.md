@@ -16,6 +16,27 @@ does not run rule analysis, invoke native tools, open or create `.anneal/`,
 acquire workspace locks, or write any files. It can read Cargo manifests to
 suggest a focused test. It does not estimate cache hits or execution time.
 
+## Repositories without targets
+
+When no targets are declared, [native test discovery](onboarding.md#before-you-add-build-files)
+adds an optional `native` array to the JSON reports from `describe`, `plan`
+and `tests-for`. Each entry contains a workspace-relative `manifest` and
+`cwd`, ordered `tests`, setup `notes`, and a `managed` proposal when a
+starter is available. The proposal is separate from the declared `targets`.
+Each test includes a human-readable `reason`, a shell `command` to run
+from the workspace root and an `argv` array for use in that entry's `cwd`.
+A test marked `heuristic: true` comes from a filename or directory guess.
+For Python and JavaScript the project suite comes first when only guesses
+are available. Directly edited tests can take priority. These commands can
+execute project code if run.
+
+Cargo uses explicit member manifests and reverse local path dependencies
+for focused library, binary and integration test commands. When that graph
+is uncertain, use the workspace command. Python and JavaScript detection
+uses project metadata and test layout. Files outside a project, dynamic
+configuration, generated inputs and cross-project imports can require
+additional tests. Explicit BUILD declarations take precedence once present.
+
 ## Selecting changes
 
 - **Default (no flag):** inspects the dirty working tree (staged, unstaged, and

@@ -775,3 +775,224 @@ fn cargo_workspace_skips_unit_selector_for_ineligible_members() {
 
     assert!(!root.join(".anneal").exists());
 }
+
+#[test]
+fn native_cargo_plan_tracks_consumers_and_preserves_managed_scope() {
+    let tmp = init_repo();
+    let root = tmp.path();
+    write_file(
+        root,
+        "api/Cargo.toml",
+        "[workspace]\nmembers=['lib','consumer']\n",
+    );
+    write_file(
+        root,
+        "api/lib/Cargo.toml",
+        "[package]\nname='lib'\nversion='1.0.0'\n",
+    );
+    write_file(root, "api/lib/src/lib.rs", "");
+    write_file(
+        root,
+        "api/consumer/Cargo.toml",
+        "[package]\nname='consumer'\nversion='1.0.0'\n[dependencies]\nlib={path='../lib'}\n",
+    );
+    write_file(root, "api/consumer/tests/invoice.rs", "");
+    write_file(root, "api/Cargo.lock", "version = 4\n");
+    write_file(
+        root,
+        "other/Cargo.toml",
+        "[package]\nname='other'\nversion='1.0.0'\n",
+    );
+    write_file(root, "other/src/lib.rs", "");
+    git_ok(root, &["add", "."]);
+    git_ok(root, &["commit", "-qm", "initial"]);
+
+    let clean = ok_json(root, &["plan", "--json"]);
+    assert_eq!(clean["native"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        clean["native"],
+        ok_json(root, &["describe", "--json"])["native"]
+    );
+    assert_eq!(clean["targets"], serde_json::json!([]));
+    let file = "api/lib/src/lib.rs";
+    write_file(root, file, "// changed");
+    let dirty = ok_json(root, &["plan", "--json"]);
+    assert_eq!(dirty["native"].as_array().unwrap().len(), 1);
+    let project = &dirty["native"][0];
+    assert_eq!(project["cwd"], "api");
+    assert_eq!(
+        project["tests"][0]["command"],
+        "(cd api && cargo test --locked -p lib --lib)"
+    );
+    assert_eq!(
+        strings(&project["tests"][1]["argv"]),
+        ["cargo", "test", "--locked", "-p", "consumer", "--test", "invoice"]
+    );
+    assert_eq!(
+        project["tests"][2]["command"],
+        "(cd api && cargo test --locked --workspace)"
+    );
+    assert_eq!(
+        dirty["native"],
+        ok_json(root, &["tests-for", file, "--json"])["native"]
+    );
+    assert!(ok(root, &["plan"]).contains("consumer --test invoice"));
+    git_ok(root, &["commit", "-qam", "edit"]);
+    for flag in ["--base", "--since"] {
+        assert_eq!(
+            dirty["native"],
+            ok_json(root, &["plan", flag, "HEAD~1", "--json"])["native"]
+        );
+    }
+    assert_eq!(
+        project["managed"]["preview"],
+        "anneal init --dry-run --only api"
+    );
+    assert!(ok(root, &["init", "--dry-run", "--only", "api"]).contains("api/BUILD"));
+    assert!(!root.join("api/BUILD").exists());
+    assert!(!root.join("anneal.toml").exists());
+    assert!(!root.join(".anneal").exists());
+    assert!(git_ok(root, &["status", "--porcelain"]).is_empty());
+
+    ok(root, &["init", "--only", "api"]);
+    assert!(root.join("api/BUILD").is_file());
+    assert!(!root.join("other/BUILD").exists());
+    let configured = ok_json(root, &["describe", "--json"]);
+    assert_eq!(
+        configured["targets"][0],
+        project["managed"]["proposed_target"]
+    );
+    assert!(configured.get("native").is_none());
+    assert!(ok_json(root, &["plan", "--json"]).get("native").is_none());
+}
+
+#[test]
+fn native_read_only_queries_keep_registry_python_and_project_scripts_separate() {
+    let tmp = init_repo();
+    let root = tmp.path();
+    write_file(
+        root,
+        "py/pyproject.toml",
+        "[project]\nname='lib'\n[tool.pytest.ini_options]\n",
+    );
+    write_file(
+        root,
+        "py/uv.lock",
+        "[[package]]\nname='pytest'\nsource={registry='https://pypi.org/simple'}\n",
+    );
+    write_file(root, "py/tests/test_parse.py", "");
+    write_file(
+        root,
+        "web/package.json",
+        r#"{"name":"www","packageManager":"pnpm@9.12.3","scripts":{"test":"vitest","test-unit":"vitest --project unit","pretest":"touch RAN"}}"#,
+    );
+    write_file(root, "web/pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+    write_file(root, "web/packages/ui/view.spec.ts", "");
+    git_ok(root, &["add", "."]);
+    git_ok(root, &["commit", "-qm", "initial"]);
+    write_file(root, "py/tests/test_parse.py", "# change");
+    write_file(root, "web/packages/ui/view.spec.ts", "// change");
+    let report = ok_json(root, &["plan", "--json"]);
+    let py = &report["native"][0];
+    assert_eq!(py["cwd"], "py");
+    assert!(py["managed"].is_null());
+    assert!(py["notes"][0].as_str().unwrap().contains("registry"));
+    assert!(py["tests"][0]["command"]
+        .as_str()
+        .unwrap()
+        .contains("tests/test_parse.py"));
+    let js = &report["native"][1];
+    assert_eq!(js["cwd"], "web");
+    assert_eq!(js["managed"]["proposed_target"], "//web:www");
+    let command = js["tests"][0]["command"].as_str().unwrap();
+    assert!(
+        command.contains("pnpm") && command.contains("view.spec.ts"),
+        "{command}"
+    );
+    assert!(!root.join("web/RAN").exists());
+    assert!(!root.join("anneal.toml").exists());
+    assert!(!root.join(".anneal").exists());
+}
+
+#[test]
+fn selective_setup_never_follows_links_or_initializes_workspace_members() {
+    let tmp = init_repo();
+    let root = tmp.path();
+    let outside = tempfile::tempdir().unwrap();
+    write_file(
+        outside.path(),
+        "Cargo.toml",
+        "[package]\nname='external'\nversion='1.0.0'",
+    );
+    std::os::unix::fs::symlink(outside.path(), root.join("outside")).unwrap();
+    write_file(root, "Cargo.toml", "[workspace]\nmembers=['member']");
+    write_file(
+        root,
+        "member/Cargo.toml",
+        "[package]\nname='inner'\nversion='1.0.0'",
+    );
+    write_file(root, "nested/anneal.toml", "");
+    write_file(
+        root,
+        "nested/Cargo.toml",
+        "[package]\nname='hidden'\nversion='1.0.0'",
+    );
+    for dir in ["outside", "member", "nested", "../", "/tmp", "missing"] {
+        assert!(
+            !anneal(root, &["init", "--only", dir]).status.success(),
+            "{dir}"
+        );
+    }
+    assert!(!root.join("anneal.toml").exists());
+    assert!(!outside.path().join("BUILD").exists());
+    assert_eq!(
+        ok_json(root, &["describe", "--json"])["native"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    ok(root, &["init", "--only", "."]);
+    assert!(root.join("BUILD").is_file());
+    assert!(!root.join("member/BUILD").exists());
+}
+
+#[test]
+fn filename_matches_are_hints_and_never_replace_the_broader_suite() {
+    let tmp = init_repo();
+    let root = tmp.path();
+    write_file(
+        root,
+        "pyproject.toml",
+        "[tool.pytest.ini_options]\ntestpaths=['tests']",
+    );
+    write_file(root, "src/lib/types.py", "");
+    write_file(root, "tests/test_types.py", "");
+    write_file(root, "tests/test_basic.py", "");
+    write_file(
+        root,
+        "web/package.json",
+        r#"{"scripts":{"test":"vitest"},"packageManager":"pnpm@9.12.3"}"#,
+    );
+    write_file(root, "web/packages/shared/package.json", "{}");
+    write_file(root, "web/packages/shared/src/dom.ts", "");
+    write_file(root, "web/packages/shared/__tests__/bool.spec.ts", "");
+    git_ok(root, &["add", "."]);
+    git_ok(root, &["commit", "-qm", "initial"]);
+    write_file(root, "src/lib/types.py", "# edit");
+    write_file(root, "web/packages/shared/src/dom.ts", "// edit");
+    let plan = ok_json(root, &["plan", "--json"]);
+    let python = &plan["native"][0]["tests"];
+    assert_eq!(strings(&python[0]["argv"]), ["pytest"]);
+    assert_eq!(
+        strings(&python[1]["argv"]),
+        ["pytest", "tests/test_types.py"]
+    );
+    let web = &plan["native"][1]["tests"];
+    assert_eq!(strings(&web[0]["argv"]), ["pnpm", "run", "test", "--run"]);
+    assert!(web[1]["command"]
+        .as_str()
+        .unwrap()
+        .contains("packages/shared/__tests__"));
+    assert!(ok(root, &["plan"]).contains("may miss"));
+}

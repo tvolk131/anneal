@@ -214,22 +214,29 @@ pub(crate) fn parse_exact_semver(raw: &str) -> Option<String> {
     }
 }
 
-pub fn run(root: &Path, dry_run: bool, pin_toolchains: bool) -> Result<i32, String> {
-    // The optional toolchain writer updates a config in place. Refuse a
-    // redirected destination before creating even the first BUILD file.
-    if pin_toolchains && !dry_run {
-        match fs::symlink_metadata(root.join("anneal.toml")) {
-            Ok(meta) if !meta.is_file() => {
-                return Err(
-                    "cannot pin toolchains through a symlink or non-file anneal.toml".into(),
-                );
-            }
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                return Err(format!("checking anneal.toml: {error}"));
-            }
-            _ => {}
-        }
-    }
+/// Detection and initialization must agree on workspace boundaries, names and
+/// unsupported lockfiles. A proposed label is never added to the target graph.
+pub(crate) struct Project {
+    pub dir: PathBuf,
+    pub manifest: &'static str,
+    pub starter: Option<String>,
+    pub notes: Vec<String>,
+}
+
+#[derive(Default)]
+struct Scan {
+    planned: BTreeMap<PathBuf, String>,
+    projects: Vec<Project>,
+    notes: Vec<String>,
+    existing_build: bool,
+}
+
+pub(crate) fn projects(root: &Path) -> Vec<Project> {
+    scan(root, None).projects
+}
+
+fn scan(root: &Path, only: Option<&Path>) -> Scan {
+    let mut projects = Vec::new();
     let mut planned: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut notes: Vec<String> = Vec::new();
 
@@ -246,6 +253,10 @@ pub fn run(root: &Path, dry_run: bool, pin_toolchains: bool) -> Result<i32, Stri
     let mut existing_build = false;
 
     for rel in candidate_dirs {
+        // Inspect ancestors to avoid scaffolding a workspace member by itself.
+        if only.is_some_and(|selected| !selected.starts_with(&rel)) {
+            continue;
+        }
         let dir = if rel.as_os_str().is_empty() {
             root.to_path_buf()
         } else {
@@ -258,14 +269,36 @@ pub fn run(root: &Path, dry_run: bool, pin_toolchains: bool) -> Result<i32, Stri
         };
         existing_build |= is_regular_file(&dir.join("BUILD"));
         let mut stanzas = Vec::new();
+        let blocked = dir.join("BUILD").symlink_metadata().is_ok();
+        let mut record = |manifest, name: Option<String>, notes: &[String]| {
+            let mut notes = notes.to_vec();
+            let starter = if blocked {
+                notes.push(format!(
+                    "{} already exists. Review it manually.",
+                    build_rel.display()
+                ));
+                None
+            } else {
+                name.map(|name| format!("//{}:{name}", rel.display()))
+            };
+            projects.push(Project {
+                dir: rel.clone(),
+                manifest,
+                starter,
+                notes,
+            });
+        };
         let mut used_names = BTreeSet::new();
 
         // 1. Cargo workspace / package (only when not inside an ancestor Cargo workspace).
         if is_regular_file(&dir.join("Cargo.toml")) && !is_under_any_root(&rel, &cargo_roots) {
+            let before = notes.len();
+            let mut proposed = None;
             match inspect_cargo_dir(&dir, &rel, &mut notes) {
                 CargoInspection::Emit(cargo) => {
                     cargo_roots.push(rel.clone());
                     let name = claim_unique_name(&mut used_names, cargo.target_name, None);
+                    proposed = Some(name.clone());
                     stanzas.push(format!("cargo_workspace(name = {})\n", starlark_str(&name)));
                 }
                 CargoInspection::SkipOwningSubtree => {
@@ -273,28 +306,41 @@ pub fn run(root: &Path, dry_run: bool, pin_toolchains: bool) -> Result<i32, Stri
                 }
                 CargoInspection::Skip => {}
             }
+            record("Cargo.toml", proposed, &notes[before..]);
         }
 
         // 2. pnpm workspace (`package.json` + `pnpm-lock.yaml`, not inside an ancestor pnpm workspace).
         if is_regular_file(&dir.join("package.json")) && !is_under_any_root(&rel, &pnpm_roots) {
+            let before = notes.len();
+            let mut proposed = None;
             if let Some(pnpm) =
                 inspect_pnpm_dir(&dir, &rel, &build_rel, !stanzas.is_empty(), &mut notes)
             {
                 pnpm_roots.push(rel.clone());
                 let name = claim_unique_name(&mut used_names, pnpm.target_name, Some("web"));
+                proposed = Some(name.clone());
                 stanzas.push(render_pnpm_stanza(&name, &pnpm.scripts));
             }
+            record("package.json", proposed, &notes[before..]);
         }
 
         // 3. Python workspace (`pyproject.toml` + offline-compatible `uv.lock`,
         //    not inside an ancestor Python workspace).
         if is_regular_file(&dir.join("pyproject.toml")) && !is_under_any_root(&rel, &python_roots) {
+            let before = notes.len();
+            let mut proposed = None;
             if let Some(py) = inspect_python_dir(&dir, &rel, &mut notes) {
                 python_roots.push(rel.clone());
                 emitted_python = true;
                 let name = claim_unique_name(&mut used_names, py.target_name, Some("python"));
+                proposed = Some(name.clone());
                 stanzas.push(render_python_stanza(&name, &py.srcs, py.test.as_deref()));
             }
+            record("pyproject.toml", proposed, &notes[before..]);
+        }
+
+        if only.is_some_and(|selected| selected != rel) {
+            continue;
         }
 
         // 4. Top-level `.ncl` files in this directory.
@@ -336,6 +382,48 @@ pub fn run(root: &Path, dry_run: bool, pin_toolchains: bool) -> Result<i32, Stri
         notes.push(
             "python_workspace targets require both `python` (`python3`) and `uv` (`uv`) toolchains (from Nix ANNEAL_TOOLCHAIN_MANIFEST, anneal.toml, or explicit --host-toolchains for local dev; see anneal rules python_workspace --examples)".to_owned(),
         );
+    }
+
+    Scan {
+        planned,
+        projects,
+        notes,
+        existing_build,
+    }
+}
+
+pub fn run(
+    root: &Path,
+    dry_run: bool,
+    pin_toolchains: bool,
+    only: Option<&Path>,
+) -> Result<i32, String> {
+    // The optional toolchain writer updates a config in place. Refuse a
+    // redirected destination before creating even the first BUILD file.
+    if pin_toolchains && !dry_run {
+        match fs::symlink_metadata(root.join("anneal.toml")) {
+            Ok(meta) if !meta.is_file() => {
+                return Err(
+                    "cannot pin toolchains through a symlink or non-file anneal.toml".into(),
+                );
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("checking anneal.toml: {error}"));
+            }
+            _ => {}
+        }
+    }
+    let only = only.map(|p| p.strip_prefix(".").unwrap_or(p));
+    let Scan {
+        mut planned,
+        notes,
+        existing_build,
+        ..
+    } = scan(root, only);
+    if let Some(dir) = only {
+        if planned.is_empty() {
+            return Err(format!("no starter BUILD for `{}`. Run `anneal init --dry-run` to see available directories and skips.", display_rel(dir)));
+        }
     }
 
     // Always offer a starter `anneal.toml` at workspace root.
@@ -393,7 +481,11 @@ pub fn run(root: &Path, dry_run: bool, pin_toolchains: bool) -> Result<i32, Stri
         println!("note: add `.anneal/` to `.gitignore` so local build state stays untracked");
     }
 
-    let hints = detect_toolchain_hints(root);
+    let hints = if only.is_none() {
+        detect_toolchain_hints(root)
+    } else {
+        Vec::new()
+    };
     if !hints.is_empty() {
         if pin_toolchains && !dry_run {
             for hint in &hints {
@@ -654,6 +746,14 @@ fn inspect_cargo_dir(dir: &Path, rel: &Path, notes: &mut Vec<String>) -> CargoIn
                         "skipped Cargo.toml in `{loc}`: workspace member `{member}` escapes the package directory"
                     ));
                     return skip_result;
+                }
+                let mut prefix = dir.to_path_buf();
+                for part in Path::new(member).components() {
+                    prefix.push(part);
+                    if prefix.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+                        notes.push(format!("skipped Cargo.toml in `{loc}`: workspace member `{member}` crosses a symlink"));
+                        return skip_result;
+                    }
                 }
                 collect_cargo_member_dirs(dir, member, &mut member_dirs);
             }
