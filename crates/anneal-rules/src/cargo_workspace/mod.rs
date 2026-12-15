@@ -508,6 +508,19 @@ impl Rule for CargoWorkspace {
                 };
 
                 let mut build = compile_action(build_id.clone(), build_cmd)?;
+                // Darwin's linker embeds absolute object paths in Mach-O debug maps,
+                // even when rustc remaps source paths. Keep those results local to
+                // the checkout. Stamps and portable compiler inputs can still share.
+                if cfg!(target_os = "macos")
+                    && ctx.config().axes().debug_info != DebugInfo::None
+                    && !groups.is_empty()
+                {
+                    let root = ctx.workspace_root().canonicalize().map_err(|error| {
+                        RuleError::Message(format!("cannot resolve Cargo workspace root: {error}"))
+                    })?;
+                    build = build
+                        .result_scope(anneal_core::Digest::of(root.as_os_str().as_encoded_bytes()));
+                }
                 let mut seen_outputs = BTreeSet::new();
                 for (out, kind) in declared_outputs {
                     let name = out.to_string_lossy().into_owned();

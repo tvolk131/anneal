@@ -1,0 +1,1504 @@
+diff --git a/.gitignore b/.gitignore
+index 93cb476..2dd7572 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -51,3 +51,4 @@ ui-tests/playwright-report
+ **/docs/typedoc/
+ 
+ .yarn
++.anneal/
+diff --git a/BUILD.anneal b/BUILD.anneal
+new file mode 100644
+index 0000000..2a80f26
+--- /dev/null
++++ b/BUILD.anneal
+@@ -0,0 +1,83 @@
++filegroup(
++    name = "tsconfig_base",
++    srcs = ["tsconfigbase.json"],
++)
++
++# Consumer target backing [[materialize]] tracked version files in anneal.toml.
++# Routes every generated version file to its exact workspace-relative path.
++command_test(
++    name = "generated_versions",
++    deps = {
++        "//packages/base:generated_version": "packages/base/src/version.ts",
++        "//packages/controls:generated_version": "packages/controls/src/version.ts",
++        "//python/ipywidgets:generated_version": "python/ipywidgets/ipywidgets/_version.py",
++        "//python/jupyterlab_widgets:generated_version": "python/jupyterlab_widgets/jupyterlab_widgets/_version.py",
++        "//python/widgetsnbextension:generated_version": "python/widgetsnbextension/widgetsnbextension/_version.py",
++    },
++    cmd = """set -eu
++for f in \
++  packages/base/src/version.ts \
++  packages/controls/src/version.ts \
++  python/ipywidgets/ipywidgets/_version.py \
++  python/jupyterlab_widgets/jupyterlab_widgets/_version.py \
++  python/widgetsnbextension/widgetsnbextension/_version.py
++do
++  test -s "$f"
++done
++echo 'OK: all 5 generated polyglot version files staged'
++""",
++    deterministic = True,
++)
++
++command_test(
++    name = "workspace_integrity_test",
++    srcs = [
++        "package.json",
++        "tsconfigbase.json",
++    ],
++    deps = {
++        "//spec:versions": "_anneal/versions.json",
++        "//tools/anneal:check_workspace_integrity": "_anneal/check_workspace_integrity.mjs",
++        "//packages/base:package_json": "_anneal/pkgs/base/package.json",
++        "//packages/base-manager:package_json": "_anneal/pkgs/base-manager/package.json",
++        "//packages/controls:package_json": "_anneal/pkgs/controls/package.json",
++        "//packages/output:package_json": "_anneal/pkgs/output/package.json",
++        "//packages/html-manager:package_json": "_anneal/pkgs/html-manager/package.json",
++        "//packages/schema:package_json": "_anneal/pkgs/schema/package.json",
++        "//python/jupyterlab_widgets:package_json": "_anneal/pkgs/jupyterlab_widgets/package.json",
++        "//python/widgetsnbextension:package_json": "_anneal/pkgs/widgetsnbextension/package.json",
++        "//examples/web1:package_json": "_anneal/pkgs/web1/package.json",
++        "//examples/web2:package_json": "_anneal/pkgs/web2/package.json",
++        "//examples/web3:package_json": "_anneal/pkgs/web3/package.json",
++        "//examples/web4:package_json": "_anneal/pkgs/web4/package.json",
++    },
++    toolchains = ["node"],
++    cmd = """node _anneal/check_workspace_integrity.mjs \
++  _anneal/versions.json \
++  package.json \
++  tsconfigbase.json \
++  _anneal/pkgs/base/package.json \
++  _anneal/pkgs/base-manager/package.json \
++  _anneal/pkgs/controls/package.json \
++  _anneal/pkgs/output/package.json \
++  _anneal/pkgs/html-manager/package.json \
++  _anneal/pkgs/schema/package.json \
++  _anneal/pkgs/jupyterlab_widgets/package.json \
++  _anneal/pkgs/widgetsnbextension/package.json \
++  _anneal/pkgs/web1/package.json \
++  _anneal/pkgs/web2/package.json \
++  _anneal/pkgs/web3/package.json \
++  _anneal/pkgs/web4/package.json
++""",
++    deterministic = True,
++)
++
++alias(
++    name = "versions",
++    actual = "//spec:versions",
++)
++
++alias(
++    name = "protocol_bundle",
++    actual = "//release:protocol_bundle",
++)
+diff --git a/anneal.toml b/anneal.toml
+new file mode 100644
+index 0000000..4b465a7
+--- /dev/null
++++ b/anneal.toml
+@@ -0,0 +1,20 @@
++# Anneal workspace configuration for ipywidgets.
++#
++# Toolchains resolve from ANNEAL_TOOLCHAIN_MANIFEST (e.g. Nix dev shell) by
++# default, keeping sealed builds portable across checkouts without host paths.
++[toolchains]
++
++# Checked-in polyglot version files generated from //spec:versions.
++# After editing spec/versions.ncl, refresh all tracked copies atomically with:
++#   anneal materialize //:generated_versions --refresh
++# Detect drift with:
++#   anneal materialize --check
++[[materialize]]
++target = "//:generated_versions"
++tracked = [
++  "packages/base/src/version.ts",
++  "packages/controls/src/version.ts",
++  "python/ipywidgets/ipywidgets/_version.py",
++  "python/jupyterlab_widgets/jupyterlab_widgets/_version.py",
++  "python/widgetsnbextension/widgetsnbextension/_version.py",
++]
+diff --git a/examples/web1/BUILD.anneal b/examples/web1/BUILD.anneal
+new file mode 100644
+index 0000000..1d590d2
+--- /dev/null
++++ b/examples/web1/BUILD.anneal
+@@ -0,0 +1,23 @@
++load("//tools/anneal:macros.bzl", "ts_package_targets")
++
++ts_package_targets(
++    name = "web1",
++    pkg = "examples/web1",
++    npm_key = "-",
++    has_tsconfig = False,
++    srcs = [
++        "index.js",
++        "manager.js",
++        "test/index.js",
++    ],
++    extra_srcs = [
++        "index.html",
++        "karma.config.js",
++        "webpack.config.js",
++    ],
++    deps = [
++        "//packages/base:meta",
++        "//packages/base-manager:meta",
++        "//packages/controls:meta",
++    ],
++)
+diff --git a/examples/web2/BUILD.anneal b/examples/web2/BUILD.anneal
+new file mode 100644
+index 0000000..80bebdb
+--- /dev/null
++++ b/examples/web2/BUILD.anneal
+@@ -0,0 +1,28 @@
++load("//tools/anneal:macros.bzl", "python_syntax_test", "ts_package_targets")
++
++ts_package_targets(
++    name = "web2",
++    pkg = "examples/web2",
++    npm_key = "-",
++    has_tsconfig = False,
++    srcs = [
++        "index.js",
++        "manager.js",
++    ],
++    extra_srcs = [
++        "index.html",
++        "webpack.config.js",
++        "widget_code.py",
++        "widget_state.json",
++    ],
++    deps = [
++        "//packages/base:meta",
++        "//packages/base-manager:meta",
++        "//packages/controls:meta",
++    ],
++)
++
++python_syntax_test(
++    name = "widget_code_syntax_test",
++    srcs = ["widget_code.py"],
++)
+diff --git a/examples/web3/BUILD.anneal b/examples/web3/BUILD.anneal
+new file mode 100644
+index 0000000..a558096
+--- /dev/null
++++ b/examples/web3/BUILD.anneal
+@@ -0,0 +1,23 @@
++load("//tools/anneal:macros.bzl", "ts_package_targets")
++
++ts_package_targets(
++    name = "web3",
++    pkg = "examples/web3",
++    npm_key = "-",
++    srcs = [
++        "src/index.ts",
++        "src/manager.ts",
++    ],
++    extra_srcs = [
++        "index.html",
++        "scripts/copyfiles.js",
++        "src/widgets.css",
++        "webpack.config.js",
++        "widget_code.json",
++    ],
++    deps = [
++        "//packages/base:meta",
++        "//packages/controls:meta",
++        "//packages/html-manager:meta",
++    ],
++)
+diff --git a/examples/web4/BUILD.anneal b/examples/web4/BUILD.anneal
+new file mode 100644
+index 0000000..45e011d
+--- /dev/null
++++ b/examples/web4/BUILD.anneal
+@@ -0,0 +1,18 @@
++load("//tools/anneal:macros.bzl", "ts_package_targets")
++
++ts_package_targets(
++    name = "web4",
++    pkg = "examples/web4",
++    npm_key = "-",
++    has_tsconfig = False,
++    srcs = [
++        "index.js",
++    ],
++    extra_srcs = [
++        "index.html",
++        "webpack.config.js",
++    ],
++    deps = [
++        "//packages/html-manager:meta",
++    ],
++)
+diff --git a/packages/base-manager/BUILD.anneal b/packages/base-manager/BUILD.anneal
+new file mode 100644
+index 0000000..8285b3b
+--- /dev/null
++++ b/packages/base-manager/BUILD.anneal
+@@ -0,0 +1,16 @@
++load("//tools/anneal:macros.bzl", "ts_package_targets")
++
++ts_package_targets(
++    name = "base_manager",
++    pkg = "packages/base-manager",
++    npm_key = "base_manager",
++    srcs = [
++        "src/index.ts",
++        "src/latex.ts",
++        "src/manager-base.ts",
++        "src/utils.ts",
++    ],
++    deps = [
++        "//packages/base:meta",
++    ],
++)
+diff --git a/packages/base/BUILD.anneal b/packages/base/BUILD.anneal
+new file mode 100644
+index 0000000..59a8467
+--- /dev/null
++++ b/packages/base/BUILD.anneal
+@@ -0,0 +1,33 @@
++load("//tools/anneal:macros.bzl", "generated_version_file", "ts_package_targets")
++
++generated_version_file(
++    name = "generated_version",
++    pkg = "packages/base",
++    kind = "base_ts",
++    out = "version.ts",
++    checked_in_src = "src/version.ts",
++)
++
++ts_package_targets(
++    name = "base",
++    pkg = "packages/base",
++    npm_key = "base",
++    srcs = [
++        "src/backbone-patch.ts",
++        "src/errorwidget.ts",
++        "src/index.ts",
++        "src/manager.ts",
++        "src/nativeview.ts",
++        "src/registry.ts",
++        "src/services-shim.ts",
++        "src/utils.ts",
++        "src/version.ts",
++        "src/viewlist.ts",
++        "src/widget.ts",
++        "src/widget_layout.ts",
++        "src/widget_style.ts",
++    ],
++    extra_srcs = [
++        "css/index.css",
++    ],
++)
+diff --git a/packages/controls/BUILD.anneal b/packages/controls/BUILD.anneal
+new file mode 100644
+index 0000000..5a493b3
+--- /dev/null
++++ b/packages/controls/BUILD.anneal
+@@ -0,0 +1,56 @@
++load("//tools/anneal:macros.bzl", "generated_version_file", "ts_package_targets")
++
++generated_version_file(
++    name = "generated_version",
++    pkg = "packages/controls",
++    kind = "controls_ts",
++    out = "version.ts",
++    checked_in_src = "src/version.ts",
++)
++
++ts_package_targets(
++    name = "controls",
++    pkg = "packages/controls",
++    npm_key = "controls",
++    srcs = [
++        "src/index.ts",
++        "src/lumino/accordion.ts",
++        "src/lumino/currentselection.ts",
++        "src/lumino/tabpanel.ts",
++        "src/utils.ts",
++        "src/version.ts",
++        "src/widget_audio.ts",
++        "src/widget_bool.ts",
++        "src/widget_box.ts",
++        "src/widget_button.ts",
++        "src/widget_color.ts",
++        "src/widget_controller.ts",
++        "src/widget_core.ts",
++        "src/widget_date.ts",
++        "src/widget_datetime.ts",
++        "src/widget_description.ts",
++        "src/widget_float.ts",
++        "src/widget_image.ts",
++        "src/widget_int.ts",
++        "src/widget_link.ts",
++        "src/widget_selection.ts",
++        "src/widget_selectioncontainer.ts",
++        "src/widget_string.ts",
++        "src/widget_tagsinput.ts",
++        "src/widget_time.ts",
++        "src/widget_upload.ts",
++        "src/widget_video.ts",
++    ],
++    extra_srcs = [
++        "css/labvariables.css",
++        "css/lumino.css",
++        "css/materialcolors.css",
++        "css/nouislider-custom.css",
++        "css/nouislider.less",
++        "css/widgets-base.css",
++        "css/widgets.css",
++    ],
++    deps = [
++        "//packages/base:meta",
++    ],
++)
+diff --git a/packages/html-manager/BUILD.anneal b/packages/html-manager/BUILD.anneal
+new file mode 100644
+index 0000000..d427468
+--- /dev/null
++++ b/packages/html-manager/BUILD.anneal
+@@ -0,0 +1,30 @@
++load("//tools/anneal:macros.bzl", "ts_package_targets")
++
++ts_package_targets(
++    name = "html_manager",
++    pkg = "packages/html-manager",
++    npm_key = "html_manager",
++    srcs = [
++        "src/embed-amd-render.ts",
++        "src/embed.ts",
++        "src/htmlmanager.ts",
++        "src/index.ts",
++        "src/libembed-amd.ts",
++        "src/libembed.ts",
++        "src/output.ts",
++        "src/output_renderers.ts",
++    ],
++    extra_srcs = [
++        "amd-public-path.js",
++        "css/output.css",
++        "scripts/concat-amd-build.js",
++        "webpack.config.js",
++    ],
++    deps = [
++        "//packages/base:meta",
++        "//packages/base-manager:meta",
++        "//packages/controls:meta",
++        "//packages/output:meta",
++        "//packages/schema:meta",
++    ],
++)
+diff --git a/packages/output/BUILD.anneal b/packages/output/BUILD.anneal
+new file mode 100644
+index 0000000..9a352a6
+--- /dev/null
++++ b/packages/output/BUILD.anneal
+@@ -0,0 +1,33 @@
++load("//tools/anneal:macros.bzl", "ts_package_targets")
++
++ts_package_targets(
++    name = "output",
++    pkg = "packages/output",
++    npm_key = "output",
++    srcs = [
++        "src/index.ts",
++        "src/output.ts",
++    ],
++    deps = [
++        "//packages/base:meta",
++    ],
++)
++
++command_test(
++    name = "version_check",
++    srcs = ["src/output.ts"],
++    deps = {"//spec:versions": "versions.json"},
++    toolchains = ["python"],
++    cmd = """python3 -c '
++import json, re
++spec = json.load(open("versions.json", encoding="utf-8"))
++expected = spec["protocol"]["output"]
++text = open("src/output.ts", encoding="utf-8").read()
++m = re.search(r"OUTPUT_WIDGET_VERSION\\s*=\\s*([\\x27\\\"])([^\\x27\\\"]+)\\1", text)
++assert m, "OUTPUT_WIDGET_VERSION not found in src/output.ts"
++actual = m.group(2)
++assert actual == expected, f"OUTPUT_WIDGET_VERSION is {actual!r}, expected {expected!r} from spec/versions.ncl"
++print(f"OK: OUTPUT_WIDGET_VERSION == {actual}")
++'""",
++    deterministic = True,
++)
+diff --git a/packages/schema/BUILD.anneal b/packages/schema/BUILD.anneal
+new file mode 100644
+index 0000000..652025c
+--- /dev/null
++++ b/packages/schema/BUILD.anneal
+@@ -0,0 +1,87 @@
++load("//tools/anneal:macros.bzl", "python_syntax_test", "ts_package_targets")
++
++filegroup(
++    name = "schemas",
++    srcs = [
++        "v1/state.schema.json",
++        "v1/view.schema.json",
++        "v2/state.schema.json",
++        "v2/view.schema.json",
++    ],
++)
++
++filegroup(
++    name = "spec_docs",
++    srcs = [
++        "jupyterwidgetmodels.latest.json",
++        "jupyterwidgetmodels.latest.md",
++    ],
++)
++
++ts_package_targets(
++    name = "schema",
++    pkg = "packages/schema",
++    npm_key = "schema",
++    has_tsconfig = False,
++    srcs = [
++        "index.js",
++    ],
++    extra_srcs = [
++        "v1/state.schema.json",
++        "v1/view.schema.json",
++        "v2/state.schema.json",
++        "v2/view.schema.json",
++        "jupyterwidgetmodels.latest.json",
++        "jupyterwidgetmodels.latest.md",
++        "generate-spec.py",
++    ],
++)
++
++command_test(
++    name = "load_test",
++    srcs = [
++        "index.js",
++        "v1/state.schema.json",
++        "v1/view.schema.json",
++        "v2/state.schema.json",
++        "v2/view.schema.json",
++    ],
++    toolchains = ["node"],
++    cmd = """node -e '
++const schemas = require("./index.js");
++for (const ver of ["v1", "v2"]) {
++  if (!schemas[ver] || !schemas[ver].state || !schemas[ver].view) {
++    throw new Error("missing schema group: " + ver);
++  }
++  if (!schemas[ver].state.$schema || !schemas[ver].view.$schema) {
++    throw new Error("invalid JSON schema in " + ver);
++  }
++}
++console.log("OK: @jupyter-widgets/schema v1/v2 state & view schemas loaded");
++'""",
++    deterministic = True,
++)
++
++command_test(
++    name = "spec_consistency_test",
++    srcs = [
++        "v1/state.schema.json",
++        "v1/view.schema.json",
++        "v2/state.schema.json",
++        "v2/view.schema.json",
++        "jupyterwidgetmodels.latest.json",
++    ],
++    deps = {
++        "//spec:versions": "_anneal/versions.json",
++        "//tools/anneal:check_schema": "_anneal/check_schema.py",
++    },
++    toolchains = ["python"],
++    cmd = "python3 _anneal/check_schema.py _anneal/versions.json v1/state.schema.json v1/view.schema.json v2/state.schema.json v2/view.schema.json jupyterwidgetmodels.latest.json",
++    deterministic = True,
++)
++
++python_syntax_test(
++    name = "generator_syntax_test",
++    srcs = ["generate-spec.py"],
++    deps = ["//python/ipywidgets:sources"],
++)
+diff --git a/python/ipywidgets/BUILD.anneal b/python/ipywidgets/BUILD.anneal
+new file mode 100644
+index 0000000..4992484
+--- /dev/null
++++ b/python/ipywidgets/BUILD.anneal
+@@ -0,0 +1,126 @@
++load("//tools/anneal:macros.bzl", "generated_version_file", "python_syntax_test")
++
++IPYWIDGETS_PY_SRCS = [
++    "setup.py",
++    "ipywidgets/__init__.py",
++    "ipywidgets/_version.py",
++    "ipywidgets/comm.py",
++    "ipywidgets/embed.py",
++    "ipywidgets/tests/__init__.py",
++    "ipywidgets/tests/test_embed.py",
++    "ipywidgets/widgets/__init__.py",
++    "ipywidgets/widgets/docutils.py",
++    "ipywidgets/widgets/domwidget.py",
++    "ipywidgets/widgets/interaction.py",
++    "ipywidgets/widgets/trait_types.py",
++    "ipywidgets/widgets/utils.py",
++    "ipywidgets/widgets/valuewidget.py",
++    "ipywidgets/widgets/widget.py",
++    "ipywidgets/widgets/widget_bool.py",
++    "ipywidgets/widgets/widget_box.py",
++    "ipywidgets/widgets/widget_button.py",
++    "ipywidgets/widgets/widget_color.py",
++    "ipywidgets/widgets/widget_controller.py",
++    "ipywidgets/widgets/widget_core.py",
++    "ipywidgets/widgets/widget_date.py",
++    "ipywidgets/widgets/widget_datetime.py",
++    "ipywidgets/widgets/widget_description.py",
++    "ipywidgets/widgets/widget_float.py",
++    "ipywidgets/widgets/widget_int.py",
++    "ipywidgets/widgets/widget_layout.py",
++    "ipywidgets/widgets/widget_link.py",
++    "ipywidgets/widgets/widget_media.py",
++    "ipywidgets/widgets/widget_output.py",
++    "ipywidgets/widgets/widget_selection.py",
++    "ipywidgets/widgets/widget_selectioncontainer.py",
++    "ipywidgets/widgets/widget_string.py",
++    "ipywidgets/widgets/widget_style.py",
++    "ipywidgets/widgets/widget_tagsinput.py",
++    "ipywidgets/widgets/widget_templates.py",
++    "ipywidgets/widgets/widget_time.py",
++    "ipywidgets/widgets/widget_upload.py",
++    "ipywidgets/widgets/tests/__init__.py",
++    "ipywidgets/widgets/tests/test_datetime_serializers.py",
++    "ipywidgets/widgets/tests/test_docutils.py",
++    "ipywidgets/widgets/tests/test_interaction.py",
++    "ipywidgets/widgets/tests/test_link.py",
++    "ipywidgets/widgets/tests/test_selectioncontainer.py",
++    "ipywidgets/widgets/tests/test_send_state.py",
++    "ipywidgets/widgets/tests/test_set_state.py",
++    "ipywidgets/widgets/tests/test_traits.py",
++    "ipywidgets/widgets/tests/test_utils.py",
++    "ipywidgets/widgets/tests/test_widget.py",
++    "ipywidgets/widgets/tests/test_widget_box.py",
++    "ipywidgets/widgets/tests/test_widget_button.py",
++    "ipywidgets/widgets/tests/test_widget_datetime.py",
++    "ipywidgets/widgets/tests/test_widget_float.py",
++    "ipywidgets/widgets/tests/test_widget_image.py",
++    "ipywidgets/widgets/tests/test_widget_naive_datetime.py",
++    "ipywidgets/widgets/tests/test_widget_output.py",
++    "ipywidgets/widgets/tests/test_widget_selection.py",
++    "ipywidgets/widgets/tests/test_widget_string.py",
++    "ipywidgets/widgets/tests/test_widget_templates.py",
++    "ipywidgets/widgets/tests/test_widget_time.py",
++    "ipywidgets/widgets/tests/test_widget_upload.py",
++    "ipywidgets/widgets/tests/utils.py",
++]
++
++generated_version_file(
++    name = "generated_version",
++    pkg = "python/ipywidgets",
++    kind = "ipywidgets_py",
++    out = "_version.py",
++    checked_in_src = "ipywidgets/_version.py",
++)
++
++filegroup(
++    name = "sources",
++    srcs = IPYWIDGETS_PY_SRCS + [
++        "pyproject.toml",
++        "setup.cfg",
++        "ipywidgets/state.schema.json",
++        "ipywidgets/view.schema.json",
++        "ipywidgets/widgets/tests/data/jupyter-logo-transparent.png",
++    ],
++)
++
++python_syntax_test(
++    name = "syntax_test",
++    srcs = IPYWIDGETS_PY_SRCS,
++)
++
++command_test(
++    name = "metadata_test",
++    srcs = [
++        "setup.cfg",
++        "pyproject.toml",
++        "ipywidgets/state.schema.json",
++        "ipywidgets/view.schema.json",
++    ],
++    deps = {"//spec:versions": "_anneal/versions.json"},
++    toolchains = ["python"],
++    cmd = """python3 -c '
++import configparser, json, tomllib
++
++spec = json.load(open("_anneal/versions.json", encoding="utf-8"))
++py = spec["python"]
++
++pyproject = tomllib.load(open("pyproject.toml", "rb"))
++assert "build-system" in pyproject
++
++cfg = configparser.ConfigParser()
++cfg.read("setup.cfg", encoding="utf-8")
++requires = [line.strip() for line in cfg["options"]["install_requires"].splitlines() if line.strip()]
++expected_nb = f"widgetsnbextension~={py[\"widgetsnbextension\"]}"
++expected_lab = f"jupyterlab_widgets~={py[\"jupyterlab_widgets\"]}"
++assert expected_nb in requires, f"setup.cfg missing {expected_nb}; got {requires}"
++assert expected_lab in requires, f"setup.cfg missing {expected_lab}; got {requires}"
++
++for schema_path in ("ipywidgets/state.schema.json", "ipywidgets/view.schema.json"):
++    doc = json.load(open(schema_path, encoding="utf-8"))
++    assert "$schema" in doc and "properties" in doc, f"invalid schema: {schema_path}"
++
++print("OK: ipywidgets setup.cfg pins and embedded JSON schemas verified")
++'""",
++    deterministic = True,
++)
+diff --git a/python/jupyterlab_widgets/BUILD.anneal b/python/jupyterlab_widgets/BUILD.anneal
+new file mode 100644
+index 0000000..50a130f
+--- /dev/null
++++ b/python/jupyterlab_widgets/BUILD.anneal
+@@ -0,0 +1,64 @@
++load("//tools/anneal:macros.bzl", "generated_version_file", "python_syntax_test", "ts_package_targets")
++
++LAB_PY_SRCS = [
++    "jupyterlab_widgets/__init__.py",
++    "jupyterlab_widgets/_version.py",
++]
++
++generated_version_file(
++    name = "generated_version",
++    pkg = "python/jupyterlab_widgets",
++    kind = "jupyterlab_widgets_py",
++    out = "_version.py",
++    checked_in_src = "jupyterlab_widgets/_version.py",
++)
++
++ts_package_targets(
++    name = "jupyterlab_widgets",
++    pkg = "python/jupyterlab_widgets",
++    npm_key = "jupyterlab_manager",
++    srcs = [
++        "src/index.ts",
++        "src/manager.ts",
++        "src/output.ts",
++        "src/plugin.ts",
++        "src/renderer.ts",
++        "src/semvercache.ts",
++    ],
++    extra_srcs = LAB_PY_SRCS + [
++        "install.json",
++        "pyproject.toml",
++        "schema/plugin.json",
++    ],
++    deps = [
++        "//packages/base:meta",
++        "//packages/base-manager:meta",
++        "//packages/controls:meta",
++        "//packages/output:meta",
++    ],
++)
++
++python_syntax_test(
++    name = "syntax_test",
++    srcs = LAB_PY_SRCS,
++)
++
++command_test(
++    name = "extension_schema_test",
++    srcs = [
++        "install.json",
++        "pyproject.toml",
++        "schema/plugin.json",
++    ],
++    toolchains = ["python"],
++    cmd = """python3 -c '
++import json, tomllib
++tomllib.load(open("pyproject.toml", "rb"))
++install = json.load(open("install.json", encoding="utf-8"))
++assert install["packageName"] == "jupyterlab_widgets"
++schema = json.load(open("schema/plugin.json", encoding="utf-8"))
++assert "properties" in schema
++print("OK: jupyterlab_widgets extension schema & metadata verified")
++'""",
++    deterministic = True,
++)
+diff --git a/python/widgetsnbextension/BUILD.anneal b/python/widgetsnbextension/BUILD.anneal
+new file mode 100644
+index 0000000..45e8bfd
+--- /dev/null
++++ b/python/widgetsnbextension/BUILD.anneal
+@@ -0,0 +1,67 @@
++load("//tools/anneal:macros.bzl", "generated_version_file", "python_syntax_test", "ts_package_targets")
++
++NBEXT_PY_SRCS = [
++    "setup.py",
++    "widgetsnbextension/__init__.py",
++    "widgetsnbextension/_version.py",
++]
++
++generated_version_file(
++    name = "generated_version",
++    pkg = "python/widgetsnbextension",
++    kind = "widgetsnbextension_py",
++    out = "_version.py",
++    checked_in_src = "widgetsnbextension/_version.py",
++)
++
++ts_package_targets(
++    name = "widgetsnbextension",
++    pkg = "python/widgetsnbextension",
++    npm_key = "notebook_manager",
++    has_tsconfig = False,
++    srcs = [
++        "src/embed_widgets.js",
++        "src/extension.js",
++        "src/manager.js",
++        "src/save_state.js",
++        "src/widget_output.js",
++    ],
++    extra_srcs = NBEXT_PY_SRCS + [
++        "amd-public-path.js",
++        "pyproject.toml",
++        "setup.cfg",
++        "src/widget_output.css",
++        "webpack.config.js",
++        "widgetsnbextension.json",
++    ],
++    deps = [
++        "//packages/base:meta",
++        "//packages/base-manager:meta",
++        "//packages/controls:meta",
++        "//packages/html-manager:meta",
++        "//packages/output:meta",
++    ],
++)
++
++python_syntax_test(
++    name = "syntax_test",
++    srcs = NBEXT_PY_SRCS,
++)
++
++command_test(
++    name = "config_test",
++    srcs = [
++        "pyproject.toml",
++        "setup.cfg",
++        "widgetsnbextension.json",
++    ],
++    toolchains = ["python"],
++    cmd = """python3 -c '
++import json, tomllib
++tomllib.load(open("pyproject.toml", "rb"))
++cfg = json.load(open("widgetsnbextension.json", encoding="utf-8"))
++assert "load_extensions" in cfg
++print("OK: widgetsnbextension metadata verified")
++'""",
++    deterministic = True,
++)
+diff --git a/release/BUILD.anneal b/release/BUILD.anneal
+new file mode 100644
+index 0000000..df5766b
+--- /dev/null
++++ b/release/BUILD.anneal
+@@ -0,0 +1,39 @@
++tar_pkg(
++    name = "protocol_bundle",
++    deps = {
++        "//spec:versions": "versions.json",
++        "//packages/base:generated_version": "ts/base/version.ts",
++        "//packages/controls:generated_version": "ts/controls/version.ts",
++        "//python/ipywidgets:generated_version": "py/ipywidgets/_version.py",
++        "//python/jupyterlab_widgets:generated_version": "py/jupyterlab_widgets/_version.py",
++        "//python/widgetsnbextension:generated_version": "py/widgetsnbextension/_version.py",
++        "//packages/schema:schemas": "schemas",
++        "//packages/schema:spec_docs": "docs",
++    },
++    out = "ipywidgets-protocol-bundle.tar.gz",
++    prefix = "ipywidgets-protocol",
++)
++
++command_test(
++    name = "bundle_smoke",
++    deps = ["//release:protocol_bundle"],
++    toolchains = ["python"],
++    cmd = """set -eu
++tar tzf ipywidgets-protocol-bundle.tar.gz > contents.txt
++grep -F 'ipywidgets-protocol/versions.json' contents.txt > /dev/null
++grep -F 'ipywidgets-protocol/ts/base/version.ts' contents.txt > /dev/null
++grep -F 'ipywidgets-protocol/ts/controls/version.ts' contents.txt > /dev/null
++grep -F 'ipywidgets-protocol/py/ipywidgets/_version.py' contents.txt > /dev/null
++grep -F 'ipywidgets-protocol/schemas/v2/state.schema.json' contents.txt > /dev/null
++grep -F 'ipywidgets-protocol/docs/jupyterwidgetmodels.latest.json' contents.txt > /dev/null
++mkdir -p unpacked
++tar xzf ipywidgets-protocol-bundle.tar.gz -C unpacked
++python3 -c '
++import json
++v = json.load(open("unpacked/ipywidgets-protocol/versions.json"))
++assert v["protocol"]["jupyter_widgets"] == "2.1.0"
++'
++echo 'OK: ipywidgets-protocol-bundle.tar.gz verified'
++""",
++    deterministic = True,
++)
+diff --git a/scripts/BUILD.anneal b/scripts/BUILD.anneal
+new file mode 100644
+index 0000000..76e0bb0
+--- /dev/null
++++ b/scripts/BUILD.anneal
+@@ -0,0 +1,17 @@
++load("//tools/anneal:macros.bzl", "python_syntax_test")
++
++python_syntax_test(
++    name = "python_scripts_syntax_test",
++    srcs = [
++        "milestone_check.py",
++        "strip_examples.py",
++    ],
++)
++
++command_test(
++    name = "package_integrity_syntax_test",
++    srcs = ["package-integrity.js"],
++    toolchains = ["node"],
++    cmd = "node --check package-integrity.js && echo 'OK: scripts/package-integrity.js syntax valid'",
++    deterministic = True,
++)
+diff --git a/spec/BUILD.anneal b/spec/BUILD.anneal
+new file mode 100644
+index 0000000..7ff8050
+--- /dev/null
++++ b/spec/BUILD.anneal
+@@ -0,0 +1,25 @@
++nickel_eval(
++    name = "versions",
++    src = "versions.ncl",
++    srcs = ["schema.ncl"],
++    out = "versions.json",
++    format = "json",
++)
++
++command_test(
++    name = "check",
++    deps = {"//spec:versions": "versions.json"},
++    toolchains = ["python"],
++    cmd = """python3 -c '
++import json
++data = json.load(open("versions.json"))
++for section in ("protocol", "python", "npm"):
++    assert section in data and isinstance(data[section], dict), f"missing {section}"
++assert data["protocol"]["jupyter_widgets"]
++assert data["protocol"]["base"]
++assert data["protocol"]["controls"]
++assert data["protocol"]["output"]
++print("spec/versions.json validated:", len(data["protocol"]), "protocol,", len(data["python"]), "python,", len(data["npm"]), "npm entries")
++'""",
++    deterministic = True,
++)
+diff --git a/spec/schema.ncl b/spec/schema.ncl
+new file mode 100644
+index 0000000..48406c8
+--- /dev/null
++++ b/spec/schema.ncl
+@@ -0,0 +1,42 @@
++# Typed Nickel contracts for ipywidgets cross-language protocol and package versions.
++let Semver =
++  std.contract.from_predicate (fun value =>
++    std.is_string value
++    && std.string.is_match "^[0-9]+\\.[0-9]+\\.[0-9]+$" value
++  )
++in
++
++let SemverRange =
++  std.contract.from_predicate (fun value =>
++    std.is_string value
++    && std.string.is_match "^[\\^~>=<]?[0-9]+\\.[0-9]+\\.[0-9]+$" value
++  )
++in
++
++{
++  VersionSpec = {
++    protocol | {
++      jupyter_widgets | Semver,
++      control | Semver,
++      base | Semver,
++      controls | Semver,
++      output | Semver,
++    },
++    python | {
++      ipywidgets | Semver,
++      widgetsnbextension | Semver,
++      jupyterlab_widgets | Semver,
++      html_manager_range | SemverRange,
++    },
++    npm | {
++      base | Semver,
++      base_manager | Semver,
++      controls | Semver,
++      output | Semver,
++      html_manager | Semver,
++      schema | Semver,
++      jupyterlab_manager | Semver,
++      notebook_manager | Semver,
++    },
++  },
++}
+diff --git a/spec/versions.ncl b/spec/versions.ncl
+new file mode 100644
+index 0000000..2109e47
+--- /dev/null
++++ b/spec/versions.ncl
+@@ -0,0 +1,31 @@
++# Single source of truth for ipywidgets protocol and package versions.
++#
++# After updating this file, refresh tracked generated version files with:
++#   anneal materialize //:generated_versions --refresh
++let schema = import "schema.ncl" in
++
++{
++  protocol = {
++    jupyter_widgets = "2.1.0",
++    control = "1.0.0",
++    base = "2.0.0",
++    controls = "2.0.0",
++    output = "1.0.0",
++  },
++  python = {
++    ipywidgets = "8.1.7",
++    widgetsnbextension = "4.0.14",
++    jupyterlab_widgets = "3.0.15",
++    html_manager_range = "^1.0.1",
++  },
++  npm = {
++    base = "6.0.11",
++    base_manager = "1.0.12",
++    controls = "5.0.12",
++    output = "6.0.11",
++    html_manager = "1.0.14",
++    schema = "0.5.6",
++    jupyterlab_manager = "5.0.15",
++    notebook_manager = "8.0.15",
++  },
++} | schema.VersionSpec
+diff --git a/tools/anneal/BUILD.anneal b/tools/anneal/BUILD.anneal
+new file mode 100644
+index 0000000..7201be5
+--- /dev/null
++++ b/tools/anneal/BUILD.anneal
+@@ -0,0 +1,19 @@
++filegroup(
++    name = "gen_version",
++    srcs = ["gen_version.py"],
++)
++
++filegroup(
++    name = "check_ts_package",
++    srcs = ["check_ts_package.mjs"],
++)
++
++filegroup(
++    name = "check_workspace_integrity",
++    srcs = ["check_workspace_integrity.mjs"],
++)
++
++filegroup(
++    name = "check_schema",
++    srcs = ["check_schema.py"],
++)
+diff --git a/tools/anneal/check_schema.py b/tools/anneal/check_schema.py
+new file mode 100644
+index 0000000..d7597ee
+--- /dev/null
++++ b/tools/anneal/check_schema.py
+@@ -0,0 +1,58 @@
++#!/usr/bin/env python3
++"""Validate ipywidgets JSON schemas and latest widget model spec against spec/versions.json."""
++
++import json
++import sys
++from pathlib import Path
++
++
++def main() -> None:
++    if len(sys.argv) < 7:
++        raise SystemExit(
++            "usage: check_schema.py <versions.json> <v1/state> <v1/view> <v2/state> <v2/view> <latest.json>"
++        )
++    versions_path, v1_state, v1_view, v2_state, v2_view, latest_json = sys.argv[1:7]
++    spec = json.loads(Path(versions_path).read_text(encoding="utf-8"))
++    proto = spec["protocol"]
++
++    for p in (v1_state, v1_view, v2_state, v2_view):
++        doc = json.loads(Path(p).read_text(encoding="utf-8"))
++        assert "$schema" in doc, f"{p}: missing $schema"
++        assert "properties" in doc, f"{p}: missing properties"
++
++    v2_state_doc = json.loads(Path(v2_state).read_text(encoding="utf-8"))
++    assert v2_state_doc["properties"]["version_major"]["minimum"] == 2
++    assert v2_state_doc["properties"]["version_major"]["maximum"] == 2
++
++    models = json.loads(Path(latest_json).read_text(encoding="utf-8"))
++    assert isinstance(models, list) and len(models) > 20, "unexpected widget model count"
++
++    expected_module_versions = {
++        "@jupyter-widgets/base": proto["base"],
++        "@jupyter-widgets/controls": proto["controls"],
++        "@jupyter-widgets/output": proto["output"],
++    }
++
++    errors = []
++    for entry in models:
++        for role in ("model", "view"):
++            info = entry[role]
++            mod = info["module"]
++            ver = info["version"]
++            if mod in expected_module_versions and ver != expected_module_versions[mod]:
++                errors.append(
++                    f"{info['name']} ({role}) uses {mod}@{ver}, expected {expected_module_versions[mod]}"
++                )
++
++    if errors:
++        for e in errors:
++            print("FAIL:", e, file=sys.stderr)
++        raise SystemExit(1)
++
++    print(
++        f"OK: validated 4 JSON schemas and {len(models)} widget models against spec/versions.json"
++    )
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/anneal/check_ts_package.mjs b/tools/anneal/check_ts_package.mjs
+new file mode 100644
+index 0000000..ee25530
+--- /dev/null
++++ b/tools/anneal/check_ts_package.mjs
+@@ -0,0 +1,114 @@
++// Hermetic pure-Node validation & normalized metadata emitter for JS/TS workspace packages.
++import fs from 'node:fs';
++
++const NPM_NAME_MAP = {
++  base: '@jupyter-widgets/base',
++  base_manager: '@jupyter-widgets/base-manager',
++  controls: '@jupyter-widgets/controls',
++  output: '@jupyter-widgets/output',
++  html_manager: '@jupyter-widgets/html-manager',
++  schema: '@jupyter-widgets/schema',
++  jupyterlab_manager: '@jupyter-widgets/jupyterlab-manager',
++  notebook_manager: '@jupyter-widgets/notebook-manager',
++};
++
++const args = process.argv.slice(2);
++let outPath = null;
++const positional = [];
++for (let i = 0; i < args.length; i++) {
++  if (args[i] === '--out') {
++    outPath = args[++i];
++  } else {
++    positional.push(args[i]);
++  }
++}
++
++const [versionsPath, pkgPath, npmKey, tsconfigPath] = positional;
++if (!versionsPath || !pkgPath) {
++  console.error(
++    'usage: node check_ts_package.mjs [--out meta.json] <versions.json> <package.json> [npm_key] [tsconfig.json]'
++  );
++  process.exit(2);
++}
++
++const spec = JSON.parse(fs.readFileSync(versionsPath, 'utf8'));
++const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
++const errors = [];
++
++if (!pkg.name || typeof pkg.name !== 'string') {
++  errors.push(`${pkgPath}: missing string "name"`);
++}
++if (!pkg.version || typeof pkg.version !== 'string') {
++  errors.push(`${pkgPath}: missing string "version"`);
++}
++
++if (npmKey && npmKey !== '-') {
++  const expectedName = NPM_NAME_MAP[npmKey];
++  const expectedVersion = spec.npm[npmKey];
++  if (!expectedName || !expectedVersion) {
++    errors.push(`unknown npm_key "${npmKey}" in spec/versions.json`);
++  } else {
++    if (pkg.name !== expectedName) {
++      errors.push(
++        `${pkgPath}: name is "${pkg.name}", expected "${expectedName}"`
++      );
++    }
++    if (pkg.version !== expectedVersion) {
++      errors.push(
++        `${pkgPath}: version is "${pkg.version}", expected "${expectedVersion}" (from spec/versions.ncl)`
++      );
++    }
++  }
++}
++
++const expectedByPkgName = {};
++for (const [key, name] of Object.entries(NPM_NAME_MAP)) {
++  expectedByPkgName[name] = '^' + spec.npm[key];
++}
++
++const internalDeps = {};
++for (const depField of ['dependencies', 'devDependencies']) {
++  const deps = pkg[depField] || {};
++  for (const [depName, depRange] of Object.entries(deps).sort()) {
++    if (expectedByPkgName[depName]) {
++      internalDeps[depName] = depRange;
++      if (depRange !== expectedByPkgName[depName]) {
++        errors.push(
++          `${pkgPath}: ${depField}["${depName}"] is "${depRange}", expected "${expectedByPkgName[depName]}"`
++        );
++      }
++    }
++  }
++}
++
++let tsReferences = [];
++if (tsconfigPath && tsconfigPath !== '-') {
++  const tsconfig = JSON.parse(fs.readFileSync(tsconfigPath, 'utf8'));
++  if (!tsconfig.compilerOptions || typeof tsconfig.compilerOptions !== 'object') {
++    errors.push(`${tsconfigPath}: missing compilerOptions`);
++  }
++  if (tsconfig.references && !Array.isArray(tsconfig.references)) {
++    errors.push(`${tsconfigPath}: references must be an array`);
++  } else if (Array.isArray(tsconfig.references)) {
++    tsReferences = tsconfig.references.map((r) => r.path).sort();
++  }
++}
++
++if (errors.length > 0) {
++  for (const err of errors) {
++    console.error('FAIL:', err);
++  }
++  process.exit(1);
++}
++
++if (outPath) {
++  const meta = {
++    name: pkg.name,
++    version: pkg.version,
++    internalDependencies: internalDeps,
++    tsReferences,
++  };
++  fs.writeFileSync(outPath, JSON.stringify(meta, null, 2) + '\n', 'utf8');
++}
++
++console.log(`OK: ${pkg.name}@${pkg.version} manifest & internal pins verified`);
+diff --git a/tools/anneal/check_workspace_integrity.mjs b/tools/anneal/check_workspace_integrity.mjs
+new file mode 100644
+index 0000000..f499138
+--- /dev/null
++++ b/tools/anneal/check_workspace_integrity.mjs
+@@ -0,0 +1,77 @@
++// Hermetic pure-Node workspace manifest & tsconfig consistency check.
++import fs from 'node:fs';
++import path from 'node:path';
++
++const [versionsPath, rootPkgPath, tsconfigBasePath, ...memberPkgPaths] =
++  process.argv.slice(2);
++
++const spec = JSON.parse(fs.readFileSync(versionsPath, 'utf8'));
++const rootPkg = JSON.parse(fs.readFileSync(rootPkgPath, 'utf8'));
++const tsconfigBase = JSON.parse(fs.readFileSync(tsconfigBasePath, 'utf8'));
++const errors = [];
++
++if (!rootPkg.private) {
++  errors.push('root package.json must be private: true');
++}
++if (!Array.isArray(rootPkg.workspaces) || rootPkg.workspaces.length === 0) {
++  errors.push('root package.json must declare workspaces');
++}
++if (!tsconfigBase.compilerOptions?.composite) {
++  errors.push('tsconfigbase.json must enable compilerOptions.composite');
++}
++
++const versions = {};
++const memberPkgs = [];
++for (const p of memberPkgPaths) {
++  const data = JSON.parse(fs.readFileSync(p, 'utf8'));
++  versions[data.name] = data.version;
++  memberPkgs.push({ path: p, data });
++}
++
++// Ensure every npm version in spec/versions.ncl matches the member package.json
++const npmKeyToName = {
++  base: '@jupyter-widgets/base',
++  base_manager: '@jupyter-widgets/base-manager',
++  controls: '@jupyter-widgets/controls',
++  output: '@jupyter-widgets/output',
++  html_manager: '@jupyter-widgets/html-manager',
++  schema: '@jupyter-widgets/schema',
++  jupyterlab_manager: '@jupyter-widgets/jupyterlab-manager',
++  notebook_manager: '@jupyter-widgets/notebook-manager',
++};
++
++for (const [key, pkgName] of Object.entries(npmKeyToName)) {
++  const actual = versions[pkgName];
++  const expected = spec.npm[key];
++  if (actual !== expected) {
++    errors.push(
++      `spec/versions.ncl mismatch for ${pkgName}: package.json has ${actual}, spec has ${expected}`
++    );
++  }
++}
++
++// Verify all cross-workspace dependency pins match exact ^<version>
++for (const { path: pkgPath, data } of memberPkgs) {
++  const deps = data.dependencies || {};
++  for (const [depName, depRange] of Object.entries(deps)) {
++    if (versions[depName]) {
++      const desired = '^' + versions[depName];
++      if (depRange !== desired) {
++        errors.push(
++          `${pkgPath}: ${depName} is "${depRange}", expected "${desired}"`
++        );
++      }
++    }
++  }
++}
++
++if (errors.length > 0) {
++  for (const err of errors) {
++    console.error('FAIL:', err);
++  }
++  process.exit(1);
++}
++
++console.log(
++  `OK: verified root workspace + ${memberPkgs.length} member manifests against spec/versions.json`
++);
+diff --git a/tools/anneal/gen_version.py b/tools/anneal/gen_version.py
+new file mode 100644
+index 0000000..313894c
+--- /dev/null
++++ b/tools/anneal/gen_version.py
+@@ -0,0 +1,84 @@
++#!/usr/bin/env python3
++"""Generate language-specific ipywidgets version files from spec/versions.json."""
++
++import argparse
++import json
++from pathlib import Path
++
++
++def render(kind: str, data: dict) -> str:
++    proto = data["protocol"]
++    py = data["python"]
++
++    if kind == "base_ts":
++        return (
++            "// Copyright (c) Jupyter Development Team.\n"
++            "// Distributed under the terms of the Modified BSD License.\n"
++            "\n"
++            f"export const JUPYTER_WIDGETS_VERSION = '{proto['base']}';\n"
++            "\n"
++            f"export const PROTOCOL_VERSION = '{proto['jupyter_widgets']}';\n"
++        )
++    if kind == "controls_ts":
++        return (
++            "// Copyright (c) Jupyter Development Team.\n"
++            "// Distributed under the terms of the Modified BSD License.\n"
++            "\n"
++            "/**\n"
++            " * The version of the Jupyter controls widget attribute spec that this package\n"
++            " * implements.\n"
++            " */\n"
++            f"export const JUPYTER_CONTROLS_VERSION = '{proto['controls']}';\n"
++        )
++    if kind == "ipywidgets_py":
++        return (
++            "# Copyright (c) Jupyter Development Team.\n"
++            "# Distributed under the terms of the Modified BSD License.\n"
++            "\n"
++            f"__version__ = '{py['ipywidgets']}'\n"
++            "\n"
++            f"__protocol_version__ = '{proto['jupyter_widgets']}'\n"
++            f"__control_protocol_version__ = '{proto['control']}'\n"
++            "\n"
++            "# These are *protocol* versions for each package, *not* npm versions. "
++            "To check, look at each package's src/version.ts file for the protocol version the package implements.\n"
++            f"__jupyter_widgets_base_version__ = '{proto['base']}'\n"
++            f"__jupyter_widgets_output_version__ = '{proto['output']}'\n"
++            f"__jupyter_widgets_controls_version__ = '{proto['controls']}'\n"
++            "\n"
++            "# A compatible @jupyter-widgets/html-manager npm package semver range\n"
++            f"__html_manager_version__ = '{py['html_manager_range']}'\n"
++        )
++    if kind == "jupyterlab_widgets_py":
++        return (
++            "# Copyright (c) Jupyter Development Team.\n"
++            "# Distributed under the terms of the Modified BSD License.\n"
++            "\n"
++            f"__version__ = '{py['jupyterlab_widgets']}'\n"
++        )
++    if kind == "widgetsnbextension_py":
++        return (
++            "# Copyright (c) Jupyter Development Team.\n"
++            "# Distributed under the terms of the Modified BSD License.\n"
++            "\n"
++            f"__version__ = '{py['widgetsnbextension']}'\n"
++        )
++    raise SystemExit(f"unknown version target kind: {kind}")
++
++
++def main() -> None:
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--versions", required=True)
++    parser.add_argument("--kind", required=True)
++    parser.add_argument("--out", required=True)
++    args = parser.parse_args()
++
++    data = json.loads(Path(args.versions).read_text(encoding="utf-8"))
++    content = render(args.kind, data)
++    out = Path(args.out)
++    out.parent.mkdir(parents=True, exist_ok=True)
++    out.write_text(content, encoding="utf-8")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/anneal/macros.bzl b/tools/anneal/macros.bzl
+new file mode 100644
+index 0000000..bb6a5e4
+--- /dev/null
++++ b/tools/anneal/macros.bzl
+@@ -0,0 +1,126 @@
++"""Reusable Starlark build macros for the ipywidgets monorepo."""
++
++def generated_version_file(name, pkg, kind, out, checked_in_src):
++    """Generate a tracked version file from //spec:versions and add a drift test."""
++    genrule(
++        name = name,
++        deps = {
++            "//spec:versions": "versions.json",
++            "//tools/anneal:gen_version": "gen_version.py",
++        },
++        outs = [out],
++        toolchains = ["python"],
++        cmd = "python3 gen_version.py --versions versions.json --kind {kind} --out {out}".format(
++            kind = kind,
++            out = out,
++        ),
++        deterministic = True,
++    )
++
++    command_test(
++        name = name + "_check",
++        srcs = [checked_in_src],
++        deps = {
++            "//{pkg}:{name}".format(pkg = pkg, name = name): "generated.out",
++        },
++        toolchains = ["python"],
++        cmd = (
++            "python3 -c \"\n"
++            + "import difflib, pathlib, sys\n"
++            + "checked = pathlib.Path('{checked}').read_text(encoding='utf-8')\n"
++            + "expected = pathlib.Path('generated.out').read_text(encoding='utf-8')\n"
++            + "if checked != expected:\n"
++            + "    sys.stderr.writelines(difflib.unified_diff(checked.splitlines(True), expected.splitlines(True), fromfile='{checked}', tofile='generated'))\n"
++            + "    sys.stderr.write('Version file {checked} drifted from spec/versions.ncl.\\n')\n"
++            + "    sys.stderr.write('Run: anneal materialize //:generated_versions --refresh\\n')\n"
++            + "    sys.exit(1)\n"
++            + "print('OK: {checked} matches //spec:versions')\n"
++            + "\"\n"
++        ).format(checked = checked_in_src),
++        deterministic = True,
++    )
++
++def ts_package_targets(
++    name,
++    pkg,
++    npm_key,
++    srcs,
++    deps = [],
++    has_tsconfig = True,
++    extra_srcs = [],
++    package_json = "package.json",
++    tsconfig = "tsconfig.json",
++):
++    """Declare source filegroup, transitive metadata genrule, and manifest test for a JS/TS package."""
++    all_srcs = [package_json] + srcs + extra_srcs
++    if has_tsconfig:
++        all_srcs = all_srcs + [tsconfig]
++
++    filegroup(
++        name = "sources",
++        srcs = all_srcs,
++    )
++
++    filegroup(
++        name = "package_json",
++        srcs = [package_json],
++    )
++
++    meta_deps = {
++        "//spec:versions": "_anneal/versions.json",
++        "//tools/anneal:check_ts_package": "_anneal/check_ts_package.mjs",
++    }
++    if has_tsconfig:
++        meta_deps["//:tsconfig_base"] = "_anneal/tsconfigbase.json"
++    for i, dep in enumerate(deps):
++        meta_deps[dep] = "_anneal/dep_{}".format(i)
++
++    tsconfig_arg = tsconfig if has_tsconfig else "-"
++
++    genrule(
++        name = "meta",
++        srcs = all_srcs,
++        deps = meta_deps,
++        outs = ["package.meta.json"],
++        toolchains = ["node"],
++        cmd = "node _anneal/check_ts_package.mjs --out package.meta.json _anneal/versions.json {pkg_json} {key} {tsconfig}".format(
++            pkg_json = package_json,
++            key = npm_key,
++            tsconfig = tsconfig_arg,
++        ),
++        deterministic = True,
++    )
++
++    command_test(
++        name = name + "_manifest_test",
++        deps = {
++            "//{pkg}:meta".format(pkg = pkg): "package.meta.json",
++        },
++        toolchains = ["node"],
++        cmd = """node -e '
++const meta = JSON.parse(require("node:fs").readFileSync("package.meta.json", "utf8"));
++if (!meta.name || !meta.version) throw new Error("incomplete package metadata");
++console.log("OK:", meta.name + "@" + meta.version);
++'""",
++        deterministic = True,
++    )
++
++def python_syntax_test(name, srcs, deps = []):
++    """Compile all listed Python files in a sealed sandbox to catch syntax errors."""
++    dep_map = {}
++    for i, dep in enumerate(deps):
++        dep_map[dep] = "_anneal/dep_{}".format(i)
++
++    quoted_srcs = " ".join(["'{}'".format(s) for s in srcs])
++
++    command_test(
++        name = name,
++        srcs = srcs,
++        deps = dep_map,
++        toolchains = ["python"],
++        cmd = "python3 -B -m py_compile {srcs} && echo 'OK: compiled {n} Python file(s)'".format(
++            srcs = quoted_srcs,
++            n = len(srcs),
++        ),
++        deterministic = True,
++    )

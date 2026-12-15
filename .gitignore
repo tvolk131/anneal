@@ -13,3 +13,6 @@
 
 # macOS Finder metadata
 .DS_Store
+
+# Python benchmark and test imports
+/scripts/__pycache__/

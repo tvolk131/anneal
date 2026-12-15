@@ -20,6 +20,7 @@ Anneal provides a pre-1.0 polyglot build system with these capabilities.
   [automatic retention](retention.md) are opt-in.
 - [First-run setup](onboarding.md), [verification plans](plan.md),
   [affected verification, history and retry](verify.md),
+  [opt-in native verification](verify.md#run-declared-native-checks),
   [targeted Cargo tests](cargo-check.md), [sharding](sharding.md), `check`, `doctor`
   and [build explanations](explain.md) support local and CI workflows.
 - Linux uses Bubblewrap and macOS uses Seatbelt with different enforcement
@@ -35,7 +36,8 @@ The [backlog](../TODO.md) tracks remaining hardening and ecosystem work.
 ### Cache and state correctness
 
 - Broaden comparisons of cold builds and warm builds after dependency edits.
-- Exercise conflicting worktree inputs and interrupted producers at scale.
+- Extend the [interrupted producer trials](benchmarks/concurrent-recovery.md)
+  to compiler permits and long-running workloads on Linux.
 - Verify additional compiler and linker configurations against native builds.
 
 ### Operational completeness

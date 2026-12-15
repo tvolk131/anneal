@@ -46,6 +46,66 @@ these commands. Suggestions are separate from the action counts, pass
 status and exit code. See [plan](plan.md#partially-configured-projects)
 for the structured output.
 
+## Run declared native checks
+
+For a trusted project with suites outside the graph, declare each required
+command in the workspace's `anneal.toml`. For example, the
+[FastAPI and ipywidgets replays](benchmarks/native-checks.md) use a client
+regeneration diff and a full Python test suite. A project with a Python
+environment under `backend` could use the following declaration.
+
+```toml
+[[verify.native]]
+name = "backend-tests"
+cwd = "backend"
+argv = [".venv/bin/python", "-m", "pytest", "-q"]
+timeout_seconds = 900
+```
+
+**Review the configuration and the code it invokes first.** Host checks
+inherit the caller's permissions, environment, network access and credentials.
+They can modify the checkout. Never enable this mode for untrusted pull
+requests. Anneal never promotes a discovered command into this list.
+
+```sh
+anneal plan                         # includes configured names
+anneal verify --full                # managed graph only, host checks pending
+anneal verify --with-native --json  # full graph followed by configured commands
+anneal status --json                # check verdict, scope and file freshness
+```
+
+Prepare dependencies, services and any required generated copies first.
+There is no implicit install or setup. `--with-native` requires at least one
+declaration and runnable graph work. It implies `--full` and excludes a
+target, diff selection, `--quick`, `--compare` and `--require-enforced`.
+Checks run sequentially in declaration order after the graph succeeds.
+A failed check leaves later checks eligible to run. Each invocation runs
+them afresh, even on a fully cached graph. A script can invoke `anneal setup`.
+Only one combined verification may run per checkout.
+
+Use a unique name of 1–128 ASCII letters, digits, dots, underscores or hyphens.
+The working directory must exist inside the workspace with no symlink or
+`..` components. Use `.` for the root. Anneal launches the argument array
+directly with closed stdin and routes both output streams to stderr.
+The optional timeout is 1–86400 seconds per command and defaults to 1800.
+A timeout or launch error fails the check. Interrupting verification
+cancels the running process group.
+
+When checks are configured, the JSON report separates `managed_ok` from
+the overall `ok`. Each `native_checks` entry has a name, status and exit
+code (null if unavailable). A graph failure leaves requested checks
+`blocked`. Plain verification, baselines and retries leave them `pending`.
+Either state makes `complete` false. An executed check is `passed` or
+`failed`. A failure sets `ok` false and exits 1, even when `complete` is
+true. Require **both** fields for a successful complete run. Action counts,
+cache hits and the input digest cover only managed work.
+
+`status` and `history` retain native outcomes and a `native_failed` count,
+without recording command arguments or output. `failures` includes failed
+native checks. Repeat `verify --with-native` after repairs. Baseline
+comparison and `retry` operate only on managed actions. Native environment
+changes, such as installed dependencies, are outside Git freshness checks.
+
 ## Investigate a failure
 
 ```sh
@@ -148,7 +208,12 @@ errors can go directly to stderr. Version 1 extends the
   partial scope. Check both fields and `mode` before reporting a result.
 - `scope` contains the selection, targets, steps, deferred work, unsupported
   targets, unowned paths and workspace-wide fallback. `empty_steps` records
-  supported steps that produced no actions.
+  supported steps that produced no actions. `scope.input_groups` lists
+  nonempty source-only file groups staged by selected `genrule` or
+  `command_test` steps, directly by source path or through a group
+  dependency. They require no separate action. Other groups remain
+  unsupported and keep the run partial. Staging a file does not prove
+  that a test exercised it.
 - `actions[].cases` gives total, failed and skipped counts when recognized.
   A null count means unknown. `zero_case_actions` distinguishes a runner
   reporting no tests, which can be legitimate for a library or doctest.

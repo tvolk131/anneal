@@ -210,3 +210,6 @@ Pre-setup probes cover CMake configuration, backend import or the Python
 peer and base TypeScript file. Additional c2 and w2 compiler probes
 demonstrate why configuration or import alone can pass prematurely.
 The three directed replays are separate from those 15 records.
+
+The [native verification replay](native-checks.md) revisits the FastAPI
+client and widget compatibility failures with explicit host checks.

@@ -405,6 +405,7 @@ pub struct Action {
     /// code on [`ActionResult::test_exit_code`], and reports action exit 0 so
     /// failing tests are recorded data rather than graph-aborting build errors.
     pub(crate) is_test: bool,
+    pub(crate) result_scope: Option<Digest>,
     /// Local placement hint. Does not affect the command or action identity.
     pub(crate) local_extraction: bool,
 }
@@ -437,6 +438,7 @@ impl Action {
                 oci_spec: None,
                 zip_extract_spec: None,
                 is_test: false,
+                result_scope: None,
                 local_extraction: false,
             },
             toolchain_order: Vec::new(),

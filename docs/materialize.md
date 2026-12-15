@@ -101,7 +101,8 @@ code on the host** with your environment, filesystem and network access.
 After preparing generated inputs, it runs each command directly in order
 and stops at the first failure. These steps are uncached. Bare `setup`,
 `setup --check`, discovery and managed verification never run them.
-A setup check only checks generated copies. Use ordinary native commands
+A setup check only checks generated copies. Use project commands or
+[configured native verification](verify.md#run-declared-native-checks)
 to check dependencies and behavior.
 
 For example, a FastAPI backend and TypeScript frontend might both import

@@ -611,3 +611,51 @@ fn concurrent_rustc_misses_recheck_each_workspaces_own_inputs() {
         "each distinct include file should compile exactly once"
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mach_o_debug_results_stay_in_their_checkout_while_portable_builds_share() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shared = tmp.path().join("store");
+    let a = tmp.path().join("copy-a");
+    let b = tmp.path().join("copy-b");
+    for repo in [&a, &b] {
+        make_rust_repo(repo, "svc", "app");
+    }
+    let build = |root: &Path, debug: &str| {
+        if root.join("app").exists() {
+            fs::remove_file(root.join("app")).unwrap();
+        }
+        let result = anneal_with_shared_store(
+            root,
+            &shared,
+            &[
+                "--debug-info",
+                debug,
+                "build",
+                "//svc:ws[bin:app]",
+                "--json",
+                "--out",
+                root.join("app").to_str().unwrap(),
+            ],
+        );
+        assert!(result.status.success(), "{result:?}");
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        report["summary"]["executed"].as_u64().unwrap()
+    };
+    assert!(build(&a, "full") > 0);
+    let original = fs::read(a.join("app")).unwrap();
+    assert!(build(&b, "full") > 0);
+    let peer = fs::read(b.join("app")).unwrap();
+    let path = a.canonicalize().unwrap();
+    let needle = path.as_os_str().as_encoded_bytes();
+    assert!(!peer.windows(needle.len()).any(|w| w == needle));
+    assert_eq!(build(&a, "full"), 0);
+    assert_eq!(fs::read(a.join("app")).unwrap(), original);
+    assert!(build(&a, "none") > 0);
+    assert_eq!(build(&b, "none"), 0);
+    assert_eq!(
+        fs::read(a.join("app")).unwrap(),
+        fs::read(b.join("app")).unwrap()
+    );
+}

@@ -1,0 +1,1225 @@
+diff --git a/.gitignore b/.gitignore
+index a6dd346..710651c 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -1,6 +1,9 @@
+ .vscode
++.anneal/
+ node_modules/
+ /test-results/
+ /playwright-report/
+ /blob-report/
+ /playwright/.cache/
++backend/app/core/generated_constants.py
++frontend/src/generatedConstants.ts
+diff --git a/BUILD b/BUILD
+new file mode 100644
+index 0000000..c2f1b59
+--- /dev/null
++++ b/BUILD
+@@ -0,0 +1,15 @@
++tar_pkg(
++    name = "contract_bundle",
++    deps = {
++        "//spec:contract": "spec/app.json",
++        "//spec:py_constants": "backend/app/core/generated_constants.py",
++        "//spec:ts_constants": "frontend/src/generatedConstants.ts",
++    },
++    out = "contract-bundle.tar.gz",
++    prefix = "app-contract",
++)
++
++alias(
++    name = "contract",
++    actual = "//spec:contract",
++)
+diff --git a/anneal.toml b/anneal.toml
+new file mode 100644
+index 0000000..9a2966e
+--- /dev/null
++++ b/anneal.toml
+@@ -0,0 +1,21 @@
++# Anneal workspace configuration.
++#
++# Resolves toolchains from ANNEAL_TOOLCHAIN_MANIFEST (standard Nix manifest).
++[toolchains]
++
++# Materialize ignored generated constants into backend/ and frontend/ for native tools
++# (mypy, ruff, pytest, FastAPI OpenAPI export, tsc, vite, openapi-ts).
++[[materialize]]
++target = "//backend:check"
++
++[[materialize]]
++target = "//frontend:check"
++
++# Optional native dependency installation steps (run only via `anneal setup --install`).
++[[setup.install]]
++cwd = "backend"
++argv = ["uv", "sync", "--frozen", "--no-install-project"]
++
++[[setup.install]]
++cwd = "frontend"
++argv = ["npm", "ci", "--ignore-scripts"]
+diff --git a/backend/BUILD b/backend/BUILD
+new file mode 100644
+index 0000000..1b99cb8
+--- /dev/null
++++ b/backend/BUILD
+@@ -0,0 +1,75 @@
++BACKEND_SOURCES = [
++    "app/__init__.py",
++    "app/alembic/env.py",
++    "app/alembic/versions/1a31ce608336_add_cascade_delete_relationships.py",
++    "app/alembic/versions/9c0a54914c78_add_max_length_for_string_varchar_.py",
++    "app/alembic/versions/d98dd8ec85a3_edit_replace_id_integers_in_all_models_.py",
++    "app/alembic/versions/e2412789c190_initialize_models.py",
++    "app/api/__init__.py",
++    "app/api/deps.py",
++    "app/api/main.py",
++    "app/api/routes/__init__.py",
++    "app/api/routes/items.py",
++    "app/api/routes/login.py",
++    "app/api/routes/private.py",
++    "app/api/routes/users.py",
++    "app/api/routes/utils.py",
++    "app/backend_pre_start.py",
++    "app/core/__init__.py",
++    "app/core/config.py",
++    "app/core/db.py",
++    "app/core/security.py",
++    "app/crud.py",
++    "app/initial_data.py",
++    "app/main.py",
++    "app/models.py",
++    "app/tests/__init__.py",
++    "app/tests/api/__init__.py",
++    "app/tests/api/routes/__init__.py",
++    "app/tests/api/routes/test_items.py",
++    "app/tests/api/routes/test_login.py",
++    "app/tests/api/routes/test_private.py",
++    "app/tests/api/routes/test_users.py",
++    "app/tests/conftest.py",
++    "app/tests/crud/__init__.py",
++    "app/tests/crud/test_user.py",
++    "app/tests/scripts/__init__.py",
++    "app/tests/scripts/test_backend_pre_start.py",
++    "app/tests/scripts/test_test_pre_start.py",
++    "app/tests/utils/__init__.py",
++    "app/tests/utils/item.py",
++    "app/tests/utils/user.py",
++    "app/tests/utils/utils.py",
++    "app/tests_pre_start.py",
++    "app/utils.py",
++]
++
++EMAIL_TEMPLATES = [
++    "app/email-templates/src/new_account.mjml",
++    "app/email-templates/src/reset_password.mjml",
++    "app/email-templates/src/test_email.mjml",
++    "app/email-templates/build/new_account.html",
++    "app/email-templates/build/reset_password.html",
++    "app/email-templates/build/test_email.html",
++]
++
++filegroup(
++    name = "sources",
++    srcs = BACKEND_SOURCES,
++)
++
++filegroup(
++    name = "email_templates",
++    srcs = EMAIL_TEMPLATES,
++)
++
++command_test(
++    name = "check",
++    srcs = ["scripts/check_generated.py"] + BACKEND_SOURCES + EMAIL_TEMPLATES,
++    deps = {
++        "//spec:py_constants": "app/core/generated_constants.py",
++    },
++    toolchains = ["python"],
++    cmd = "python3 scripts/check_generated.py",
++    deterministic = True,
++)
+diff --git a/backend/app/api/routes/items.py b/backend/app/api/routes/items.py
+index 177dc1e..69d104a 100644
+--- a/backend/app/api/routes/items.py
++++ b/backend/app/api/routes/items.py
+@@ -5,6 +5,7 @@ from fastapi import APIRouter, HTTPException
+ from sqlmodel import func, select
+ 
+ from app.api.deps import CurrentUser, SessionDep
++from app.core.generated_constants import API_DEFAULT_LIMIT, API_DEFAULT_SKIP
+ from app.models import Item, ItemCreate, ItemPublic, ItemsPublic, ItemUpdate, Message
+ 
+ router = APIRouter(prefix="/items", tags=["items"])
+@@ -12,7 +13,10 @@ router = APIRouter(prefix="/items", tags=["items"])
+ 
+ @router.get("/", response_model=ItemsPublic)
+ def read_items(
+-    session: SessionDep, current_user: CurrentUser, skip: int = 0, limit: int = 100
++    session: SessionDep,
++    current_user: CurrentUser,
++    skip: int = API_DEFAULT_SKIP,
++    limit: int = API_DEFAULT_LIMIT,
+ ) -> Any:
+     """
+     Retrieve items.
+diff --git a/backend/app/api/routes/users.py b/backend/app/api/routes/users.py
+index 6429818..7faba21 100644
+--- a/backend/app/api/routes/users.py
++++ b/backend/app/api/routes/users.py
+@@ -11,6 +11,7 @@ from app.api.deps import (
+     get_current_active_superuser,
+ )
+ from app.core.config import settings
++from app.core.generated_constants import API_DEFAULT_LIMIT, API_DEFAULT_SKIP
+ from app.core.security import get_password_hash, verify_password
+ from app.models import (
+     Item,
+@@ -34,7 +35,11 @@ router = APIRouter(prefix="/users", tags=["users"])
+     dependencies=[Depends(get_current_active_superuser)],
+     response_model=UsersPublic,
+ )
+-def read_users(session: SessionDep, skip: int = 0, limit: int = 100) -> Any:
++def read_users(
++    session: SessionDep,
++    skip: int = API_DEFAULT_SKIP,
++    limit: int = API_DEFAULT_LIMIT,
++) -> Any:
+     """
+     Retrieve users.
+     """
+diff --git a/backend/app/core/config.py b/backend/app/core/config.py
+index d58e03c..15a647c 100644
+--- a/backend/app/core/config.py
++++ b/backend/app/core/config.py
+@@ -15,6 +15,12 @@ from pydantic_core import MultiHostUrl
+ from pydantic_settings import BaseSettings, SettingsConfigDict
+ from typing_extensions import Self
+ 
++from app.core.generated_constants import (
++    ACCESS_TOKEN_EXPIRE_MINUTES,
++    API_V1_STR,
++    EMAIL_RESET_TOKEN_EXPIRE_HOURS,
++)
++
+ 
+ def parse_cors(v: Any) -> list[str] | str:
+     if isinstance(v, str) and not v.startswith("["):
+@@ -31,10 +37,10 @@ class Settings(BaseSettings):
+         env_ignore_empty=True,
+         extra="ignore",
+     )
+-    API_V1_STR: str = "/api/v1"
++    API_V1_STR: str = API_V1_STR
+     SECRET_KEY: str = secrets.token_urlsafe(32)
+     # 60 minutes * 24 hours * 8 days = 8 days
+-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 8
++    ACCESS_TOKEN_EXPIRE_MINUTES: int = ACCESS_TOKEN_EXPIRE_MINUTES
+     FRONTEND_HOST: str = "http://localhost:5173"
+     ENVIRONMENT: Literal["local", "staging", "production"] = "local"
+ 
+@@ -84,7 +90,7 @@ class Settings(BaseSettings):
+             self.EMAILS_FROM_NAME = self.PROJECT_NAME
+         return self
+ 
+-    EMAIL_RESET_TOKEN_EXPIRE_HOURS: int = 48
++    EMAIL_RESET_TOKEN_EXPIRE_HOURS: int = EMAIL_RESET_TOKEN_EXPIRE_HOURS
+ 
+     @computed_field  # type: ignore[prop-decorator]
+     @property
+diff --git a/backend/app/core/security.py b/backend/app/core/security.py
+index 7aff7cf..60c5ab1 100644
+--- a/backend/app/core/security.py
++++ b/backend/app/core/security.py
+@@ -5,11 +5,12 @@ import jwt
+ from passlib.context import CryptContext
+ 
+ from app.core.config import settings
++from app.core.generated_constants import JWT_ALGORITHM
+ 
+ pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+ 
+ 
+-ALGORITHM = "HS256"
++ALGORITHM = JWT_ALGORITHM
+ 
+ 
+ def create_access_token(subject: str | Any, expires_delta: timedelta) -> str:
+diff --git a/backend/app/models.py b/backend/app/models.py
+index 90ef555..6115cbe 100644
+--- a/backend/app/models.py
++++ b/backend/app/models.py
+@@ -3,40 +3,61 @@ import uuid
+ from pydantic import EmailStr
+ from sqlmodel import Field, Relationship, SQLModel
+ 
++from app.core.generated_constants import (
++    EMAIL_MAX_LENGTH,
++    FULL_NAME_MAX_LENGTH,
++    ITEM_DESCRIPTION_MAX_LENGTH,
++    ITEM_TITLE_MAX_LENGTH,
++    ITEM_TITLE_MIN_LENGTH,
++    PASSWORD_MAX_LENGTH,
++    PASSWORD_MIN_LENGTH,
++    TOKEN_TYPE,
++)
++
+ 
+ # Shared properties
+ class UserBase(SQLModel):
+-    email: EmailStr = Field(unique=True, index=True, max_length=255)
++    email: EmailStr = Field(unique=True, index=True, max_length=EMAIL_MAX_LENGTH)
+     is_active: bool = True
+     is_superuser: bool = False
+-    full_name: str | None = Field(default=None, max_length=255)
++    full_name: str | None = Field(default=None, max_length=FULL_NAME_MAX_LENGTH)
+ 
+ 
+ # Properties to receive via API on creation
+ class UserCreate(UserBase):
+-    password: str = Field(min_length=8, max_length=40)
++    password: str = Field(
++        min_length=PASSWORD_MIN_LENGTH, max_length=PASSWORD_MAX_LENGTH
++    )
+ 
+ 
+ class UserRegister(SQLModel):
+-    email: EmailStr = Field(max_length=255)
+-    password: str = Field(min_length=8, max_length=40)
+-    full_name: str | None = Field(default=None, max_length=255)
++    email: EmailStr = Field(max_length=EMAIL_MAX_LENGTH)
++    password: str = Field(
++        min_length=PASSWORD_MIN_LENGTH, max_length=PASSWORD_MAX_LENGTH
++    )
++    full_name: str | None = Field(default=None, max_length=FULL_NAME_MAX_LENGTH)
+ 
+ 
+ # Properties to receive via API on update, all are optional
+ class UserUpdate(UserBase):
+-    email: EmailStr | None = Field(default=None, max_length=255)  # type: ignore
+-    password: str | None = Field(default=None, min_length=8, max_length=40)
++    email: EmailStr | None = Field(default=None, max_length=EMAIL_MAX_LENGTH)  # type: ignore
++    password: str | None = Field(
++        default=None, min_length=PASSWORD_MIN_LENGTH, max_length=PASSWORD_MAX_LENGTH
++    )
+ 
+ 
+ class UserUpdateMe(SQLModel):
+-    full_name: str | None = Field(default=None, max_length=255)
+-    email: EmailStr | None = Field(default=None, max_length=255)
++    full_name: str | None = Field(default=None, max_length=FULL_NAME_MAX_LENGTH)
++    email: EmailStr | None = Field(default=None, max_length=EMAIL_MAX_LENGTH)
+ 
+ 
+ class UpdatePassword(SQLModel):
+-    current_password: str = Field(min_length=8, max_length=40)
+-    new_password: str = Field(min_length=8, max_length=40)
++    current_password: str = Field(
++        min_length=PASSWORD_MIN_LENGTH, max_length=PASSWORD_MAX_LENGTH
++    )
++    new_password: str = Field(
++        min_length=PASSWORD_MIN_LENGTH, max_length=PASSWORD_MAX_LENGTH
++    )
+ 
+ 
+ # Database model, database table inferred from class name
+@@ -58,8 +79,12 @@ class UsersPublic(SQLModel):
+ 
+ # Shared properties
+ class ItemBase(SQLModel):
+-    title: str = Field(min_length=1, max_length=255)
+-    description: str | None = Field(default=None, max_length=255)
++    title: str = Field(
++        min_length=ITEM_TITLE_MIN_LENGTH, max_length=ITEM_TITLE_MAX_LENGTH
++    )
++    description: str | None = Field(
++        default=None, max_length=ITEM_DESCRIPTION_MAX_LENGTH
++    )
+ 
+ 
+ # Properties to receive on item creation
+@@ -69,13 +94,17 @@ class ItemCreate(ItemBase):
+ 
+ # Properties to receive on item update
+ class ItemUpdate(ItemBase):
+-    title: str | None = Field(default=None, min_length=1, max_length=255)  # type: ignore
++    title: str | None = Field(
++        default=None,
++        min_length=ITEM_TITLE_MIN_LENGTH,
++        max_length=ITEM_TITLE_MAX_LENGTH,
++    )  # type: ignore
+ 
+ 
+ # Database model, database table inferred from class name
+ class Item(ItemBase, table=True):
+     id: uuid.UUID = Field(default_factory=uuid.uuid4, primary_key=True)
+-    title: str = Field(max_length=255)
++    title: str = Field(max_length=ITEM_TITLE_MAX_LENGTH)
+     owner_id: uuid.UUID = Field(
+         foreign_key="user.id", nullable=False, ondelete="CASCADE"
+     )
+@@ -101,7 +130,7 @@ class Message(SQLModel):
+ # JSON payload containing access token
+ class Token(SQLModel):
+     access_token: str
+-    token_type: str = "bearer"
++    token_type: str = TOKEN_TYPE
+ 
+ 
+ # Contents of JWT token
+@@ -111,4 +140,6 @@ class TokenPayload(SQLModel):
+ 
+ class NewPassword(SQLModel):
+     token: str
+-    new_password: str = Field(min_length=8, max_length=40)
++    new_password: str = Field(
++        min_length=PASSWORD_MIN_LENGTH, max_length=PASSWORD_MAX_LENGTH
++    )
+diff --git a/backend/scripts/check_generated.py b/backend/scripts/check_generated.py
+new file mode 100644
+index 0000000..ad4745e
+--- /dev/null
++++ b/backend/scripts/check_generated.py
+@@ -0,0 +1,115 @@
++"""Sealed backend verification against routed generated_constants.py.
++
++Runs inside Anneal's sandbox with only stdlib Python:
++1. Syntax-compiles all declared backend Python sources and generated_constants.py.
++2. Imports app.core.generated_constants directly (without third-party packages).
++3. Verifies backend consumer files import generated_constants instead of duplicating literals.
++4. Verifies email templates (MJML sources and built HTML) exist in pairs and stay aligned
++   with THEME_PRIMARY_COLOR from the authoritative Nickel contract.
++"""
++
++from __future__ import annotations
++
++import ast
++import importlib.util
++import py_compile
++import sys
++from pathlib import Path
++
++
++def load_generated_constants(path: Path):
++    spec = importlib.util.spec_from_file_location("generated_constants", path)
++    assert spec and spec.loader, f"unable to load {path}"
++    mod = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(mod)
++    return mod
++
++
++def check_syntax(root: Path) -> int:
++    py_files = sorted(root.rglob("*.py"))
++    assert py_files, f"no Python files found under {root}"
++    for path in py_files:
++        py_compile.compile(str(path), doraise=True)
++    return len(py_files)
++
++
++def imported_from_generated(path: Path) -> set[str]:
++    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
++    names: set[str] = set()
++    for node in ast.walk(tree):
++        if isinstance(node, ast.ImportFrom) and node.module == "app.core.generated_constants":
++            for alias in node.names:
++                names.add(alias.name)
++    return names
++
++
++def check_consumers() -> None:
++    expected_imports = {
++        Path("app/core/config.py"): {
++            "API_V1_STR",
++            "ACCESS_TOKEN_EXPIRE_MINUTES",
++            "EMAIL_RESET_TOKEN_EXPIRE_HOURS",
++        },
++        Path("app/core/security.py"): {"JWT_ALGORITHM"},
++        Path("app/models.py"): {
++            "EMAIL_MAX_LENGTH",
++            "FULL_NAME_MAX_LENGTH",
++            "ITEM_DESCRIPTION_MAX_LENGTH",
++            "ITEM_TITLE_MAX_LENGTH",
++            "ITEM_TITLE_MIN_LENGTH",
++            "PASSWORD_MAX_LENGTH",
++            "PASSWORD_MIN_LENGTH",
++            "TOKEN_TYPE",
++        },
++        Path("app/api/routes/items.py"): {"API_DEFAULT_SKIP", "API_DEFAULT_LIMIT"},
++        Path("app/api/routes/users.py"): {"API_DEFAULT_SKIP", "API_DEFAULT_LIMIT"},
++    }
++    for file_path, required in expected_imports.items():
++        actual = imported_from_generated(file_path)
++        missing = required - actual
++        assert not missing, f"{file_path} missing imports from generated_constants: {sorted(missing)}"
++
++
++def check_email_templates(primary_color: str) -> int:
++    src_dir = Path("app/email-templates/src")
++    build_dir = Path("app/email-templates/build")
++    mjml_files = sorted(src_dir.glob("*.mjml"))
++    assert mjml_files, "no MJML email template sources found"
++
++    color_lower = primary_color.lower()
++    checked_color = 0
++    for mjml in mjml_files:
++        html = build_dir / f"{mjml.stem}.html"
++        assert html.is_file(), f"missing compiled email template {html} for {mjml}"
++        mjml_text = mjml.read_text(encoding="utf-8").lower()
++        html_text = html.read_text(encoding="utf-8").lower()
++        if "mj-button" in mjml_text:
++            assert color_lower in mjml_text, (
++                f"{mjml} button color drifted from THEME_PRIMARY_COLOR ({primary_color})"
++            )
++            assert color_lower in html_text, (
++                f"{html} button color drifted from THEME_PRIMARY_COLOR ({primary_color})"
++            )
++            checked_color += 1
++    assert checked_color > 0, "expected at least one button email template to verify"
++    return len(mjml_files)
++
++
++def main() -> None:
++    gen_path = Path("app/core/generated_constants.py")
++    assert gen_path.is_file(), f"routed generated file missing: {gen_path}"
++
++    compiled = check_syntax(Path("app"))
++    consts = load_generated_constants(gen_path)
++    check_consumers()
++    templates = check_email_templates(consts.THEME_PRIMARY_COLOR)
++
++    print(
++        f"backend check passed: {compiled} Python files compiled, "
++        f"5 consumer modules verified, {templates} email templates aligned "
++        f"(API_V1_STR={consts.API_V1_STR}, PASSWORD={consts.PASSWORD_MIN_LENGTH}..{consts.PASSWORD_MAX_LENGTH})"
++    )
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/development.md b/development.md
+index d7d41d7..5dd469f 100644
+--- a/development.md
++++ b/development.md
+@@ -1,5 +1,21 @@
+ # FastAPI Project - Development
+ 
++## Build System (Anneal)
++
++Shared cross-language constants (API prefix, auth settings, field validation limits, pagination, and primary theme color) are defined once in [`spec/app.ncl`](spec/app.ncl) (typed by [`spec/schema.ncl`](spec/schema.ncl)) and generated by Anneal into ignored files:
++
++* `backend/app/core/generated_constants.py` (`//spec:py_constants`)
++* `frontend/src/generatedConstants.ts` (`//spec:ts_constants`)
++
++Common commands from the repository root:
++
++```bash
++anneal verify --full           # Evaluate Nickel contract, generate constants, and run sealed checks
++anneal setup                   # Materialize ignored generated files for native tools/IDEs
++anneal setup --check           # Verify materialized files are up to date (fails on drift)
++bash scripts/check-client-drift.sh  # Regenerate OpenAPI client and verify no Git drift
++```
++
+ ## Docker Compose
+ 
+ * Start the local stack with Docker Compose:
+diff --git a/frontend/BUILD b/frontend/BUILD
+new file mode 100644
+index 0000000..82f4376
+--- /dev/null
++++ b/frontend/BUILD
+@@ -0,0 +1,42 @@
++CONSUMER_SOURCES = [
++    "src/utils.ts",
++    "src/theme.tsx",
++    "src/routes/_layout/items.tsx",
++    "src/routes/_layout/admin.tsx",
++    "src/components/Admin/AddUser.tsx",
++    "src/components/Admin/EditUser.tsx",
++]
++
++CLIENT_SOURCES = [
++    "src/client/index.ts",
++    "src/client/sdk.gen.ts",
++    "src/client/types.gen.ts",
++    "src/client/schemas.gen.ts",
++    "src/client/core/ApiError.ts",
++    "src/client/core/ApiRequestOptions.ts",
++    "src/client/core/ApiResult.ts",
++    "src/client/core/CancelablePromise.ts",
++    "src/client/core/OpenAPI.ts",
++    "src/client/core/request.ts",
++]
++
++filegroup(
++    name = "consumer_sources",
++    srcs = CONSUMER_SOURCES,
++)
++
++filegroup(
++    name = "client_sources",
++    srcs = CLIENT_SOURCES,
++)
++
++command_test(
++    name = "check",
++    srcs = ["scripts/check_generated.mjs"] + CONSUMER_SOURCES + CLIENT_SOURCES,
++    deps = {
++        "//spec:ts_constants": "src/generatedConstants.ts",
++    },
++    toolchains = ["node"],
++    cmd = "node scripts/check_generated.mjs",
++    deterministic = True,
++)
+diff --git a/frontend/scripts/check_generated.mjs b/frontend/scripts/check_generated.mjs
+new file mode 100644
+index 0000000..245e270
+--- /dev/null
++++ b/frontend/scripts/check_generated.mjs
+@@ -0,0 +1,81 @@
++// Sealed frontend verification against routed src/generatedConstants.ts.
++// Runs inside Anneal's sandbox with only the standard Node toolchain:
++// 1. Parses and validates src/generatedConstants.ts exports.
++// 2. Verifies frontend consumer files import generated constants rather than duplicating literals.
++// 3. Verifies committed OpenAPI client routes in src/client/sdk.gen.ts match API_V1_PREFIX.
++
++import assert from "node:assert/strict"
++import fs from "node:fs"
++
++function parseConstants(filePath) {
++  const text = fs.readFileSync(filePath, "utf8")
++  const constants = {}
++  const re = /^export const ([A-Z0-9_]+) = (.+) as const$/gm
++  for (const match of text.matchAll(re)) {
++    constants[match[1]] = JSON.parse(match[2])
++  }
++  return constants
++}
++
++function assertFileContains(filePath, substrings) {
++  const text = fs.readFileSync(filePath, "utf8")
++  for (const s of substrings) {
++    assert(
++      text.includes(s),
++      `expected ${filePath} to reference ${JSON.stringify(s)}`,
++    )
++  }
++}
++
++const constants = parseConstants("src/generatedConstants.ts")
++const requiredKeys = [
++  "API_V1_PREFIX",
++  "PASSWORD_MIN_LENGTH",
++  "PASSWORD_MAX_LENGTH",
++  "UI_PAGE_SIZE",
++  "THEME_PRIMARY_COLOR",
++]
++for (const key of requiredKeys) {
++  assert(key in constants, `missing generated constant ${key}`)
++}
++assert(
++  constants.PASSWORD_MIN_LENGTH < constants.PASSWORD_MAX_LENGTH,
++  "PASSWORD_MIN_LENGTH must be less than PASSWORD_MAX_LENGTH",
++)
++
++assertFileContains("src/utils.ts", [
++  'from "./generatedConstants"',
++  "PASSWORD_MIN_LENGTH",
++  "PASSWORD_MAX_LENGTH",
++])
++assertFileContains("src/theme.tsx", [
++  'from "./generatedConstants"',
++  "THEME_PRIMARY_COLOR",
++])
++assertFileContains("src/routes/_layout/items.tsx", [
++  'from "@/generatedConstants"',
++  "UI_PAGE_SIZE",
++])
++assertFileContains("src/routes/_layout/admin.tsx", [
++  'from "@/generatedConstants"',
++  "UI_PAGE_SIZE",
++])
++assertFileContains("src/components/Admin/AddUser.tsx", ["passwordRules("])
++assertFileContains("src/components/Admin/EditUser.tsx", ["passwordRules(false)"])
++
++// Check committed OpenAPI SDK URLs against authoritative API_V1_PREFIX
++const sdkText = fs.readFileSync("src/client/sdk.gen.ts", "utf8")
++const urlMatches = [...sdkText.matchAll(/url:\s*"([^"]+)"/g)].map((m) => m[1])
++assert(urlMatches.length > 0, "expected API endpoint URLs in src/client/sdk.gen.ts")
++const expectedPrefix = `${constants.API_V1_PREFIX}/`
++const drifted = urlMatches.filter((u) => !u.startsWith(expectedPrefix))
++assert.equal(
++  drifted.length,
++  0,
++  `OpenAPI client URLs drifted from API_V1_PREFIX (${constants.API_V1_PREFIX}): ${drifted.slice(0, 3).join(", ")}`,
++)
++
++console.log(
++  `frontend check passed: ${Object.keys(constants).length} generated constants, ` +
++    `6 consumer files verified, ${urlMatches.length} SDK endpoints aligned with ${constants.API_V1_PREFIX}`,
++)
+diff --git a/frontend/src/components/Admin/AddUser.tsx b/frontend/src/components/Admin/AddUser.tsx
+index db353a3..9aaec5d 100644
+--- a/frontend/src/components/Admin/AddUser.tsx
++++ b/frontend/src/components/Admin/AddUser.tsx
+@@ -4,7 +4,7 @@ import { Controller, type SubmitHandler, useForm } from "react-hook-form"
+ import { type UserCreate, UsersService } from "@/client"
+ import type { ApiError } from "@/client/core/ApiError"
+ import useCustomToast from "@/hooks/useCustomToast"
+-import { emailPattern, handleError } from "@/utils"
++import { emailPattern, handleError, passwordRules } from "@/utils"
+ import {
+   Button,
+   DialogActionTrigger,
+@@ -137,13 +137,7 @@ const AddUser = () => {
+               >
+                 <Input
+                   id="password"
+-                  {...register("password", {
+-                    required: "Password is required",
+-                    minLength: {
+-                      value: 8,
+-                      message: "Password must be at least 8 characters",
+-                    },
+-                  })}
++                  {...register("password", passwordRules())}
+                   placeholder="Password"
+                   type="password"
+                 />
+diff --git a/frontend/src/components/Admin/EditUser.tsx b/frontend/src/components/Admin/EditUser.tsx
+index aa49816..9d2f0ea 100644
+--- a/frontend/src/components/Admin/EditUser.tsx
++++ b/frontend/src/components/Admin/EditUser.tsx
+@@ -17,7 +17,7 @@ import { FaExchangeAlt } from "react-icons/fa"
+ import { type UserPublic, type UserUpdate, UsersService } from "@/client"
+ import type { ApiError } from "@/client/core/ApiError"
+ import useCustomToast from "@/hooks/useCustomToast"
+-import { emailPattern, handleError } from "@/utils"
++import { emailPattern, handleError, passwordRules } from "@/utils"
+ import { Checkbox } from "../ui/checkbox"
+ import {
+   DialogBody,
+@@ -136,12 +136,7 @@ const EditUser = ({ user }: EditUserProps) => {
+               >
+                 <Input
+                   id="password"
+-                  {...register("password", {
+-                    minLength: {
+-                      value: 8,
+-                      message: "Password must be at least 8 characters",
+-                    },
+-                  })}
++                  {...register("password", passwordRules(false))}
+                   placeholder="Password"
+                   type="password"
+                 />
+diff --git a/frontend/src/routes/_layout/admin.tsx b/frontend/src/routes/_layout/admin.tsx
+index 54f3cc9..62eef94 100644
+--- a/frontend/src/routes/_layout/admin.tsx
++++ b/frontend/src/routes/_layout/admin.tsx
+@@ -13,12 +13,13 @@ import {
+   PaginationPrevTrigger,
+   PaginationRoot,
+ } from "@/components/ui/pagination.tsx"
++import { UI_PAGE_SIZE } from "@/generatedConstants"
+ 
+ const usersSearchSchema = z.object({
+   page: z.number().catch(1),
+ })
+ 
+-const PER_PAGE = 5
++const PER_PAGE = UI_PAGE_SIZE
+ 
+ function getUsersQueryOptions({ page }: { page: number }) {
+   return {
+diff --git a/frontend/src/routes/_layout/items.tsx b/frontend/src/routes/_layout/items.tsx
+index 73dd883..c21bc11 100644
+--- a/frontend/src/routes/_layout/items.tsx
++++ b/frontend/src/routes/_layout/items.tsx
+@@ -21,12 +21,13 @@ import {
+   PaginationPrevTrigger,
+   PaginationRoot,
+ } from "@/components/ui/pagination.tsx"
++import { UI_PAGE_SIZE } from "@/generatedConstants"
+ 
+ const itemsSearchSchema = z.object({
+   page: z.number().catch(1),
+ })
+ 
+-const PER_PAGE = 5
++const PER_PAGE = UI_PAGE_SIZE
+ 
+ function getItemsQueryOptions({ page }: { page: number }) {
+   return {
+diff --git a/frontend/src/theme.tsx b/frontend/src/theme.tsx
+index e7f2e60..178a508 100644
+--- a/frontend/src/theme.tsx
++++ b/frontend/src/theme.tsx
+@@ -1,4 +1,5 @@
+ import { createSystem, defaultConfig } from "@chakra-ui/react"
++import { THEME_PRIMARY_COLOR } from "./generatedConstants"
+ import { buttonRecipe } from "./theme/button.recipe"
+ 
+ export const system = createSystem(defaultConfig, {
+@@ -20,7 +21,7 @@ export const system = createSystem(defaultConfig, {
+     tokens: {
+       colors: {
+         ui: {
+-          main: { value: "#009688" },
++          main: { value: THEME_PRIMARY_COLOR },
+         },
+       },
+     },
+diff --git a/frontend/src/utils.ts b/frontend/src/utils.ts
+index ce1d184..63adce4 100644
+--- a/frontend/src/utils.ts
++++ b/frontend/src/utils.ts
+@@ -1,4 +1,5 @@
+ import type { ApiError } from "./client"
++import { PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH } from "./generatedConstants"
+ import useCustomToast from "./hooks/useCustomToast"
+ 
+ export const emailPattern = {
+@@ -14,8 +15,12 @@ export const namePattern = {
+ export const passwordRules = (isRequired = true) => {
+   const rules: any = {
+     minLength: {
+-      value: 8,
+-      message: "Password must be at least 8 characters",
++      value: PASSWORD_MIN_LENGTH,
++      message: `Password must be at least ${PASSWORD_MIN_LENGTH} characters`,
++    },
++    maxLength: {
++      value: PASSWORD_MAX_LENGTH,
++      message: `Password must be at most ${PASSWORD_MAX_LENGTH} characters`,
+     },
+   }
+ 
+diff --git a/macros.bzl b/macros.bzl
+new file mode 100644
+index 0000000..769c362
+--- /dev/null
++++ b/macros.bzl
+@@ -0,0 +1,16 @@
++"""Reusable Starlark macros for Anneal targets in this repository."""
++
++def contract_constants(name, contract, lang, out):
++    """Generate a deterministic typed constants module from an evaluated contract JSON."""
++    genrule(
++        name = name,
++        srcs = ["codegen.py"],
++        deps = {contract: "contract.json"},
++        outs = [out],
++        toolchains = ["python"],
++        cmd = "python3 codegen.py --input contract.json --lang {lang} --output {out}".format(
++            lang = lang,
++            out = out,
++        ),
++        deterministic = True,
++    )
+diff --git a/scripts/check-client-drift.sh b/scripts/check-client-drift.sh
+new file mode 100755
+index 0000000..72a0f20
+--- /dev/null
++++ b/scripts/check-client-drift.sh
+@@ -0,0 +1,31 @@
++#!/usr/bin/env bash
++# Check that committed frontend/src/client matches the backend public OpenAPI schema.
++# Materializes generated constants first via `anneal setup`, uses synthetic credentials
++# when unset, and runs offline against the local Python venv and frontend/node_modules.
++set -euo pipefail
++
++anneal setup
++anneal setup --check
++
++(
++  cd backend
++  ENVIRONMENT=production \
++  PROJECT_NAME="${PROJECT_NAME:-Full Stack FastAPI Project}" \
++  POSTGRES_SERVER="${POSTGRES_SERVER:-localhost}" \
++  POSTGRES_USER="${POSTGRES_USER:-postgres}" \
++  POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-synthetic-check-password}" \
++  POSTGRES_DB="${POSTGRES_DB:-app}" \
++  SECRET_KEY="${SECRET_KEY:-synthetic-check-secret}" \
++  FIRST_SUPERUSER="${FIRST_SUPERUSER:-admin@example.com}" \
++  FIRST_SUPERUSER_PASSWORD="${FIRST_SUPERUSER_PASSWORD:-synthetic-check-password}" \
++  python -c 'import app.main, json; print(json.dumps(app.main.app.openapi()))' \
++    > ../frontend/openapi.json
++)
++
++(
++  cd frontend
++  npm run generate-client
++  ./node_modules/.bin/biome format --write ./src/client
++)
++
++git diff --exit-code -- frontend/src/client
+diff --git a/scripts/generate-client.sh b/scripts/generate-client.sh
+index 1e76864..44aa22b 100644
+--- a/scripts/generate-client.sh
++++ b/scripts/generate-client.sh
+@@ -3,10 +3,14 @@
+ set -e
+ set -x
+ 
++if command -v anneal >/dev/null 2>&1; then
++  anneal setup
++fi
++
+ cd backend
+ python -c "import app.main; import json; print(json.dumps(app.main.app.openapi()))" > ../openapi.json
+ cd ..
+ mv openapi.json frontend/
+ cd frontend
+ npm run generate-client
+-npx biome format --write ./src/client
++./node_modules/.bin/biome format --write ./src/client
+diff --git a/spec/BUILD b/spec/BUILD
+new file mode 100644
+index 0000000..28c4bc6
+--- /dev/null
++++ b/spec/BUILD
+@@ -0,0 +1,36 @@
++load("//:macros.bzl", "contract_constants")
++
++nickel_eval(
++    name = "contract",
++    src = "app.ncl",
++    srcs = ["schema.ncl"],
++    out = "app.json",
++    format = "json",
++)
++
++contract_constants(
++    name = "py_constants",
++    contract = "//spec:contract",
++    lang = "python",
++    out = "generated_constants.py",
++)
++
++contract_constants(
++    name = "ts_constants",
++    contract = "//spec:contract",
++    lang = "typescript",
++    out = "generatedConstants.ts",
++)
++
++command_test(
++    name = "contract_test",
++    srcs = ["check_contract.py"],
++    deps = {
++        "//spec:contract": "app.json",
++        "//spec:py_constants": "generated_constants.py",
++        "//spec:ts_constants": "generatedConstants.ts",
++    },
++    toolchains = ["python"],
++    cmd = "python3 check_contract.py app.json generated_constants.py generatedConstants.ts",
++    deterministic = True,
++)
+diff --git a/spec/app.ncl b/spec/app.ncl
+new file mode 100644
+index 0000000..fa95a99
+--- /dev/null
++++ b/spec/app.ncl
+@@ -0,0 +1,30 @@
++let schema = import "schema.ncl" in
++{
++  api = {
++    v1_prefix = "/api/v1",
++    token_type = "bearer",
++  },
++  auth = {
++    jwt_algorithm = "HS256",
++    # 60 minutes * 24 hours * 8 days = 8 days
++    access_token_expire_minutes = 11520,
++    email_reset_token_expire_hours = 48,
++  },
++  validation = {
++    password_min_length = 8,
++    password_max_length = 40,
++    email_max_length = 255,
++    full_name_max_length = 255,
++    item_title_min_length = 1,
++    item_title_max_length = 255,
++    item_description_max_length = 255,
++  },
++  pagination = {
++    ui_page_size = 5,
++    api_default_skip = 0,
++    api_default_limit = 100,
++  },
++  theme = {
++    primary_color = "#009688",
++  },
++} | schema.AppContract
+diff --git a/spec/check_contract.py b/spec/check_contract.py
+new file mode 100644
+index 0000000..d6b0306
+--- /dev/null
++++ b/spec/check_contract.py
+@@ -0,0 +1,72 @@
++"""Cross-language parity and invariant checks for //spec outputs."""
++
++from __future__ import annotations
++
++import importlib.util
++import json
++import re
++import sys
++from pathlib import Path
++
++
++def load_py_module(path: Path):
++    spec = importlib.util.spec_from_file_location("generated_constants", path)
++    assert spec and spec.loader
++    mod = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(mod)
++    return mod
++
++
++def parse_ts_constants(path: Path) -> dict[str, object]:
++    text = path.read_text(encoding="utf-8")
++    out: dict[str, object] = {}
++    pattern = re.compile(r"^export const ([A-Z0-9_]+) = (.+) as const$", re.MULTILINE)
++    for match in pattern.finditer(text):
++        out[match.group(1)] = json.loads(match.group(2))
++    return out
++
++
++def main() -> None:
++    contract_path = Path(sys.argv[1])
++    py_path = Path(sys.argv[2])
++    ts_path = Path(sys.argv[3])
++
++    contract = json.loads(contract_path.read_text(encoding="utf-8"))
++    py_mod = load_py_module(py_path)
++    ts_consts = parse_ts_constants(ts_path)
++
++    expected = {
++        "PASSWORD_MIN_LENGTH": contract["validation"]["password_min_length"],
++        "PASSWORD_MAX_LENGTH": contract["validation"]["password_max_length"],
++        "EMAIL_MAX_LENGTH": contract["validation"]["email_max_length"],
++        "FULL_NAME_MAX_LENGTH": contract["validation"]["full_name_max_length"],
++        "ITEM_TITLE_MIN_LENGTH": contract["validation"]["item_title_min_length"],
++        "ITEM_TITLE_MAX_LENGTH": contract["validation"]["item_title_max_length"],
++        "ITEM_DESCRIPTION_MAX_LENGTH": contract["validation"]["item_description_max_length"],
++        "UI_PAGE_SIZE": contract["pagination"]["ui_page_size"],
++        "API_DEFAULT_SKIP": contract["pagination"]["api_default_skip"],
++        "API_DEFAULT_LIMIT": contract["pagination"]["api_default_limit"],
++        "THEME_PRIMARY_COLOR": contract["theme"]["primary_color"],
++        "TOKEN_TYPE": contract["api"]["token_type"],
++        "ACCESS_TOKEN_EXPIRE_MINUTES": contract["auth"]["access_token_expire_minutes"],
++        "EMAIL_RESET_TOKEN_EXPIRE_HOURS": contract["auth"]["email_reset_token_expire_hours"],
++    }
++
++    for key, val in expected.items():
++        py_val = getattr(py_mod, key)
++        ts_val = ts_consts[key]
++        assert py_val == val, f"Python mismatch for {key}: {py_val!r} != {val!r}"
++        assert ts_val == val, f"TypeScript mismatch for {key}: {ts_val!r} != {val!r}"
++
++    assert py_mod.API_V1_STR == contract["api"]["v1_prefix"]
++    assert ts_consts["API_V1_PREFIX"] == contract["api"]["v1_prefix"]
++    assert py_mod.JWT_ALGORITHM == contract["auth"]["jwt_algorithm"]
++    assert py_mod.PASSWORD_MIN_LENGTH < py_mod.PASSWORD_MAX_LENGTH
++    assert py_mod.ITEM_TITLE_MIN_LENGTH <= py_mod.ITEM_TITLE_MAX_LENGTH
++    assert py_mod.UI_PAGE_SIZE <= py_mod.API_DEFAULT_LIMIT
++
++    print(f"contract_test passed ({len(expected) + 2} cross-language constants verified)")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/spec/codegen.py b/spec/codegen.py
+new file mode 100644
+index 0000000..7b0420c
+--- /dev/null
++++ b/spec/codegen.py
+@@ -0,0 +1,123 @@
++"""Deterministic code generator from evaluated Nickel contract JSON.
++
++Generates strictly typed Python (ruff + mypy --strict clean) and TypeScript
++(tsc --strict + biome clean) constant modules consumed by backend/ and frontend/.
++"""
++
++from __future__ import annotations
++
++import argparse
++import json
++from pathlib import Path
++from typing import Any
++
++
++def validate_contract(data: dict[str, Any]) -> None:
++    validation = data["validation"]
++    if validation["password_min_length"] >= validation["password_max_length"]:
++        raise ValueError("password_min_length must be less than password_max_length")
++    if validation["item_title_min_length"] > validation["item_title_max_length"]:
++        raise ValueError(
++            "item_title_min_length must not exceed item_title_max_length"
++        )
++    pagination = data["pagination"]
++    if pagination["ui_page_size"] > pagination["api_default_limit"]:
++        raise ValueError("ui_page_size must not exceed api_default_limit")
++
++
++def _py_repr(value: Any) -> str:
++    if isinstance(value, str):
++        return json.dumps(value)
++    return repr(value)
++
++
++def render_python(data: dict[str, Any]) -> str:
++    api = data["api"]
++    auth = data["auth"]
++    validation = data["validation"]
++    pagination = data["pagination"]
++    theme = data["theme"]
++
++    lines = [
++        "# Generated from spec/app.ncl by //spec:py_constants. Do not edit manually.",
++        "from typing import Final",
++        "",
++        f"API_V1_STR: Final[str] = {_py_repr(api['v1_prefix'])}",
++        f"TOKEN_TYPE: Final[str] = {_py_repr(api['token_type'])}",
++        "",
++        f"JWT_ALGORITHM: Final[str] = {_py_repr(auth['jwt_algorithm'])}",
++        f"ACCESS_TOKEN_EXPIRE_MINUTES: Final[int] = {int(auth['access_token_expire_minutes'])}",
++        f"EMAIL_RESET_TOKEN_EXPIRE_HOURS: Final[int] = {int(auth['email_reset_token_expire_hours'])}",
++        "",
++        f"PASSWORD_MIN_LENGTH: Final[int] = {int(validation['password_min_length'])}",
++        f"PASSWORD_MAX_LENGTH: Final[int] = {int(validation['password_max_length'])}",
++        f"EMAIL_MAX_LENGTH: Final[int] = {int(validation['email_max_length'])}",
++        f"FULL_NAME_MAX_LENGTH: Final[int] = {int(validation['full_name_max_length'])}",
++        f"ITEM_TITLE_MIN_LENGTH: Final[int] = {int(validation['item_title_min_length'])}",
++        f"ITEM_TITLE_MAX_LENGTH: Final[int] = {int(validation['item_title_max_length'])}",
++        f"ITEM_DESCRIPTION_MAX_LENGTH: Final[int] = {int(validation['item_description_max_length'])}",
++        "",
++        f"UI_PAGE_SIZE: Final[int] = {int(pagination['ui_page_size'])}",
++        f"API_DEFAULT_SKIP: Final[int] = {int(pagination['api_default_skip'])}",
++        f"API_DEFAULT_LIMIT: Final[int] = {int(pagination['api_default_limit'])}",
++        "",
++        f"THEME_PRIMARY_COLOR: Final[str] = {_py_repr(theme['primary_color'])}",
++        "",
++    ]
++    return "\n".join(lines)
++
++
++def render_typescript(data: dict[str, Any]) -> str:
++    api = data["api"]
++    auth = data["auth"]
++    validation = data["validation"]
++    pagination = data["pagination"]
++    theme = data["theme"]
++
++    lines = [
++        "// Generated from spec/app.ncl by //spec:ts_constants. Do not edit manually.",
++        f"export const API_V1_PREFIX = {json.dumps(api['v1_prefix'])} as const",
++        f"export const TOKEN_TYPE = {json.dumps(api['token_type'])} as const",
++        "",
++        f"export const ACCESS_TOKEN_EXPIRE_MINUTES = {int(auth['access_token_expire_minutes'])} as const",
++        f"export const EMAIL_RESET_TOKEN_EXPIRE_HOURS = {int(auth['email_reset_token_expire_hours'])} as const",
++        "",
++        f"export const PASSWORD_MIN_LENGTH = {int(validation['password_min_length'])} as const",
++        f"export const PASSWORD_MAX_LENGTH = {int(validation['password_max_length'])} as const",
++        f"export const EMAIL_MAX_LENGTH = {int(validation['email_max_length'])} as const",
++        f"export const FULL_NAME_MAX_LENGTH = {int(validation['full_name_max_length'])} as const",
++        f"export const ITEM_TITLE_MIN_LENGTH = {int(validation['item_title_min_length'])} as const",
++        f"export const ITEM_TITLE_MAX_LENGTH = {int(validation['item_title_max_length'])} as const",
++        f"export const ITEM_DESCRIPTION_MAX_LENGTH = {int(validation['item_description_max_length'])} as const",
++        "",
++        f"export const UI_PAGE_SIZE = {int(pagination['ui_page_size'])} as const",
++        f"export const API_DEFAULT_SKIP = {int(pagination['api_default_skip'])} as const",
++        f"export const API_DEFAULT_LIMIT = {int(pagination['api_default_limit'])} as const",
++        "",
++        f"export const THEME_PRIMARY_COLOR = {json.dumps(theme['primary_color'])} as const",
++        "",
++    ]
++    return "\n".join(lines)
++
++
++def main() -> None:
++    parser = argparse.ArgumentParser(description="Generate typed constants from contract JSON")
++    parser.add_argument("--input", required=True, type=Path)
++    parser.add_argument("--lang", required=True, choices=["python", "typescript"])
++    parser.add_argument("--output", required=True, type=Path)
++    args = parser.parse_args()
++
++    data = json.loads(args.input.read_text(encoding="utf-8"))
++    validate_contract(data)
++
++    if args.lang == "python":
++        content = render_python(data)
++    else:
++        content = render_typescript(data)
++
++    args.output.parent.mkdir(parents=True, exist_ok=True)
++    args.output.write_text(content, encoding="utf-8")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/spec/schema.ncl b/spec/schema.ncl
+new file mode 100644
+index 0000000..f239f7a
+--- /dev/null
++++ b/spec/schema.ncl
+@@ -0,0 +1,57 @@
++# Typed Nickel contract for cross-language domain, API, validation, and UI constants.
++# Evaluated via `//spec:contract` (`nickel_eval`) and rendered to Python and TypeScript.
++let PositiveInt =
++  std.contract.from_predicate (fun x =>
++    std.is_number x && x > 0 && std.number.floor x == x
++  )
++in
++let NonNegativeInt =
++  std.contract.from_predicate (fun x =>
++    std.is_number x && x >= 0 && std.number.floor x == x
++  )
++in
++let NonEmptyString =
++  std.contract.from_predicate (fun x =>
++    std.is_string x && std.string.length x > 0
++  )
++in
++let ApiPrefix =
++  std.contract.from_predicate (fun x =>
++    std.is_string x && std.string.length x > 1 && std.string.substring 0 1 x == "/"
++  )
++in
++let HexColor =
++  std.contract.from_predicate (fun x =>
++    std.is_string x && std.string.is_match "^#[0-9a-fA-F]{6}$" x
++  )
++in
++{
++  AppContract = {
++    api | {
++      v1_prefix | ApiPrefix,
++      token_type | NonEmptyString,
++    },
++    auth | {
++      jwt_algorithm | NonEmptyString,
++      access_token_expire_minutes | PositiveInt,
++      email_reset_token_expire_hours | PositiveInt,
++    },
++    validation | {
++      password_min_length | PositiveInt,
++      password_max_length | PositiveInt,
++      email_max_length | PositiveInt,
++      full_name_max_length | PositiveInt,
++      item_title_min_length | PositiveInt,
++      item_title_max_length | PositiveInt,
++      item_description_max_length | PositiveInt,
++    },
++    pagination | {
++      ui_page_size | PositiveInt,
++      api_default_skip | NonNegativeInt,
++      api_default_limit | PositiveInt,
++    },
++    theme | {
++      primary_color | HexColor,
++    },
++  },
++}

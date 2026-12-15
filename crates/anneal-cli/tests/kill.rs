@@ -146,7 +146,7 @@ fn sigint_cancels_inflight_build_cleanly_and_releases_lock() {
     let build = "genrule(\n\
          \x20   name = \"nap\",\n\
          \x20   outs = [\"out.txt\"],\n\
-         \x20   cmd = \"sleep 30 && echo done > $(OUTS)\",\n\
+         \x20   cmd = \"touch ready && sleep 30 && echo done > $(OUTS)\",\n\
          \x20   deterministic = True,\n\
          )\n";
     let ws = workspace(build);
@@ -161,8 +161,20 @@ fn sigint_cancels_inflight_build_cleanly_and_releases_lock() {
         .spawn()
         .expect("spawn anneal");
 
-    // Wait briefly for the sandboxed child to be in flight, then send SIGINT.
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    // On loaded machines process startup can outlast a fixed delay.
+    let sandboxes = ws.path().join(".anneal/local/sandboxes");
+    let ready = || {
+        std::fs::read_dir(&sandboxes).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.path().join("ready").exists())
+        })
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !ready() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let running = ready();
     let pid = child.id().to_string();
     let _ = Command::new("kill").args(["-INT", &pid]).status();
 
@@ -179,6 +191,10 @@ fn sigint_cancels_inflight_build_cleanly_and_releases_lock() {
         String::from_utf8_lossy(&out.stderr)
     );
 
+    // Check immediately, before the next lock acquisition sweeps abandoned trees.
+    assert!(running, "sandboxed command never started");
+    assert!(std::fs::read_dir(sandboxes).unwrap().next().is_none());
+
     // Subsequent build acquires the lock cleanly and succeeds.
     let quick = workspace(DETERMINISTIC_GENRULE);
     std::fs::write(quick.path().join("pkg/in.txt"), b"ok\n").unwrap();
@@ -188,4 +204,57 @@ fn sigint_cancels_inflight_build_cleanly_and_releases_lock() {
         "store must remain healthy after SIGINT: {}",
         String::from_utf8_lossy(&after.stderr)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn sigint_cancels_native_process_group_and_releases_verification_lock() {
+    let ws = workspace("command_test(name='ok', cmd='true')");
+    let config = ws.path().join("anneal.toml");
+    std::fs::write(
+        &config,
+        r#"
+[[verify.native]]
+name='slow'
+cwd='.'
+argv=['sh','-c','sleep 30 & touch ready; wait']
+[[verify.native]]
+name='later'
+cwd='.'
+argv=['touch','unexpected']
+"#,
+    )
+    .unwrap();
+    let args = ["verify", "--with-native", "--json"];
+    let child = Command::new(env!("CARGO_BIN_EXE_anneal"))
+        .env("ANNEAL_STORE_DIR", "local")
+        .args(args)
+        .current_dir(ws.path())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !ws.path().join("ready").exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap()
+        .success());
+    let started = std::time::Instant::now();
+    let result = child.wait_with_output().unwrap();
+    assert!(ws.path().join("ready").exists(), "{result:?}");
+    // A surviving sleep would keep the output pipes open until it exits.
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert_eq!(result.status.code(), Some(130), "{result:?}");
+    assert!(!ws.path().join("unexpected").exists());
+    std::fs::write(
+        config,
+        "[[verify.native]]\nname='fast'\ncwd='.'\nargv=['true']",
+    )
+    .unwrap();
+    let next = anneal(ws.path(), &args, None);
+    assert!(next.status.success(), "{next:?}");
 }

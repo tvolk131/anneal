@@ -56,6 +56,13 @@ that schema can still need `npm run build`. An affected plan can report
 both commands alongside the graph targets, without importing the app,
 running npm or changing either project's dependencies.
 
+For projects with [declared host checks](verify.md#run-declared-native-checks),
+`plan --json` lists their names in `native_checks` even on a clean checkout.
+Planning never runs them. Only `verify --with-native` requests host execution.
+After execution, identical working directory and argument pairs disappear
+from the advisory `native` list. A focused test leaves the broader suite
+visible.
+
 ## Find tests that exercised a line
 
 With no declared targets, `tests-for` and `plan` read existing per-test

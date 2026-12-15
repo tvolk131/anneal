@@ -30,6 +30,9 @@ pub struct Selection {
     /// Compare against REF directly.
     #[arg(long, value_name = "REF")]
     since: Option<String>,
+    /// Verify the full graph and run all [[verify.native]] commands on the host, uncached.
+    #[arg(long, conflicts_with_all=["base","since","target","quick","compare"])]
+    with_native: bool,
     /// Show differences without changing the verdict.
     #[arg(long,value_parser=["baseline"])]
     compare: Option<String>,
@@ -79,6 +82,8 @@ struct Scope {
     steps: BTreeSet<Step>,
     deferred: Vec<Step>,
     unsupported: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    input_groups: Vec<String>,
     workspace_wide: bool,
     unowned: Vec<std::path::PathBuf>,
 }
@@ -99,7 +104,7 @@ impl Scope {
                     vec![label],
                 )
             }
-        } else if sel.full {
+        } else if sel.full || sel.with_native {
             scope.mode = "full";
             scope.selection = "//...".into();
             scope.workspace_wide = true;
@@ -180,7 +185,53 @@ impl Scope {
                 }
             }
         }
+        scope.classify_inputs(&graph)?;
         Ok((scope, graph))
+    }
+
+    // Both rules stage every direct source and every file from each dependency.
+    // An auxiliary filegroup listing the same paths needs no independent action.
+    // Compare workspace paths, never just identical bytes from unrelated files.
+    fn classify_inputs(&mut self, graph: &TargetGraph) -> Result<(), String> {
+        if self.unsupported.is_empty() {
+            return Ok(());
+        }
+        let mut files = BTreeSet::new();
+        let mut routed = BTreeSet::new();
+        for step in &self.steps {
+            let label = Label::parse(&step.target).map_err(|e| e.to_string())?;
+            let actual = pipeline::test_label(graph, &label)?;
+            let Some(decl) = graph.get(&actual.base()) else {
+                continue;
+            };
+            if !matches!(decl.kind.as_str(), "command_test" | "genrule") {
+                continue;
+            }
+            for path in decl.attrs.string_list_opt("srcs").unwrap_or_default() {
+                files.insert(Path::new(actual.package()).join(path));
+            }
+            for dep in &decl.deps {
+                routed.insert(pipeline::test_label(graph, dep)?);
+            }
+        }
+        for target in std::mem::take(&mut self.unsupported) {
+            let label = Label::parse(&target).map_err(|e| e.to_string())?;
+            let group = graph.get(&label).filter(|d| d.kind == "filegroup");
+            let covered = group.is_some_and(|decl| {
+                let sources = decl.attrs.string_list_opt("srcs").unwrap_or_default();
+                !sources.is_empty()
+                    && (routed.contains(&label)
+                        || sources
+                            .iter()
+                            .all(|path| files.contains(&Path::new(label.package()).join(path))))
+            });
+            if covered {
+                self.input_groups.push(target);
+            } else {
+                self.unsupported.push(target);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -301,7 +352,32 @@ pub fn run(
     request: Request,
 ) -> Result<i32, String> {
     let started = Instant::now();
-    let (store, _guard, mut exec) = pipeline::locked_exec(root, opts)?;
+    let with_native = matches!(&request, Request::Verify(s) if s.with_native);
+    let checks = crate::native_checks::configured(root)?;
+    if with_native && checks.is_empty() {
+        return Err("no [[verify.native]] commands in anneal.toml. Discovery suggestions never run automatically".into());
+    }
+    if with_native && opts.require_enforced {
+        return Err(
+            "--with-native runs host commands and cannot be used with --require-enforced".into(),
+        );
+    }
+    let (store, mut guard, mut exec) = pipeline::locked_exec(root, opts)?;
+    // Native scripts can invoke Anneal themselves (e.g. setup or materialize).
+    // Serialize combined runs separately, without holding the store during scripts.
+    let _native_guard = if with_native {
+        let file = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(store.local_root().join("native-checks.lock"))
+            .map_err(|e| e.to_string())?;
+        file.try_lock().map_err(|e| {
+            format!("cannot start another native verification in this checkout: {e}")
+        })?;
+        Some(file)
+    } else {
+        None
+    };
     let mut journal = Journal::read(store.local_root())?;
     let configuration = Digest::of(
         format!(
@@ -377,7 +453,7 @@ pub fn run(
         }
     };
     let actions: Vec<_> = demand.actions.into_values().collect();
-    if actions.is_empty() && !scope.targets.is_empty() {
+    if actions.is_empty() && (with_native || !scope.targets.is_empty()) {
         return Err("no runnable verification actions for the selected targets".into());
     }
     let mut inputs = DigestHasher::new();
@@ -438,6 +514,46 @@ pub fn run(
             && blocked.is_empty()
             && scope.unsupported.is_empty()
     );
+    if opts.verbose && !opts.json {
+        pipeline::print_phase_timings(&exec.take_timings(), frontend)
+    }
+    use crate::native_checks::State;
+    let managed_ok = report["ok"] == true;
+    let run_host = with_native && managed_ok;
+    let outcomes = if run_host {
+        drop(exec);
+        drop(guard);
+        let outcomes = crate::native_checks::run(root, &checks)?;
+        guard = store
+            .lock()
+            .map_err(|e| format!("reacquiring workspace lock: {e}"))?;
+        // Keep any intervening journal entries, but bind this run to its
+        // original snapshot so a generator cannot make an edit look current.
+        let mut latest = Journal::read(store.local_root())?;
+        latest.snapshot = journal.snapshot;
+        journal = latest;
+        outcomes
+    } else {
+        let state = if with_native {
+            State::Blocked
+        } else {
+            State::Pending
+        };
+        checks.iter().map(|check| check.outcome(state)).collect()
+    };
+    if !outcomes.is_empty() {
+        report["managed_ok"] = json!(managed_ok);
+        report["native_checks"] = json!(outcomes);
+        if outcomes
+            .iter()
+            .any(|o| matches!(o.status, State::Pending | State::Blocked))
+        {
+            report["complete"] = json!(false);
+        }
+        if outcomes.iter().any(|o| o.status == State::Failed) {
+            report["ok"] = json!(false);
+        }
+    }
     if !actions.is_empty() {
         journal.record(
             store.local_root(),
@@ -445,9 +561,11 @@ pub fn run(
             configuration,
             retry.into_iter().collect(),
             compare,
+            &outcomes,
         )?;
     }
-    let native = if let Some(graph) = graph.as_ref().filter(|_| !scope.targets.is_empty()) {
+    drop(guard);
+    let mut native = if let Some(graph) = graph.as_ref().filter(|_| !scope.targets.is_empty()) {
         let packages: BTreeSet<std::path::PathBuf> = scope
             .targets
             .iter()
@@ -472,6 +590,9 @@ pub fn run(
     } else {
         Vec::new()
     };
+    if run_host {
+        crate::native::exclude_executed(&mut native, &checks);
+    }
     if !native.is_empty() {
         report["native"] = json!(native);
     }
@@ -500,10 +621,7 @@ pub fn run(
         }
         println!("{report}");
     } else {
-        if opts.verbose {
-            pipeline::print_phase_timings(&exec.take_timings(), frontend)
-        }
-        print(&scope, &report, &native, opts.verbose);
+        print(&scope, &report, &native, &outcomes, opts.verbose);
     }
     Ok(i32::from(report["ok"] != true))
 }
@@ -512,9 +630,25 @@ fn tail(s: &str) -> &str {
     &s[s.ceil_char_boundary(s.len().saturating_sub(4096))..]
 }
 
-fn print(scope: &Scope, report: &Value, native: &[crate::native::Project], verbose: bool) {
+fn print(
+    scope: &Scope,
+    report: &Value,
+    native: &[crate::native::Project],
+    outcomes: &[crate::native_checks::Outcome],
+    verbose: bool,
+) {
     for warning in report["warnings"].as_array().unwrap() {
         println!("  warning: {}", warning["message"].as_str().unwrap());
+    }
+    for check in outcomes {
+        println!("{}", check.print());
+    }
+    if !outcomes.is_empty()
+        && outcomes
+            .iter()
+            .any(|o| o.status != crate::native_checks::State::Passed)
+    {
+        println!("Review [[verify.native]] in anneal.toml. Run anneal verify --with-native for full verification including host checks.");
     }
     if scope.targets.is_empty() {
         println!("No changes selected. No verification ran. Use anneal verify --full for the whole workspace.");
@@ -566,7 +700,13 @@ fn print(scope: &Scope, report: &Value, native: &[crate::native::Project], verbo
     }
     println!(
         "{}  {} executed, {} skipped, {} local hits, {} remote hits",
-        if report["ok"] == true {
+        if report["ok"] == true
+            && outcomes
+                .iter()
+                .any(|o| o.status == crate::native_checks::State::Pending)
+        {
+            "managed checks passed, native checks pending"
+        } else if report["ok"] == true {
             "passed"
         } else {
             "FAILED"
@@ -576,8 +716,8 @@ fn print(scope: &Scope, report: &Value, native: &[crate::native::Project], verbo
         report["summary"]["local_hits"],
         report["summary"]["remote_hits"]
     );
-    if report["ok"] != true {
-        println!("Retry failed steps with anneal retry.")
+    if report["managed_ok"] == false || (outcomes.is_empty() && report["ok"] != true) {
+        println!("Retry failed managed steps with anneal retry.")
     }
     crate::native::print_partial(native);
 }

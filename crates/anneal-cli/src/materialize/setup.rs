@@ -1,5 +1,5 @@
-//! Native checkout preparation. Build and verify must never dispatch host commands.
-use std::path::{Component, Path, PathBuf};
+//! Native checkout preparation. Only setup --install may dispatch these install commands.
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anneal_core::{Configuration, Digest};
@@ -30,23 +30,7 @@ fn installs(root: &Path) -> Result<Vec<Install>, String> {
         .try_into()
         .map_err(|e| format!("anneal.toml [setup]: {e}"))?;
     for step in &setup.install {
-        if step.argv.first().is_none_or(|s| s.trim().is_empty()) {
-            return Err("[[setup.install]] needs an argv array starting with an executable".into());
-        }
-        let mut dir = root.to_path_buf();
-        for component in step.cwd.components() {
-            match component {
-                Component::CurDir => continue,
-                Component::Normal(name) => dir.push(name),
-                _ => return Err("setup.install cwd must be relative to the workspace".into()),
-            }
-            if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-                return Err(format!(
-                    "setup.install requires an existing directory without symlinks: {}",
-                    dir.display()
-                ));
-            }
-        }
+        crate::native_checks::validate(root, &step.cwd, &step.argv, "setup.install")?;
     }
     Ok(setup.install)
 }

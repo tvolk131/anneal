@@ -33,7 +33,7 @@ jobs:
         run: |
           nix develop --command bash -ec '
             python3 scripts/sync-cow-core.py
-            python3 -B -m unittest scripts/test_check_agents.py
+            python3 -B -m unittest discover -s scripts -p "test_*.py"
             for disk in nvme hdd; do
               python3 scripts/check-agents.py --agents 10 "docs/benchmarks/agents-$disk.jsonl"
             done

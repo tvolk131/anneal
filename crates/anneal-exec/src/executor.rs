@@ -209,6 +209,28 @@ pub struct LocalExecutor {
     rustc_cache_stats: std::sync::Arc<crate::rustc_cache::RustcCacheStatsInner>,
 }
 
+// Transient sandboxes own borrowed sources until capture finishes. Errors
+// and cancellation must return them too. Persistent warm trees stay separate.
+struct TransientSandbox<'a> {
+    executor: &'a LocalExecutor,
+    prepared: staging::PreparedSandbox,
+}
+
+impl Drop for TransientSandbox<'_> {
+    fn drop(&mut self) {
+        let prepared = &mut self.prepared;
+        if let Some(sources) = prepared.sources.take() {
+            let _ = sources.put_back(&self.executor.guard, &prepared.cwd);
+        }
+        if let Some(stamp) = prepared.vendor_stamp.take() {
+            let _ = crate::test_vendor::put_back(&self.executor.guard, &prepared.cwd, stamp);
+        }
+        if !self.executor.retain_sandboxes {
+            let _ = fs::remove_dir_all(&prepared.root);
+        }
+    }
+}
+
 impl LocalExecutor {
     /// Open a local executor over the store rooted at `store_root` (e.g.
     /// `.anneal/`). The store is opened and a **detached** write guard is
@@ -1018,13 +1040,17 @@ impl LocalExecutor {
         let restore = if private { Reuse::Cold } else { reuse };
         let (prepared, t_materialize) =
             self.prepare_sandbox(action, root, restore, compile.is_some())?;
-        let prepared = if private
+        let mut sandbox = TransientSandbox {
+            executor: self,
+            prepared,
+        };
+        if private
             && self.warm_reuse
             && cfg!(target_os = "linux")
             && matches!(reuse, Reuse::IfAvailable | Reuse::Required)
         {
-            match self.seed_test(action, &prepared) {
-                Ok(true) => prepared,
+            match self.seed_test(action, &sandbox.prepared) {
+                Ok(true) => {}
                 _ if reuse == Reuse::Required => {
                     return Err(ExecError::VerificationFailed {
                         action: action.name().to_owned(),
@@ -1032,16 +1058,20 @@ impl LocalExecutor {
                     });
                 }
                 // A mismatched manifest leaves the new sandbox pristine.
-                Ok(false) => prepared,
+                Ok(false) => {}
                 // Discard partial copies or partially restored timestamps.
                 Err(_) => {
-                    self.prepare_sandbox(action, prepared.root, Reuse::Cold, false)?
-                        .0
+                    let root = sandbox.prepared.root.clone();
+                    drop(sandbox);
+                    let (prepared, _) = self.prepare_sandbox(action, root, Reuse::Cold, false)?;
+                    sandbox = TransientSandbox {
+                        executor: self,
+                        prepared,
+                    };
                 }
             }
-        } else {
-            prepared
-        };
+        }
+        let prepared = &sandbox.prepared;
         let t_restore = started.elapsed() - t_materialize;
 
         let run_start = Instant::now();
@@ -1069,7 +1099,7 @@ impl LocalExecutor {
                         _ => step.command(),
                     };
                     let mut result =
-                        self.run_prepared(step, &prepared, reuse, artifacts, command)?;
+                        self.run_prepared(step, prepared, reuse, artifacts, command)?;
                     if compiling {
                         cargo_compile = start.elapsed();
                         if launch.is_some() && result.exit_code == 0 {
@@ -1090,7 +1120,7 @@ impl LocalExecutor {
             (output, Some(status))
         } else {
             (
-                self.run_prepared(action, &prepared, reuse, None, action.command())?,
+                self.run_prepared(action, prepared, reuse, None, action.command())?,
                 None,
             )
         };
@@ -1109,7 +1139,7 @@ impl LocalExecutor {
             let mut captured = if action.is_test() && cmd_out.exit_code != 0 {
                 BTreeMap::new()
             } else {
-                staging::capture(self.store.cas(), action, &prepared, false)?
+                staging::capture(self.store.cas(), action, prepared, false)?
             };
             if action.is_test() {
                 let combined = combine_test_stdio(&cmd_out.stdout, &cmd_out.stderr);
@@ -1144,15 +1174,7 @@ impl LocalExecutor {
         };
 
         let teardown_start = Instant::now();
-        if let Some(sources) = prepared.sources {
-            let _ = sources.put_back(&self.guard, &prepared.cwd);
-        }
-        if let Some(stamp) = prepared.vendor_stamp {
-            let _ = crate::test_vendor::put_back(&self.guard, &prepared.cwd, stamp);
-        }
-        if !self.retain_sandboxes {
-            let _ = fs::remove_dir_all(&prepared.root);
-        }
+        drop(sandbox);
         let t_teardown = teardown_start.elapsed();
 
         if let Some(sink) = &self.timings {
@@ -1532,6 +1554,11 @@ impl LocalExecutor {
         }
         let prepared = staging::prepare_at(&self.guard, action, root, false, false, false)?;
 
+        let sandbox = TransientSandbox {
+            executor: self,
+            prepared,
+        };
+        let prepared = &sandbox.prepared;
         let sandbox_spec = SandboxSpec {
             command: action.command(),
             mode: action.execution_mode(),
@@ -1561,9 +1588,7 @@ impl LocalExecutor {
         let stderr = stderr_thread.join().unwrap_or_default();
         let exit_code = status.code().unwrap_or(-1);
 
-        if !self.retain_sandboxes {
-            let _ = fs::remove_dir_all(&prepared.root);
-        }
+        drop(sandbox);
 
         if exit_code != 0 {
             return Err(ExecError::QueryFailed {

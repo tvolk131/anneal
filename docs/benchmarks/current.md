@@ -1,5 +1,10 @@
 # Current benchmark findings
 
+The December 15 studies cover [native verification on FastAPI and ipywidgets](native-checks.md),
+[Cargo and Anneal test edits](concurrent-edits.md),
+[concurrent polyglot releases](polyglot-agents.md) and
+[cancellation, retention and recovery](concurrent-recovery.md).
+
 See [private Cargo test copies](test-seed.md) for post-build test latency
 and the [loopback CI demo](ci.md) for remote reuse and affected selections.
 For ten simultaneous Rust worktrees on Linux, see the

@@ -8,8 +8,14 @@
 
 ## Priority 1 — production operation
 
-- [ ] Measure fairness, peak memory and disk queue depth under 3–10 concurrent agents.
-- [ ] Exercise storage retention and cancellation in long-running multi-worktree workloads.
+- [ ] Repeat the [3–10 worker edit study](docs/benchmarks/concurrent-edits.md)
+      on a dedicated host with disk queue telemetry and matched cold-start order.
+- [ ] Profile warm selected-test overhead at ten workers. Separate sandbox setup,
+      compiler wrapper and cache lookup costs from native execution.
+- [ ] Extend the [multi-worktree recovery tests](docs/benchmarks/concurrent-recovery.md)
+      to sustained Cargo builds, compiler slot cancellation and warm tree retention.
+- [ ] Investigate cold-start contention at ten workers in the
+      [polyglot study](docs/benchmarks/polyglot-agents.md) on an idle, dedicated host.
 
 ## Priority 2 — diagnostics and adoption
 

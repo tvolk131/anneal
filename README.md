@@ -13,6 +13,9 @@ without installing dependencies or writing build files. With
 
 After partial adoption, `plan` and `verify` also show
 [native commands that may still be needed](docs/verify.md#native-follow-up).
+For trusted checkouts, [declare required native suites](docs/verify.md#run-declared-native-checks)
+and use `anneal verify --with-native` to include them in the full verdict.
+These commands run on the host, uncached, with the caller's permissions.
 Commit the sources and generators. Route generated files directly into
 consumers through `deps` or `data`. Leave the outputs out of Git.
 Managed builds need no checkout preparation. Use [`anneal setup`](docs/materialize.md)
@@ -83,6 +86,7 @@ anneal rules [<kind>] [--examples] [--json]
 anneal config paths [--json]
 anneal doctor [<target>] [--json]
 anneal plan [--since <git-ref> | --base <git-ref>] [--json]
+anneal verify --with-native [--json]
 anneal verify [<target|pattern> | --full | --base REF | --since REF] [--quick] [--compare baseline] [--json]
 anneal baseline create [--json]
 anneal retry [--json]

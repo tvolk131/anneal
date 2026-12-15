@@ -91,6 +91,7 @@ pub(crate) struct ActionIdentity {
     network: bool,
     /// Whether this action runs with first-class test output/exit capture.
     is_test: bool,
+    result_scope: Option<Digest>,
 }
 
 /// An input's content source, tagged by shape.
@@ -202,6 +203,7 @@ impl ActionIdentity {
                 .collect(),
             network: action.network,
             is_test: action.is_test,
+            result_scope: action.result_scope,
         }
     }
 
@@ -373,6 +375,10 @@ impl ActionIdentity {
         if self.is_test {
             write_str(&mut buf, "test-action");
         }
+        if let Some(scope) = self.result_scope {
+            write_str(&mut buf, "result-scope");
+            write_bytes(&mut buf, scope.as_bytes());
+        }
         buf
     }
 }
@@ -389,6 +395,7 @@ pub fn tool_input_digest(action: &Action, include: impl Fn(&std::path::Path) -> 
     identity.command.clear();
     identity.outputs.clear();
     identity.is_test = false;
+    identity.result_scope = None;
     identity.inputs.retain(|(_, path, ..)| include(path));
     Digest::of(&identity.canonical_bytes())
 }
@@ -426,6 +433,26 @@ mod tests {
     }
 
     // --- Included fields: every variation must change the digest -----------------
+
+    #[test]
+    fn result_scope_partitions_only_the_action_cache() {
+        let scoped = |path: &[u8]| {
+            Action::builder("a", ["./t"])
+                .result_scope(Digest::of(path))
+                .build()
+        };
+        let a = scoped(b"a");
+        let b = scoped(b"b");
+        assert_ne!(action_digest(&a), action_digest(&b));
+        assert_ne!(
+            action_digest(&a),
+            action_digest(&Action::builder("a", ["./t"]).build())
+        );
+        assert_eq!(
+            tool_input_digest(&a, |_| true),
+            tool_input_digest(&b, |_| true)
+        );
+    }
 
     #[test]
     fn command_changes_the_key() {

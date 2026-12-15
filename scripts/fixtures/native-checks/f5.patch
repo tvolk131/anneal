@@ -1,0 +1,564 @@
+diff --git a/backend/BUILD b/backend/BUILD
+index 1b99cb8..d700100 100644
+--- a/backend/BUILD
++++ b/backend/BUILD
+@@ -36,6 +36,7 @@ BACKEND_SOURCES = [
+     "app/tests/scripts/__init__.py",
+     "app/tests/scripts/test_backend_pre_start.py",
+     "app/tests/scripts/test_test_pre_start.py",
++    "app/tests/test_item_has_description.py",
+     "app/tests/utils/__init__.py",
+     "app/tests/utils/item.py",
+     "app/tests/utils/user.py",
+diff --git a/backend/app/models.py b/backend/app/models.py
+index 6115cbe..11a79e2 100644
+--- a/backend/app/models.py
++++ b/backend/app/models.py
+@@ -1,6 +1,6 @@
+ import uuid
+ 
+-from pydantic import EmailStr
++from pydantic import EmailStr, computed_field
+ from sqlmodel import Field, Relationship, SQLModel
+ 
+ from app.core.generated_constants import (
+@@ -116,6 +116,11 @@ class ItemPublic(ItemBase):
+     id: uuid.UUID
+     owner_id: uuid.UUID
+ 
++    @computed_field  # type: ignore[prop-decorator]
++    @property
++    def has_description(self) -> bool:
++        return bool(self.description and self.description.strip())
++
+ 
+ class ItemsPublic(SQLModel):
+     data: list[ItemPublic]
+diff --git a/backend/app/tests/api/routes/test_items.py b/backend/app/tests/api/routes/test_items.py
+index c215238..5120da1 100644
+--- a/backend/app/tests/api/routes/test_items.py
++++ b/backend/app/tests/api/routes/test_items.py
+@@ -20,6 +20,7 @@ def test_create_item(
+     content = response.json()
+     assert content["title"] == data["title"]
+     assert content["description"] == data["description"]
++    assert content["has_description"] is True
+     assert "id" in content
+     assert "owner_id" in content
+ 
+@@ -36,6 +37,7 @@ def test_read_item(
+     content = response.json()
+     assert content["title"] == item.title
+     assert content["description"] == item.description
++    assert content["has_description"] is True
+     assert content["id"] == str(item.id)
+     assert content["owner_id"] == str(item.owner_id)
+ 
+@@ -77,6 +79,9 @@ def test_read_items(
+     assert response.status_code == 200
+     content = response.json()
+     assert len(content["data"]) >= 2
++    for item in content["data"]:
++        expected = bool(item["description"] and item["description"].strip())
++        assert item["has_description"] is expected
+ 
+ 
+ def test_update_item(
+@@ -93,6 +98,7 @@ def test_update_item(
+     content = response.json()
+     assert content["title"] == data["title"]
+     assert content["description"] == data["description"]
++    assert content["has_description"] is True
+     assert content["id"] == str(item.id)
+     assert content["owner_id"] == str(item.owner_id)
+ 
+diff --git a/backend/app/tests/test_item_has_description.py b/backend/app/tests/test_item_has_description.py
+new file mode 100644
+index 0000000..5ce9b48
+--- /dev/null
++++ b/backend/app/tests/test_item_has_description.py
+@@ -0,0 +1,231 @@
++import json
++import uuid
++from collections.abc import Generator
++from typing import Any
++
++import pytest
++from fastapi.testclient import TestClient
++from sqlalchemy import text
++from sqlmodel import Session, SQLModel, create_engine
++from sqlmodel.pool import StaticPool
++
++from app.api.deps import get_current_user, get_db
++from app.core.config import settings
++from app.main import app
++from app.models import Item, ItemCreate, ItemPublic, ItemsPublic, ItemUpdate, User
++
++
++@pytest.fixture(scope="session", autouse=True)
++def db() -> None:
++    """Override session-scoped Postgres fixture so this module runs offline."""
++    return None
++
++
++@pytest.fixture
++def sqlite_session() -> Generator[Session, None, None]:
++    engine = create_engine(
++        "sqlite://",
++        connect_args={"check_same_thread": False},
++        poolclass=StaticPool,
++    )
++    SQLModel.metadata.create_all(engine)
++    with Session(engine) as session:
++        yield session
++
++
++@pytest.fixture
++def offline_client(
++    sqlite_session: Session,
++) -> Generator[tuple[TestClient, User, Session], None, None]:
++    user = User(
++        email="offline-user@example.com",
++        hashed_password="synthetic-hashed-password",
++        is_active=True,
++        is_superuser=False,
++    )
++    sqlite_session.add(user)
++    sqlite_session.commit()
++    sqlite_session.refresh(user)
++
++    def override_get_db() -> Generator[Session, None, None]:
++        yield sqlite_session
++
++    def override_get_current_user() -> User:
++        return user
++
++    previous_overrides = dict(app.dependency_overrides)
++    app.dependency_overrides[get_db] = override_get_db
++    app.dependency_overrides[get_current_user] = override_get_current_user
++    try:
++        with TestClient(app) as client:
++            yield client, user, sqlite_session
++    finally:
++        app.dependency_overrides.clear()
++        app.dependency_overrides.update(previous_overrides)
++
++
++@pytest.mark.parametrize(
++    ("description", "expected"),
++    [
++        (None, False),
++        ("", False),
++        (" ", False),
++        ("   \t\n\r ", False),
++        ("\u00a0\u2003", False),
++        ("a", True),
++        ("hello world", True),
++        ("  padded description  ", True),
++    ],
++)
++def test_item_public_has_description_model_serialization(
++    description: str | None, expected: bool
++) -> None:
++    item = Item(
++        id=uuid.uuid4(),
++        owner_id=uuid.uuid4(),
++        title="Sample",
++        description=description,
++    )
++    public_item = ItemPublic.model_validate(item)
++    assert public_item.has_description is expected
++    assert public_item.description == description
++
++    dumped = public_item.model_dump()
++    assert dumped["has_description"] is expected
++    assert dumped["description"] == description
++
++    json_dumped = json.loads(public_item.model_dump_json())
++    assert json_dumped["has_description"] is expected
++    assert json_dumped["description"] == description
++
++    collection = ItemsPublic(data=[public_item], count=1)
++    assert collection.model_dump()["data"][0]["has_description"] is expected
++
++
++def test_has_description_preserves_request_schemas_and_storage(
++    sqlite_session: Session,
++) -> None:
++    assert "has_description" not in ItemCreate.model_fields
++    assert "has_description" not in ItemCreate.model_computed_fields
++    assert "has_description" not in ItemUpdate.model_fields
++    assert "has_description" not in ItemUpdate.model_computed_fields
++
++    assert "has_description" not in Item.model_fields
++    assert "has_description" not in Item.model_computed_fields
++    assert "has_description" not in Item.__table__.columns  # type: ignore[attr-defined]
++
++    assert "has_description" not in ItemPublic.model_fields
++    assert "has_description" in ItemPublic.model_computed_fields
++
++    columns = {
++        row[1]
++        for row in sqlite_session.exec(text("PRAGMA table_info(item)")).all()  # type: ignore[call-overload]
++    }
++    assert "description" in columns
++    assert "has_description" not in columns
++
++    # Input cannot spoof the computed response-only field.
++    spoofed = ItemPublic.model_validate(
++        {
++            "id": uuid.uuid4(),
++            "owner_id": uuid.uuid4(),
++            "title": "Spoof attempt",
++            "description": "   ",
++            "has_description": True,
++        }
++    )
++    assert spoofed.has_description is False
++
++
++def test_openapi_schema_item_public_has_description_contract() -> None:
++    openapi = app.openapi()
++    schemas: dict[str, Any] = openapi["components"]["schemas"]
++
++    assert "ItemPublic" in schemas
++    assert "ItemPublic-Input" not in schemas
++    assert "ItemPublic-Output" not in schemas
++
++    item_public = schemas["ItemPublic"]
++    assert "has_description" in item_public["properties"]
++    assert item_public["properties"]["has_description"]["type"] == "boolean"
++    assert item_public["properties"]["has_description"]["readOnly"] is True
++    assert "has_description" in item_public["required"]
++
++    assert (
++        schemas["ItemsPublic"]["properties"]["data"]["items"]["$ref"]
++        == "#/components/schemas/ItemPublic"
++    )
++
++    assert "has_description" not in schemas["ItemCreate"]["properties"]
++    assert "has_description" not in schemas["ItemCreate"].get("required", [])
++    assert "has_description" not in schemas["ItemUpdate"]["properties"]
++    assert "has_description" not in schemas["ItemUpdate"].get("required", [])
++
++
++def test_item_routes_return_has_description_across_lifecycle(
++    offline_client: tuple[TestClient, User, Session],
++) -> None:
++    client, _user, _session = offline_client
++    base = f"{settings.API_V1_STR}/items"
++
++    cases: list[tuple[dict[str, Any], str | None, bool]] = [
++        ({"title": "Omitted"}, None, False),
++        ({"title": "Null", "description": None}, None, False),
++        ({"title": "Empty", "description": ""}, "", False),
++        ({"title": "Spaces", "description": "   \t\n"}, "   \t\n", False),
++        ({"title": "Nonblank", "description": "Valid"}, "Valid", True),
++        ({"title": "Padded", "description": "  hi  "}, "  hi  ", True),
++        (
++            {"title": "SpoofedBlank", "description": "  ", "has_description": True},
++            "  ",
++            False,
++        ),
++        (
++            {
++                "title": "SpoofedNonblank",
++                "description": "real",
++                "has_description": False,
++            },
++            "real",
++            True,
++        ),
++    ]
++
++    expected_by_id: dict[str, tuple[str | None, bool]] = {}
++    for payload, expected_desc, expected_flag in cases:
++        create_resp = client.post(f"{base}/", json=payload)
++        assert create_resp.status_code == 200
++        created = create_resp.json()
++        assert created["description"] == expected_desc
++        assert created["has_description"] is expected_flag
++        expected_by_id[created["id"]] = (expected_desc, expected_flag)
++
++        get_resp = client.get(f"{base}/{created['id']}")
++        assert get_resp.status_code == 200
++        fetched = get_resp.json()
++        assert fetched["description"] == expected_desc
++        assert fetched["has_description"] is expected_flag
++
++    list_resp = client.get(f"{base}/")
++    assert list_resp.status_code == 200
++    listed = list_resp.json()
++    assert listed["count"] == len(cases)
++    for item in listed["data"]:
++        expected_desc, expected_flag = expected_by_id[item["id"]]
++        assert item["description"] == expected_desc
++        assert item["has_description"] is expected_flag
++
++    target_id = listed["data"][0]["id"]
++    for update_payload, expected_desc, expected_flag in [
++        ({"description": "Added"}, "Added", True),
++        ({"title": "Title only"}, "Added", True),
++        ({"description": "   "}, "   ", False),
++        ({"description": "Back"}, "Back", True),
++        ({"description": None}, None, False),
++        ({"description": "", "has_description": True}, "", False),
++    ]:
++        put_resp = client.put(f"{base}/{target_id}", json=update_payload)
++        assert put_resp.status_code == 200
++        updated = put_resp.json()
++        assert updated["description"] == expected_desc
++        assert updated["has_description"] is expected_flag
+diff --git a/frontend/scripts/test_items_table.mjs b/frontend/scripts/test_items_table.mjs
+new file mode 100644
+index 0000000..5ac1ac1
+--- /dev/null
++++ b/frontend/scripts/test_items_table.mjs
+@@ -0,0 +1,217 @@
++import assert from "node:assert/strict"
++import fs from "node:fs"
++import { createRequire } from "node:module"
++import path from "node:path"
++import test from "node:test"
++import vm from "node:vm"
++import { build } from "esbuild"
++
++const frontendDir = path.resolve(import.meta.dirname, "..")
++
++async function loadItemsRenderer() {
++  const result = await build({
++    stdin: {
++      contents: `
++        import React from "react"
++        import { renderToStaticMarkup } from "react-dom/server"
++        import { ChakraProvider, defaultSystem } from "@chakra-ui/react"
++        import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
++        import {
++          createMemoryHistory,
++          createRootRoute,
++          createRouter,
++          RouterProvider,
++        } from "@tanstack/react-router"
++        import { Route as ItemsRoute } from "./src/routes/_layout/items.tsx"
++
++        export async function renderItems(items) {
++          const queryClient = new QueryClient({
++            defaultOptions: { queries: { retry: false } },
++          })
++          queryClient.setQueryData(["items", { page: 1 }], {
++            data: items,
++            count: items.length,
++          })
++          const rootRoute = createRootRoute()
++          const route = ItemsRoute.update({
++            path: "/items",
++            getParentRoute: () => rootRoute,
++          })
++          const router = createRouter({
++            routeTree: rootRoute.addChildren([route]),
++            history: createMemoryHistory({
++              initialEntries: ["/items?page=1"],
++            }),
++          })
++          await router.load()
++          return renderToStaticMarkup(
++            React.createElement(
++              ChakraProvider,
++              { value: defaultSystem },
++              React.createElement(
++                QueryClientProvider,
++                { client: queryClient },
++                React.createElement(RouterProvider, { router }),
++              ),
++            ),
++          )
++        }
++      `,
++      resolveDir: frontendDir,
++      loader: "tsx",
++    },
++    bundle: true,
++    platform: "node",
++    format: "cjs",
++    write: false,
++    alias: { "@": path.resolve(frontendDir, "src") },
++    packages: "external",
++  })
++
++  const req = createRequire(path.join(frontendDir, "package.json"))
++  const mod = { exports: {} }
++  vm.runInNewContext(result.outputFiles[0].text, {
++    require: req,
++    module: mod,
++    exports: mod.exports,
++    process,
++    console,
++  })
++  return mod.exports.renderItems
++}
++
++function parseEmotionColors(html) {
++  const colors = new Map()
++  const styleRe = /<style[^>]*>(.*?)<\/style>/g
++  for (const match of html.matchAll(styleRe)) {
++    const css = match[1]
++    const ruleRe = /\.(css-[a-z0-9]+)\{[^}]*color:([^;}\s]+)/g
++    for (const rule of css.matchAll(ruleRe)) {
++      colors.set(rule[1], rule[2])
++    }
++  }
++  return colors
++}
++
++function extractRows(html) {
++  const colors = parseEmotionColors(html)
++  const tbodyMatch = html.match(/<tbody[^>]*>(.*?)<\/tbody>/)
++  assert(tbodyMatch, "expected table body in rendered HTML")
++
++  const rows = []
++  const rowRe = /<tr[^>]*>(.*?)<\/tr>/g
++  for (const rowMatch of tbodyMatch[1].matchAll(rowRe)) {
++    const cells = []
++    const cellRe = /<td[^>]*class="([^"]*)"[^>]*>(.*?)<\/td>/g
++    for (const cellMatch of rowMatch[1].matchAll(cellRe)) {
++      const className = cellMatch[1]
++      const cssClass = className.match(/css-[a-z0-9]+/)?.[0]
++      cells.push({
++        text: cellMatch[2],
++        color: cssClass ? colors.get(cssClass) : undefined,
++      })
++    }
++    rows.push(cells)
++  }
++  return rows
++}
++
++test("generated ItemPublic type exposes required readonly has_description only on public model", () => {
++  const typesSource = fs.readFileSync(
++    path.join(frontendDir, "src/client/types.gen.ts"),
++    "utf8",
++  )
++
++  const itemPublicBlock = typesSource.match(
++    /export type ItemPublic = \{[\s\S]*?\n\}/,
++  )?.[0]
++  assert(itemPublicBlock, "expected ItemPublic type definition")
++  assert.match(itemPublicBlock, /readonly has_description: boolean/)
++
++  const itemCreateBlock = typesSource.match(
++    /export type ItemCreate = \{[\s\S]*?\n\}/,
++  )?.[0]
++  assert(itemCreateBlock, "expected ItemCreate type definition")
++  assert.doesNotMatch(itemCreateBlock, /has_description/)
++
++  const itemUpdateBlock = typesSource.match(
++    /export type ItemUpdate = \{[\s\S]*?\n\}/,
++  )?.[0]
++  assert(itemUpdateBlock, "expected ItemUpdate type definition")
++  assert.doesNotMatch(itemUpdateBlock, /has_description/)
++})
++
++test("ItemsTable uses has_description for fallback text and muted color", async () => {
++  const renderItems = await loadItemsRenderer()
++  const html = await renderItems([
++    {
++      id: "item-nonblank",
++      owner_id: "user-1",
++      title: "Nonblank",
++      description: "Real description",
++      has_description: true,
++    },
++    {
++      id: "item-padded",
++      owner_id: "user-1",
++      title: "Padded",
++      description: "  padded  ",
++      has_description: true,
++    },
++    {
++      id: "item-whitespace",
++      owner_id: "user-1",
++      title: "Whitespace",
++      description: "   ",
++      has_description: false,
++    },
++    {
++      id: "item-empty",
++      owner_id: "user-1",
++      title: "Empty",
++      description: "",
++      has_description: false,
++    },
++    {
++      id: "item-null",
++      owner_id: "user-1",
++      title: "Null",
++      description: null,
++      has_description: false,
++    },
++  ])
++
++  const rows = extractRows(html)
++  assert.equal(rows.length, 5)
++
++  assert.equal(rows[0][1].text, "Nonblank")
++  assert.equal(rows[0][2].text, "Real description")
++  assert.equal(rows[0][2].color, "inherit")
++
++  assert.equal(rows[1][1].text, "Padded")
++  assert.equal(rows[1][2].text, "  padded  ")
++  assert.equal(rows[1][2].color, "inherit")
++
++  for (const idx of [2, 3, 4]) {
++    assert.equal(rows[idx][2].text, "N/A")
++    assert.equal(rows[idx][2].color, "gray")
++  }
++})
++
++test("ItemsTable fallback is controlled by has_description rather than description truthiness", async () => {
++  const renderItems = await loadItemsRenderer()
++  const html = await renderItems([
++    {
++      id: "item-flag-false",
++      owner_id: "user-1",
++      title: "FlagFalse",
++      description: "truthy-string-ignored-when-flag-false",
++      has_description: false,
++    },
++  ])
++
++  const rows = extractRows(html)
++  assert.equal(rows.length, 1)
++  assert.equal(rows[0][2].text, "N/A")
++  assert.equal(rows[0][2].color, "gray")
++})
+diff --git a/frontend/src/client/types.gen.ts b/frontend/src/client/types.gen.ts
+index c2a58d0..f587a85 100644
+--- a/frontend/src/client/types.gen.ts
++++ b/frontend/src/client/types.gen.ts
+@@ -23,6 +23,7 @@ export type ItemPublic = {
+   description?: string | null
+   id: string
+   owner_id: string
++  readonly has_description: boolean
+ }
+ 
+ export type ItemsPublic = {
+diff --git a/frontend/src/routes/_layout/items.tsx b/frontend/src/routes/_layout/items.tsx
+index c21bc11..6385e5b 100644
+--- a/frontend/src/routes/_layout/items.tsx
++++ b/frontend/src/routes/_layout/items.tsx
+@@ -102,11 +102,11 @@ function ItemsTable() {
+                 {item.title}
+               </Table.Cell>
+               <Table.Cell
+-                color={!item.description ? "gray" : "inherit"}
++                color={!item.has_description ? "gray" : "inherit"}
+                 truncate
+                 maxW="30%"
+               >
+-                {item.description || "N/A"}
++                {item.has_description ? item.description : "N/A"}
+               </Table.Cell>
+               <Table.Cell width="10%">
+                 <ItemActionsMenu item={item} />

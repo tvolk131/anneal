@@ -24,6 +24,8 @@ struct PlanReport {
     #[serde(skip)]
     unconfigured: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    native_checks: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     native: Vec<crate::native::Project>,
     version: u32,
     ok: bool,
@@ -154,9 +156,14 @@ fn build_plan(root: &Path, base: Option<&str>, since: Option<&str>) -> Result<Pl
 
     let graph = load_workspace(root, &builtin_rules()).map_err(|e| e.to_string())?;
     let unconfigured = graph.is_empty();
+    let native_checks = crate::native_checks::configured(root)?
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
     if changed.is_empty() {
         return Ok(PlanReport {
             unconfigured,
+            native_checks,
             native: if unconfigured {
                 crate::native::discover(root, &[])
             } else {
@@ -253,6 +260,7 @@ fn build_plan(root: &Path, base: Option<&str>, since: Option<&str>) -> Result<Pl
 
     Ok(PlanReport {
         unconfigured,
+        native_checks,
         native,
         version: 1,
         ok: true,
@@ -661,6 +669,9 @@ fn scope_prefix(reason: AffectedReason) -> &'static str {
 }
 
 fn print_human(report: &PlanReport) {
+    if !report.native_checks.is_empty() {
+        println!("Configured host checks: {}. Review anneal.toml before running anneal verify --with-native.", report.native_checks.join(", "));
+    }
     let scope = match report.mode {
         ChangeMode::Dirty => report.base.clone(),
         ChangeMode::Base => format!("base {}", report.base),

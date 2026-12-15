@@ -40,6 +40,8 @@ struct Run {
     configuration: String,
     compared_to: Option<u64>,
     retry: Vec<Step>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    native_checks: Vec<crate::native_checks::Outcome>,
     actions: BTreeMap<String, Outcome>,
 }
 
@@ -80,11 +82,20 @@ impl Outcome {
 
 impl Run {
     fn summary(&self) -> Value {
-        json!({"id":self.id,"timestamp":self.timestamp,"mode":self.mode,"ok":self.ok,"inputs":self.inputs,
+        let mut summary = json!({"id":self.id,"timestamp":self.timestamp,"mode":self.mode,"ok":self.ok,"inputs":self.inputs,
                "complete":self.complete,"targets":self.targets,"deferred":self.deferred,"empty":self.empty,
                "zero_cases":self.zero_cases,"configuration":self.configuration,"compared_to":self.compared_to,"actions":self.actions.len(),
                "failed":self.actions.values().filter(|v|v.failed()).count(),
-               "blocked":self.actions.values().filter(|v|v.code=="dependency_failed").count(),"retry":self.retry})
+               "blocked":self.actions.values().filter(|v|v.code=="dependency_failed").count(),"retry":self.retry});
+        if !self.native_checks.is_empty() {
+            summary["native_checks"] = json!(self.native_checks);
+            summary["native_failed"] = json!(self
+                .native_checks
+                .iter()
+                .filter(|o| o.status == crate::native_checks::State::Failed)
+                .count());
+        }
+        summary
     }
 }
 
@@ -141,6 +152,16 @@ impl Journal {
             .first()
             .ok_or("no completed verification. Run anneal verify first")?;
         if run.retry.is_empty() {
+            if run
+                .native_checks
+                .iter()
+                .any(|o| o.status == crate::native_checks::State::Failed)
+            {
+                return Err(
+                    "retry never executes host commands. Run anneal verify --with-native again"
+                        .into(),
+                );
+            }
             return Err("no failed verification steps to retry".into());
         }
         if run.configuration != configuration {
@@ -168,6 +189,7 @@ impl Journal {
         configuration: String,
         retry: Vec<Step>,
         compare: bool,
+        native_checks: &[crate::native_checks::Outcome],
     ) -> Result<(), String> {
         let prior = self.baseline.as_ref().filter(|_| compare);
         let mut actions = BTreeMap::new();
@@ -247,6 +269,7 @@ impl Journal {
             configuration,
             compared_to: prior.map(|r| r.id),
             retry,
+            native_checks: native_checks.to_owned(),
             actions,
         };
         report["run"] = run.summary();
@@ -302,6 +325,14 @@ pub fn show(root: &Path, view: View, json: bool) -> Result<i32, String> {
                     v.comparison.as_ref().unwrap_or(&v.code)
                 ));
             }
+            for check in latest
+                .into_iter()
+                .flat_map(|r| &r.native_checks)
+                .filter(|o| o.status == crate::native_checks::State::Failed)
+            {
+                failures.push(json!({"action":format!("native {}",check.name),"code":"native_failed","exit":check.exit}));
+                lines.push(check.print());
+            }
             if failures.is_empty() {
                 lines.push(
                     if latest.is_none() {
@@ -353,8 +384,13 @@ pub fn show(root: &Path, view: View, json: bool) -> Result<i32, String> {
                 report["runs"] = json!(journal.runs.iter().map(Run::summary).collect::<Vec<_>>())
             }
             for run in journal.runs.iter().take(if status { 1 } else { 20 }) {
+                lines.extend(
+                    run.native_checks
+                        .iter()
+                        .map(crate::native_checks::Outcome::print),
+                );
                 lines.push(format!(
-                    "#{} {}  {}  {} actions, {} failed",
+                    "#{} {}  {}  {} managed actions, {} failed",
                     run.id,
                     run.mode,
                     if run.ok { "passed" } else { "failed" },

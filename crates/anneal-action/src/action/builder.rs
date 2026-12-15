@@ -309,6 +309,13 @@ impl ActionBuilder {
         self
     }
 
+    /// Restrict reuse of a path-sensitive result without changing the command
+    /// or partitioning the cache of its portable compiler inputs.
+    pub fn result_scope(mut self, scope: Digest) -> Self {
+        self.action.result_scope = Some(scope);
+        self
+    }
+
     /// Cache the extracted tree locally. The compressed input can already
     /// travel via the remote cache, so avoid a transfer for each expanded file.
     pub fn local_extraction(mut self) -> Self {

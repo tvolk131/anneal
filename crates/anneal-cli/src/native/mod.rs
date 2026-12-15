@@ -417,6 +417,21 @@ pub(crate) fn discover_partial(
     projects
 }
 
+/// Only exact matches can be removed. A focused test never replaces a suite.
+pub(crate) fn exclude_executed(
+    projects: &mut Vec<Project>,
+    checks: &[crate::native_checks::Check],
+) {
+    for project in projects.iter_mut() {
+        project.tests.retain(|test| {
+            !checks
+                .iter()
+                .any(|c| c.cwd == project.cwd && c.argv == test.argv)
+        });
+    }
+    projects.retain(|p| !p.tests.is_empty());
+}
+
 pub(crate) fn print_partial(projects: &[Project]) {
     if projects.is_empty() {
         return;

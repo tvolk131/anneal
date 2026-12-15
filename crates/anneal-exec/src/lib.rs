@@ -81,7 +81,7 @@ pub use demand::{demanded, Terminal, TEST_RESULT_OUTPUT};
 pub use error::{ExecError, SandboxError};
 pub use executor::{ActionResult, Executor, LocalExecutor, PhaseTimings};
 pub use fetch::FetchError;
-pub use process::{install_signal_handlers, is_cancelled};
+pub use process::{install_signal_handlers, is_cancelled, run_host_check};
 pub use remote::{RemoteCache, RemoteCacheBackend, RemoteCacheConfig, RemoteCacheStats};
 pub use rustc_cache::{is_eligible as uses_rustc_wrapper, resolve_wrapper_binary, RustcCacheStats};
 pub use sandbox::probe_sandbox;

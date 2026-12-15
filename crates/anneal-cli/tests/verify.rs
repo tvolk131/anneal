@@ -627,3 +627,271 @@ fn managed_repos_without_gaps_stay_quiet_in_verify() {
     let human = run_human(root, &["verify", "--full"], 0);
     assert!(!human.contains("Native project commands"), "{human}");
 }
+
+#[test]
+fn declared_host_checks_are_opt_in_uncached_and_recorded_without_output() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    put(root, ".gitignore", ".anneal/\nbackend/runs\n");
+    put(
+        root,
+        "BUILD",
+        "command_test(name='syntax', cmd='true', deterministic=True)",
+    );
+    put(root, "backend/version", "2.1");
+    put(
+        root,
+        "anneal.toml",
+        r#"
+[[verify.native]]
+name="protocol"
+cwd="backend"
+argv=["sh","-c","echo PRIVATE_OUTPUT; echo test >> runs; test $(cat version) = 2.2 || exit 7","PRIVATE_ARGUMENT"]
+[[verify.native]]
+name="client"
+cwd="."
+argv=["sh","-c","test -s backend/runs"]
+"#,
+    );
+    commit(root);
+    let plan = run(root, &["plan"], 0);
+    assert_eq!(plan["native_checks"], json!(["protocol", "client"]));
+    assert!(!root.join(".anneal").exists());
+    let managed = run(root, &["verify", "--full"], 0);
+    assert_eq!(managed["complete"], false);
+    assert_eq!(managed["native_checks"][0]["status"], "pending");
+    assert!(!root.join("backend/runs").exists());
+    let combined = run(root, &["verify", "--with-native"], 1);
+    assert_eq!(combined["managed_ok"], true);
+    assert_eq!(combined["ok"], false);
+    assert_eq!(combined["summary"]["local_hits"], 1);
+    assert_eq!(
+        combined["native_checks"][0],
+        json!({"name":"protocol","status":"failed","exit":7})
+    );
+    assert_eq!(combined["native_checks"][1]["status"], "passed");
+    assert_eq!(combined["run"]["native_failed"], 1);
+    let status = run(root, &["status"], 0);
+    assert_eq!(status["run"]["ok"], false);
+    assert_eq!(status["run"]["native_checks"], combined["native_checks"]);
+    assert_eq!(
+        run(root, &["failures"], 0)["failures"][0]["action"],
+        "native protocol"
+    );
+    let dir = root.join(".anneal/local/verification-v1.json");
+    for text in [
+        fs::read_to_string(dir).unwrap(),
+        combined.to_string(),
+        status.to_string(),
+    ] {
+        assert!(!text.contains("PRIVATE_"));
+    }
+    assert!(run(root, &["retry"], 2)["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("--with-native"));
+    put(root, "backend/version", "2.2");
+    let pass = run(root, &["verify", "--full", "--with-native"], 0);
+    assert_eq!(pass["complete"], true);
+    assert_eq!(pass["run"]["native_failed"], 0);
+    assert_eq!(run(root, &["failures"], 0)["failures"], json!([]));
+    assert_eq!(
+        fs::read_to_string(root.join("backend/runs")).unwrap(),
+        "test\ntest\n"
+    );
+}
+
+#[test]
+fn host_checks_do_not_run_when_managed_verification_fails_or_during_retry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    put(root, "BUILD", "command_test(name='syntax', cmd='exit 3')");
+    put(
+        root,
+        "anneal.toml",
+        "[[verify.native]]\nname='blocked'\ncwd='.'\nargv=['touch','ran']",
+    );
+    let fail = run(root, &["verify", "--with-native"], 1);
+    assert_eq!(fail["native_checks"][0]["status"], "blocked");
+    assert_eq!(fail["complete"], false);
+    put(root, "BUILD", "command_test(name='syntax', cmd='true')");
+    assert_eq!(
+        run(root, &["retry"], 0)["native_checks"][0]["status"],
+        "pending"
+    );
+    assert!(!root.join("ran").exists());
+}
+
+#[test]
+fn combined_verification_allows_nested_setup_and_rejects_recursion() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    put(root, "BUILD", "command_test(name='syntax', cmd='true')");
+    put(
+        root,
+        "anneal.toml",
+        &format!(
+            r#"
+[[verify.native]]
+name='setup'
+cwd='.'
+argv=['{}','setup']
+timeout_seconds=5
+[[verify.native]]
+name='recursive'
+cwd='.'
+argv=['{}','verify','--with-native']
+timeout_seconds=5
+"#,
+            env!("CARGO_BIN_EXE_anneal"),
+            env!("CARGO_BIN_EXE_anneal")
+        ),
+    );
+    let fail = run(root, &["verify", "--with-native"], 1);
+    assert_eq!(fail["native_checks"][0]["exit"], 0);
+    assert_eq!(fail["native_checks"][1]["exit"], 2);
+}
+
+#[test]
+fn host_checks_validate_all_commands_and_respect_execution_policy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    put(root, "BUILD", "command_test(name='syntax', cmd='true')");
+    put(root, "anneal.toml", "");
+    run(root, &["verify", "--with-native"], 2);
+    let good = "[[verify.native]]\nname='check'\ncwd='.'\nargv=['touch','ran']\n";
+    put(root, "anneal.toml", good);
+    run(root, &["--require-enforced", "verify", "--with-native"], 2);
+    std::os::unix::fs::symlink(root, root.join("link")).unwrap();
+    for bad in [
+        "name='check'\ncwd='.'\nargv=['true']",
+        "name='invalid name'\ncwd='.'\nargv=['true']",
+        "name='test'\ncwd='link'\nargv=['true']",
+        "name='test'\ncwd='..'\nargv=['true']",
+        "name='test'\ncwd='/'\nargv=['true']",
+        "name='test'\ncwd='.'\nargv=[]",
+        "name='test'\ncwd='.'\nargv=['true']\ntimeout_seconds=0",
+    ] {
+        put(
+            root,
+            "anneal.toml",
+            &format!("{good}[[verify.native]]\n{bad}"),
+        );
+        run(root, &["verify", "--with-native"], 2);
+    }
+    assert!(!root.join("ran").exists());
+}
+
+#[test]
+fn native_timeout_and_missing_executable_fail_even_with_a_green_graph() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    put(root, "BUILD", "command_test(name='syntax', cmd='true')");
+    put(
+        root,
+        "anneal.toml",
+        r#"
+[[verify.native]]
+name='missing'
+cwd='.'
+argv=['./missing-executable']
+[[verify.native]]
+name='slow'
+cwd='.'
+argv=['sh','-c','sleep 20']
+timeout_seconds=1
+"#,
+    );
+    let fail = run(root, &["verify", "--with-native"], 1);
+    assert_eq!(fail["managed_ok"], true);
+    assert_eq!(fail["run"]["native_failed"], 2);
+    assert_eq!(fail["native_checks"][1]["exit"], Value::Null);
+}
+
+#[test]
+fn combined_verification_keeps_unrelated_suite_suggestions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    put(root, "BUILD", "command_test(name='syntax', cmd='true')");
+    for dir in ["api", "web", "lib"] {
+        put(
+            root,
+            &format!("{dir}/pyproject.toml"),
+            "[project]\nname='sample'\n[project.optional-dependencies]\ntest=['pytest']\n",
+        );
+        put(
+            root,
+            &format!("{dir}/tests/test_sample.py"),
+            "def test_sample(): pass",
+        );
+    }
+    put(
+        root,
+        "anneal.toml",
+        r#"
+[[verify.native]]
+name = "api"
+cwd = "api"
+argv = ["pytest"]
+[[verify.native]]
+name = "web-focused"
+cwd = "web"
+argv = ["pytest", "tests/test_sample.py"]
+"#,
+    );
+    put(root, "bin/pytest", "#!/bin/sh\nexit 0\n");
+    fs::set_permissions(root.join("bin/pytest"), fs::Permissions::from_mode(0o755)).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_anneal"))
+        .current_dir(root)
+        .env("ANNEAL_STORE_DIR", "local")
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                root.join("bin").display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
+        .args(["verify", "--with-native", "--json"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let suggestions = report["native"].as_array().unwrap();
+    let dirs: Vec<_> = suggestions
+        .iter()
+        .map(|p| p["cwd"].as_str().unwrap())
+        .collect();
+    assert_eq!(dirs, ["lib", "web"]);
+}
+
+#[test]
+fn filegroups_are_inputs_only_when_all_their_sources_are_staged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let build = r#"
+filegroup(name='direct', srcs=['input'])
+filegroup(name='routed', srcs=['data'])
+command_test(name='check', srcs=['input'], deps={'//pkg:routed':'renamed'}, cmd='test -f renamed')
+"#;
+    put(root, "pkg/BUILD", build);
+    for name in ["input", "data", "unused"] {
+        put(root, &format!("pkg/{name}"), "identical contents");
+    }
+    let full = run(root, &["verify", "--full"], 0);
+    assert_eq!(full["complete"], true, "{full}");
+    assert_eq!(
+        full["scope"]["input_groups"],
+        json!(["//pkg:direct", "//pkg:routed"])
+    );
+    put(
+        root,
+        "pkg/BUILD",
+        &format!("{build}\nfilegroup(name='partial',srcs=['input','unused'])"),
+    );
+    let partial = run(root, &["verify", "--full"], 0);
+    assert_eq!(partial["complete"], false);
+    assert_eq!(partial["scope"]["unsupported"], json!(["//pkg:partial"]));
+}

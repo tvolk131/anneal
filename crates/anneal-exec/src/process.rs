@@ -226,6 +226,20 @@ fn diagnostic_tail(stderr: &[u8], stdout: &[u8]) -> String {
     tail
 }
 
+/// Execute an explicitly opted-in, uncached host check with cancellation
+/// and process-group cleanup. The caller controls the environment and stdio.
+pub fn run_host_check(
+    command: &mut std::process::Command,
+    timeout_ms: u64,
+) -> Result<ExitStatus, ExecError> {
+    if is_cancelled() {
+        return Err(ExecError::Cancelled);
+    }
+    isolate_process_group(command);
+    let mut child = command.spawn().map_err(ExecError::Io)?;
+    wait_with_timeout(&mut child, timeout_ms)
+}
+
 pub(crate) fn wait_with_timeout(
     child: &mut Child,
     timeout_ms: u64,

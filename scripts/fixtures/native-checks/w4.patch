@@ -1,0 +1,327 @@
+diff --git a/packages/base-manager/test/src/manager_test.ts b/packages/base-manager/test/src/manager_test.ts
+index 2acb8a7..065ddbf 100644
+--- a/packages/base-manager/test/src/manager_test.ts
++++ b/packages/base-manager/test/src/manager_test.ts
+@@ -1,6 +1,7 @@
+ import { DummyManager, MockComm } from './dummy-manager';
+ 
+ import * as widgets from '@jupyter-widgets/base';
++import { CONTROL_COMM_PROTOCOL_VERSION, CONTROL_COMM_TARGET } from '../../lib';
+ 
+ import { expect } from 'chai';
+ 
+@@ -33,6 +34,54 @@ describe('ManagerBase', function () {
+     });
+   });
+ 
++  describe('protocol versions', function () {
++    it('advertises widget wire protocol 2.2.0 and preserves control and base module versions', function () {
++      expect(widgets.PROTOCOL_VERSION).to.equal('2.2.0');
++      expect(widgets.JUPYTER_WIDGETS_VERSION).to.equal('2.0.0');
++      expect(CONTROL_COMM_PROTOCOL_VERSION).to.equal('1.0.0');
++    });
++
++    it('uses control protocol 1.0.0 in _loadFromKernel', async function () {
++      const created: Array<{ target: string; metadata: any }> = [];
++      class ControlTestManager extends DummyManager {
++        _create_comm(
++          target_name?: string,
++          model_id?: string,
++          data?: any,
++          metadata?: any
++        ): Promise<MockComm> {
++          created.push({ target: target_name || '', metadata });
++          const comm = new MockComm();
++          comm.send = () => {
++            comm._process_msg({
++              content: {
++                data: {
++                  method: 'update_states',
++                  states: {},
++                  buffer_paths: [],
++                },
++              },
++              buffers: [],
++            });
++            return '';
++          };
++          return Promise.resolve(comm);
++        }
++        async loadFromKernel(): Promise<void> {
++          await this._loadFromKernel();
++        }
++      }
++      const manager = new ControlTestManager();
++      await manager.loadFromKernel();
++      expect(created).to.deep.equal([
++        {
++          target: CONTROL_COMM_TARGET,
++          metadata: { version: '1.0.0' },
++        },
++      ]);
++    });
++  });
++
+   describe('setViewOptions', function () {
+     it('returns an object', function () {
+       expect(this.managerBase.setViewOptions()).to.deep.equal({});
+@@ -226,6 +275,72 @@ describe('ManagerBase', function () {
+       expect(model).to.be.rejected;
+     });
+ 
++    it('accepts a 2.2.0 peer', async function () {
++      const manager = this.managerBase;
++      const comm = new MockComm();
++      const model = await manager.handle_comm_open(comm, {
++        content: {
++          data: {
++            state: {
++              _model_name: 'TestWidget',
++              _model_module: 'test-widgets',
++              _model_module_version: '1.0.0',
++              value: 42,
++            },
++          },
++        },
++        metadata: {
++          version: '2.2.0',
++        },
++      });
++      expect(model.comm).to.equal(comm);
++      expect(model.get('value')).to.equal(42);
++    });
++
++    it('keeps accepting a 2.1 peer', async function () {
++      const manager = this.managerBase;
++      const comm = new MockComm();
++      const model = await manager.handle_comm_open(comm, {
++        content: {
++          data: {
++            state: {
++              _model_name: 'TestWidget',
++              _model_module: 'test-widgets',
++              _model_module_version: '1.0.0',
++              value: 21,
++            },
++          },
++        },
++        metadata: {
++          version: '2.1',
++        },
++      });
++      expect(model.comm).to.equal(comm);
++      expect(model.get('value')).to.equal(21);
++    });
++
++    it('rejects a 3.0.0 peer with incompatible major version', async function () {
++      const manager = this.managerBase;
++      const comm = new MockComm();
++      await expect(
++        manager.handle_comm_open(comm, {
++          content: {
++            data: {
++              state: {
++                _model_name: 'TestWidget',
++                _model_module: 'test-widgets',
++                _model_module_version: '1.0.0',
++                value: 50,
++              },
++            },
++          },
++          metadata: {
++            version: '3.0.0',
++          },
++        })
++      ).to.be.rejected;
++    });
++
+     it('allows setting initial state, including binary state', async function () {
+       const manager = this.managerBase;
+       const comm = new MockComm();
+@@ -294,8 +409,12 @@ describe('ManagerBase', function () {
+         view_module_version: '1.0.0',
+       };
+       const manager = this.managerBase;
++      const spy = sinon.spy(manager, '_create_comm');
+       const model = await manager.new_widget(spec);
+       expect(model.comm).to.not.be.undefined;
++      expect(spy.calledOnce).to.be.true;
++      expect(spy.firstCall.args[0]).to.equal('jupyter.widget');
++      expect(spy.firstCall.args[3]).to.deep.equal({ version: '2.2.0' });
+     });
+ 
+     it('creates a model even if the comm creation has errors', async function () {
+diff --git a/packages/base/src/version.ts b/packages/base/src/version.ts
+index 3897463..bc1cb56 100644
+--- a/packages/base/src/version.ts
++++ b/packages/base/src/version.ts
+@@ -3,4 +3,4 @@
+ 
+ export const JUPYTER_WIDGETS_VERSION = '2.0.0';
+ 
+-export const PROTOCOL_VERSION = '2.1.0';
++export const PROTOCOL_VERSION = '2.2.0';
+diff --git a/python/ipywidgets/BUILD.anneal b/python/ipywidgets/BUILD.anneal
+index 4992484..403591c 100644
+--- a/python/ipywidgets/BUILD.anneal
++++ b/python/ipywidgets/BUILD.anneal
+@@ -44,6 +44,7 @@ IPYWIDGETS_PY_SRCS = [
+     "ipywidgets/widgets/tests/test_docutils.py",
+     "ipywidgets/widgets/tests/test_interaction.py",
+     "ipywidgets/widgets/tests/test_link.py",
++    "ipywidgets/widgets/tests/test_protocol_version.py",
+     "ipywidgets/widgets/tests/test_selectioncontainer.py",
+     "ipywidgets/widgets/tests/test_send_state.py",
+     "ipywidgets/widgets/tests/test_set_state.py",
+diff --git a/python/ipywidgets/ipywidgets/_version.py b/python/ipywidgets/ipywidgets/_version.py
+index 25aedf3..b15b281 100644
+--- a/python/ipywidgets/ipywidgets/_version.py
++++ b/python/ipywidgets/ipywidgets/_version.py
+@@ -3,7 +3,7 @@
+ 
+ __version__ = '8.1.7'
+ 
+-__protocol_version__ = '2.1.0'
++__protocol_version__ = '2.2.0'
+ __control_protocol_version__ = '1.0.0'
+ 
+ # These are *protocol* versions for each package, *not* npm versions. To check, look at each package's src/version.ts file for the protocol version the package implements.
+diff --git a/python/ipywidgets/ipywidgets/widgets/tests/test_protocol_version.py b/python/ipywidgets/ipywidgets/widgets/tests/test_protocol_version.py
+new file mode 100644
+index 0000000..227f856
+--- /dev/null
++++ b/python/ipywidgets/ipywidgets/widgets/tests/test_protocol_version.py
+@@ -0,0 +1,103 @@
++# Copyright (c) Jupyter Development Team.
++# Distributed under the terms of the Modified BSD License.
++
++"""Regression tests for widget wire protocol version negotiation."""
++
++from unittest import mock
++
++import pytest
++
++import ipywidgets
++from ipywidgets import _version
++from ipywidgets.widgets import widget as widget_module
++from ipywidgets.widgets.widget import Widget
++from ipywidgets.widgets.widget_button import Button
++
++from .utils import DummyComm, setup  # noqa: F401
++
++
++def _button_comm_open_msg(version, description='peer-button'):
++    msg = {
++        'content': {
++            'data': {
++                'state': {
++                    '_model_module': '@jupyter-widgets/controls',
++                    '_model_module_version': _version.__jupyter_widgets_controls_version__,
++                    '_model_name': 'ButtonModel',
++                    '_view_module': '@jupyter-widgets/controls',
++                    '_view_module_version': _version.__jupyter_widgets_controls_version__,
++                    '_view_name': 'ButtonView',
++                    'description': description,
++                },
++            }
++        }
++    }
++    if version is not None:
++        msg['metadata'] = {'version': version}
++    return msg
++
++
++def test_protocol_and_preserved_versions():
++    assert ipywidgets.__protocol_version__ == '2.2.0'
++    assert _version.__protocol_version__ == '2.2.0'
++    assert _version.__control_protocol_version__ == '1.0.0'
++    assert _version.__jupyter_widgets_base_version__ == '2.0.0'
++    assert _version.__jupyter_widgets_controls_version__ == '2.0.0'
++    assert _version.__jupyter_widgets_output_version__ == '1.0.0'
++    assert ipywidgets.__version__ == '8.1.7'
++    assert _version.__html_manager_version__ == '^1.0.1'
++
++
++def test_widget_open_advertises_protocol_2_2_0():
++    captured = {}
++
++    def capture_create_comm(**kwargs):
++        captured.update(kwargs)
++        return DummyComm()
++
++    with mock.patch.object(widget_module.comm, 'create_comm', side_effect=capture_create_comm):
++        w = Widget()
++    try:
++        assert captured['target_name'] == 'jupyter.widget'
++        assert captured['metadata'] == {'version': '2.2.0'}
++    finally:
++        w.close()
++
++
++@pytest.mark.parametrize('peer_version', ['2.2.0', '2.1.0', '2.1'])
++def test_handle_comm_opened_accepts_2_2_and_2_1_peers(peer_version):
++    comm = DummyComm()
++    comm.comm_id = f'peer-{peer_version}'
++    msg = _button_comm_open_msg(peer_version, description=f'from-{peer_version}')
++
++    Widget.handle_comm_opened(comm, msg)
++    created = widget_module._instances[comm.comm_id]
++    try:
++        assert isinstance(created, Button)
++        assert created.comm is comm
++        assert created.description == f'from-{peer_version}'
++    finally:
++        created.close()
++
++
++@pytest.mark.parametrize('bad_version', [None, '', '1.0.0', '3.0.0'])
++def test_handle_comm_opened_rejects_incompatible_major(bad_version):
++    comm = DummyComm()
++    comm.comm_id = f'bad-{bad_version}'
++    msg = _button_comm_open_msg(bad_version)
++
++    with pytest.raises(ValueError, match='Incompatible widget protocol versions'):
++        Widget.handle_comm_opened(comm, msg)
++
++
++def test_control_comm_protocol_preserved_at_1_0_0():
++    prev_control_comm = Widget._control_comm
++    try:
++        comm = DummyComm()
++        Widget.handle_control_comm_opened(comm, {'metadata': {'version': '1.0.0'}})
++        assert Widget._control_comm is comm
++
++        with pytest.raises(ValueError, match='Incompatible widget control protocol versions'):
++            Widget.handle_control_comm_opened(DummyComm(), {'metadata': {'version': '2.2.0'}})
++    finally:
++        Widget._control_comm = prev_control_comm
+diff --git a/release/BUILD.anneal b/release/BUILD.anneal
+index df5766b..8cf41fe 100644
+--- a/release/BUILD.anneal
++++ b/release/BUILD.anneal
+@@ -31,7 +31,11 @@ tar xzf ipywidgets-protocol-bundle.tar.gz -C unpacked
+ python3 -c '
+ import json
+ v = json.load(open("unpacked/ipywidgets-protocol/versions.json"))
+-assert v["protocol"]["jupyter_widgets"] == "2.1.0"
++assert v["protocol"]["jupyter_widgets"] == "2.2.0"
++assert v["protocol"]["control"] == "1.0.0"
++assert v["protocol"]["base"] == "2.0.0"
++assert v["protocol"]["controls"] == "2.0.0"
++assert v["protocol"]["output"] == "1.0.0"
+ '
+ echo 'OK: ipywidgets-protocol-bundle.tar.gz verified'
+ """,
+diff --git a/spec/versions.ncl b/spec/versions.ncl
+index 2109e47..146a9c9 100644
+--- a/spec/versions.ncl
++++ b/spec/versions.ncl
+@@ -6,7 +6,7 @@ let schema = import "schema.ncl" in
+ 
+ {
+   protocol = {
+-    jupyter_widgets = "2.1.0",
++    jupyter_widgets = "2.2.0",
+     control = "1.0.0",
+     base = "2.0.0",
+     controls = "2.0.0",

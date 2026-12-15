@@ -11,7 +11,9 @@ For interactive work across several checkouts, try
 `anneal --performance-profile agents config show --explain`. Set
 `ANNEAL_PERFORMANCE_PROFILE=agents` across those worktrees to use that
 budget. [Measure your edit workload](benchmarks/edit-agents.md) before
-choosing a budget for a whole CI batch.
+choosing a budget for a whole CI batch. The
+[3, 6 and 10 worker comparison](benchmarks/concurrent-edits.md) shows how
+a smaller budget can reduce peak memory while increasing batch time.
 
 For a fixed budget, start with a modest limit in each
 agent's environment and adjust it based on CPU, memory and disk pressure.
@@ -45,6 +47,8 @@ analysis, arbitrary child processes inside a command and other applications
 can still consume resources. There are no OS CPU, memory or disk quotas.
 Slots have no FIFO guarantee. The [ten-worktree measurements](benchmarks/agents.md)
 show how the limit affects peak memory and the first and last agents to finish.
+The [recovery tests](benchmarks/concurrent-recovery.md) cover waiter and
+producer cancellation, slot release, input isolation and concurrent GC.
 
 Run `anneal cache stats --physical` to inspect storage. See
 [retention](retention.md) for opt-in automatic cleanup and
@@ -58,6 +62,14 @@ or failure. This includes isolated Cargo compile-and-test actions. Only a
 successful Cargo test can satisfy a waiting peer. Explicit `test --failed`
 retries bypass the claim and result cache. Other tests and mutable workspace
 state stay separate.
+
+On macOS the linker can embed checkout-specific object paths in a Mach-O
+debug map. Anneal scopes Cargo build outputs with debug information to
+the canonical checkout path. Portable compiler inputs still share. For
+a distributable build that needs no debugger information, use
+`--debug-info none` to allow cross-checkout build hits. The
+[polyglot benchmark](benchmarks/polyglot-agents.md) checks byte stability
+across concurrent builds, edits and reverts.
 
 ## Short feedback loops
 
@@ -116,8 +128,12 @@ git diff --exit-code -- frontend/src/client
 
 Use the public deployment settings for this example to exclude local-only
 routes. Run the project's database and browser suites with their required
-services. Keep the results of native jobs separate from Anneal's
-[verification record](verify.md#native-follow-up).
+services. In trusted checkouts, add the required commands to
+[`[[verify.native]]`](verify.md#run-declared-native-checks) and run
+`anneal verify --with-native` for one recorded verdict. Review scripts
+before opting in. The host phase runs outside the sandbox and machine
+job budget. Keep it disabled on untrusted pull requests. CI should check
+`ok` and `complete` and inspect any remaining advisory commands.
 
 ## Use affected tests in CI
 

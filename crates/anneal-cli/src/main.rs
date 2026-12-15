@@ -19,6 +19,7 @@ mod maintenance;
 mod materialize;
 mod member_tests;
 mod native;
+mod native_checks;
 mod pipeline;
 mod plan;
 mod python_inputs;
