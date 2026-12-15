@@ -231,6 +231,16 @@ fn save(
     } else if slot.join("target").exists() {
         fs::remove_dir_all(slot.join("target"))?;
     }
+    publish(txn, compile, cwd, entries)
+}
+
+fn publish(
+    txn: &WarmTxn<'_>,
+    compile: &Action,
+    cwd: &Path,
+    mut entries: BTreeMap<PathBuf, Digest>,
+) -> io::Result<()> {
+    let slot = txn.warm_dir();
     let revision = action_digest(compile);
     let (inventory, _) = WarmManifest::private_inventory(&slot)?;
     let mut hash = stamp(compile, revision);
@@ -247,7 +257,10 @@ pub(crate) fn run(
     compile: &Action,
     test: &Action,
     cwd: &Path,
-    mut execute: impl FnMut(&Action) -> Result<CommandOutput, ExecError>,
+    mut execute: impl FnMut(
+        &Action,
+        Option<crate::test_artifacts::Artifacts>,
+    ) -> Result<CommandOutput, ExecError>,
 ) -> Result<(CommandOutput, &'static str), ExecError> {
     let slot = txn.warm_dir();
     let previous = guard.store().load_warm_manifest(&key(compile));
@@ -275,7 +288,7 @@ pub(crate) fn run(
         .filter(|(_, revision)| *revision == action_digest(compile) && slot.join("target").is_dir())
     {
         if restore_linked(compile, old, &slot, cwd).is_ok() {
-            return Ok((execute(test)?, "linked"));
+            return Ok((execute(test, None)?, "linked"));
         }
         if cwd.join("target").exists() {
             fs::remove_dir_all(cwd.join("target"))?;
@@ -294,7 +307,7 @@ pub(crate) fn run(
                 fs::remove_dir_all(&dest)?;
             }
             if txn.begin().is_err() {
-                return Ok((execute(test)?, "checkpoint skipped"));
+                return Ok((execute(test, None)?, "checkpoint skipped"));
             }
             fs::rename(source, dest)?;
             consumed = true;
@@ -302,7 +315,15 @@ pub(crate) fn run(
     }
     let inc = cwd.join(INCREMENTAL);
     let prior = clean.and_then(|_| sessions(&inc).ok());
-    let output = execute(compile)?;
+    let cases = test.command().iter().any(|arg| arg == "--");
+    let sharing = (cases || cfg!(target_os = "linux")) && guard.store().cas().supports_sharing(cwd);
+    let artifacts = if cfg!(target_os = "linux") && !sharing {
+        crate::test_artifacts::Artifacts::new(cwd, &slot, consumed)
+    } else {
+        None
+    };
+    let output = execute(compile, artifacts.clone())?;
+    let files = artifacts.map(|a| a.finish()).unwrap_or_default();
     let status = if clean.is_some() {
         "incremental"
     } else {
@@ -311,17 +332,21 @@ pub(crate) fn run(
     if output.exit_code != 0 {
         return Ok((output, status));
     }
-    let linked =
-        test.command().iter().any(|arg| arg == "--") && guard.store().cas().supports_sharing(cwd);
+    let linked = cases && sharing;
     // Failure to checkpoint is a missed optimization. The original compiled
     // outputs are still in place and no test output is ever saved.
     let saved = (consumed || txn.begin().is_ok())
         && (!slot.try_exists().unwrap_or(true) || fs::remove_dir_all(&slot).is_ok())
         && save(txn, compile, cwd, linked, prior.as_ref()).is_ok();
-    Ok((
-        execute(test)?,
-        if saved { status } else { "checkpoint skipped" },
-    ))
+    let result = execute(test, None)?;
+    // Preserve the pre-test commit through cancellation. Only after the test
+    // exits, attach unmodified private artifacts to the same retention budget.
+    let saved = saved
+        && (files.is_empty()
+            || (txn.begin().is_ok()
+                && files.retain(&slot).is_ok()
+                && publish(txn, compile, cwd, BTreeMap::new()).is_ok()));
+    Ok((result, if saved { status } else { "checkpoint skipped" }))
 }
 
 #[cfg(test)]
@@ -334,25 +359,28 @@ mod tests {
     fn selection(source: &str, lock: &str, case: &str) -> Action {
         let rust =
             Toolchain::new("rust", "pinned", vec!["/bin".into()], vec!["/bin".into()]).unwrap();
-        Action::builder("test", ["cargo", "test", "--lib", "--", "--exact", case])
-            .configured(
-                Configuration::new(
-                    Platform::new("host", "host"),
-                    AxisValues {
-                        exec_mode: ExecMode::Incremental,
-                        ..Default::default()
-                    },
-                ),
-                [],
-            )
-            .toolchain(rust)
-            .env("CARGO_INCREMENTAL", "1")
-            .env("ANNEAL_INCREMENTAL_TEST", "1")
-            .env("ANNEAL_CARGO_BUILD_EPOCH", "4")
-            .source_input("lib", "lib.rs", Digest::of(source.as_bytes()))
-            .source_input("pins", "Cargo.lock", Digest::of(lock.as_bytes()))
-            .test_action()
-            .build()
+        Action::builder(
+            "cargo_workspace test //:ws[test:unit:app]",
+            ["cargo", "test", "--lib", "--", "--exact", case],
+        )
+        .configured(
+            Configuration::new(
+                Platform::new("host", "host"),
+                AxisValues {
+                    exec_mode: ExecMode::Incremental,
+                    ..Default::default()
+                },
+            ),
+            [],
+        )
+        .toolchain(rust)
+        .env("CARGO_INCREMENTAL", "1")
+        .env("ANNEAL_INCREMENTAL_TEST", "1")
+        .env("ANNEAL_CARGO_BUILD_EPOCH", "4")
+        .source_input("lib", "lib.rs", Digest::of(source.as_bytes()))
+        .source_input("pins", "Cargo.lock", Digest::of(lock.as_bytes()))
+        .test_action()
+        .build()
     }
 
     #[test]
@@ -394,6 +422,56 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retained_files_count_toward_the_checkout_checkpoint_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path().join("store")).unwrap();
+        let cwd = tmp.path().canonicalize().unwrap().join("work");
+        fs::create_dir_all(&cwd).unwrap();
+        if store.cas().supports_sharing(&cwd) {
+            return;
+        }
+        let test = selection("old", "pin", "a");
+        let compile = test.without_run_arguments("--no-run");
+        let slot = {
+            let guard = store.lock().unwrap();
+            let warm = guard.warm(&key(&compile));
+            let txn = warm.lock();
+            let file = cwd.join("target/debug/deps/libapp.rlib");
+            let (_, status) = run(&guard, &txn, &compile, &test, &cwd, |step, artifacts| {
+                if step.command().ends_with(&["--no-run".into()]) {
+                    fs::create_dir_all(cwd.join(INCREMENTAL))?;
+                    fs::create_dir_all(file.parent().unwrap())?;
+                    let bytes = vec![1; 64 * 1024];
+                    fs::write(&file, &bytes)?;
+                    artifacts.unwrap().remember(&file, Digest::of(&bytes));
+                } else {
+                    assert!(file.is_file() && artifacts.is_none());
+                }
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: vec![],
+                    stderr: vec![],
+                    failure_output: None,
+                })
+            })
+            .unwrap();
+            assert_eq!(status, "cold");
+            assert!(!file.exists());
+            txn.warm_dir()
+        };
+        let report = store
+            .try_maintain(&anneal_store::MaintenancePolicy {
+                test_max_bytes: Some(32 * 1024),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        assert!(report.warm_bytes_freed >= 64 * 1024);
+        assert!(!slot.exists());
+    }
+
     #[test]
     fn case_reuse_is_private_and_edits_restore_only_compiler_state() {
         let tmp = tempfile::tempdir().unwrap();
@@ -427,7 +505,7 @@ mod tests {
             fs::remove_dir_all(&target).unwrap();
             let mut commands = Vec::new();
             let compile = test.without_run_arguments("--no-run");
-            let (out, status) = run(&guard, &txn, &compile, &test, &cwd, |step| {
+            let (out, status) = run(&guard, &txn, &compile, &test, &cwd, |step, _| {
                 let building = step.command().ends_with(&["--no-run".into()]);
                 commands.push(building);
                 if building {

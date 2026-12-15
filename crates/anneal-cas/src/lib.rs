@@ -768,7 +768,8 @@ fn place_blob(src: &Path, dest: &Path) -> io::Result<LinkKind> {
     }
 }
 
-fn hash_file_streaming(path: &Path) -> io::Result<Digest> {
+/// Hash a file directly, bypassing metadata caches and without ingesting it.
+pub fn hash_file_streaming(path: &Path) -> io::Result<Digest> {
     use std::io::Read as _;
     let mut file = fs::File::open(path)?;
     let mut hasher = DigestHasher::new();

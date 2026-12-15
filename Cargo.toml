@@ -35,3 +35,8 @@ edition = "2021"
 # the Err solely to satisfy this lint trades real ergonomics for a cosmetic win;
 # not worth it yet. Revisit if a variant grows materially.
 result_large_err = "allow"
+
+# Debug Anneal verifies large compiler artifacts on every edit. Keep SHA-256
+# fast in the development binaries without changing any built project's profile.
+[profile.dev.package.sha2]
+opt-level = 3

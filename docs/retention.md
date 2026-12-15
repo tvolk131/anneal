@@ -62,7 +62,9 @@ so recency is approximate. Reusing a SHA-256 dependency archive by its digest
 also refreshes a retention entry, even when no download is needed. The
 archive itself keeps its original modification time.
 Snapshot slots use their last save time. The separate test checkpoint target uses the local warm
-schedule and counts file lengths including the commit record. It evicts
+schedule and counts file lengths including the commit record and any
+[private dependency files](cargo-check.md#incremental-compilation-for-selected-tests)
+retained on Linux filesystems without clones. It evicts
 oldest compilations first, even those saved today. Reusing a linked binary
 does not change its compilation time. The test budget leaves ordinary build
 state, vendor trees, other checkouts and the shared store alone. It skips

@@ -790,6 +790,7 @@ impl LocalExecutor {
         action: &Action,
         prepared: &staging::PreparedSandbox,
         reuse: Reuse,
+        artifacts: Option<crate::test_artifacts::Artifacts>,
     ) -> Option<crate::rustc_cache::RustcCacheSession> {
         if !crate::rustc_cache::is_eligible(action) {
             return None;
@@ -807,6 +808,7 @@ impl LocalExecutor {
             self.guard.clone(),
             self.remote.clone(),
             self.require_enforced,
+            artifacts,
             std::sync::Arc::clone(&self.rustc_cache_stats),
         )
     }
@@ -870,8 +872,9 @@ impl LocalExecutor {
         action: &Action,
         prepared: &staging::PreparedSandbox,
         reuse: Reuse,
+        artifacts: Option<crate::test_artifacts::Artifacts>,
     ) -> Result<crate::process::CommandOutput, ExecError> {
-        let session = self.compiler_session(action, prepared, reuse);
+        let session = self.compiler_session(action, prepared, reuse, artifacts);
         if self.machine_jobs.is_some()
             && crate::rustc_cache::is_eligible(action)
             && session
@@ -1040,9 +1043,9 @@ impl LocalExecutor {
                 compile,
                 action,
                 &prepared.cwd,
-                |step| {
+                |step, artifacts| {
                     let start = Instant::now();
-                    let result = self.run_prepared(step, &prepared, reuse);
+                    let result = self.run_prepared(step, &prepared, reuse, artifacts);
                     if std::ptr::eq(step, compile) {
                         cargo_compile = start.elapsed();
                     } else {
@@ -1053,7 +1056,7 @@ impl LocalExecutor {
             )?;
             (output, Some(status))
         } else {
-            (self.run_prepared(action, &prepared, reuse)?, None)
+            (self.run_prepared(action, &prepared, reuse, None)?, None)
         };
         let t_run = run_start.elapsed();
 
@@ -1306,7 +1309,7 @@ impl LocalExecutor {
         };
 
         let run_start = Instant::now();
-        let cmd_out = self.run_prepared(action, &prepared, reuse)?;
+        let cmd_out = self.run_prepared(action, &prepared, reuse, None)?;
         let mut t_run = run_start.elapsed();
 
         let (exit_code, test_exit_code, failure_output) = if action.is_test() {
@@ -1339,7 +1342,7 @@ impl LocalExecutor {
                 let started_check = Instant::now();
                 let (clean, _) =
                     self.prepare_sandbox(action, prepared.root.clone(), Reuse::Cold)?;
-                let output = self.run_prepared(action, &clean, Reuse::Cold)?;
+                let output = self.run_prepared(action, &clean, Reuse::Cold, None)?;
                 let cold = if output.exit_code == 0 {
                     Ok(staging::capture(self.store.cas(), action, &clean, false)?)
                 } else {

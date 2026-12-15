@@ -31,6 +31,7 @@ use serde_json::{json, Value};
 
 use crate::remote::RemoteCache;
 use crate::sandbox;
+use crate::test_artifacts::Artifacts;
 use crate::trust;
 
 const PLACEHOLDER_CWD: &str = "__ANNEAL_CWD__";
@@ -52,6 +53,10 @@ pub struct RustcCacheStats {
     pub stores: u64,
     pub skipped: u64,
     pub cow_clones: u64,
+    /// Logical bytes copied on compiler hits when CoW is unavailable.
+    pub copied_bytes: u64,
+    /// Logical bytes restored from verified private files on compiler hits.
+    pub reused_bytes: u64,
     /// Byte-identical macro consumer outputs replaced after compilation.
     pub shared_artifacts: u64,
 }
@@ -66,6 +71,8 @@ pub(crate) struct RustcCacheStatsInner {
     pub stores: AtomicU64,
     pub skipped: AtomicU64,
     pub cow_clones: AtomicU64,
+    pub copied_bytes: AtomicU64,
+    pub reused_bytes: AtomicU64,
     pub shared_artifacts: AtomicU64,
 }
 
@@ -80,6 +87,8 @@ impl RustcCacheStatsInner {
             stores: self.stores.load(Ordering::Relaxed),
             skipped: self.skipped.load(Ordering::Relaxed),
             cow_clones: self.cow_clones.load(Ordering::Relaxed),
+            copied_bytes: self.copied_bytes.load(Ordering::Relaxed),
+            reused_bytes: self.reused_bytes.load(Ordering::Relaxed),
             shared_artifacts: self.shared_artifacts.load(Ordering::Relaxed),
         }
     }
@@ -337,6 +346,7 @@ pub(crate) fn start_session(
     guard: WorkspaceGuard,
     remote: Option<RemoteCache>,
     require_enforced: bool,
+    artifacts: Option<Artifacts>,
     stats: Arc<RustcCacheStatsInner>,
 ) -> Option<RustcCacheSession> {
     let rust_tc = action.toolchains().get("rust")?;
@@ -415,6 +425,7 @@ pub(crate) fn start_session(
         remote,
         require_enforced,
         entry_provenance,
+        artifacts,
         stats,
     });
     let sd = Arc::clone(&session.shutdown);
@@ -448,6 +459,7 @@ struct ServerCtx {
     remote: Option<RemoteCache>,
     require_enforced: bool,
     entry_provenance: Provenance,
+    artifacts: Option<Artifacts>,
     stats: Arc<RustcCacheStatsInner>,
 }
 
@@ -691,6 +703,13 @@ fn handle_fetch(req: &Value, ctx: &ServerCtx, claim: &mut Option<ProducerClaim>)
                 .get("executables")
                 .and_then(Value::as_array)
                 .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(fname.as_str())));
+            if let Some(files) = &ctx.artifacts {
+                if let Some(bytes) = files.restore(&dest, *blob_digest, is_exec) {
+                    ctx.stats.reused_bytes.fetch_add(bytes, Ordering::Relaxed);
+                    files.remember(&dest, *blob_digest);
+                    continue;
+                }
+            }
             match ctx
                 .store
                 .cas()
@@ -699,7 +718,17 @@ fn handle_fetch(req: &Value, ctx: &ServerCtx, claim: &mut Option<ProducerClaim>)
                 Ok(LinkKind::Cloned) => {
                     ctx.stats.cow_clones.fetch_add(1, Ordering::Relaxed);
                 }
-                Ok(_) => {}
+                Ok(LinkKind::Copied) => {
+                    if let Some(files) = &ctx.artifacts {
+                        files.remember(&dest, *blob_digest);
+                    }
+                    if let Ok(meta) = dest.symlink_metadata() {
+                        ctx.stats
+                            .copied_bytes
+                            .fetch_add(meta.len(), Ordering::Relaxed);
+                    }
+                }
+                Ok(LinkKind::Hardlinked) => unreachable!("writable outputs cannot alias CAS blobs"),
                 Err(_) => return json!({ "ok": false }),
             }
         }
@@ -814,6 +843,9 @@ fn handle_store(req: &Value, ctx: &ServerCtx) -> Value {
         } else {
             match ctx.store.cas().put_file_cow(&full) {
                 Ok((d, kind)) => {
+                    if let Some(files) = &ctx.artifacts {
+                        files.remember(&full, d);
+                    }
                     if kind == LinkKind::Cloned {
                         ctx.stats.cow_clones.fetch_add(1, Ordering::Relaxed);
                     }
@@ -968,6 +1000,7 @@ mod tests {
             permit_failed: Default::default(),
             shutdown: Default::default(),
             candidates: None,
+            artifacts: None,
             host_cwd: tmp.path().to_owned(),
             guest_cwd: "/work".into(),
             guard: store.lock().unwrap(),

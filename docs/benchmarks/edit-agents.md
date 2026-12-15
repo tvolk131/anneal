@@ -110,7 +110,7 @@ on similar hardware. The benchmark varied the shared limit directly and
 left local action parallelism at its default. Both profiles also set local
 parallelism if unspecified. Measure again on your own workload.
 
-## Linux I/O
+## Linux I/O before private reuse
 
 macOS returned zero block counters. In a separate eight-CPU Docker Linux
 run, two three-agent batches with three shared slots each reported 452 MiB
@@ -125,3 +125,57 @@ accounting and filesystem clone support affect the counters. These numbers
 cannot predict physical disk traffic or HDD latency. Other work was active
 during this probe, so use it only as a signal to investigate materialization
 and private target writes.
+
+## Private compiler artifacts
+
+On Linux filesystems without reflinks, [incremental tests](../cargo-check.md#incremental-compilation-for-selected-tests)
+can move verified dependency files between a private checkpoint and a
+fresh sandbox. In the three-agent fixture, compiler hits previously copied
+450.75 MiB per batch. They now move 433.81 MiB and copy 16.94 MiB. Every
+agent still executed its edited test and had 44 compiler hits.
+
+These are medians from the eight-CPU Linux Docker environment with Rust
+1.95.0, debug Anneal binaries and three shared slots. Output uses the Linux
+process block counter described above. The experiment did not measure
+physical writes or HDD latency.
+
+| Anneal workload | Previous output | With reuse | Reduction |
+| --- | ---: | ---: | ---: |
+| 3 agents, alternating with Cargo | 452.17 MiB | 17.99 MiB | 96.0% |
+| 3 agents, Anneal only, optimized SHA-256 on both builds | 452.17 MiB | 24.34 MiB | 94.6% |
+| 5 agents, historical comparison | 756.51 MiB | 29.98 MiB | 96.0% |
+
+The [per-batch results](edit-writes.csv) use three rounds per configuration
+except for the two historical five-agent rounds from [the earlier probe](edit-agents.csv).
+Blank cells indicate unavailable counters. The alternating runs compare
+`dbcff86` with copy counters added (`baseline`) against the new code
+(`private`). Median Anneal wall time went from 2.140 s to 1.527 s.
+
+Hashing large files on every edit adds CPU work. Anneal now optimizes
+`sha2` in its own debug build. To isolate the effect of reuse, we also
+built unmodified `dbcff86` with `--config 'profile.dev.package.sha2.opt-level=3'`
+and ran Anneal alone (`optimized-control` and `private-only`). Three-agent
+median wall time went from 1.726 s to 2.219 s with other validation work
+active. Write volume fell in both comparisons. Timing varied enough that
+we cannot infer a consistent speedup.
+
+This fixture kept about 145 MiB of extra dependency files per selected test
+binary per checkout. Use [`cache.test_max_size`](../retention.md) to limit
+checkpoint storage during scheduled maintenance.
+
+To reproduce on Linux without reflinks, run in the pinned development shell.
+The private reuse check requires each timed Anneal agent to move more bytes
+than it copies on compiler hits. Omit it on filesystems with clone support
+and when measuring an older version.
+
+```sh
+cargo build --locked -p anneal-cli -p anneal-rustc-wrapper
+python3 scripts/bench-edit-agents.py target/debug/anneal \
+  --agents 3 --rounds 3 --machine-jobs 3 --declared --sample-rss \
+  --require-vendor-hits --require-private-reuse
+for n in 3 5; do
+  python3 scripts/bench-edit-agents.py target/debug/anneal --tools anneal \
+    --agents "$n" --rounds 3 --machine-jobs 3 --declared --sample-rss \
+    --require-vendor-hits --require-private-reuse
+done
+```

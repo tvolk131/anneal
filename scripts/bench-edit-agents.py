@@ -195,6 +195,8 @@ def run_batch(
         ),
         "rustc_hits": sum(j.get("hits", 0) for j in jobs) if tool == "anneal" else None,
         "rustc_misses": sum(j.get("misses", 0) for j in jobs) if tool == "anneal" else None,
+        "copied_bytes": sum(j.get("copied_bytes", 0) for j in jobs) if tool == "anneal" else None,
+        "reused_bytes": sum(j.get("reused_bytes", 0) for j in jobs) if tool == "anneal" else None,
         "jobs": jobs,
     }
 
@@ -223,6 +225,10 @@ def main() -> None:
         "--require-vendor-hits", action="store_true",
         help="Fail if any timed Anneal edit misses all vendor macro consumer libraries",
     )
+    parser.add_argument(
+        "--require-private-reuse", action="store_true",
+        help="Require more compiler bytes moved than copied per edit (Linux without CoW)",
+    )
     parser.add_argument("--sample-rss", action="store_true", help="Sample summed process RSS")
     args = parser.parse_args()
     if args.rounds < 1:
@@ -232,6 +238,9 @@ def main() -> None:
 
     if args.require_vendor_hits and (not args.declared or "anneal" not in args.tools):
         parser.error("--require-vendor-hits requires --declared and the anneal tool")
+
+    if args.require_private_reuse and "anneal" not in args.tools:
+        parser.error("--require-private-reuse requires the anneal tool")
 
     binary = args.binary.resolve()
     if "anneal" in args.tools:
@@ -339,6 +348,10 @@ def main() -> None:
                 metrics = run_batch(
                     tool, trees, cmds[tool] + limit_args(limit), envs[tool], args.sample_rss
                 )
+                if tool == "anneal" and args.require_private_reuse:
+                    for job in metrics["jobs"]:
+                        if job.get("reused_bytes", 0) <= job.get("copied_bytes", 0):
+                            raise RuntimeError(f"expected private reuse to exceed copies in {job}")
                 if tool == "anneal" and args.require_vendor_hits:
                     for job in metrics["jobs"]:
                         if not job.get("vendor_test_hits"):

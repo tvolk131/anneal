@@ -141,6 +141,22 @@ Changing even one source file rules out reuse of that linked copy. With
 `reuse_vendor`, macOS can reuse the vendor tree independently. On Linux the
 selected compiler checkpoint takes precedence over importing a build target.
 
+On Linux without filesystem clones, the checkout can also retain private
+copies of compiler-cache artifacts from `target/debug/deps`. This applies
+to `.rlib`, `.rmeta` and `.so` files of at least 16 KiB. Tests can still write
+their own files. After the test exits, Anneal moves unchanged, single-link
+files into the checkpoint. Each new sandbox starts without those libraries.
+Only an ordinary compiler-cache hit can request one. Anneal checks the mode
+and SHA-256 digest, refreshes the timestamp and moves the private file back.
+An unavailable or invalid file falls back to the ordinary cache copy.
+No dependency files are hardlinked to the shared store.
+
+In `anneal test --json`, `rustc.reused_bytes` counts logical bytes moved
+from private storage and `rustc.copied_bytes` counts fallback file copies
+during compiler hits. These exclude reflinks, dep-info rewrites, compiler
+output writes and other I/O. A test verdict hit skips this work altogether.
+See [Linux write measurements](benchmarks/edit-agents.md#private-compiler-artifacts).
+
 This is a local development option. Each selected binary can keep one
 potentially large checkpoint per checkout. After a successful compile Anneal
 drops superseded rustc sessions when it recognizes a single new completed
