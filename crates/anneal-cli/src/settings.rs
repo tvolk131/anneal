@@ -78,6 +78,8 @@ struct Policy {
 enum Profile {
     Manual,
     Auto,
+    /// Leave headroom for concurrent editor and worktree processes.
+    Agents,
 }
 
 #[derive(Default, Deserialize)]
@@ -149,7 +151,7 @@ impl Resolved {
     }
 
     fn tune(&mut self, host: crate::tuning::Host) {
-        let advice = host.advise();
+        let advice = host.advise(self.profile.value == Some(Profile::Agents));
         let why = &advice.reason;
         if self.machine.value.is_none() {
             self.machine
@@ -219,10 +221,10 @@ impl Resolved {
         };
         add(
             "performance.profile",
-            json!(if self.profile.value == Some(Profile::Auto) {
-                "auto"
-            } else {
-                "manual"
+            json!(match self.profile.value {
+                Some(Profile::Auto) => "auto",
+                Some(Profile::Agents) => "agents",
+                _ => "manual",
             }),
             &self.profile.source,
         );
@@ -399,13 +401,13 @@ pub fn resolve(root: &Path, args: &ConfigArgs, config: &Configuration) -> Result
     );
     if let Some(name) = variable("ANNEAL_PERFORMANCE_PROFILE")? {
         let profile = <Profile as clap::ValueEnum>::from_str(&name, false)
-            .map_err(|_| "ANNEAL_PERFORMANCE_PROFILE must be manual or auto".to_owned())?;
+            .map_err(|_| "ANNEAL_PERFORMANCE_PROFILE must be manual, auto or agents".to_owned())?;
         out.profile
             .apply(Some(profile), "ANNEAL_PERFORMANCE_PROFILE");
     }
     out.profile
         .apply(flags.performance_profile, "--performance-profile");
-    if out.profile.value == Some(Profile::Auto) {
+    if matches!(out.profile.value, Some(Profile::Auto | Profile::Agents)) {
         out.tune(crate::tuning::Host::detect(root));
     }
     for (setting, allowed) in [

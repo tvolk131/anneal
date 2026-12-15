@@ -7,7 +7,13 @@ matching `anneal-rustc-wrapper` in each. The default user store shares
 immutable content. Each worktree owns its writable Cargo targets, pnpm installs,
 build explanations and test history. Commands in the same worktree serialize.
 
-For a machine running several agents, start with a modest limit in each
+For interactive work across several checkouts, try
+`anneal --performance-profile agents config show --explain`. Set
+`ANNEAL_PERFORMANCE_PROFILE=agents` across those worktrees to use that
+budget. [Measure your edit workload](benchmarks/edit-agents.md) before
+choosing a budget for a whole CI batch.
+
+For a fixed budget, start with a modest limit in each
 agent's environment and adjust it based on CPU, memory and disk pressure.
 
 ```sh
@@ -18,7 +24,7 @@ anneal test '//:anneal[test:unit:anneal-core]'
 ```
 
 To persist that budget across worktrees, put `machine_jobs = 2` in the
-`[execution]` table of `~/.config/anneal/config.toml`. The [automatic profile](settings.md#automatic-profile)
+`[execution]` table of `~/.config/anneal/config.toml`. The [automatic profile](settings.md#automatic-profiles)
 can estimate a starting point from CPU and memory limits. On a busy HDD,
 start with an explicit low limit because the profile cannot measure contention
 from other VMs.

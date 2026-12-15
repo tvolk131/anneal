@@ -117,6 +117,16 @@ compiler error may require a cold compile. A failed test can still reuse a
 successful compilation on retry.
 
 Use `anneal test -v` to see which state was available on an executed test.
+Within the run phase, `Cargo compile` includes dependency lookups, rustc and
+linking. `checkpoint` covers validation, restoration and saving. `Cargo test`
+includes Cargo startup and freshness checks as well as test execution. A
+linked case switch can show zero compile time.
+
+For a project that has [audited its vendor macros](sandboxing.md#checking-vendor-macro-inputs),
+selected incremental tests can also reuse compiled vendored libraries that
+consume procedural macros. See the [edit measurements](benchmarks/edit-agents.md).
+The JSON field `rustc.vendor_test_hits` counts these hits within `rustc.hits`.
+A test result cache hit skips the entire execution and contributes no compiler hits.
 
 | Cargo test state | What Anneal supplied |
 | --- | --- |

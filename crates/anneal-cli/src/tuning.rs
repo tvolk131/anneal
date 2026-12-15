@@ -36,13 +36,21 @@ impl Host {
         }
     }
 
-    pub fn advise(self) -> Advice {
+    pub fn advise(self, agents: bool) -> Advice {
         // Use stable capacity rather than free RAM to keep shared budgets
         // consistent between agents launched at different times.
         let memory_jobs = self
             .memory
             .map_or(2, |b| (b.saturating_sub(2 * GIB) / (2 * GIB)) as usize);
-        let limit = self.cpus.saturating_sub(1).min(memory_jobs).max(1);
+        // Concurrent worktrees also run Cargo, cache lookups, and staging
+        // outside the compiler pool. Reserve CPU capacity for those tasks.
+        let available = self.cpus.saturating_sub(1);
+        let (profile, cpu_jobs) = if agents {
+            ("agents", available / 2)
+        } else {
+            ("auto", available)
+        };
+        let limit = cpu_jobs.min(memory_jobs).max(1);
         let room =
             self.free.is_some_and(|b| b >= 10 * GIB) && self.memory.is_some_and(|b| b >= 8 * GIB);
         let describe =
@@ -53,7 +61,7 @@ impl Host {
             incremental: room && !self.ci && self.wrapper,
             vendor: room && !self.ci && self.mac,
             reason: format!(
-                "auto, {} CPUs, {} RAM, {} free, wrapper={}, CI={}",
+                "{profile}, {} CPUs, {} RAM, {} free, wrapper={}, CI={}",
                 self.cpus,
                 describe(self.memory),
                 describe(self.free),
@@ -139,9 +147,27 @@ mod tests {
             ci: false,
             mac: true,
         };
-        let normal = good.advise();
+        let normal = good.advise(false);
         assert!(normal.incremental && normal.vendor);
         assert_eq!(normal.machine, Some(7));
+        let mac = Host {
+            cpus: 14,
+            memory: Some(48 * GIB),
+            ..good
+        };
+        assert_eq!(mac.advise(false).machine, Some(13));
+        assert_eq!(mac.advise(true).machine, Some(6));
+        assert_eq!(mac.advise(true).jobs, 6);
+        assert_eq!(Host { cpus: 1, ..mac }.advise(true).jobs, 1);
+        assert_eq!(
+            Host {
+                memory: Some(6 * GIB),
+                ..mac
+            }
+            .advise(true)
+            .jobs,
+            2
+        );
         for host in [
             Host { free: None, ..good },
             Host {
@@ -158,7 +184,7 @@ mod tests {
             },
             Host { ci: true, ..good },
         ] {
-            let a = host.advise();
+            let a = host.advise(false);
             assert!(!a.incremental && !a.vendor);
         }
         let low = Host {
@@ -166,14 +192,14 @@ mod tests {
             memory: Some(GIB),
             ..good
         }
-        .advise();
+        .advise(false);
         assert_eq!(low.jobs, 1);
         let standalone = Host {
             wrapper: false,
             ..good
         }
-        .advise();
+        .advise(false);
         assert!(!standalone.incremental && standalone.machine.is_none());
-        assert!(!Host { mac: false, ..good }.advise().vendor);
+        assert!(!Host { mac: false, ..good }.advise(false).vendor);
     }
 }

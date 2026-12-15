@@ -253,3 +253,41 @@ fn auto_fills_only_unset_choices_respects_ci_and_never_enables_seeding() {
     assert_eq!(val(&doc, "execution.jobs"), &Value::Null);
     assert!(!e.p("ws/.anneal/local").exists());
 }
+
+#[test]
+fn agents_profile_keeps_explicit_choices_and_workspace_policy() {
+    let e = Env::new();
+    e.write(
+        "ws/anneal.toml",
+        "[policy]\nallow_incremental_tests=false\n",
+    );
+    e.write(
+        "xdg-cfg/anneal/config.toml",
+        "[performance]\nprofile='agents'\n",
+    );
+    let out = e.run(&[], &[]);
+    assert!(out.status.success(), "{out:?}");
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(val(&doc, "performance.profile"), "agents");
+    assert_eq!(val(&doc, "cargo.incremental_tests"), false);
+    assert!(doc["settings"]["execution.jobs"]["source"]
+        .as_str()
+        .unwrap()
+        .starts_with("agents,"));
+    let out = e.run(
+        &[
+            "--performance-profile",
+            "agents",
+            "--machine-jobs",
+            "8",
+            "--jobs",
+            "7",
+        ],
+        &[("ANNEAL_PERFORMANCE_PROFILE", "manual")],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(val(&doc, "execution.machine_jobs"), 8);
+    assert_eq!(val(&doc, "execution.jobs"), 7);
+    assert_eq!(val(&doc, "performance.profile"), "agents");
+}

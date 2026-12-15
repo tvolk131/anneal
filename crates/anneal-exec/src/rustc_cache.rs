@@ -43,6 +43,8 @@ static SOCKET_NONCE: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RustcCacheStats {
     pub hits: u64,
+    /// Subset of hits for declared vendor macro consumers during selected tests.
+    pub vendor_test_hits: u64,
     pub remote_hits: u64,
     /// Cache lookups satisfied by a peer after an initial local miss.
     pub peer_reuses: u64,
@@ -57,6 +59,7 @@ pub struct RustcCacheStats {
 #[derive(Default)]
 pub(crate) struct RustcCacheStatsInner {
     pub hits: AtomicU64,
+    pub vendor_test_hits: AtomicU64,
     pub remote_hits: AtomicU64,
     pub peer_reuses: AtomicU64,
     pub misses: AtomicU64,
@@ -70,6 +73,7 @@ impl RustcCacheStatsInner {
     pub fn snapshot(&self) -> RustcCacheStats {
         RustcCacheStats {
             hits: self.hits.load(Ordering::Relaxed),
+            vendor_test_hits: self.vendor_test_hits.load(Ordering::Relaxed),
             remote_hits: self.remote_hits.load(Ordering::Relaxed),
             peer_reuses: self.peer_reuses.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
@@ -303,6 +307,19 @@ fn vendor_macro_context(action: &Action, guest_cwd: &Path) -> Option<String> {
     // opted in. Absence of a valid declaration keeps full tracking.
     action.env().get("ANNEAL_VENDOR_MACRO_INPUTS")?;
     let inputs = MacroInputs::from_action(action)?;
+    if crate::test_compile::selected(action) && action.env().contains_key("ANNEAL_TEST_VENDOR_LIBS")
+    {
+        // A declaration only narrows the vendor consumer. Keep all
+        // non-Rust inputs, even undeclared fixtures, in this local key.
+        let digest = anneal_action::tool_input_digest(action, |path| {
+            inputs.covers(path) || path.extension().is_none_or(|ext| ext != "rs")
+        });
+        let mut hash = DigestHasher::new();
+        hash.update(b"anneal-test-vendor-libs-v1\0");
+        hash.update(digest.as_bytes());
+        hash.update(guest_cwd.as_os_str().as_encoded_bytes());
+        return Some(hash.finalize().to_hex());
+    }
     Some(macro_context(action, guest_cwd, |path| inputs.covers(path)))
 }
 
@@ -528,13 +545,22 @@ fn handle_connection(mut stream: UnixStream, ctx: &ServerCtx) -> std::io::Result
 fn lookup_or_claim<T>(
     ctx: &ServerCtx,
     key: &Digest,
+    local_only: bool,
     claim: &mut Option<ProducerClaim>,
     decode: impl Fn(&StoredResult) -> Option<T>,
 ) -> Option<(StoredResult, T, bool)> {
     let local = || {
         ctx.store
             .actions()
-            .lookup_verified(key, ctx.store.cas(), Verify::Stats)
+            .lookup_verified(
+                key,
+                ctx.store.cas(),
+                if local_only {
+                    Verify::Hash
+                } else {
+                    Verify::Stats
+                },
+            )
             .ok()
             .flatten()
             .filter(|s| provenance_ok(s, ctx.require_enforced))
@@ -549,6 +575,9 @@ fn lookup_or_claim<T>(
         *claim = None;
         ctx.stats.peer_reuses.fetch_add(1, Ordering::Relaxed);
         return Some((stored, metadata, false));
+    }
+    if local_only {
+        return None;
     }
     let stored = ctx
         .remote
@@ -566,9 +595,11 @@ fn handle_manifest(req: &Value, ctx: &ServerCtx, claim: &mut Option<ProducerClai
         return json!({ "ok": false });
     };
     let key = manifest_cache_key(k1);
-    if let Some((_, paths, _)) = lookup_or_claim(ctx, &key, claim, |stored| {
-        decode_manifest_paths(&ctx.store, stored)
-    }) {
+    if let Some((_, paths, _)) =
+        lookup_or_claim(ctx, &key, k1.starts_with("vendor-test:"), claim, |stored| {
+            decode_manifest_paths(&ctx.store, stored)
+        })
+    {
         ctx.store.actions().touch_if_older(&key, LRU_TOUCH_INTERVAL);
         return json!({ "ok": true, "dep_paths": paths });
     }
@@ -598,11 +629,13 @@ fn handle_fetch(req: &Value, ctx: &ServerCtx, claim: &mut Option<ProducerClaim>)
     };
 
     let key = entry_cache_key(k2);
-    let Some((stored, meta, from_remote)) = lookup_or_claim(ctx, &key, claim, |stored| {
-        let digest = stored.outputs.get("__meta__")?;
-        let bytes = ctx.store.cas().get(digest).ok()??;
-        serde_json::from_slice::<Value>(&bytes).ok()
-    }) else {
+    let Some((stored, meta, from_remote)) =
+        lookup_or_claim(ctx, &key, k2.starts_with("vendor-test:"), claim, |stored| {
+            let digest = stored.outputs.get("__meta__")?;
+            let bytes = ctx.store.cas().get(digest).ok()??;
+            serde_json::from_slice::<Value>(&bytes).ok()
+        })
+    else {
         ctx.stats.misses.fetch_add(1, Ordering::Relaxed);
         return json!({ "ok": false });
     };
@@ -689,6 +722,9 @@ fn handle_fetch(req: &Value, ctx: &ServerCtx, claim: &mut Option<ProducerClaim>)
         .replace(PLACEHOLDER_CWD, guest_cwd);
 
     ctx.stats.hits.fetch_add(1, Ordering::Relaxed);
+    if k2.starts_with("vendor-test:") {
+        ctx.stats.vendor_test_hits.fetch_add(1, Ordering::Relaxed);
+    }
     if from_remote {
         ctx.stats.remote_hits.fetch_add(1, Ordering::Relaxed);
     }
@@ -804,11 +840,18 @@ fn handle_store(req: &Value, ctx: &ServerCtx) -> Value {
     };
     outputs.insert("__meta__".to_owned(), meta_digest);
 
+    // Declared-input macro results are private to the local store.
+    // Keep ordinary crate entries eligible for remote reuse.
+    let mut provenance = ctx.entry_provenance.clone();
+    let local_only = k1.starts_with("vendor-test:") || k2.starts_with("vendor-test:");
+    if local_only {
+        provenance.tier = CacheTier::Local;
+    }
     let entry_result = StoredResult {
         exit_code: 0,
         test_exit_code: None,
         outputs,
-        provenance: Some(ctx.entry_provenance.clone()),
+        provenance: Some(provenance.clone()),
     };
     let entry_key = entry_cache_key(k2);
     if ctx
@@ -831,13 +874,13 @@ fn handle_store(req: &Value, ctx: &ServerCtx) -> Value {
         exit_code: 0,
         test_exit_code: None,
         outputs: BTreeMap::from([("manifest".to_owned(), manifest_digest)]),
-        provenance: Some(ctx.entry_provenance.clone()),
+        provenance: Some(provenance),
     };
     let manifest_key = manifest_cache_key(k1);
     let _ = ctx.guard.actions().insert(&manifest_key, &manifest_result);
 
     // Best-effort upload to remote cache (entry first, then manifest) if Promotable.
-    if let Some(remote) = &ctx.remote {
+    if let Some(remote) = ctx.remote.as_ref().filter(|_| !local_only) {
         let _ = remote.upload_stored_result(&entry_key, &entry_result, ctx.store.cas());
         let _ = remote.upload_stored_result(&manifest_key, &manifest_result, ctx.store.cas());
     }
@@ -917,11 +960,9 @@ mod tests {
         assert!(cas.list_blobs().unwrap().is_empty());
     }
 
-    #[test]
-    fn disconnect_without_publication_releases_manifest_and_entry_claims() {
-        let tmp = tempfile::tempdir().unwrap();
+    fn test_server(tmp: &tempfile::TempDir) -> ServerCtx {
         let store = Store::open(tmp.path().join(".anneal")).unwrap();
-        let ctx = ServerCtx {
+        ServerCtx {
             allow_cache: true,
             machine_jobs: None,
             permit_failed: Default::default(),
@@ -940,7 +981,39 @@ mod tests {
                 warm_state: false,
             },
             stats: Default::default(),
-        };
+        }
+    }
+
+    #[test]
+    fn declared_vendor_libraries_are_local_even_on_enforced_hosts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = test_server(&tmp);
+        fs::create_dir(tmp.path().join("target")).unwrap();
+        fs::write(tmp.path().join("target/lib.rlib"), b"object").unwrap();
+        let req = json!({"k1":"vendor-test:x","k2":"vendor-test:y","cwd":"/work","out_dir":"/work/target",
+            "dep_info_file":"lib.d","files":["lib.rlib"],"dep_paths":["lib.rs"]});
+        assert_eq!(handle_store(&req, &ctx)["ok"], true);
+        for key in [
+            manifest_cache_key("vendor-test:x"),
+            entry_cache_key("vendor-test:y"),
+        ] {
+            let stored = ctx
+                .store
+                .actions()
+                .lookup_verified(&key, ctx.store.cas(), Verify::Hash)
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.provenance.unwrap().tier, CacheTier::Local);
+        }
+        fs::remove_file(tmp.path().join("target/lib.rlib")).unwrap();
+        assert_eq!(handle_fetch(&req, &ctx, &mut None)["ok"], true);
+        assert_eq!(ctx.stats.snapshot().vendor_test_hits, 1);
+    }
+
+    #[test]
+    fn disconnect_without_publication_releases_manifest_and_entry_claims() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = test_server(&tmp);
         for (req, key) in [
             (json!({"op":"manifest","k1":"x"}), manifest_cache_key("x")),
             (

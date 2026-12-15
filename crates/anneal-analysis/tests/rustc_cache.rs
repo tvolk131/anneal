@@ -760,6 +760,217 @@ fn proc_macro_vendored_consumer_reads_current_workspace_and_environment() {
 }
 
 #[test]
+fn incremental_unit_test_vendor_macro_persistence_tracks_declared_env_and_hidden_reads() {
+    let _ = wrapper_bin_path();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    make_vendored_service_workspace(root, "app", "app", "5", "alpha");
+    let workspace = root.join("app");
+    let reader = workspace.join("vendor/reader");
+    fs::create_dir_all(reader.join("src")).unwrap();
+    fs::write(reader.join(".cargo-checksum.json"), r#"{"files":{}}"#).unwrap();
+    fs::write(
+        reader.join("Cargo.toml"),
+        "[package]\nname = \"reader\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [lib]\nproc-macro = true\n",
+    )
+    .unwrap();
+    fs::write(
+        reader.join("src/lib.rs"),
+        r#"
+        use proc_macro::TokenStream;
+        #[proc_macro]
+        pub fn expand(_: TokenStream) -> TokenStream {
+            let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+            let schema = std::fs::read_to_string(format!("{dir}/../../schema.rs")).unwrap();
+            let hidden = std::fs::read_to_string(format!("{dir}/../../hidden.rs")).unwrap();
+            let prefix = std::env::var("MACRO_PREFIX").unwrap();
+            format!("{:?}", format!("{prefix}:{}:{}", schema.trim(), hidden.trim()))
+                .parse()
+                .unwrap()
+        }
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("vendor/shared_fmt/Cargo.toml"),
+        "[package]\nname = \"shared_fmt\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+         [dependencies]\nreader = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("vendor/shared_fmt/src/lib.rs"),
+        "pub fn expanded() -> &'static str { reader::expand!() }\n",
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("src/main.rs"),
+        "fn main() { println!(\"{}\", shared_fmt::expanded()); }\n",
+    )
+    .unwrap();
+    let write_build = |prefix: &str, vendor_inputs: Option<&str>| {
+        let policy = vendor_inputs
+            .map(|list| format!(", vendor_proc_macro_inputs = {list}"))
+            .unwrap_or_default();
+        fs::write(
+            workspace.join("BUILD"),
+            format!(
+                "cargo_workspace(name = \"ws\", incremental_tests = True, \
+                 env = {{\"MACRO_PREFIX\": \"{prefix}\"}}{policy})\n"
+            ),
+        )
+        .unwrap();
+    };
+    let write_lib = |rev: &str, expected: &str| {
+        fs::write(
+            workspace.join("src/lib.rs"),
+            format!(
+                "pub fn revision() -> &'static str {{ {rev:?} }}\n\
+                 #[test]\n\
+                 fn macro_check_{rev}() {{\n\
+                     assert_eq!(revision(), {rev:?});\n\
+                     assert_eq!(\n\
+                         shared_fmt::expanded(),\n\
+                         {expected:?},\n\
+                         \"macro={{}}\",\n\
+                         shared_fmt::expanded(),\n\
+                     );\n\
+                 }}\n"
+            ),
+        )
+        .unwrap();
+    };
+    fs::write(workspace.join("schema.rs"), "s1\n").unwrap();
+    fs::write(workspace.join("hidden.rs"), "h1\n").unwrap();
+    write_lib("v1", "p1:s1:h1");
+    write_build("p1", Some(r#"["schema.rs", "hidden.rs"]"#));
+    generate_lockfile(&workspace);
+
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    let registry = builtin_rules();
+    let config = Configuration::new(
+        Platform::new("host", "host"),
+        AxisValues {
+            opt_level: OptLevel::Debug,
+            exec_mode: ExecMode::Incremental,
+            ..Default::default()
+        },
+    );
+    let label = Label::parse("//app:ws[test:unit:app]").unwrap();
+    let host_fallback = std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none();
+    let analyze = |executor: &LocalExecutor| {
+        let graph = load_package(root, "app", &registry).unwrap();
+        let analyzed = Analyzer::new(&graph, &registry, &config, root, executor.cas())
+            .with_host_toolchains(host_fallback)
+            .analyze(&label)
+            .unwrap();
+        let mut actions = anneal_analysis::demanded_actions(&analyzed, &label, true);
+        assert_eq!(actions.len(), 1);
+        actions.pop().unwrap()
+    };
+    let run = |executor: &LocalExecutor, action: &anneal_action::Action| {
+        let result = executor.execute(action).unwrap();
+        assert!(result.success(), "{:?}", result.failure_output);
+        let digest = result.outputs[anneal_exec::TEST_RESULT_OUTPUT];
+        let output = String::from_utf8(executor.cas().get(&digest).unwrap().unwrap()).unwrap();
+        (result, output)
+    };
+    let run_cold = || {
+        let cold_store = tempfile::tempdir().unwrap();
+        let cold_exec = LocalExecutor::new(cold_store.path().join(".anneal"))
+            .unwrap()
+            .rustc_cache(false)
+            .warm_reuse(false);
+        let action = analyze(&cold_exec);
+        let (res, out) = run(&cold_exec, &action);
+        assert_eq!(cold_exec.rustc_cache_stats(), Default::default());
+        (res, out)
+    };
+
+    // Baseline selected debug unit test with explicit vendor_proc_macro_inputs.
+    let baseline = analyze(&exec);
+    assert!(baseline.is_test());
+    assert_eq!(
+        baseline
+            .env()
+            .get("ANNEAL_INCREMENTAL_TEST")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert!(baseline.env().contains_key("ANNEAL_VENDOR_MACRO_INPUTS"));
+    let (res, out) = run(&exec, &baseline);
+    assert_eq!(res.test_exit_code, Some(0), "{out}");
+    assert!(out.contains("macro_check_v1"), "{out}");
+
+    // Unrelated workspace .rs edit still compiles and runs the asserted test.
+    let before_rs_edit = exec.rustc_cache_stats();
+    write_lib("v2", "p1:s1:h1");
+    let (res, out) = run(&exec, &analyze(&exec));
+    assert!(!res.cache_hit);
+    assert_eq!(res.test_exit_code, Some(0), "{out}");
+    assert!(out.contains("macro_check_v2"), "{out}");
+    assert!(exec.rustc_cache_stats().vendor_test_hits > before_rs_edit.vendor_test_hits);
+
+    // Declared file edit refreshes vendored macro expansion; failing assertion reflects it.
+    fs::write(workspace.join("schema.rs"), "s2\n").unwrap();
+    let (res, out) = run(&exec, &analyze(&exec));
+    assert_ne!(
+        res.test_exit_code,
+        Some(0),
+        "stale macro after declared file edit: {out}"
+    );
+    assert!(out.contains("macro=p1:s2:h1"), "{out}");
+    let (cold_res, cold_out) = run_cold();
+    assert_eq!(cold_res.test_exit_code, res.test_exit_code, "{cold_out}");
+    assert!(cold_out.contains("macro=p1:s2:h1"), "{cold_out}");
+
+    write_lib("v2", "p1:s2:h1");
+    let (res, out) = run(&exec, &analyze(&exec));
+    assert_eq!(res.test_exit_code, Some(0), "{out}");
+
+    // Environment change refreshes vendored macro expansion.
+    write_build("p2", Some(r#"["schema.rs", "hidden.rs"]"#));
+    let (res, out) = run(&exec, &analyze(&exec));
+    assert_ne!(
+        res.test_exit_code,
+        Some(0),
+        "stale macro after env edit: {out}"
+    );
+    assert!(out.contains("macro=p2:s2:h1"), "{out}");
+
+    write_lib("v2", "p2:s2:h1");
+    let (res, out) = run(&exec, &analyze(&exec));
+    assert_eq!(res.test_exit_code, Some(0), "{out}");
+    let (cold_res, cold_out) = run_cold();
+    assert_eq!(cold_res.test_exit_code, Some(0), "{cold_out}");
+    assert!(cold_out.contains("macro_check_v2"), "{cold_out}");
+
+    // Without vendor_proc_macro_inputs, full tracking catches undeclared hidden reads.
+    write_build("p2", None);
+    let undeclared = analyze(&exec);
+    assert!(!undeclared.env().contains_key("ANNEAL_VENDOR_MACRO_INPUTS"));
+    let (res, out) = run(&exec, &undeclared);
+    assert_eq!(res.test_exit_code, Some(0), "{out}");
+
+    fs::write(workspace.join("hidden.rs"), "h2\n").unwrap();
+    let (res, out) = run(&exec, &analyze(&exec));
+    assert_ne!(
+        res.test_exit_code,
+        Some(0),
+        "undeclared hidden read missed: {out}"
+    );
+    assert!(out.contains("macro=p2:s2:h2"), "{out}");
+
+    write_lib("v3", "p2:s2:h2");
+    let (res, out) = run(&exec, &analyze(&exec));
+    assert_eq!(res.test_exit_code, Some(0), "{out}");
+    assert!(out.contains("macro_check_v3"), "{out}");
+    let (cold_res, cold_out) = run_cold();
+    assert_eq!(cold_res.test_exit_code, Some(0), "{cold_out}");
+    assert!(cold_out.contains("macro_check_v3"), "{cold_out}");
+}
+
+#[test]
 fn vendored_env_macro_never_replays_another_sandbox_path() {
     let _ = wrapper_bin_path();
     let tmp = tempfile::tempdir().unwrap();

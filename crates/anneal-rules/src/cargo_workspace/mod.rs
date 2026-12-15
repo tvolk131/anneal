@@ -190,6 +190,7 @@ impl Rule for CargoWorkspace {
             "RUSTFLAGS",
             "ANNEAL_CARGO_BUILD_EPOCH",
             "ANNEAL_TEST_VENDOR",
+            "ANNEAL_TEST_VENDOR_LIBS",
             "ANNEAL_TEST_SEED",
             "ANNEAL_INCREMENTAL_TEST",
             "ANNEAL_MACRO_CONTEXT",
@@ -380,6 +381,14 @@ impl Rule for CargoWorkspace {
                     } else {
                         builder
                     };
+                    // Version the changed macro environment and separate
+                    // these verdicts and checkpoints from pre-reuse runs.
+                    let builder =
+                        if incremental_test && env.contains_key("ANNEAL_VENDOR_MACRO_INPUTS") {
+                            builder.env("ANNEAL_TEST_VENDOR_LIBS", "1")
+                        } else {
+                            builder
+                        };
                     if incremental_test {
                         builder
                             .env("CARGO_INCREMENTAL", "1")

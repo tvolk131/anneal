@@ -26,6 +26,7 @@ fn anneal(root: &Path) -> Command {
     }
     command
         .current_dir(root)
+        .env_remove("CI")
         .env("ANNEAL_STORE_DIR", "local")
         .env("XDG_CONFIG_HOME", root.join(".anneal/personal"));
     command
@@ -190,6 +191,17 @@ fn cli() {
             .lines()
             .find_map(|l| l.trim().strip_prefix("Cargo test state: "));
         assert_eq!(actual, expected, "{stdout}");
+        assert_eq!(
+            stdout.contains("Cargo compile "),
+            expected.is_some(),
+            "{stdout}"
+        );
+        if expected.is_some() {
+            assert!(
+                stdout.contains("  checkpoint ") && stdout.contains("  Cargo test "),
+                "{stdout}"
+            );
+        }
     };
     check("incremental", "debug", Some("cold"));
     fs::write(root.join("pkg/src/lib.rs"), lib_src(43, "good")).unwrap();
@@ -276,4 +288,25 @@ fn checkpoint_budget_drops_only_test_compiler_state() {
     assert!(build.join("target").is_dir());
     pass(root, "dirty");
     assert!(test.join("incremental").is_dir());
+}
+
+#[test]
+fn verifying_declared_vendor_inputs_executes_even_after_a_cached_pass() {
+    let tmp = workspace();
+    let root = tmp.path();
+    fs::write(
+        root.join("BUILD"),
+        r#"cargo_workspace(name="ws", incremental_tests=True, vendor_proc_macro_inputs=[])"#,
+    )
+    .unwrap();
+    let args = ["test", SEL, "--case", "clean"];
+    pass(root, "clean");
+    assert_eq!(test_row(&run(root, &args, 0))["cache"], "local");
+    let verified = run(
+        root,
+        &["test", SEL, "--case", "clean", "--verify-macro-inputs"],
+        0,
+    );
+    assert_eq!(test_row(&verified)["cache"], "none");
+    assert_eq!(verified["rustc"]["hits"], 0);
 }

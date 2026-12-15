@@ -310,7 +310,7 @@ fn cache_invocation(
     rustc_args: &[String],
     cwd: CwdAliases,
     normalize: bool,
-    sensitive: bool,
+    context_key: Option<&str>,
 ) -> Option<(String, ParsedInvocation)> {
     let sock_path = env::var("ANNEAL_RUSTC_CACHE_SOCK")
         .ok()
@@ -319,12 +319,43 @@ fn cache_invocation(
         .ok()
         .filter(|s| !s.is_empty())?;
 
-    if !sensitive {
-        if let Some(parsed) = parse_invocation(rustc_args, &rustc_identity, cwd, normalize) {
-            return Some((sock_path, parsed));
-        }
+    if context_key.is_none() {
+        let parsed = parse_invocation(rustc_args, &rustc_identity, cwd, normalize)?;
+        return Some((sock_path, parsed));
     }
-    None
+
+    // A consumer can invoke arbitrary proc macros, including re-exports.
+    // Only opted-in dependency libraries get this additional cache path.
+    // Build scripts still run, and workspace and test units always bypass it.
+    if context_key != Some(VENDOR_MACRO_CONTEXT)
+        || env::var("ANNEAL_TEST_VENDOR_LIBS").as_deref() != Ok("1")
+        || env::var("ANNEAL_INCREMENTAL_TEST").as_deref() != Ok("1")
+        || env::var_os("ANNEAL_VENDOR_MACRO_INPUTS").is_none()
+        || !vendor_library(rustc_args)
+    {
+        return None;
+    }
+    let context = Digest::from_hex(&env::var(VENDOR_MACRO_CONTEXT).ok()?).ok()?;
+    // No path normalization here. Macro output can embed absolute paths.
+    let mut parsed = parse_invocation(rustc_args, &rustc_identity, cwd, false)?;
+    let mut key = DigestHasher::new();
+    key.update(parsed.k1.as_bytes());
+    key.update(context.as_bytes());
+    key.update(parsed.cwd.canon.as_os_str().as_encoded_bytes());
+    key.update(&[0]);
+    key.update(parsed.out_dir.as_os_str().as_encoded_bytes());
+    parsed.k1 = format!("vendor-test:{}", key.finalize().to_hex());
+    Some((sock_path, parsed))
+}
+
+fn vendor_library(args: &[String]) -> bool {
+    !args.iter().any(|arg| arg == "--test")
+        && matches!(
+            flag_values(args, "--crate-type")
+                .collect::<Vec<_>>()
+                .as_slice(),
+            ["lib" | "rlib"]
+        )
 }
 
 fn compile(
@@ -346,7 +377,7 @@ fn compile(
                 MACRO_CONTEXT
             }
         });
-    let cache = cache_invocation(rustc_args, cwd, normalize, context_key.is_some());
+    let cache = cache_invocation(rustc_args, cwd, normalize, context_key);
     // Keep a miss socket alive through compilation AND publication. It is
     // close-on-exec, so even an interrupted wrapper releases its claim.
     let _claim = match cache
@@ -1000,7 +1031,12 @@ fn compute_k2(
         hasher.update(d.as_bytes());
         hasher.update(b"\0");
     }
-    Some(hasher.finalize().to_hex())
+    let hex = hasher.finalize().to_hex();
+    Some(if k1.starts_with("vendor-test:") {
+        format!("vendor-test:{hex}")
+    } else {
+        hex
+    })
 }
 
 fn hash_file(path: &Path) -> io::Result<Digest> {
@@ -1155,6 +1191,31 @@ fn is_ignored_env_var(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_only_single_library_vendor_units() {
+        for (args, allowed) in [
+            ("--crate-type lib", true),
+            ("--crate-type=rlib", true),
+            ("--crate-type lib --test", false),
+            ("--crate-type bin", false),
+            ("--crate-type proc-macro", false),
+            ("--crate-type lib,cdylib", false),
+            ("--crate-type lib --crate-type dylib", false),
+            ("", false),
+        ] {
+            assert_eq!(
+                vendor_library(
+                    &args
+                        .split_whitespace()
+                        .map(String::from)
+                        .collect::<Vec<_>>()
+                ),
+                allowed,
+                "{args}"
+            );
+        }
+    }
 
     #[test]
     fn cargo_macro_flags_support_joined_and_split_values() {

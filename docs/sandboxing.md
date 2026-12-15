@@ -195,7 +195,7 @@ library can re-export one, so the wrapper checks its sibling `.d` file for an
 explicit marker that its dependencies were clear. Missing or incomplete evidence
 keeps the dependent crate on the conservative path.
 
-Potential consumers bypass per-crate lookup and storage. Before reporting successful
+By default, potential consumers bypass per-crate lookup and storage. Before reporting successful
 artifacts to Cargo, the wrapper records an environment dependency in their dep-info.
 For a warm Cargo target, `ANNEAL_MACRO_CONTEXT` covers the declared inputs, environment,
 toolchains, configuration, state keys and sandbox working path. Switching between
@@ -227,7 +227,20 @@ list covers **all** consumers, including vendored crates. Include every
 additional file that any macro expansion reads outside its ordinary compiler
 inputs. Both forms retain the automatically included inputs listed above.
 The whole action still sees all declared sources and a changed source still
-changes the action key. Only Cargo's macro fingerprint is narrowed.
+changes the action key.
+
+For selected debug tests with incremental compilation, the vendor-only
+declaration also permits reuse of compiled vendored `lib` and `rlib` macro
+consumers in the local compiler cache. Anneal checks the compiler invocation,
+dependency digests, exact sandbox paths, declared inputs, non-Rust files,
+toolchains and environment. It verifies stored content hashes before reuse.
+These entries and their lookup manifests stay off remote caches. Workspace
+consumers, test executables and build scripts are outside this optimization.
+Build scripts still run with fresh Cargo fingerprints on source edits.
+Omitting the declaration or using the broader `proc_macro_inputs` keeps
+full macro tracking for selected tests. An explicit verification run bypasses
+both the saved verdict and compiler state and runs the test once from clean
+state.
 
 An empty list explicitly asserts that no extra workspace files are read. **An
 incomplete list can give stale results.** Omit the attribute if reads are dynamic,

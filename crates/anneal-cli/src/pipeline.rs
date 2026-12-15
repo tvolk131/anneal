@@ -175,6 +175,12 @@ fn print_phase_timings(timings: &[PhaseTimings], frontend: std::time::Duration) 
         );
         if let Some(status) = t.test_compile {
             println!("        Cargo test state: {status}");
+            println!(
+                "        Cargo compile {:.2?}  checkpoint {:.2?}  Cargo test {:.2?}",
+                t.cargo_compile,
+                t.run.saturating_sub(t.cargo_compile + t.cargo_test),
+                t.cargo_test
+            );
         }
     }
 }
@@ -1089,7 +1095,7 @@ fn json_results(
             "blob_downloads":s.blob_downloads, "blob_uploads":s.blob_uploads,
         })),
         "rustc": {
-            "hits": rc.hits, "remote_hits": rc.remote_hits, "misses": rc.misses, "stores": rc.stores,
+            "hits": rc.hits, "vendor_test_hits": rc.vendor_test_hits, "remote_hits": rc.remote_hits, "misses": rc.misses, "stores": rc.stores,
             "peer_reuses": rc.peer_reuses, "shared_artifacts": rc.shared_artifacts,
         },
     });

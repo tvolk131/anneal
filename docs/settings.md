@@ -52,7 +52,7 @@ seed_test_target = false
 
 | TOML key | Environment | CLI |
 | --- | --- | --- |
-| `performance.profile` | `ANNEAL_PERFORMANCE_PROFILE` | `--performance-profile manual\|auto` |
+| `performance.profile` | `ANNEAL_PERFORMANCE_PROFILE` | `--performance-profile manual\|auto\|agents` |
 | `execution.jobs` | `ANNEAL_JOBS` | `--jobs N` |
 | `execution.machine_jobs` | `ANNEAL_MACHINE_JOBS` | `--machine-jobs N` |
 | `cargo.incremental_tests` | `ANNEAL_INCREMENTAL_TESTS` | `--incremental-tests true` |
@@ -81,9 +81,9 @@ execution per target still applies. Use `--exec-mode incremental` to force the
 development path. Scheduling changes leave action keys alone. Test behavior
 that affects declared inputs or the visible environment partitions verdicts.
 
-## Automatic profile
+## Automatic profiles
 
-The default is `manual`. Opting into `auto` supplies values only for settings
+The default is `manual`. Opting into `auto` or `agents` supplies values only for settings
 left unset in the files, environment and CLI. These are conservative heuristics.
 
 - Reserve one available CPU and 2 GiB of memory, then allow one job per
@@ -92,10 +92,17 @@ left unset in the files, environment and CLI. These are conservative heuristics.
   v2 memory limits. A matching wrapper enables the shared machine budget.
   Automatic local parallelism is capped by an explicit machine budget.
   Use the same explicit `machine_jobs` across agents with different quotas.
+- `agents` halves the remaining CPU count, rounding down with a minimum of
+  one, before applying the same memory cap. This leaves more room for Cargo,
+  cache lookups and other processes while multiple worktrees are active.
+  On a 14-CPU machine with 48 GiB RAM that gives six slots. In our
+  [ten-worktree measurement](benchmarks/edit-agents.md) six improved median
+  response time and reduced peak memory, while thirteen finished the entire
+  batch sooner. Use the same profile across agents sharing a store.
 - At 8 GiB RAM and 10 GiB free checkout space or more, enable selected
   incremental tests with a wrapper and vendor reuse on macOS. Unknown
   capacity and `CI=true` or `CI=1` disable these automatic choices.
-- Linux target seeding remains an explicit choice. Auto never enables
+- Linux target seeding remains an explicit choice. Neither profile enables
   eviction or changes the Rust profile, linker, sandbox or trust rules.
 
 ## Personal retention

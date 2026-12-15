@@ -137,6 +137,10 @@ pub struct PhaseTimings {
     pub run: Duration,
     /// State supplied to Cargo before this selected test ran.
     pub test_compile: Option<&'static str>,
+    /// Inside run, time in Cargo's compile-only and test invocations. The
+    /// remainder is private checkpoint validation, restore and commit.
+    pub cargo_compile: Duration,
+    pub cargo_test: Duration,
     /// Read declared outputs back into the CAS.
     pub capture: Duration,
     /// Save the snapshot (e.g. `target/`) into the CAS — only the snapshot owner.
@@ -280,7 +284,7 @@ impl LocalExecutor {
 
     fn checks_macro_inputs(&self, action: &Action) -> bool {
         self.verify_macro_inputs
-            && action.has_interleaved_mutation()
+            && (action.has_interleaved_mutation() || crate::test_compile::selected(action))
             && crate::rustc_cache::is_eligible(action)
             && (action.env().contains_key("ANNEAL_VENDOR_MACRO_INPUTS")
                 || action.env().contains_key("ANNEAL_PROC_MACRO_INPUTS"))
@@ -1027,6 +1031,8 @@ impl LocalExecutor {
         let t_restore = started.elapsed() - t_materialize;
 
         let run_start = Instant::now();
+        let mut cargo_compile = Duration::ZERO;
+        let mut cargo_test = Duration::ZERO;
         let (cmd_out, test_compile) = if let (Some(compile), Some(txn)) = (&compile, &txn) {
             let (output, status) = crate::test_compile::run(
                 &self.guard,
@@ -1034,7 +1040,16 @@ impl LocalExecutor {
                 compile,
                 action,
                 &prepared.cwd,
-                |step| self.run_prepared(step, &prepared, reuse),
+                |step| {
+                    let start = Instant::now();
+                    let result = self.run_prepared(step, &prepared, reuse);
+                    if std::ptr::eq(step, compile) {
+                        cargo_compile = start.elapsed();
+                    } else {
+                        cargo_test = start.elapsed();
+                    }
+                    result
+                },
             )?;
             (output, Some(status))
         } else {
@@ -1107,6 +1122,8 @@ impl LocalExecutor {
                 capture: t_capture,
                 save: t_save,
                 test_compile,
+                cargo_compile,
+                cargo_test,
                 teardown: t_teardown,
                 total: started.elapsed(),
             });
@@ -1382,6 +1399,8 @@ impl LocalExecutor {
                 capture: t_capture,
                 save: t_save,
                 test_compile: None,
+                cargo_compile: Duration::ZERO,
+                cargo_test: Duration::ZERO,
                 teardown: Duration::ZERO,
                 total: started.elapsed(),
             });
