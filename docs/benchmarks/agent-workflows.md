@@ -94,3 +94,6 @@ Regression fixtures live in the CLI tests for
 [Cargo](../../crates/anneal-analysis/tests/cargo_workspace.rs) and
 [Python](../../crates/anneal-analysis/tests/python_workspace.rs)
 integration suites exercise native behavior.
+
+The [follow-up trials](agent-artifacts.md) repeat these three tasks on
+two frozen binaries and add an inherited Python project and a release regression.

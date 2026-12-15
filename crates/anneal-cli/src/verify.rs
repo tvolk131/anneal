@@ -71,6 +71,8 @@ impl Step {
 
 #[derive(Default, Serialize)]
 struct Scope {
+    #[serde(skip)]
+    changed: Vec<std::path::PathBuf>,
     mode: &'static str,
     selection: String,
     targets: Vec<String>,
@@ -123,6 +125,7 @@ impl Scope {
                     "changed files have no verification targets. Check BUILD declarations".into(),
                 );
             }
+            scope.changed = files;
             (graph, affected.targets)
         };
         if sel.quick {
@@ -185,6 +188,8 @@ impl Scope {
 // actually agree. Two different commands must never cancel each other out.
 #[derive(Default)]
 struct Demand {
+    warnings: Vec<Value>,
+    products: crate::artifacts::Products,
     actions: BTreeMap<String, Action>,
     requested_by: BTreeMap<String, BTreeSet<Step>>,
     owners: HashMap<String, Label>,
@@ -226,6 +231,13 @@ impl Demand {
         for (label, steps) in groups {
             let analyzed = analyzer.analyze(&label).map_err(|e| e.to_string())?;
             pipeline::collect_test_owners(&mut self.owners, &analyzed, &label);
+            crate::python_inputs::python(
+                root,
+                graph,
+                &label,
+                analyzed.target_actions(&label).unwrap_or_default(),
+                &mut self.warnings,
+            );
             for step in steps {
                 let actions = match step.kind {
                     Kind::Check => {
@@ -233,7 +245,10 @@ impl Demand {
                             Label::parse(&format!("{label}[check]")).map_err(|e| e.to_string())?;
                         demanded_actions(&analyzed, &group, false)
                     }
-                    Kind::Build => demanded_actions(&analyzed, &label, false),
+                    Kind::Build => {
+                        self.products.add(&analyzed, &label, step.target.clone());
+                        demanded_actions(&analyzed, &label, false)
+                    }
                     Kind::Test => {
                         // A normal test command demands default build outputs too.
                         // Verify assigns those to the build step, independently.
@@ -307,6 +322,7 @@ pub fn run(
     if compare {
         journal.check_baseline(&configuration)?
     }
+    journal.snapshot = crate::freshness::capture(root);
     let scope = match request {
         Request::Retry => {
             let retry = journal.retry(&configuration)?;
@@ -374,6 +390,15 @@ pub fn run(
         pipeline::record_tests(&exec, &demand.owners, &actions, &results, None)?;
     }
     let mut report = pipeline::results_report(&exec, &actions, &results, true);
+    let mut warnings = demand.warnings;
+    crate::freshness::unconsumed(
+        journal.snapshot.as_ref(),
+        &scope.changed,
+        &actions,
+        &mut warnings,
+    );
+    warnings.extend(demand.products.record(&store, &actions, &results));
+    report["warnings"] = json!(warnings);
     let mut retry = BTreeSet::new();
     let mut blocked = HashMap::<&str, usize>::new();
     for result in &results {
@@ -460,6 +485,9 @@ fn tail(s: &str) -> &str {
 }
 
 fn print(scope: &Scope, report: &Value, verbose: bool) {
+    for warning in report["warnings"].as_array().unwrap() {
+        println!("  warning: {}", warning["message"].as_str().unwrap());
+    }
     if scope.targets.is_empty() {
         println!("No changes selected. No verification ran. Use anneal verify --full for the whole workspace.");
         return;

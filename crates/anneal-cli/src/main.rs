@@ -3,6 +3,7 @@
 //! A thin dispatcher: parses CLI flags, constructs the universal configuration
 //! and execution options, and delegates each subcommand to its focused module.
 
+mod artifacts;
 mod cache;
 mod cases;
 mod config;
@@ -10,6 +11,7 @@ mod diagnostics;
 mod discover;
 mod doctor;
 mod explain;
+mod freshness;
 mod history;
 mod init;
 mod journal;
@@ -18,10 +20,14 @@ mod materialize;
 mod member_tests;
 mod pipeline;
 mod plan;
+mod python_inputs;
 mod query;
+mod reference;
+mod rule_notes;
 mod serve;
 mod settings;
 mod shard;
+mod tar_members;
 mod test_options;
 mod toolchain_cmd;
 mod tuning;
@@ -59,6 +65,15 @@ fn compact_help(cmd: clap::Command) -> clap::Command {
 
 #[derive(Subcommand)]
 enum Command {
+    /// List built-in rules or show a rule's BUILD attributes, outputs and toolchains.
+    Rules {
+        kind: Option<String>,
+        /// Include a sample BUILD declaration.
+        #[arg(long, requires = "kind")]
+        examples: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect developer and workspace settings without opening the store.
     Config {
         #[command(subcommand)]
@@ -73,6 +88,34 @@ enum Command {
         out: Option<PathBuf>,
         #[arg(long, conflicts_with = "json")]
         explain: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List generated outputs recorded by the last successful build.
+    Outputs {
+        target: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect recorded files, trees, wheels, ZIPs and tar archives without rebuilding.
+    Inspect {
+        target: String,
+        /// Select one logical output path listed by outputs.
+        output: Option<String>,
+        /// Print a single UTF-8 file (up to 1 MiB) without rebuilding.
+        #[arg(long, conflicts_with = "files")]
+        text: bool,
+        /// Show all members instead of previewing the first 20 per output.
+        #[arg(long)]
+        files: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compare outputs and members with the preceding successful build.
+    Diff {
+        target: String,
+        #[arg(long,default_value="previous",value_parser=["previous"])]
+        against: String,
         #[arg(long)]
         json: bool,
     },
@@ -322,6 +365,11 @@ enum ToolchainCommand {
 
 #[derive(Subcommand)]
 enum ConfigCommand {
+    /// Locate workspace, personal and checkout preferences without parsing them.
+    Paths {
+        #[arg(long)]
+        json: bool,
+    },
     /// Print effective performance preferences.
     Show {
         #[arg(long)]
@@ -394,6 +442,13 @@ impl Command {
             Self::Config {
                 command: Some(ConfigCommand::Show { json, .. }),
             }
+            | Self::Config {
+                command: Some(ConfigCommand::Paths { json }),
+            }
+            | Self::Outputs { json, .. }
+            | Self::Inspect { json, .. }
+            | Self::Diff { json, .. }
+            | Self::Rules { json, .. }
             | Self::Baseline {
                 command: BaselineCommand::Create { json },
             }
@@ -449,6 +504,51 @@ fn run(cli: Cli) -> Result<i32, String> {
         None => std::env::current_dir().map_err(|e| format!("cannot read current dir: {e}"))?,
     };
     match &cli.command {
+        Command::Outputs { target, json } => {
+            return artifacts::show(
+                &root,
+                cli.config.store_dir.as_deref(),
+                target,
+                artifacts::View::Outputs,
+                *json,
+            )
+        }
+        Command::Inspect {
+            target,
+            output,
+            text,
+            files,
+            json,
+        } => {
+            return artifacts::show(
+                &root,
+                cli.config.store_dir.as_deref(),
+                target,
+                artifacts::View::Inspect {
+                    files: *files,
+                    text: *text,
+                    output: output.as_deref(),
+                },
+                *json,
+            )
+        }
+        Command::Diff { target, json, .. } => {
+            return artifacts::show(
+                &root,
+                cli.config.store_dir.as_deref(),
+                target,
+                artifacts::View::Diff,
+                *json,
+            )
+        }
+        Command::Rules {
+            kind,
+            examples,
+            json,
+        } => return reference::show(kind.as_deref(), *examples, *json),
+        Command::Config {
+            command: Some(ConfigCommand::Paths { json }),
+        } => return settings::paths(&root, *json),
         Command::Describe { target, json } => {
             return discover::show(&root, "describe", target.as_deref(), *json)
         }
@@ -535,7 +635,11 @@ fn run(cli: Cli) -> Result<i32, String> {
         }
         Command::Retry { .. } => verify::run(&root, &config, &opts, verify::Request::Retry),
         Command::Baseline { .. } => verify::run(&root, &config, &opts, verify::Request::Baseline),
-        Command::History { .. }
+        Command::Outputs { .. }
+        | Command::Inspect { .. }
+        | Command::Diff { .. }
+        | Command::Rules { .. }
+        | Command::History { .. }
         | Command::Status { .. }
         | Command::Failures { .. }
         | Command::Describe { .. }

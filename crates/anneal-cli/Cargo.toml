@@ -16,6 +16,9 @@ anneal-analysis = { path = "../anneal-analysis" }
 anneal-rules = { path = "../anneal-rules" }
 anneal-action = { path = "../anneal-action" }
 anneal-exec = { path = "../anneal-exec" }
+anneal-snapshot = { path = "../anneal-snapshot" }
+flate2 = "1"
+tar = { version = "0.4.46", default-features = false }
 anneal-store = { path = "../anneal-store" }
 anneal-query = { path = "../anneal-query" }
 anneal-test = { path = "../anneal-test" }

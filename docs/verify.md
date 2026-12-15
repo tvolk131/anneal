@@ -65,9 +65,37 @@ Re-run verification after a retry to cover the other steps.
 History holds the latest 20 nonempty verification runs and an independent
 baseline in `.anneal/local/verification-v1.json`. It stores labels, outcome codes,
 digests and scope summaries. It omits logs, commands and environment values.
-Only verify, baseline creation and retry update this journal. A status query
-reads a snapshot without checking for subsequent edits. A successful query
-can describe a failing run. Inspect `run.ok` in its JSON response.
+Only verify, baseline creation and retry update this journal.
+
+## Hand off verified work
+
+`anneal status --json` separates the recorded verdict (`run.ok`), scope
+(`run.mode`, `run.complete`) and subsequent edits (`freshness.state`). A successful
+status query can describe a failing or partial run. Check all three fields.
+
+- `current` means the Git-visible working files match the snapshot taken
+  before planning the latest recorded run. The comparison covers file names,
+  contents, executable bits and symlink text. It includes untracked,
+  non-ignored files and excludes the root `.anneal/` directory.
+- `stale` means files changed, even if those edits have since been committed.
+  `count` gives the total and `changed_files` lists up to 32 paths. Use
+  `verify --full` to include already committed changes.
+- `unknown` means no reliable comparison is available, for example without
+  Git, on an older record, with submodules or after exceeding the inventory
+  limits of 25,000 files, 2 MB of names or 256 MiB of file contents.
+
+Only the latest file inventory is kept. The comparison does not cover external
+settings, toolchains, ignored artifacts or the contents of symlink destinations.
+An edit outside the selected targets can still mark a run stale.
+
+Verification returns a `warnings` array and prints advisories in human output.
+Status retains the first 64 advisories from the last recorded run.
+Look for missing Python sources or test modules, changed source files whose
+bytes are absent from direct action inputs, previously nonempty test actions
+reporting zero cases, and disappearing top-level outputs. The direct-input
+check is conservative and can miss copies of identical files. Review
+`srcs`, test discovery and [recorded outputs](outputs.md) before handing off.
+Advisories leave input declarations, execution scope and exit status alone.
 
 ## Locate the right target
 
@@ -120,5 +148,11 @@ errors can go directly to stderr. Version 1 extends the
 - Explicit comparisons add `comparison` per action and
   `unverified_baseline_failures` for the whole run.
 
-See [the agent trials](benchmarks/agent-workflows.md) for the tasks behind
-these commands and the limits of the evidence.
+The [original trials](benchmarks/agent-workflows.md) cover edit verification.
+The [follow-up trials](benchmarks/agent-artifacts.md) include handoffs and
+release investigations.
+
+Python missing-input warnings also appear on `anneal test`. These checks
+look near declared Python sources and conventional
+unittest discovery roots. Custom discovery, very large directories and ignored
+or generated inputs may require manual review.

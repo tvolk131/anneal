@@ -29,7 +29,7 @@ Status labels:
 | Trust, tiers, and provenance | **Available** | Enforcement grades, local/promotable cache tiers, cache-entry provenance, and `--require-enforced` are implemented and enforced at the remote-cache boundary: only `Promotable` entries upload, downloaded blobs are SHA-256 verified before local CAS admission, and `--require-enforced` rejects weakly-enforced remote provenance. [`anneal explain --trust`](docs/explain.md) shows the recorded execution and cache provenance. |
 | Persistent state model | **Partial** | Typed phase-separated (`Produce`/`Read`) and attested interleaved (`Mutate`) state lower to decoupled `StateAttachment`s on `Action`, independent of `CachePolicy`; actions can attach multiple `Read` states alongside one owned state (`Produce` or `Mutate`), with per-path snapshot slots and Hermetic enforcement forbidding `Mutate`. `Read` state keys enter action identity; `Produce`/`Mutate` owners currently cap at the local tier. Single-producer structural enforcement remains planned. |
 | Analysis-time tool queries | **Partial** | `QuerySpec` provides sealed, network-denied queries with stable roots, captured stdout, and CAS-backed caching. `cargo_workspace` uses it for authoritative `cargo metadata --no-deps` discovery when an executor is wired (with a query-free manifest fallback). Queries cannot yet read phase-separated state or consume generated artifacts. |
-| [Agent workflows](docs/agents-and-ci.md) | **Available** | [First-run setup](docs/onboarding.md), [verification plans](docs/plan.md), [affected verification and failure history](docs/verify.md), shared action and compiler budgets, `doctor`, `check`, JSON diagnostics, `test --case`, `test --failed` and [CI sharding](docs/sharding.md). |
+| [Agent workflows](docs/agents-and-ci.md) | **Available** | [First-run setup](docs/onboarding.md), [offline rule help and artifact inspection](docs/outputs.md), [verification plans](docs/plan.md), [affected verification and failure history](docs/verify.md), shared action and compiler budgets, `doctor`, `check`, JSON diagnostics, `test --case`, `test --failed` and [CI sharding](docs/sharding.md). |
 | [Python](docs/python.md) | **Partial** | `python_workspace` uses uv and Python with offline locked dependencies, syntax checks, test commands and root wheel builds. Dependencies must be available locally. |
 | [Protobuf and gRPC](docs/protobuf.md) | **Experimental** | A reusable `rust_proto` Starlark macro compiles schemas with Protox and generates Prost messages and Tonic client/server code. Includes an in-process gRPC test. |
 | `cargo_workspace` | **Partial** | Builds coarse Cargo workspaces (including Anneal itself via root `BUILD`), maintains warm `target/` state, discovers workspace targets via `cargo metadata --no-deps`, splits coarse workspace unit/binary test compilation (`--lib`/`--bins`) from parallel per-binary first-class test execution, runs workspace doc and integration tests without repeating unit cases (preserving `CARGO_BIN_EXE_*` and `CARGO_MANIFEST_DIR` on both Linux and macOS), supports `features` / `all_features` / `no_default_features`, list-or-dict `data` routing, fixed-output crates.io downloads with parallel [per-package extraction](docs/sandboxing.md#cargo-package-trees) and shared read-only Linux mounts (preserving existing `.cargo/config.toml` settings), declared native libraries, and Rust flag axes. Exposes `ArtifactKind::Executable` binaries and libraries as both default outputs and profile-free named subtargets (`[bin:<name>]`, `[bins]`, `[lib:<crate>]`, `[libs]`). Preserves Cargo fingerprint/`target/` reuse while setting `CARGO_INCREMENTAL=0` for reproducibility, and layers an automatic `anneal-rustc-wrapper` (`RUSTC_WRAPPER` over a per-action Unix socket) per-crate compiler cache backed by the local CAS and remote cache (HTTP / GHA v2) so independent workspaces and cold CI runners share compiled vendored crates without `.cargo-lock` contention. Supports [checking and selecting individual test binaries](docs/cargo-check.md), [staged manifests and lockfiles](docs/stage.md) and [pinned Git archives](docs/cargo-git.md) for single-package sources. |
@@ -64,6 +64,8 @@ admission rules (see [`TODO.md`](TODO.md) and the
 The current binary exposes:
 
 ```text
+anneal rules [<kind>] [--examples] [--json]
+anneal config paths [--json]
 anneal doctor [<target>] [--json]
 anneal plan [--since <git-ref> | --base <git-ref>] [--json]
 anneal verify [<target|pattern> | --full | --base REF | --since REF] [--quick] [--compare baseline] [--json]
@@ -78,6 +80,9 @@ anneal tests-for <path> [--json]
 anneal deps <target> [--json]
 anneal rdeps <target> [--json]
 anneal build <target|pattern> [--json|--explain] [--out FILE]
+anneal outputs <target> [--json]
+anneal inspect <target> [<output>] [--files|--text] [--json]
+anneal diff <target> [--against previous] [--json]
 anneal check <target|pattern> [--json]
 anneal explain [<target>] [--trust] [--json]
 anneal stage <target> [--check]

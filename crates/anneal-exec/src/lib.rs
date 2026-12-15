@@ -74,7 +74,7 @@ mod verify;
 /// The warm-sandbox sync engine (docs/sandboxing.md §5), wired into the executor's
 /// snapshot-owner path via `LocalExecutor::warm_reuse`.
 mod warm;
-/// Built-in deterministic pure-Rust `.zip` extractor.
+/// Built-in deterministic pure-Rust `.zip` extractor and inspector.
 mod zip_extract;
 
 pub use demand::{demanded, Terminal, TEST_RESULT_OUTPUT};
@@ -89,6 +89,7 @@ pub use trust::compute_tier;
 pub use verify::{
     prime_snapshot, verify_correctness_neutral, verify_warm_neutral, NeutralityReport,
 };
+pub use zip_extract::inspect_zip;
 
 // The stored trust vocabulary lives in `anneal-store` (it is what cache entries
 // persist); re-exported here so downstream crates see one vocabulary.

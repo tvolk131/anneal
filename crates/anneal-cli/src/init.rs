@@ -330,9 +330,9 @@ pub fn run(root: &Path, dry_run: bool, pin_toolchains: bool) -> Result<i32, Stri
     }
 
     if emitted_python {
-        notes.push(r#"To package a Python library, set wheel = "example-0.1.0-py3-none-any.whl" in python_workspace using the exact filename your backend produces. Run anneal build TARGET --out FILE to inspect a copy."#.into());
+        notes.push(r#"To package a Python library, set wheel = "example-0.1.0-py3-none-any.whl" in python_workspace using the exact filename your backend produces. After building, run anneal inspect TARGET --files or anneal build TARGET --out FILE to export a copy."#.into());
         notes.push(
-            "python_workspace targets require both `python` (`python3`) and `uv` (`uv`) toolchains (from Nix ANNEAL_TOOLCHAIN_MANIFEST, anneal.toml, or explicit --host-toolchains for local dev; see docs/python.md)".to_owned(),
+            "python_workspace targets require both `python` (`python3`) and `uv` (`uv`) toolchains (from Nix ANNEAL_TOOLCHAIN_MANIFEST, anneal.toml, or explicit --host-toolchains for local dev; see anneal rules python_workspace --examples)".to_owned(),
         );
     }
 
@@ -420,6 +420,7 @@ pub fn run(root: &Path, dry_run: bool, pin_toolchains: bool) -> Result<i32, Stri
         }
     }
 
+    println!("Use anneal rules RULE --examples for BUILD syntax and anneal config paths for local settings.");
     if dry_run {
         println!(
             "init (dry-run): would create {created} file(s), skipped {skipped} existing file(s)"
@@ -970,7 +971,7 @@ fn inspect_python_dir(dir: &Path, rel: &Path, notes: &mut Vec<String>) -> Option
     let loc = display_rel(rel);
     if !is_regular_file(&dir.join("uv.lock")) {
         notes.push(format!(
-            "`{loc}` has pyproject.toml without uv.lock; python_workspace requires a locked offline uv project (`uv lock --offline`, see docs/python.md)"
+            "`{loc}` has pyproject.toml without uv.lock; python_workspace requires a locked offline uv project (`uv lock --offline`, see anneal rules python_workspace --examples)"
         ));
         return None;
     }
@@ -1087,13 +1088,13 @@ fn inspect_python_dir(dir: &Path, rel: &Path, notes: &mut Vec<String>) -> Option
             }
             if !norm.ends_with(".whl") {
                 notes.push(format!(
-                    "skipped python_workspace in `{loc}`: uv.lock path dependency `{norm}` is not a `.whl` file (python_workspace runs uv sync with --no-build; see docs/python.md)"
+                    "skipped python_workspace in `{loc}`: uv.lock path dependency `{norm}` is not a `.whl` file (python_workspace runs uv sync with --no-build; see anneal rules python_workspace --examples)"
                 ));
                 return None;
             }
             if !is_regular_file(&dir.join(&norm)) {
                 notes.push(format!(
-                    "skipped python_workspace in `{loc}`: uv.lock references missing local wheel `{norm}` (commit it or wire it via `deps` routing manually; see docs/python.md)"
+                    "skipped python_workspace in `{loc}`: uv.lock references missing local wheel `{norm}` (commit it or wire it via `deps` routing manually; see anneal rules python_workspace --examples)"
                 ));
                 return None;
             }
@@ -1105,7 +1106,7 @@ fn inspect_python_dir(dir: &Path, rel: &Path, notes: &mut Vec<String>) -> Option
                 .map(String::as_str)
                 .unwrap_or("unknown");
             notes.push(format!(
-                "skipped python_workspace in `{loc}`: uv.lock package `{pkg_name}` uses unsupported `{unsupported_kind}` source (python_workspace runs offline with UV_OFFLINE=1 / UV_NO_INDEX=1 / --no-build; see docs/python.md)"
+                "skipped python_workspace in `{loc}`: uv.lock package `{pkg_name}` uses unsupported `{unsupported_kind}` source (python_workspace runs offline with UV_OFFLINE=1 / UV_NO_INDEX=1 / --no-build; see anneal rules python_workspace --examples)"
             ));
             return None;
         }

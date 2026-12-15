@@ -12,6 +12,10 @@ use crate::verify::Step;
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Journal {
+    #[serde(default)]
+    pub snapshot: Option<crate::freshness::Snapshot>,
+    #[serde(default)]
+    warnings: Vec<Value>,
     baseline: Option<Run>,
     runs: Vec<Run>,
 }
@@ -41,6 +45,8 @@ struct Run {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Outcome {
+    #[serde(default)]
+    cases: Option<u64>,
     code: String,
     signature: Option<String>,
     comparison: Option<String>,
@@ -165,13 +171,27 @@ impl Journal {
     ) -> Result<(), String> {
         let prior = self.baseline.as_ref().filter(|_| compare);
         let mut actions = BTreeMap::new();
+        let mut warnings = Vec::new();
         for row in report["actions"].as_array_mut().unwrap() {
             let name = crate::explain::identifier(row["action"].as_str().unwrap());
             let mut entry = Outcome {
+                cases: row["cases"]["total"].as_u64(),
                 code: row["code"].as_str().unwrap().into(),
                 signature: None,
                 comparison: None,
             };
+            if entry.cases == Some(0) && entry.code == "ok" {
+                if let Some(old) = self
+                    .runs
+                    .iter()
+                    .filter(|r| r.configuration == configuration)
+                    .find_map(|r| r.actions.get(&name))
+                    .and_then(|o| o.cases)
+                    .filter(|&n| n > 0)
+                {
+                    warnings.push(json!({"code":"lost_test_cases","action":name,"previous":old,"message":format!("{name} reported zero cases after previously reporting {old}. Check test discovery.")}));
+                }
+            }
             if entry.failed() {
                 // Exclude variable Cargo progress/timing lines for parsed case
                 // failures. Unstructured failures require matching output.
@@ -190,6 +210,9 @@ impl Journal {
             }
             actions.insert(name, entry);
         }
+        let advisory = report["warnings"].as_array_mut().unwrap();
+        advisory.extend(warnings);
+        self.warnings = advisory.iter().take(64).cloned().collect();
         if let Some(base) = prior {
             report["unverified_baseline_failures"] = json!(base
                 .actions
@@ -294,7 +317,38 @@ pub fn show(root: &Path, view: View, json: bool) -> Result<i32, String> {
         View::Status | View::History => {
             let status = matches!(view, View::Status);
             if status {
-                report["run"] = json!(latest.map(Run::summary))
+                report["run"] = json!(latest.map(Run::summary));
+                let state = crate::freshness::compare(root, journal.snapshot.as_ref());
+                if latest.is_some() {
+                    match state["state"].as_str() {
+                        Some("current") => {
+                            lines.push("Git-visible files match the recorded run.".into())
+                        }
+                        Some("stale") => {
+                            lines.push(format!("STALE — {} Git-visible files changed since verification. Run anneal verify --full to cover committed changes.",state["count"]));
+                            lines.extend(
+                                state["changed_files"]
+                                    .as_array()
+                                    .unwrap()
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(|s| format!("  {}", s.escape_debug())),
+                            );
+                        }
+                        _ => lines.push(
+                            "Freshness unknown. Run anneal verify to check this workspace.".into(),
+                        ),
+                    }
+                }
+                report["freshness"] = state;
+                report["warnings"] = json!(journal.warnings);
+                for message in journal
+                    .warnings
+                    .iter()
+                    .filter_map(|w| w["message"].as_str())
+                {
+                    lines.push(format!("  recorded warning: {}", message.escape_debug()));
+                }
             } else {
                 report["runs"] = json!(journal.runs.iter().map(Run::summary).collect::<Vec<_>>())
             }

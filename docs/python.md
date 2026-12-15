@@ -34,15 +34,18 @@ stop the build. Anneal passes the selected interpreter path to uv.
 
 `anneal init` includes Python source, typing stubs and `py.typed` markers.
 Set `wheel` to the exact filename the backend produces to enable packaging.
-To inspect a wheel, export a new file and use Python's zip reader.
+Use the [offline reference and inspector](outputs.md) to check the rule and
+wheel contents. Export a separate file to try it with another tool.
 
 ```sh
+anneal rules python_workspace --examples
 anneal build //lib:demo --out demo.whl
+anneal inspect //lib:demo --files
 python3 -m zipfile -l demo.whl
 ```
 
-The destination is relative to the current directory. Its parent must already
-exist. Anneal refuses to overwrite files or symlinks and requires a single
+The destination is relative to the current directory. Anneal creates missing
+parent directories. Anneal refuses to overwrite files or symlinks and requires a single
 generated file or executable. The exported copy is independent of the cache.
 
 In `lib/pyproject.toml`, choose a build backend compatible with the pinned uv.

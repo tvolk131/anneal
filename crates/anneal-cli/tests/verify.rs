@@ -266,6 +266,11 @@ fn build_exports_an_independent_file_and_never_clobbers_a_destination() {
     assert_eq!(run(root, &["explain"], 0)["targets"], json!([]));
     assert!(!root.join(".anneal").exists());
     let export = |dest: &str, code: i32| run(root, &["build", "//:file", "--out", dest], code);
+    export("dist/nested/copy", 0);
+    assert_eq!(
+        fs::read(root.join("dist/nested/copy")).unwrap(),
+        b"verified"
+    );
     export("copy", 0);
     assert_eq!(fs::read(root.join("copy")).unwrap(), b"verified");
     put(root, "copy", "edited");
@@ -317,4 +322,81 @@ fn dirty_affected_and_compact_subcommand_help_are_read_only() {
     assert!(!help.contains("--machine-jobs"));
     assert!(cli(&["--help"]).contains("--machine-jobs"));
     assert!(!root.join(".anneal").exists());
+}
+
+#[test]
+fn status_compares_content_even_for_dirty_and_newly_committed_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    put(
+        root,
+        "BUILD",
+        r#"command_test(name="t",srcs=["input.sh"],cmd="sh input.sh")"#,
+    );
+    put(root, "input.sh", "exit 1");
+    put(root, ".gitignore", "ignored\n");
+    commit(root);
+    put(root, "input.sh", "exit 0");
+    let report = run(root, &["verify"], 0);
+    assert_eq!(report["warnings"], json!([]));
+    let state = || run(root, &["status"], 0)["freshness"].clone();
+    put(root, "ignored", "text");
+    assert_eq!(state()["state"], "current");
+    put(root, "input.sh", "exit 2");
+    put(root, "tests/new.py", "unconsumed");
+    assert_eq!(
+        state(),
+        json!({"state":"stale","count":2,"changed_files":["input.sh","tests/new.py"]})
+    );
+    fs::remove_file(root.join("tests/new.py")).unwrap();
+    let failed = run(root, &["verify"], 1);
+    assert_eq!(failed["ok"], false);
+    assert_eq!(state()["state"], "current");
+    put(root, ".gitignore", "ignored\n.anneal/\n");
+    put(root, "input.sh", "exit 0");
+    commit(root);
+    assert_eq!(state()["state"], "stale");
+    run(root, &["verify", "--full"], 0);
+    fs::remove_file(root.join("input.sh")).unwrap();
+    assert_eq!(state()["changed_files"], json!(["input.sh"]));
+    let path = root.join(".anneal/local/verification-v1.json");
+    let mut old: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    old.as_object_mut().unwrap().remove("snapshot");
+    fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+    assert_eq!(state()["state"], "unknown");
+}
+
+#[test]
+fn lost_test_discovery_and_unconsumed_source_are_advisory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let write = |n: u32| {
+        put(
+            root,
+            "BUILD",
+            &format!(r#"command_test(name="suite",cmd="echo 'Ran {n} tests in 0s'; echo OK")"#),
+        )
+    };
+    write(0);
+    commit(root);
+    let first = run(root, &["verify", "--full"], 0);
+    assert_eq!(first["warnings"], json!([]));
+    assert_eq!(first["zero_case_actions"].as_array().unwrap().len(), 1);
+    write(2);
+    run(root, &["verify"], 0);
+    write(0);
+    put(root, "test_lost.py", "assert False");
+    let current = run(root, &["verify"], 0);
+    assert_eq!(current["ok"], true);
+    assert_eq!(current["warnings"], run(root, &["status"], 0)["warnings"]);
+    let warnings = current["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w["code"] == "lost_test_cases" && w["previous"] == 2),
+        "{current}"
+    );
+    assert!(warnings
+        .iter()
+        .any(|w| w["code"] == "no_direct_input" && w["path"] == "test_lost.py"));
 }

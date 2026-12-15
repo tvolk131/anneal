@@ -408,7 +408,8 @@ pub fn show(root: &Path, target: &str, trust: bool, json: bool) -> Result<i32, S
         } else {
             "cannot read the recorded build explanation"
         };
-        format!("{reason} for {target}. Run `anneal build {target}` first.")
+        let arg=crate::plan::shell_arg(&target);
+        format!("{reason} for {target}. Run `anneal build {arg}` for a single-target explanation. For outputs from verification or pattern builds, use `anneal outputs {arg}`.")
     })?;
     if json {
         for row in &mut report.actions {

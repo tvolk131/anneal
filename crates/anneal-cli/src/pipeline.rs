@@ -24,6 +24,7 @@ pub struct Pipeline {
     /// When `label` is an `alias`, the underlying `actual` target label.
     pub alias_actual: Option<Label>,
     pub graph: ActionGraph,
+    warnings: Vec<serde_json::Value>,
     pub actions: Vec<Action>,
     pub exec: LocalExecutor,
     _store: Store,
@@ -147,7 +148,18 @@ fn analyze_single(
         .and_then(|d| d.deps.first().cloned());
     let analyzed = analyzer.analyze(&label).map_err(|e| e.to_string())?;
     let actions: Vec<Action> = analyzed.actions().cloned().collect();
+    let mut warnings = vec![];
+    if for_test {
+        crate::python_inputs::python(
+            root,
+            &graph,
+            &label,
+            analyzed.target_actions(&label).unwrap_or_default(),
+            &mut warnings,
+        );
+    }
     Ok(Pipeline {
+        warnings,
         label,
         alias_actual,
         graph: analyzed,
@@ -222,6 +234,9 @@ pub fn build(
                 println!("Wrote {}", dest.display());
             }
         }
+        let mut products = crate::artifacts::Products::default();
+        products.add(&pipeline.graph, &pipeline.label, pipeline.label.to_string());
+        let _ = products.record(pipeline.exec.store(), &actions, &results);
         crate::explain::record(
             pipeline.exec.store().local_root(),
             target,
@@ -231,7 +246,7 @@ pub fn build(
         );
     }
     if opts.json {
-        return Ok(json_results(&pipeline.exec, &actions, &results, false));
+        return Ok(json_results(&pipeline.exec, &actions, &results, false, &[]));
     }
     if opts.verbose {
         print_phase_timings(&pipeline.exec.take_timings(), frontend);
@@ -303,6 +318,7 @@ fn export_file(
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(dir)?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
         std::io::copy(&mut source, tmp.as_file_mut())?;
         #[cfg(unix)]
@@ -357,6 +373,7 @@ fn build_pattern(
     }
 
     let mut by_name: BTreeMap<String, Action> = BTreeMap::new();
+    let mut products = crate::artifacts::Products::default();
     let mut selected = 0;
     for label in &labels {
         let analyzed = analyzer.analyze(label).map_err(|e| e.to_string())?;
@@ -373,6 +390,9 @@ fn build_pattern(
         } else {
             label
         };
+        if !check {
+            products.add(&analyzed, label, label.to_string());
+        }
         selected += 1;
         for action in anneal_analysis::demanded_actions(&analyzed, requested, false) {
             by_name.entry(action.name().to_owned()).or_insert(action);
@@ -388,8 +408,9 @@ fn build_pattern(
         .execute_graph_observed(&actions, &|action, result| observer.observe(action, result))
         .map_err(|e| e.to_string())?;
     observer.flush();
+    products.record(&store, &actions, &results);
     if opts.json {
-        return Ok(json_results(&exec, &actions, &results, false));
+        return Ok(json_results(&exec, &actions, &results, false, &[]));
     }
     if opts.verbose {
         print_phase_timings(&exec.take_timings(), frontend);
@@ -588,8 +609,15 @@ pub fn test(
     let timings = pipeline.exec.take_timings();
     opts.test.write(&timings, &actions)?;
     if opts.json {
-        return Ok(json_results(&pipeline.exec, &actions, &results, true));
+        return Ok(json_results(
+            &pipeline.exec,
+            &actions,
+            &results,
+            true,
+            &pipeline.warnings,
+        ));
     }
+    print_warnings(&pipeline.warnings);
     if opts.verbose {
         print_phase_timings(&timings, frontend);
     }
@@ -708,6 +736,7 @@ fn test_targets(
         .paths();
     let mut owners = HashMap::new();
     let mut by_name = BTreeMap::new();
+    let mut warnings = vec![];
     let mut collect = |graph: &TargetGraph, labels: &[Label]| -> Result<(), String> {
         let mut analyzer = Analyzer::new(graph, &registry, config, root, exec.cas())
             .with_executor(&exec)
@@ -730,6 +759,13 @@ fn test_targets(
         for label in labels {
             let label = test_label(graph, label)?;
             let analyzed = analyzer.analyze(&label).map_err(|e| e.to_string())?;
+            crate::python_inputs::python(
+                root,
+                graph,
+                &label,
+                analyzed.target_actions(&label).unwrap_or_default(),
+                &mut warnings,
+            );
             collect_test_owners(&mut owners, &analyzed, &label);
             for action in anneal_analysis::demanded_actions(&analyzed, &label, true) {
                 by_name.entry(action.name().to_owned()).or_insert(action);
@@ -784,8 +820,9 @@ fn test_targets(
     let timings = exec.take_timings();
     opts.test.write(&timings, &actions)?;
     if opts.json {
-        return Ok(json_results(&exec, &actions, &results, true));
+        return Ok(json_results(&exec, &actions, &results, true, &warnings));
     }
+    print_warnings(&warnings);
     if opts.verbose {
         print_phase_timings(&timings, frontend);
     }
@@ -1129,13 +1166,23 @@ fn rust_diagnostics(text: &str) -> Vec<serde_json::Value> {
     rows
 }
 
+fn print_warnings(warnings: &[serde_json::Value]) {
+    for message in warnings.iter().filter_map(|w| w["message"].as_str()) {
+        println!("  warning: {message}");
+    }
+}
+
 fn json_results(
     exec: &LocalExecutor,
     actions: &[Action],
     results: &[ActionResult],
     tests: bool,
+    warnings: &[serde_json::Value],
 ) -> i32 {
-    let report = results_report(exec, actions, results, tests);
+    let mut report = results_report(exec, actions, results, tests);
+    if tests {
+        report["warnings"] = serde_json::json!(warnings);
+    }
     println!("{report}");
     i32::from(report["ok"] != true)
 }

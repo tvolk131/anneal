@@ -47,7 +47,7 @@ pub(crate) fn build_target(
     for key in raw.attrs.keys() {
         if !known.contains(key.as_str()) {
             return Err(LoadError::schema(
-                format!("{label}: unknown attribute `{key}` for rule `{}`. Supported attributes include {}", raw.kind, known.iter().copied().collect::<Vec<_>>().join(", ")),
+                format!("{label}: unknown attribute `{key}` for rule `{}`. Supported attributes include {}. See anneal rules {} --examples", raw.kind, known.iter().copied().collect::<Vec<_>>().join(", "),raw.kind),
                 location,
             ));
         }
@@ -60,7 +60,10 @@ pub(crate) fn build_target(
         match raw.attrs.get(attr.name) {
             None if attr.required => {
                 return Err(LoadError::schema(
-                    format!("{label}: missing required attribute `{}`", attr.name),
+                    format!(
+                        "{label}: missing required attribute `{}`. See anneal rules {} --examples",
+                        attr.name, raw.kind
+                    ),
                     location,
                 ));
             }
@@ -68,7 +71,10 @@ pub(crate) fn build_target(
             Some(raw_value) => {
                 let (value, attr_deps) = coerce(attr.ty, raw_value).map_err(|msg| {
                     LoadError::schema(
-                        format!("{label}: attribute `{}` {msg}", attr.name),
+                        format!(
+                            "{label}: attribute `{}` {msg}. See anneal rules {} --examples",
+                            attr.name, raw.kind
+                        ),
                         location.clone(),
                     )
                 })?;

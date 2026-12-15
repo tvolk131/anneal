@@ -310,6 +310,33 @@ fn user_file() -> Option<PathBuf> {
         .map(|p| p.join("anneal/config.toml"))
 }
 
+pub fn paths(root: &Path, json: bool) -> Result<i32, String> {
+    let mut files = vec![];
+    for (scope, path) in [
+        ("workspace", Some(root.join("anneal.toml"))),
+        ("personal", user_file()),
+        ("checkout", Some(root.join(".anneal/config.toml"))),
+    ] {
+        let exists = path.as_ref().is_some_and(|p| p.is_file());
+        if !json {
+            println!(
+                "{scope:<10} {}  {}",
+                path.as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "unconfigured".into()),
+                if exists { "present" } else { "absent" }
+            );
+        }
+        files.push(json!({"scope":scope,"path":path,"exists":exists}));
+    }
+    if json {
+        println!("{}", json!({"version":1,"ok":true,"files":files}));
+    } else {
+        println!("Later files override earlier ones. Environment and CLI flags follow, subject to workspace policy. See anneal config show --explain.");
+    }
+    Ok(0)
+}
+
 fn variable(name: &str) -> Result<Option<String>, String> {
     env::var_os(name)
         .map(|v| v.into_string().map_err(|_| format!("{name} must be UTF-8")))

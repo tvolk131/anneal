@@ -16,6 +16,10 @@ root for one checkout, or in `~/.config/anneal/config.toml` for all projects.
 profile = "auto"
 ```
 
+Run `anneal config paths` to see the workspace, personal and checkout files
+in increasing precedence order, including absent files. It works even when a
+file is malformed. Add `--json` for the versioned list of paths and presence flags.
+
 Use `anneal config show --explain` to see each choice and its source.
 Add `--json` for a versioned `settings` map with `value` and `source` per key.
 This command reads settings without opening a store, loading targets, probing

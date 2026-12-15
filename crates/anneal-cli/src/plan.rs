@@ -737,7 +737,7 @@ fn normalize_path(path: &Path) -> String {
         .join("/")
 }
 
-fn shell_arg(value: &str) -> String {
+pub(crate) fn shell_arg(value: &str) -> String {
     if !value.is_empty()
         && value.bytes().all(|b| {
             b.is_ascii_alphanumeric()
