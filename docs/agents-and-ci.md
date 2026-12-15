@@ -42,7 +42,10 @@ and private installations.
 Eligible deterministic stateless actions share a producer claim across
 checkouts using the same store. A peer waits up to ten seconds and checks
 the cache again before executing. It can run independently after a timeout
-or failure. Test actions and mutable workspace state stay separate.
+or failure. This includes isolated Cargo compile-and-test actions. Only a
+successful Cargo test can satisfy a waiting peer. Explicit `test --failed`
+retries bypass the claim and result cache. Other tests and mutable workspace
+state stay separate.
 
 ## Short feedback loops
 

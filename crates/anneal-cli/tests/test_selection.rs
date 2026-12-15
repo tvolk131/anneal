@@ -168,3 +168,75 @@ fn blocked_test_rebuilds_its_dependency_on_retry() {
         .iter()
         .any(|action| action["test_exit"] == 0));
 }
+
+#[test]
+fn concurrent_isolated_cargo_tests_share_success_but_retry_and_failure_execute() {
+    use std::process::Stdio;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let roots = ["a", "b"].map(|name| tmp.path().join(name));
+    for root in &roots {
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("BUILD"), "cargo_workspace(name='app')").unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Cargo.lock"),
+            "version = 4\n[[package]]\nname='app'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+    }
+    let launch = |root: &Path, selection: &str| {
+        Command::new(env!("CARGO_BIN_EXE_anneal"))
+            .current_dir(root)
+            .env("ANNEAL_STORE_DIR", tmp.path().join("shared"))
+            .env_remove("ANNEAL_REMOTE_CACHE")
+            .env("ANNEAL_MACHINE_JOBS", "1")
+            .args(["test", selection, "--json"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let verdict = |child: std::process::Child, code: i32| {
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            report["actions"][0]["code"],
+            if code == 0 { "ok" } else { "test_failed" },
+            "{report}"
+        );
+        report["summary"]["executed"].as_u64().unwrap()
+    };
+    let source = |passes: bool| {
+        format!(
+            r#"
+        #[test] fn probe() {{
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            assert!({passes});
+        }}
+    "#
+        )
+    };
+    let race = |passes: bool| {
+        for root in &roots {
+            fs::write(root.join("src/lib.rs"), source(passes)).unwrap();
+        }
+        let children = roots
+            .each_ref()
+            .map(|root| launch(root, "//:app[test:unit:app]"));
+        children
+            .into_iter()
+            .map(|child| verdict(child, i32::from(!passes)))
+            .sum::<u64>()
+    };
+    assert_eq!(race(true), 1);
+    assert_eq!(race(false), 2);
+    // Restore the cached passing source. A retry must run it again.
+    fs::write(roots[0].join("src/lib.rs"), source(true)).unwrap();
+    assert_eq!(verdict(launch(&roots[0], "--failed"), 0), 1);
+}

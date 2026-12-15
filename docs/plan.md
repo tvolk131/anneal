@@ -13,8 +13,8 @@ anneal plan --base origin/main --json
 `anneal plan` is strictly read-only. It queries git for changed paths, loads the
 workspace `BUILD` target graph, and computes the reverse-dependency closure. It
 does not run rule analysis, invoke native tools, open or create `.anneal/`,
-acquire workspace locks, or write any files. It reports only graph and rule
-facts and does not estimate cache hits or execution time.
+acquire workspace locks, or write any files. It can read Cargo manifests to
+suggest a focused test. It does not estimate cache hits or execution time.
 
 ## Selecting changes
 
@@ -46,7 +46,15 @@ loaded `TargetGraph`.
 
 ## Prioritized runnable suggestions
 
-Suggestions are ordered from fastest feedback to full output builds:
+For a direct edit limited to Rust library sources in one explicitly listed
+Cargo workspace member, the first suggestion runs that member's library tests.
+For example, changing `crates/sim/src/lib.rs` in package `world-sim` can yield
+`anneal test '//:app[test:unit:world-sim]'`. The shortcut requires a conventional
+`src/lib.rs`. It skips wildcard member discovery, edits spanning multiple members
+and changes to manifests or binary entry points. Use it for initial feedback.
+Other members and integration tests may still depend on the edited library.
+
+The plan retains the broader verification commands in this order.
 
 1. **`check`** — static/type/compile checks (`anneal check <target>`).
 2. **`test`** — test targets (`anneal test <target>`, plus `anneal test --base <REF>`

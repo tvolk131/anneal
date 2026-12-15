@@ -79,6 +79,15 @@ fn strings(val: &Value) -> Vec<String> {
         .collect()
 }
 
+fn suggestion_argvs(report: &Value) -> Vec<Vec<String>> {
+    report["suggestions"]
+        .as_array()
+        .expect("expected suggestions array")
+        .iter()
+        .map(|s| strings(&s["argv"]))
+        .collect()
+}
+
 #[test]
 fn no_changes_reports_empty_plan_for_dirty_base_and_since() {
     let repo = init_repo();
@@ -634,4 +643,127 @@ fn moved_file_plans_and_shards_both_packages_without_running_an_unrelated_failur
     }
     seen.sort();
     assert_eq!(seen, expected);
+}
+
+#[test]
+fn cargo_workspace_dirty_member_lib_suggests_unit_selector_first() {
+    let repo = init_repo();
+    let root = repo.path();
+    write_file(root, "BUILD", "cargo_workspace(name = \"app\")\n");
+    write_file(
+        root,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/core\", \"crates/sim\"]\n",
+    );
+    write_file(
+        root,
+        "crates/core/Cargo.toml",
+        "[package]\nname = \"world-core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(root, "crates/core/src/lib.rs", "pub fn core() {}\n");
+    write_file(
+        root,
+        "crates/sim/Cargo.toml",
+        "[package]\nname = \"world-sim\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        root,
+        "crates/sim/src/lib.rs",
+        "pub fn step() -> i32 { 1 }\n",
+    );
+    git_ok(root, &["add", "."]);
+    git_ok(root, &["commit", "-q", "-m", "initial"]);
+
+    write_file(
+        root,
+        "crates/sim/src/lib.rs",
+        "pub fn step() -> i32 { 2 }\n",
+    );
+    let before_status = git_ok(root, &["status", "--porcelain"]);
+
+    let report = ok_json(root, &["plan", "--json"]);
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["workspace_wide"], false);
+    assert_eq!(strings(&report["targets"]), vec!["//:app"]);
+
+    let suggestions = report["suggestions"].as_array().unwrap();
+    for (idx, s) in suggestions.iter().enumerate() {
+        assert_eq!(s["priority"], (idx + 1) as u64);
+    }
+    assert_eq!(suggestions[0]["kind"], "test");
+    assert_eq!(
+        suggestion_argvs(&report),
+        vec![
+            vec!["anneal", "test", "//:app[test:unit:world-sim]"],
+            vec!["anneal", "check", "//:app"],
+            vec!["anneal", "test", "//:app"],
+            vec!["anneal", "build", "//:app"],
+        ]
+    );
+
+    let human = ok(root, &["plan"]);
+    assert!(human.contains("//:app[test:unit:world-sim]"), "{human}");
+    assert!(!root.join(".anneal").exists());
+    assert_eq!(git_ok(root, &["status", "--porcelain"]), before_status);
+}
+
+#[test]
+fn cargo_workspace_skips_unit_selector_for_ineligible_members() {
+    let repo = init_repo();
+    let root = repo.path();
+    write_file(root, "BUILD", "cargo_workspace(name = \"app\")\n");
+    write_file(
+        root,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/core\", \"crates/excluded\", \"crates/no_lib\", \"crates/no_test\"]\nexclude = [\"crates/excluded\"]\n",
+    );
+    let write_pkg = |dir: &str, name: &str, extra: &str| {
+        write_file(
+            root,
+            &format!("{dir}/Cargo.toml"),
+            &format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{extra}"
+            ),
+        );
+    };
+    write_pkg("crates/core", "world-core", "");
+    write_file(root, "crates/core/src/lib.rs", "pub fn core() {}\n");
+    write_pkg("crates/excluded", "world-excluded", "");
+    write_file(root, "crates/excluded/src/lib.rs", "pub fn excluded() {}\n");
+    write_pkg("crates/unlisted", "world-unlisted", "");
+    write_file(root, "crates/unlisted/src/lib.rs", "pub fn unlisted() {}\n");
+    write_pkg("crates/no_lib", "world-no-lib", "");
+    write_file(
+        root,
+        "crates/no_lib/src/main.rs",
+        "mod helper;\nfn main() { helper::helper(); }\n",
+    );
+    write_file(root, "crates/no_lib/src/helper.rs", "pub fn helper() {}\n");
+    write_pkg("crates/no_test", "world-no-test", "\n[lib]\ntest = false\n");
+    write_file(root, "crates/no_test/src/lib.rs", "pub fn no_test() {}\n");
+    git_ok(root, &["add", "."]);
+    git_ok(root, &["commit", "-q", "-m", "initial"]);
+
+    for (case, rel) in [
+        ("excluded", "crates/excluded/src/lib.rs"),
+        ("unlisted", "crates/unlisted/src/lib.rs"),
+        ("missing_lib", "crates/no_lib/src/helper.rs"),
+        ("lib_test_false", "crates/no_test/src/lib.rs"),
+    ] {
+        write_file(root, rel, "// edited\n");
+        let report = ok_json(root, &["plan", "--json"]);
+        assert_eq!(strings(&report["targets"]), vec!["//:app"], "{case}");
+        assert_eq!(
+            suggestion_argvs(&report),
+            vec![
+                vec!["anneal", "check", "//:app"],
+                vec!["anneal", "test", "//:app"],
+                vec!["anneal", "build", "//:app"],
+            ],
+            "case {case} should not suggest a focused unit selector"
+        );
+        git_ok(root, &["checkout", "--", rel]);
+    }
+
+    assert!(!root.join(".anneal").exists());
 }

@@ -671,7 +671,27 @@ impl LocalExecutor {
         let permit = self.action_permit()?;
         // Native fetches verify the pin before admitting any bytes. Command
         // fetches capture to the CAS first under their actual SHA-256 digest.
-        let result = if let Some(url) = action.fetch_url() {
+        // Keep imports under the same per-pin claim, admission budget, retention
+        // and remote publication policy as an upstream download.
+        let local_archive = match (action.fetch_url(), expected) {
+            (Some(url), ExpectedHash::Sha256(pin))
+                if fetch::import_crate(self.cas(), url, &pin) =>
+            {
+                Some(pin)
+            }
+            _ => None,
+        };
+        let result = if let Some(pin) = local_archive {
+            ActionResult::cached(
+                StoredResult {
+                    exit_code: 0,
+                    test_exit_code: None,
+                    outputs: BTreeMap::from([(out_name.clone(), pin)]),
+                    provenance: None,
+                },
+                false,
+            )
+        } else if let Some(url) = action.fetch_url() {
             let bytes = fetch::download(url).map_err(|error| ExecError::Fetch {
                 action: action.name().to_owned(),
                 error,
@@ -1529,9 +1549,14 @@ impl Executor for LocalExecutor {
         if cacheable && !verify_macros && !retry {
             // Coalesce cold deterministic work across checkouts. Never wait
             // for a peer while holding a machine permit or a warm-state lock.
+            // A selected Cargo test can include a whole compilation. A peer
+            // may reuse a published success, but Cargo failures are never
+            // published below and explicit retries bypass this block.
+            let cargo_test = action.is_test() && crate::rustc_cache::is_eligible(action);
             let stateless = action.states().is_empty()
-                && !action.is_test()
-                && !action.outputs().contains_key(crate::TEST_RESULT_OUTPUT);
+                && (cargo_test
+                    || (!action.is_test()
+                        && !action.outputs().contains_key(crate::TEST_RESULT_OUTPUT)));
             let claim_key = (action.is_local_extraction() || stateless).then_some(key);
             match self.lookup_or_claim(claim_key, || {
                 let Some(stored) =

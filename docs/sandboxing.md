@@ -35,8 +35,16 @@ gap tracked in [`TODO.md`](../TODO.md).
 ### Cargo package trees
 
 With a committed `Cargo.lock` and no checked-in `vendor/`, each registry
-archive feeds a separate extraction action. Anneal checks the download
-against the lockfile SHA-256. The scheduler can unpack independent archives
+archive feeds a separate extraction action. On a local and remote Anneal
+cache miss for a canonical crates.io URL, Anneal looks for the exact
+`.crate` file in Cargo's default registry caches under
+`$CARGO_HOME/registry/cache` (normally `~/.cargo/registry/cache`). It
+streams a private copy into the store, verifying the lockfile SHA-256
+before publishing it. A verified import counts as a local hit. Missing,
+unreadable, or mismatched archives fall back to the usual pinned download.
+Anneal never modifies Cargo's archive or uses its unpacked sources.
+
+The scheduler can unpack independent archives
 concurrently within the normal job limit. Each extraction uses a separate
 sandbox and produces one tree containing the package and its Cargo checksum
 file. A failed extraction skips dependent builds. Successful siblings remain

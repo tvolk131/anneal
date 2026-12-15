@@ -297,3 +297,44 @@ fn concurrent_pinned_downloads_retry_a_bad_producer_and_publish_once() {
         assert_eq!(server.join().unwrap(), 2);
     }
 }
+
+#[test]
+fn cargo_home_archive_is_a_verified_independent_local_hit() {
+    // Set Cargo's home in a subprocess so parallel tests keep their environment.
+    if std::env::var_os("ANNEAL_TEST_CRATE_IMPORT").is_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cargo_home_archive_is_a_verified_independent_local_hit",
+            ])
+            .env("CARGO_HOME", tmp.path())
+            .env("ANNEAL_TEST_CRATE_IMPORT", "1")
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .env_remove("NO_PROXY")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let home = PathBuf::from(std::env::var_os("CARGO_HOME").unwrap());
+    let cache = home.join("registry/cache/index.crates.io-1949cf8c6b5b557f");
+    std::fs::create_dir_all(&cache).unwrap();
+    let path = cache.join("probe-1.0.0.crate");
+    let body = b"local bytes";
+    std::fs::write(&path, body).unwrap();
+    let pin = Digest::of(body);
+    let exec = LocalExecutor::new(home.join("store")).unwrap();
+    let action = fetch_action(
+        "local crate",
+        "https://static.crates.io/crates/probe/probe-1.0.0.crate",
+        pin,
+    );
+    let result = exec.execute(&action).unwrap();
+    assert!(result.success() && result.cache_hit && !result.remote_cache_hit);
+    assert!(result.provenance.is_none());
+    assert_eq!(result.outputs["crate"], pin);
+    assert_eq!(std::fs::read(&path).unwrap(), body);
+    std::fs::write(path, b"changed").unwrap();
+    assert_eq!(exec.cas().get(&pin).unwrap().unwrap(), body);
+}

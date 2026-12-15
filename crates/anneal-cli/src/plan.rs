@@ -4,8 +4,8 @@
 //! invoking native tools, opening the cache store, or writing to the workspace.
 //! Reports actual changed files, affected targets with reasons and dependency
 //! chains, workspace-wide fallback on unowned changes, and prioritized runnable
-//! `check` / `test` / `build` commands derived strictly from supported rule
-//! kinds and declared attributes.
+//! `check` / `test` / `build` commands derived from rule declarations and
+//! explicit Cargo workspace membership.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -114,6 +114,7 @@ impl Capabilities {
 
 struct SuggestionCandidate {
     label: Label,
+    focused_lib: Option<String>,
     kind: String,
     reason: AffectedReason,
     distance: usize,
@@ -206,6 +207,11 @@ fn build_plan(root: &Path, base: Option<&str>, since: Option<&str>) -> Result<Pl
                 exp.path.len()
             };
             candidates.push(SuggestionCandidate {
+                focused_lib: if kind == "cargo_workspace" && reason == AffectedReason::Direct {
+                    changed_library(root, &base_label, &exp.files)
+                } else {
+                    None
+                },
                 label: base_label,
                 kind,
                 reason,
@@ -441,6 +447,72 @@ fn pnpm_has_build_script(decl: &TargetDecl, script_name: &str) -> bool {
         == Some("build")
 }
 
+/// Suggest a fast first test only when all edits in this package are Rust
+/// sources in one explicitly named member. Leave full coverage in the plan.
+/// Do not invoke cargo metadata or attempt Cargo's glob/path-dependency rules.
+fn changed_library(root: &Path, label: &Label, files: &[PathBuf]) -> Option<String> {
+    let dir = root.join(label.package()).canonicalize().ok()?;
+    let manifest = |path: &Path| -> Option<toml::Value> {
+        let path = path.join("Cargo.toml");
+        if !path.symlink_metadata().ok()?.is_file() {
+            return None;
+        }
+        std::fs::read_to_string(path).ok()?.parse().ok()
+    };
+    let cargo = manifest(&dir)?;
+    let workspace = cargo.get("workspace")?;
+    let members = workspace.get("members")?.as_array()?;
+    let member = members.iter().filter_map(toml::Value::as_str).find(|m| {
+        let src = Path::new(label.package()).join(m).join("src");
+        files.iter().all(|file| {
+            file.strip_prefix(&src).is_ok_and(|rel| {
+                rel.extension().is_some_and(|e| e == "rs")
+                    && !rel.starts_with("bin")
+                    && rel != Path::new("main.rs")
+            })
+        })
+    })?;
+    if member.is_empty()
+        || !Path::new(member)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        || member.contains(['*', '?', '['])
+        || workspace
+            .get("exclude")
+            .and_then(toml::Value::as_array)
+            .is_some_and(|list| {
+                list.iter()
+                    .filter_map(toml::Value::as_str)
+                    .any(|p| p.contains(['*', '?', '[']) || Path::new(p) == Path::new(member))
+            })
+    {
+        return None;
+    }
+    let path = dir.join(member);
+    if path.canonicalize().ok()? != path || !path.join("src/lib.rs").is_file() {
+        return None;
+    }
+    let member = manifest(&path)?;
+    let package = member.get("package")?;
+    let name = package.get("name")?.as_str()?;
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        || package.get("autolib").and_then(toml::Value::as_bool) == Some(false)
+        || member.get("lib").is_some_and(|lib| {
+            lib.get("test").and_then(toml::Value::as_bool) == Some(false)
+                || lib.get("harness").and_then(toml::Value::as_bool) == Some(false)
+                || lib
+                    .get("path")
+                    .is_some_and(|p| p.as_str() != Some("src/lib.rs"))
+        })
+    {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
 fn build_suggestions(
     candidates: &[SuggestionCandidate],
     base: Option<&str>,
@@ -476,6 +548,21 @@ fn build_suggestions(
     });
 
     let mut suggestions = Vec::new();
+
+    for c in &test_list {
+        if let Some(name) = &c.focused_lib {
+            let target = format!("{}[test:unit:{name}]", c.label);
+            suggestions.push(Suggestion {
+                priority: 0,
+                kind: CommandKind::Test,
+                targets: vec![c.label.to_string()],
+                target: Some(target.clone()),
+                command: format!("anneal test {}", shell_arg(&target)),
+                argv: vec!["anneal".into(), "test".into(), target],
+                reason: format!("run {name} library tests first, then verify the wider workspace"),
+            });
+        }
+    }
 
     // 1. Checks (fastest compile/type feedback).
     if workspace_wide && check_list.len() >= 2 {
