@@ -1,5 +1,51 @@
 # Cargo test reuse
 
+## Incremental compilation and case switching
+
+To compare [selected debug tests](../cargo-check.md#incremental-compilation-for-selected-tests)
+with `incremental_tests` off and on, run the portable 34-package fixture.
+
+```sh
+nix develop --command cargo build --locked -p anneal-cli -p anneal-rustc-wrapper
+nix develop --command python3 scripts/bench-test-seed.py target/debug/anneal --incremental --rounds 3
+```
+
+This mode primes both settings, changes a Rust function and its test each
+round, then switches to a second case in the same binary. The order alternates.
+`seeded` reports the incremental setting. Both settings use vendor reuse on
+macOS. The script rejects an action cache hit or a failing verdict. Compiler
+cache hits count invocations handled by the wrapper. Rustc's internal reuse
+of code generation units is separate.
+
+### Large selected test binary
+
+We measured a separate 728-package workspace on Apple silicon, APFS and Nix
+Rust 1.95.0. We changed a function's return value and the test assertion in
+each pair, using identical source for both settings. We ran one exact case
+and excluded priming. Both settings used `warm_tests = True`, debug Anneal
+binaries, four action jobs and three machine jobs. The selected package's
+test profile used `opt-level = 0` and `debug = 0`. All runs reused 1,456
+dependency actions and executed the selected test.
+
+| CLI time | Off | On |
+| --- | ---: | ---: |
+| Edit 1 | 22.16 s | 8.94 s |
+| Edit 2 | 32.21 s | 9.18 s |
+| Edit 3 | 29.73 s | 9.44 s |
+| Median edit | 29.73 s | 9.18 s |
+| Switch case after edit 3 | 23.50 s | 1.59 s |
+
+The median edit took 69% less time. Machine load varied. The switch row
+is a single pair and the whole test suite was outside this measurement.
+After refining checkpoint validation and handling hard links, a further
+edit intentionally broke the original assertion. The test failed, then
+the fixed edit passed in 11.37 s and another case ran in 2.03 s.
+
+The final checkpoint occupied about 763 MiB of incremental files and
+109 MiB of linked target files as reported by `du`, in addition to the
+vendor tree. Shared blocks can make the physical cost smaller. Measure
+your own edit loop before enabling this for many binaries or worktrees.
+
 ## Source edits on macOS
 
 Use the [macOS package tree option](../cargo-check.md#private-package-trees-on-macos)

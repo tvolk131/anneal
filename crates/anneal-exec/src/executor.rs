@@ -135,6 +135,8 @@ pub struct PhaseTimings {
     pub restore: Duration,
     /// Spawn the command and wait for it — the inner tool's own time.
     pub run: Duration,
+    /// State supplied to Cargo before this selected test ran.
+    pub test_compile: Option<&'static str>,
     /// Read declared outputs back into the CAS.
     pub capture: Duration,
     /// Save the snapshot (e.g. `target/`) into the CAS — only the snapshot owner.
@@ -832,6 +834,7 @@ impl LocalExecutor {
                 .any(|path| snapshots.has(&snapshot_slot_key(&owner.key, path))),
         });
         let fresh_inputs = Self::private_test(action)
+            || crate::test_compile::selected(action)
             || owner.is_some_and(|state| state.access == StateAccess::Mutate);
         let prepared = staging::prepare_at(
             &self.guard,
@@ -972,6 +975,28 @@ impl LocalExecutor {
         } else {
             (reuse, save_owner)
         };
+        let compile = (reuse == Reuse::IfAvailable
+            && self.warm_reuse
+            && !self.retain_sandboxes
+            && crate::test_compile::selected(action)
+            && crate::rustc_cache::is_eligible(action)
+            && self.rustc_wrapper().is_some()
+            && !action
+                .inputs()
+                .values()
+                .any(|i| i.path.starts_with("target") || i.writable))
+        .then(|| action.without_run_arguments("--no-run"));
+        let warm = compile
+            .as_ref()
+            .map(|c| self.guard.warm(&crate::test_compile::key(c)));
+        let txn = warm.as_ref().map(|w| w.lock());
+        let root = match &warm {
+            Some(w) => self
+                .store
+                .sandboxes_root()
+                .join(format!("test-{}", w.key())),
+            None => root,
+        };
         let private = Self::private_test(action);
         let save_owner = save_owner && !private;
         // Private tests never restore or save owner snapshots. As with
@@ -1002,7 +1027,19 @@ impl LocalExecutor {
         let t_restore = started.elapsed() - t_materialize;
 
         let run_start = Instant::now();
-        let cmd_out = self.run_prepared(action, &prepared, reuse)?;
+        let (cmd_out, test_compile) = if let (Some(compile), Some(txn)) = (&compile, &txn) {
+            let (output, status) = crate::test_compile::run(
+                &self.guard,
+                txn,
+                compile,
+                action,
+                &prepared.cwd,
+                |step| self.run_prepared(step, &prepared, reuse),
+            )?;
+            (output, Some(status))
+        } else {
+            (self.run_prepared(action, &prepared, reuse)?, None)
+        };
         let t_run = run_start.elapsed();
 
         let (exit_code, test_exit_code, failure_output) = if action.is_test() {
@@ -1069,6 +1106,7 @@ impl LocalExecutor {
                 run: t_run,
                 capture: t_capture,
                 save: t_save,
+                test_compile,
                 teardown: t_teardown,
                 total: started.elapsed(),
             });
@@ -1343,6 +1381,7 @@ impl LocalExecutor {
                 run: t_run,
                 capture: t_capture,
                 save: t_save,
+                test_compile: None,
                 teardown: Duration::ZERO,
                 total: started.elapsed(),
             });

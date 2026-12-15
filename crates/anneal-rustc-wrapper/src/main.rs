@@ -8,7 +8,7 @@
 //!
 //! ## Soundness & Fail-Open Rules
 //!
-//! - Any probe (`-vV`, `--print`), incremental (`CARGO_INCREMENTAL=1`), stdin,
+//! - Any probe (`-vV`, `--print`), incremental (`-C incremental=...`), stdin,
 //!   exotic `--emit`, untracked library search paths, or transport error fails open
 //!   to direct `rustc` execution.
 //! - Two-level keying (`K1` primary invocation + `--extern` content hashes →
@@ -461,7 +461,12 @@ fn parse_invocation(
     cwd: CwdAliases,
     normalize_cwd_paths: bool,
 ) -> Option<ParsedInvocation> {
-    if env::var("CARGO_INCREMENTAL").ok().as_deref() == Some("1") {
+    // In the selected-test profile Cargo still builds registry dependencies
+    // without incremental state. handle_codegen_arg rejects every invocation
+    // that actually has an incremental directory.
+    if env::var("CARGO_INCREMENTAL").ok().as_deref() == Some("1")
+        && env::var("ANNEAL_INCREMENTAL_TEST").ok().as_deref() != Some("1")
+    {
         return None;
     }
 

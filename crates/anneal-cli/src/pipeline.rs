@@ -172,6 +172,9 @@ fn print_phase_timings(timings: &[PhaseTimings], frontend: std::time::Duration) 
             "timing  {}  total {:.2?}  materialize {:.2?}  restore {:.2?}  run {:.2?}  capture {:.2?}  save {:.2?}  teardown {:.2?}",
             t.action, t.total, t.materialize, t.restore, t.run, t.capture, t.save, t.teardown
         );
+        if let Some(status) = t.test_compile {
+            println!("        Cargo test state: {status}");
+        }
     }
 }
 

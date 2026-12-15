@@ -29,8 +29,8 @@
 //!
 //! Only builds, checks and unit test compilation attach `cargo-target` in
 //! `ExecMode::Incremental`. Actions that run test code get fresh sandboxes.
-//! `CARGO_INCREMENTAL=0` keeps builds reproducible, a precondition for the §1.4
-//! correctness-neutral invariant.
+//! Only opted-in debug test selectors can use rustc incremental compilation.
+//! Build outputs and hermetic actions retain `CARGO_INCREMENTAL=0`.
 //!
 //! # Dependency acquisition: pre-vendored, or hash-pinned fetch (§FOD)
 //!
@@ -86,6 +86,7 @@ const FETCH_IGNORED_DIRS: &[&str] = &["target", ".git", ".anneal", ".cargo"];
 
 const SCHEMA: &[AttrSchema] = &[
     AttrSchema::optional("warm_tests", AttrType::Bool),
+    AttrSchema::optional("incremental_tests", AttrType::Bool),
     AttrSchema::optional("data", AttrType::LabelOrMap),
     AttrSchema::optional("git_sources", AttrType::Dict),
     AttrSchema::optional("proc_macro_inputs", AttrType::StringList),
@@ -189,6 +190,7 @@ impl Rule for CargoWorkspace {
             "RUSTFLAGS",
             "ANNEAL_CARGO_BUILD_EPOCH",
             "ANNEAL_TEST_VENDOR",
+            "ANNEAL_INCREMENTAL_TEST",
             "ANNEAL_MACRO_CONTEXT",
             "ANNEAL_VENDOR_MACRO_CONTEXT",
             "ANNEAL_VENDOR_MACRO_INPUTS",
@@ -343,14 +345,29 @@ impl Rule for CargoWorkspace {
         // Linux keeps a stable /work path across sandboxes. For opted-in
         // tests the executor treats this grant as a private seed only.
         let warm_tests = ctx.attrs().bool_opt("warm_tests")?.unwrap_or(false) && incremental;
-        let seed_tests = warm_tests && cfg!(target_os = "linux");
+        let incremental_test = incremental
+            && !release
+            && ctx.attrs().bool_opt("incremental_tests")?.unwrap_or(false)
+            && ctx
+                .requested_subtarget()
+                .is_some_and(|s| s.starts_with("test:"));
+        // Selected incremental tests own a separate compiler cache. Never
+        // import the build target or grant these tests access to its state.
+        let seed_tests = warm_tests && cfg!(target_os = "linux") && !incremental_test;
         let reuse_vendor = warm_tests && cfg!(target_os = "macos") && !vendor.is_empty();
         let test_action = |name, command| {
             workspace_action(name, command)
                 .mutate_state_opt(target_state.as_ref().filter(|_| seed_tests))
                 .map(|builder| {
-                    if reuse_vendor {
+                    let builder = if reuse_vendor {
                         builder.env("ANNEAL_TEST_VENDOR", "1")
+                    } else {
+                        builder
+                    };
+                    if incremental_test {
+                        builder
+                            .env("CARGO_INCREMENTAL", "1")
+                            .env("ANNEAL_INCREMENTAL_TEST", "1")
                     } else {
                         builder
                     }

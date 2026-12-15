@@ -18,6 +18,7 @@ pub(crate) fn host_platform() -> String {
 /// mode != Sealed                            ⇒ None   (uncacheable by fiat)
 /// NonCacheable                              ⇒ None   (ditto)
 /// FixedOutput                               ⇒ Promotable (pin-verified)
+/// incremental Cargo test                    ⇒ at most Local
 /// owns state (Mutate or Produce)            ⇒ at most Local
 /// network permitted (non-FOD)               ⇒ at most Local
 /// Deterministic ∧ Sealed ∧ Enforced         ⇒ Promotable
@@ -39,7 +40,11 @@ pub fn compute_tier(action: &Action, grade: EnforcementGrade) -> CacheTier {
                 .iter()
                 .any(|s| matches!(s.access, StateAccess::Mutate | StateAccess::Produce));
             let host_probed = action.toolchains().values().any(|t| t.is_host_probed());
-            if owns_state || action.allows_network() || host_probed {
+            if owns_state
+                || action.allows_network()
+                || host_probed
+                || crate::test_compile::selected(action)
+            {
                 CacheTier::Local
             } else if grade == EnforcementGrade::Enforced {
                 CacheTier::Promotable

@@ -143,8 +143,9 @@ Anneal's own target graph, the current workflow requires an explicit materialize
 Anneal can avoid native work through an exact action-cache hit. It also keeps selected native
 working state warm so a cache miss does not necessarily become a container-cold invocation.
 
-For Cargo, that means preserving managed `target/` state and Cargo fingerprint reuse. Anneal
-currently sets `CARGO_INCREMENTAL=0`, so it does not preserve rustc incremental code generation.
+For Cargo, that means preserving managed `target/` state and Cargo fingerprint reuse.
+Anneal defaults to `CARGO_INCREMENTAL=0`. Selected debug tests can opt into
+[rustc incremental compilation](cargo-check.md#incremental-compilation-for-selected-tests).
 For pnpm, managed installation state can be restored for declared script consumers.
 
 The honest performance contract is scenario-based:

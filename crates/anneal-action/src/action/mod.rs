@@ -466,6 +466,17 @@ impl Action {
         self.command.extend(args.iter().map(|s| (*s).to_owned()));
     }
 
+    /// Derive a compile-only command, dropping arguments for the child
+    /// program (e.g. libtest filters) after the first literal separator.
+    pub fn without_run_arguments(&self, flag: &str) -> Self {
+        let mut action = self.clone();
+        if let Some(index) = action.command.iter().position(|arg| arg == "--") {
+            action.command.truncate(index);
+        }
+        action.command.push(flag.to_owned());
+        action
+    }
+
     pub fn execution_mode(&self) -> ExecutionMode {
         self.execution_mode
     }

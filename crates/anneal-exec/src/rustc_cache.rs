@@ -211,7 +211,8 @@ pub fn is_eligible(action: &Action) -> bool {
         && action.oci_spec().is_none()
         && action.zip_extract_spec().is_none()
         && action.toolchains().contains_key("rust")
-        && action.env().get("CARGO_INCREMENTAL").map(String::as_str) == Some("0")
+        && (action.env().get("CARGO_INCREMENTAL").map(String::as_str) == Some("0")
+            || crate::test_compile::selected(action))
 }
 
 /// Locate the `anneal-rustc-wrapper` binary on disk.
@@ -246,7 +247,13 @@ pub fn resolve_wrapper_binary() -> Option<PathBuf> {
 
 fn macro_context(action: &Action, guest_cwd: &Path, include: impl Fn(&Path) -> bool) -> String {
     let mut context = DigestHasher::new();
-    if action.has_interleaved_mutation() && action.env().contains_key("ANNEAL_CARGO_BUILD_EPOCH") {
+    if crate::test_compile::selected(action) {
+        // Both Cargo invocations and all case filters share the same compiler
+        // inputs. Keep full macro invalidation on each source edit.
+        context.update(anneal_action::tool_input_digest(action, |_| true).as_bytes());
+    } else if action.has_interleaved_mutation()
+        && action.env().contains_key("ANNEAL_CARGO_BUILD_EPOCH")
+    {
         context.update(b"anneal-cargo-inputs-v1\0");
         context.update(crate::executor::warm_dir_key(action).as_bytes());
         context.update(anneal_action::tool_input_digest(action, include).as_bytes());

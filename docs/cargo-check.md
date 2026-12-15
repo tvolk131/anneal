@@ -31,7 +31,7 @@ leaves the brackets intact.
 | `anneal test '//:rust[test:bin:api-server:serve]'` | Unit tests in the `serve` binary (`--bin serve`) |
 | `anneal test '//:rust[test:integration:api-server:health]'` | The `health` integration test, usually `tests/health.rs` (`--test health`) |
 
-Each selector runs one `cargo test --package api-server` invocation with the
+By default each selector runs one `cargo test --package api-server` invocation with the
 corresponding flag. Cargo builds the dependencies and any binaries the selected
 test needs. Compilation and execution happen in the same sandbox, so tests can
 use `CARGO_BIN_EXE_*`, `CARGO_MANIFEST_DIR` and workspace fixtures. A typo in the
@@ -88,6 +88,50 @@ front-end time. For an executed test, `materialize` includes preparing
 dependencies, `run` includes compilation and the test itself, and `teardown`
 includes removing the sandbox. Actions may overlap. The normal JSON report
 and `--write-timings` sharding format stay unchanged.
+
+## Incremental compilation for selected tests
+
+For a large Rust crate where you repeatedly edit and run one test binary, try
+
+```python
+cargo_workspace(name = "rust", incremental_tests = True, warm_tests = True)
+```
+
+Only `incremental_tests` is required. It applies to selected unit, binary and
+integration tests in debug, incremental mode. Use matching `anneal` and
+`anneal-rustc-wrapper` binaries. Ordinary builds, checks, whole-suite runs,
+release profiles and hermetic actions keep their existing settings.
+
+On a miss Anneal creates a fresh sandbox at a stable path. It sets
+`CARGO_INCREMENTAL=1` and compiles with `cargo test --no-run`. Before running
+tests it moves rustc's incremental directory into private warm storage,
+separating any hard-linked objects. Cargo then runs the selected test in the
+same sandbox. Paths embedded by Cargo stay valid. Test writes never enter the
+checkpoint. Failed compilation leaves no reusable checkpoint. A failed test
+can still reuse a successful compilation on retry.
+
+Use `anneal test -v` to see which state was available on an executed test.
+
+| Cargo test state | What Anneal supplied |
+| --- | --- |
+| `cold` | No previous compilation. An edit to a manifest, lockfile, build script, non-Rust fixture, toolchain or configuration starts here. |
+| `incremental` | Rustc's query and code generation cache. Cargo starts with fresh fingerprints and relinks changed code. |
+| `linked` | A private copy of the compiled target after an exact match on all compiler inputs. Cargo still checks freshness and runs the requested case. |
+| `checkpoint skipped` | Anneal could not store the compiler state. The test still runs. |
+
+Case switching benefits most on clone-capable filesystems. When running
+`--case` there, Anneal also saves a private copy of the linked target.
+Changing even one source file rules out reuse of that linked copy. With
+`warm_tests`, macOS can reuse the vendor tree independently. On Linux the
+selected compiler checkpoint takes precedence over importing a build target.
+
+This is a local development option. Each selected binary can keep one
+potentially large checkpoint per checkout, subject to [warm cleanup](retention.md).
+Validation relies on reliable local file identities and change timestamps.
+Incremental outputs can differ byte-for-byte from clean compilations. The
+checkpoint stays local and Anneal caps the test verdict at the local cache
+tier. Use hermetic tests for clean verification. See the
+[measurements](benchmarks/test-seed.md#incremental-compilation-and-case-switching).
 
 ## Opting into reuse for tests
 

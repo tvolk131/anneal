@@ -128,6 +128,9 @@ Each checkout keeps its own writable Cargo target. Use `anneal test -v` to
 see where time goes after an edit. [With `warm_tests = True`](docs/cargo-check.md#opting-into-reuse-for-tests),
 macOS tests can reuse a private read-only package tree and Linux tests can
 start from private copies of a matching Cargo target.
+For repeated edits to a selected Rust test binary, try
+[`incremental_tests = True`](docs/cargo-check.md#incremental-compilation-for-selected-tests).
+It keeps rustc work between edits and can skip relinking when switching cases.
 The optional
 [`vendor_proc_macro_inputs` declaration](docs/sandboxing.md#procedural-macro-inputs)
 can reduce recompilation after edits if you know which workspace files macros
