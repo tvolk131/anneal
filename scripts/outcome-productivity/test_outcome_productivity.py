@@ -188,7 +188,10 @@ class ToolWrapperTests(unittest.TestCase):
         script.parent.mkdir()
         script.write_text(f"#!/bin/sh\n{sys.executable} -I {HERE / 'toolwrap.py'} echo {self.state} {self.ws} /bin/echo hi\n")
         subprocess.run(["bash", "tools/x.sh"], cwd=self.ws, capture_output=True)
-        self.wrap("echo", "/bin/echo", "direct")
+        # Run through an agent-style shell line, where the ancestry search stops. CI runs
+        # this suite from its own .sh file, which would otherwise count as the script.
+        subprocess.run(["bash", "-c", f"{sys.executable} -I {HERE / 'toolwrap.py'} echo {self.state} {self.ws} "
+                                      "/bin/echo direct; exit $?"], cwd=self.ws, capture_output=True)
         recs = common.read_jsonl(self.state / "tools.jsonl")
         self.assertEqual([r["script_parent"] for r in recs], [True, False])
         self.assertTrue(op._agent_level(recs[1]))

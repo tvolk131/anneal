@@ -107,7 +107,7 @@ jobs:
             python3 -B scripts/outcomes/materialize.py --files 32 --anneal target/debug/anneal --out "$RUNNER_TEMP/anneal-results/materialize.json"
             python3 -B scripts/virtualization-cargo/probe.py
             python3 -B scripts/confidence-selection/run.py --anneal target/debug/anneal --random 5 --seed 6201 --scratch "$RUNNER_TEMP/selection" --jsonl "$RUNNER_TEMP/anneal-results/selection.jsonl"
-            cargo test --locked --workspace
+            cargo test --locked --workspace --no-fail-fast
             python3 -B scripts/differential/runner.py --mode ci --anneal target/debug/anneal --seeds 3 --steps 14 --ci-coverage --max-temp-mb 128
             python3 -B scripts/corpus/corpus.py run --profile ci --anneal target/debug/anneal
             python3 -B scripts/next-history/run.py --anneal target/debug/anneal
@@ -198,7 +198,7 @@ jobs:
             ANNEAL=/target/debug/anneal CONFIDENCE_PACKAGES_WORK=/results/packages scripts/confidence-packages/run.sh
             python3 -B scripts/outcomes/measure.py --anneal /target/debug/anneal --out /results/workflow.json
             python3 -B scripts/outcomes/materialize.py --files 32 --anneal /target/debug/anneal --out /results/materialize.json
-            cargo test --locked --workspace
+            cargo test --locked --workspace --no-fail-fast
             python3 -B scripts/next-history/run.py --anneal /target/debug/anneal
             python3 scripts/bench-ci.py --anneal /target/debug/anneal
             python3 -B scripts/bench-remote/bench_remote.py --anneal /target/debug/anneal --profile smoke --validation require

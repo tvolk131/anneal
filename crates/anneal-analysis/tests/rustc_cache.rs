@@ -378,9 +378,16 @@ fn crates_io_graph_matches_clean_builds_across_edits_revert_and_snapshot_restore
             exec.rustc_cache_stats(),
             exec.take_timings()
         );
+        // Any input change recompiles this package's build script, library
+        // and binary. Nothing vendored may join them.
+        let after = exec.rustc_cache_stats();
         assert!(
-            exec.rustc_cache_stats().skipped - before.skipped <= 2,
-            "an unrelated edit rebuilt vendored macro consumers"
+            after.skipped - before.skipped <= 3,
+            "an unrelated edit rebuilt vendored macro consumers: {before:?} -> {after:?}"
+        );
+        assert_eq!(
+            after.misses, before.misses,
+            "an edit rebuilt vendored crates"
         );
         states.push((action, result.outputs));
     }

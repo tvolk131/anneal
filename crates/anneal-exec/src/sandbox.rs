@@ -1416,8 +1416,11 @@ mod tests {
             # The merged root looks like the lower root.
             test "$(stat -c %a tree)" = 750
             # Writes go to a host directory (disk), not bubblewrap's tmpfs.
-            line=$(grep " $PWD/tree " /proc/self/mountinfo)
-            case "$line" in *" - overlay "*upperdir=/oldroot/*) ;; *) echo "$line"; exit 5;; esac
+            # An overlay reports its upper's filesystem size. Mount options
+            # name the upper differently across bubblewrap versions.
+            grep -q " $PWD/tree .* - overlay " /proc/self/mountinfo || exit 5
+            test "$(stat -f -c %b:%S tree)" = "$(stat -f -c %b:%S .)" || exit 6
+            test "$(stat -f -c %b:%S tree)" != "$(stat -f -c %b:%S /)" || exit 7
             dd if=/dev/zero of=tree/big bs=1048576 count=8 2>/dev/null
             # Cleanup must survive directories the guest locked.
             mkdir -p tree/locked/deep; echo x > tree/locked/deep/f

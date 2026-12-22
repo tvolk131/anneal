@@ -47,7 +47,7 @@ mv seed/sub/input seed/added
 test "$(cat seed/added)" = changed
 if grep -q ' /work/seed .* - overlay ' /proc/self/mountinfo; then
     # A host directory upper (disk), never bubblewrap's unbounded tmpfs.
-    grep ' /work/seed ' /proc/self/mountinfo | grep -q 'upperdir=/oldroot/' || exit 7
+    test "$(stat -f -c %b:%S seed)" = "$(stat -f -c %b:%S .)" || exit 7
     printf overlay >out
 else
     printf private >out

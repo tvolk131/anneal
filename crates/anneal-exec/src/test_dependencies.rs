@@ -745,6 +745,9 @@ mod tests {
         let cwd = root.join("work/target");
         fs::create_dir_all(cwd.parent().unwrap()).unwrap();
         warm::copy_private(&slot, &cwd).unwrap();
+        // Linux stamps ctimes from a coarse clock. A file sharing the epoch's
+        // tick counts as touched, which costs a copy but is never stale.
+        std::thread::sleep(Duration::from_millis(20));
         let epoch = clock(&cwd).unwrap().ctime;
         std::thread::sleep(Duration::from_millis(20));
         let restored = RestoredTarget { epoch };
