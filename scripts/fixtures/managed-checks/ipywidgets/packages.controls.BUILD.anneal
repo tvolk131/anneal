@@ -1,0 +1,57 @@
+load("//tools/anneal:macros.bzl", "generated_version_file", "ts_package_targets")
+
+generated_version_file(
+    name = "generated_version",
+    pkg = "packages/controls",
+    kind = "controls_ts",
+    out = "version.ts",
+)
+
+ts_package_targets(
+    name = "controls",
+    pkg = "packages/controls",
+    npm_key = "controls",
+    srcs = [
+        "src/index.ts",
+        "src/lumino/accordion.ts",
+        "src/lumino/currentselection.ts",
+        "src/lumino/tabpanel.ts",
+        "src/utils.ts",
+        "src/widget_audio.ts",
+        "src/widget_bool.ts",
+        "src/widget_box.ts",
+        "src/widget_button.ts",
+        "src/widget_color.ts",
+        "src/widget_controller.ts",
+        "src/widget_core.ts",
+        "src/widget_date.ts",
+        "src/widget_datetime.ts",
+        "src/widget_description.ts",
+        "src/widget_float.ts",
+        "src/widget_image.ts",
+        "src/widget_int.ts",
+        "src/widget_link.ts",
+        "src/widget_selection.ts",
+        "src/widget_selectioncontainer.ts",
+        "src/widget_string.ts",
+        "src/widget_tagsinput.ts",
+        "src/widget_time.ts",
+        "src/widget_upload.ts",
+        "src/widget_video.ts",
+    ],
+    generated_deps = {
+        "//packages/controls:generated_version": "src/version.ts",
+    },
+    extra_srcs = [
+        "css/labvariables.css",
+        "css/lumino.css",
+        "css/materialcolors.css",
+        "css/nouislider-custom.css",
+        "css/nouislider.less",
+        "css/widgets-base.css",
+        "css/widgets.css",
+    ],
+    deps = [
+        "//packages/base:meta",
+    ],
+)

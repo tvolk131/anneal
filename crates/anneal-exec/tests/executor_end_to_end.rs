@@ -318,10 +318,110 @@ fn missing_tree_record_is_rebuilt_even_when_claims_are_unavailable() {
     let first = exec.execute(&action).unwrap();
     assert!(first.success() && !first.cache_hit);
     let mut partial = exec.store().actions().lookup(&key).unwrap().unwrap();
+    // Simulate a torn entry without publishing a second conflicting result.
+    assert!(exec.store().actions().remove_entry(&key).unwrap());
     partial.outputs.clear();
     exec.store().actions().insert(&key, &partial).unwrap();
     let repair = exec.execute(&action).unwrap();
     assert!(repair.success() && !repair.cache_hit);
     assert_eq!(repair.outputs, first.outputs);
     assert!(exec.execute(&action).unwrap().cache_hit);
+}
+
+fn corrupt_regular_blob(exec: &LocalExecutor, digest: Digest) {
+    use std::os::unix::fs::PermissionsExt;
+    let hex = digest.to_hex();
+    let path = exec
+        .store()
+        .store_root()
+        .join("objects")
+        .join(&hex[..2])
+        .join(&hex[2..]);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[0] ^= 1;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn large_duplicate_outputs_repair_on_the_next_lookup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let exec = LocalExecutor::new(tmp.path()).unwrap();
+    let data = vec![b'a'; 2 * 1024 * 1024];
+    let input = exec.cas().put(&data).unwrap();
+    let action = support::shell_action("duplicates", "tr a-z A-Z < src > a && cp a b")
+        .source_input("src", "src", input)
+        .output("first", "a")
+        .output_executable("second", "b")
+        .build();
+    let first = exec.execute(&action).unwrap();
+    assert!(first.success(), "{:?}", first.failure_output);
+    let digest = Digest::of(&data.to_ascii_uppercase());
+    assert_eq!(first.outputs["first"], digest);
+    assert_eq!(first.outputs["second"], digest);
+    assert!(exec.execute(&action).unwrap().cache_hit);
+    corrupt_regular_blob(&exec, digest);
+    let repaired = exec.execute(&action).unwrap();
+    assert!(repaired.success() && !repaired.cache_hit);
+    assert_eq!(repaired.outputs, first.outputs);
+    exec.cas().verify_blob(&digest).unwrap();
+    assert!(exec.execute(&action).unwrap().cache_hit);
+}
+
+#[test]
+fn equal_file_and_tree_addresses_still_require_the_child() {
+    let tmp = tempfile::tempdir().unwrap();
+    let exec = LocalExecutor::new(tmp.path()).unwrap();
+    let tree = tempfile::tempdir().unwrap();
+    std::fs::write(tree.path().join("child"), b"data").unwrap();
+    let manifest = anneal_snapshot::tree::capture(exec.cas(), tree.path()).unwrap();
+    let action = support::shell_action(
+        "manifest",
+        "cp src file && mkdir dir && printf data > dir/child",
+    )
+    .source_input("src", "src", manifest)
+    .output("a", "file")
+    .output_tree("b", "dir")
+    .build();
+    let first = exec.execute(&action).unwrap();
+    assert_eq!(first.outputs["a"], first.outputs["b"]);
+    assert!(exec.execute(&action).unwrap().cache_hit);
+    corrupt_regular_blob(&exec, Digest::of(b"data"));
+    let repaired = exec.execute(&action).unwrap();
+    assert!(repaired.success() && !repaired.cache_hit);
+    assert_eq!(repaired.outputs, first.outputs);
+}
+
+#[test]
+fn strict_cold_staging_rejects_corrupt_inputs_before_execution() {
+    use anneal_action::InputSource;
+    let tmp = tempfile::tempdir().unwrap();
+    let exec = LocalExecutor::new(tmp.path()).unwrap().recheck_cache(true);
+    let tree = tempfile::tempdir().unwrap();
+    std::fs::write(tree.path().join("child"), b"data").unwrap();
+    let manifest = anneal_snapshot::tree::capture(exec.cas(), tree.path()).unwrap();
+    let input = exec.cas().put(b"original").unwrap();
+    // The command ignores the inputs. Staging itself must catch bad bytes.
+    let action = support::shell_action("staging", "printf clean > out")
+        .source_input("src", "src", input)
+        .data_tree_input("tree", "dir", InputSource::Blob(manifest))
+        .output("result", "out")
+        .build();
+    assert!(exec.execute(&action).unwrap().success());
+    for bytes in [b"original".as_slice(), b"data"] {
+        corrupt_regular_blob(&exec, Digest::of(bytes));
+        let err = exec.execute(&action).unwrap_err();
+        assert!(
+            matches!(err, anneal_exec::ExecError::Io(ref e) if anneal_cas::is_corruption(e)),
+            "{err}"
+        );
+        exec.cas().put(bytes).unwrap();
+    }
+    assert!(exec.execute(&action).unwrap().success());
+    assert!(exec
+        .store()
+        .actions()
+        .list_quarantined()
+        .unwrap()
+        .is_empty());
 }

@@ -7,6 +7,9 @@
 //! cacheable action to die inside) and need no language toolchain beyond the
 //! base runtime.
 
+mod common;
+use common::package_workspace as workspace;
+
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -23,14 +26,6 @@ fn anneal(root: &Path, args: &[&str], crash_after: Option<&str>) -> Output {
         cmd.env("ANNEAL_CRASH_AFTER", label);
     }
     cmd.output().expect("run anneal")
-}
-
-fn workspace(build: &str) -> tempfile::TempDir {
-    let tmp = tempfile::tempdir().unwrap();
-    let pkg = tmp.path().join("pkg");
-    std::fs::create_dir_all(&pkg).unwrap();
-    std::fs::write(pkg.join("BUILD"), build).unwrap();
-    tmp
 }
 
 const DETERMINISTIC_GENRULE: &str = "genrule(\n\

@@ -1,0 +1,22 @@
+# Toolchains are supplied via `ANNEAL_TOOLCHAIN_MANIFEST` built by
+# `wasm-toolchains.nix` (extending the repository's Nix dev shell manifest
+# with pinned `lld` / `wasm-ld` and `wasm-bindgen-cli`).
+[toolchains]
+
+[[materialize]]
+target = "//web:bundle"
+
+[[verify.required]]
+target = "//rust:core"
+kind = "test"
+when = ["//rust:wasm"]
+
+[[verify.required]]
+target = "//web:typecheck"
+kind = "check"
+when = ["//rust:wasm"]
+
+[[verify.required]]
+target = "//web:runtime_test"
+kind = "test"
+when = ["//rust:wasm"]

@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FIXTURE relay 1.x config (relay.toml)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["listen"],
+  "properties": {
+    "listen": {"type": "string"},
+    "log_level": {"enum": ["debug", "info", "warn", "error"]},
+    "upstream": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url"],
+      "properties": {
+        "url": {"type": "string"},
+        "timeout_ms": {"type": "integer", "minimum": 1},
+        "retries": {"type": "integer", "minimum": 0, "maximum": 10}
+      }
+    },
+    "tls": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cert": {"type": "string"},
+        "key": {"type": "string"}
+      }
+    }
+  }
+}

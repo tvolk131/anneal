@@ -1,0 +1,12 @@
+{
+  "name": "standard-contracts-openapi-tools",
+  "private": true,
+  "description": "Locked Node tools shared by every TypeScript target in this example.",
+  "scripts": {
+    "check": "tsc --version && openapi-typescript --version"
+  },
+  "devDependencies": {
+    "openapi-typescript": "7.13.0",
+    "typescript": "5.9.3"
+  }
+}

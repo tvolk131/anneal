@@ -1,0 +1,27 @@
+diff --git a/.gitignore b/.gitignore
+index 881633e..a362dae 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -20,3 +20,5 @@ ripgrep*_source.tar.bz2
+ # Cargo timings
+ cargo-timing-*.html
+ cargo-timing.html
++
++.anneal/
+diff --git a/BUILD.anneal b/BUILD.anneal
+new file mode 100644
+index 0000000..7af77ea
+--- /dev/null
++++ b/BUILD.anneal
+@@ -0,0 +1,4 @@
++cargo_workspace(
++    name = "ripgrep",
++    exclude = ["crates/globset/benches"],
++)
+diff --git a/anneal.toml b/anneal.toml
+new file mode 100644
+index 0000000..c9b9191
+--- /dev/null
++++ b/anneal.toml
+@@ -0,0 +1 @@
++# Anneal workspace configuration for BurntSushi/ripgrep 14.1.1.

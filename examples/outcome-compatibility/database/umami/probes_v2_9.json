@@ -1,0 +1,23 @@
+{"probes": [
+  {"name": "pageviews by website",
+   "sql": "SELECT count(*) AS pageviews, count(DISTINCT session_id) AS visitors FROM website_event WHERE website_id = $1 AND event_type = 1",
+   "params": ["b0000000-0000-4000-8000-000000000001"]},
+  {"name": "sessions by country",
+   "sql": "SELECT country, count(*) AS n FROM session WHERE website_id = $1 GROUP BY country ORDER BY country",
+   "params": ["b0000000-0000-4000-8000-000000000001"]},
+  {"name": "websites of user",
+   "sql": "SELECT website_id, name, domain, share_id FROM website WHERE user_id = $1 AND deleted_at IS NULL ORDER BY name",
+   "params": ["a0000000-0000-4000-8000-000000000001"]},
+  {"name": "team websites",
+   "sql": "SELECT w.name FROM team_website tw JOIN website w ON w.website_id = tw.website_id WHERE tw.team_id = $1 ORDER BY w.name",
+   "params": ["90000000-0000-4000-8000-000000000001"]},
+  {"name": "event data keys",
+   "sql": "SELECT event_key, count(*) AS n FROM event_data WHERE website_id = $1 GROUP BY event_key ORDER BY event_key",
+   "params": ["b0000000-0000-4000-8000-000000000002"]},
+  {"name": "session data",
+   "sql": "SELECT session_key, string_value FROM session_data WHERE session_id = $1 AND deleted_at IS NULL ORDER BY session_key",
+   "params": ["c0000000-0000-4000-8000-000000000003"]},
+  {"name": "record pageview",
+   "sql": "INSERT INTO website_event (event_id, website_id, session_id, url_path, page_title, event_type) VALUES ($1, $2, $3, '/pricing', 'Pricing', 1) RETURNING url_path, event_type",
+   "params": ["d0000000-0000-4000-8000-0000000000ff", "b0000000-0000-4000-8000-000000000002", "c0000000-0000-4000-8000-000000000003"]}
+]}

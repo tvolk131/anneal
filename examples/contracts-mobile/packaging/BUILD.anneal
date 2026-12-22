@@ -1,0 +1,50 @@
+tar_pkg(
+    name = "ios_bindings_bundle",
+    deps = {
+        "//bindings:swift": "WalletMobileKit/generated",
+        "//ios:sources": "WalletMobileKit",
+    },
+    prefix = "wallet-ios-bindings",
+    compression = "gzip",
+)
+
+tar_pkg(
+    name = "android_bindings_bundle",
+    deps = {
+        "//bindings:kotlin": "wallet-android/generated",
+        "//android:sources": "wallet-android",
+    },
+    prefix = "wallet-android-bindings",
+    compression = "gzip",
+)
+
+genrule(
+    name = "host_xcframework_staging",
+    srcs = ["HostXCFrameworkInfo.plist"],
+    deps = {
+        "//core:core[lib:wallet-core]": "core_lib",
+        "//bindings:swift": "swift",
+    },
+    out_dirs = ["WalletCoreHost.xcframework-staging"],
+    cmd = """set -eu
+ROOT="WalletCoreHost.xcframework-staging"
+mkdir -p "$ROOT/host-native/Headers" "$ROOT/host-native/lib" "$ROOT/swift"
+cp HostXCFrameworkInfo.plist "$ROOT/Info.plist"
+cp swift/wallet_coreFFI.h "$ROOT/host-native/Headers/wallet_coreFFI.h"
+cp swift/wallet_coreFFI.modulemap "$ROOT/host-native/Headers/module.modulemap"
+cp swift/wallet_core.swift "$ROOT/swift/wallet_core.swift"
+LIB=""
+for candidate in core_lib/libwallet_core.dylib core_lib/libwallet_core.so; do
+    if [ -f "$candidate" ]; then
+        LIB="$candidate"
+        break
+    fi
+done
+if [ -z "$LIB" ]; then
+    echo "missing libwallet_core cdylib" >&2
+    exit 1
+fi
+cp "$LIB" "$ROOT/host-native/lib/$(basename "$LIB")"
+""",
+    deterministic = True,
+)

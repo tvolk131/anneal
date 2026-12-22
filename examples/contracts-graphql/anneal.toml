@@ -1,0 +1,17 @@
+# Editors and the native parity check read the generated clients from the
+# checkout. Both directories are ignored by Git and written by `anneal setup`.
+[[materialize]]
+target = "//web:app"
+
+[[materialize]]
+target = "//admin:app"
+
+[[verify.required]]
+target = "//web:app"
+kind = "test"
+when = ["//schema:contract"]
+
+[[verify.required]]
+target = "//admin:app"
+kind = "test"
+when = ["//schema:contract"]

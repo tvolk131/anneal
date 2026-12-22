@@ -1,0 +1,17 @@
+{
+  "event_id": "6f1c1a52-6c3e-4d43-9d43-0c0b0e5b2f11",
+  "occurred_at": "2026-03-01T10:00:00Z",
+  "source": "checkout",
+  "order": {
+    "id": "ord-1001",
+    "amount_cents": 4599,
+    "currency": "EUR",
+    "lines": [
+      {
+        "sku": "desk-oak",
+        "quantity": 1
+      }
+    ],
+    "coupon": null
+  }
+}

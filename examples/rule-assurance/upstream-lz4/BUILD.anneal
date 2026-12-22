@@ -1,0 +1,135 @@
+# Real upstream digest-pinned Rule Assurance integration: lz4/lz4 v1.10.0.
+#
+# Reuses the exact pinned commit SHA and archive SHA-256 from
+# `scripts/fixtures/corpus/sources/BUILD.anneal` to validate real C compilation,
+# custom `.bzl` manifest generation, and stock `tar_pkg` / `oci_image` packaging
+# through the exact same public `anneal reproducibility check` framework.
+
+load(
+    "//rules:lz4_release.bzl",
+    "lz4_cli_binary",
+    "lz4_compressed_asset",
+    "lz4_release_manifest",
+)
+
+UPSTREAM_REPO = "lz4/lz4"
+UPSTREAM_REV = "ebb370ca83af193212df4dcbadcc5d87bc0de2f0"
+
+# Digest-pinned upstream source (same pin as scripts/fixtures/corpus/sources/BUILD.anneal).
+github_repository(
+    name = "lz4_upstream",
+    repo = "lz4/lz4",
+    rev = "ebb370ca83af193212df4dcbadcc5d87bc0de2f0",
+    sha256 = "eb1a93e934d4fd29df6e2061ba0bf447568561764d758f4a5662c0e29370ffa9",
+)
+
+# 1. Real upstream C compilation via `.bzl` macro -> genrule (expected: match)
+lz4_cli_binary(
+    name = "lz4_cli",
+    src_tree = "//:lz4_upstream",
+    out = "lz4",
+)
+
+# 2. Upstream artifact transformation using compiled lz4 CLI (expected: match)
+lz4_compressed_asset(
+    name = "lz4_readme_compressed",
+    cli = "//:lz4_cli",
+    src_tree = "//:lz4_upstream",
+    src_rel = "README.md",
+    out = "README.md.lz4",
+)
+
+# 3. Deterministic custom `.bzl` release manifest over upstream outputs (expected: match)
+lz4_release_manifest(
+    name = "lz4_release_manifest",
+    cli = "//:lz4_cli",
+    compressed = "//:lz4_readme_compressed",
+    src_tree = "//:lz4_upstream",
+    release_name = "lz4-1.10.0",
+    upstream_repo = UPSTREAM_REPO,
+    upstream_rev = UPSTREAM_REV,
+    out = "lz4_release_manifest.json",
+    flawed = False,
+)
+
+# 4. Stock `tar_pkg` packaging real upstream binary + compressed asset + custom manifest (expected: match)
+tar_pkg(
+    name = "lz4_release_tar",
+    deps = {
+        "//:lz4_cli": "bin/lz4",
+        "//:lz4_readme_compressed": "share/README.md.lz4",
+        "//:lz4_release_manifest": "manifest.json",
+    },
+    prefix = "lz4-1.10.0",
+    compression = "gzip",
+)
+
+# 5. Stock `oci_image` packaging real upstream binary + compressed asset + custom manifest (expected: match)
+oci_image(
+    name = "lz4_release_oci",
+    deps = {
+        "//:lz4_cli": "usr/local/bin/lz4",
+        "//:lz4_readme_compressed": "usr/local/share/lz4/README.md.lz4",
+        "//:lz4_release_manifest": "usr/local/share/lz4/manifest.json",
+    },
+    entrypoint = ["/usr/local/bin/lz4"],
+    labels = {
+        "org.opencontainers.image.title": "lz4",
+        "org.opencontainers.image.version": "1.10.0",
+        "org.opencontainers.image.revision": UPSTREAM_REV,
+    },
+    tag = "lz4-assurance:1.10.0",
+)
+
+# 6. Deliberately flawed upstream manifest variant (expected: divergent)
+lz4_release_manifest(
+    name = "lz4_release_manifest_flawed",
+    cli = "//:lz4_cli",
+    compressed = "//:lz4_readme_compressed",
+    src_tree = "//:lz4_upstream",
+    release_name = "lz4-1.10.0",
+    upstream_repo = UPSTREAM_REPO,
+    upstream_rev = UPSTREAM_REV,
+    out = "lz4_release_manifest_flawed.json",
+    flawed = True,
+)
+
+# 7. End-to-end verification test (round-trips README.md via compiled lz4 + inspects packages)
+command_test(
+    name = "verify_lz4_bundle",
+    deps = {
+        "//:lz4_upstream": "upstream",
+        "//:lz4_cli": "bin/lz4",
+        "//:lz4_readme_compressed": "README.md.lz4",
+        "//:lz4_release_manifest": "manifest.json",
+        "//:lz4_release_tar": "lz4_release_tar.tar.gz",
+        "//:lz4_release_oci": "lz4_release_oci.oci.tar",
+    },
+    toolchains = ["posix-runtime", "python"],
+    cmd = """set -eu
+cp bin/lz4 "$TMPDIR/lz4" && chmod 755 "$TMPDIR/lz4"
+python3 -I - << 'PYEOF'
+import json, os, subprocess, tarfile
+from pathlib import Path
+
+lz4 = str(Path(os.environ["TMPDIR"]) / "lz4")
+dec = subprocess.run([lz4, "-d", "-q", "-c", "README.md.lz4"], capture_output=True, check=True)
+assert dec.stdout == Path("upstream/README.md").read_bytes(), "decompressed README mismatch"
+
+manifest = json.loads(Path("manifest.json").read_text(encoding="utf-8"))
+assert manifest["upstream"]["repo"] == "lz4/lz4"
+assert manifest["upstream"]["rev"] == "ebb370ca83af193212df4dcbadcc5d87bc0de2f0"
+assert manifest["file_count"] == 3
+
+with tarfile.open("lz4_release_tar.tar.gz", "r:gz") as tf:
+    names = {m.name for m in tf.getmembers() if m.isfile()}
+    assert {"lz4-1.10.0/bin/lz4", "lz4-1.10.0/share/README.md.lz4", "lz4-1.10.0/manifest.json"} <= names, names
+
+with tarfile.open("lz4_release_oci.oci.tar", "r:") as tf:
+    names = set(tf.getnames())
+    assert {"oci-layout", "index.json", "manifest.json"} <= names, names
+
+print("ok: upstream lz4 CLI round-trip, custom manifest, tar_pkg, and oci_image verified")
+PYEOF
+""",
+)

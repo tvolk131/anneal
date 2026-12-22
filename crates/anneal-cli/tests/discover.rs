@@ -1,42 +1,21 @@
 //! End-to-end CLI regression tests for read-only phase 4 discovery commands:
 //! `describe`, `owners`, `deps`, `rdeps`, and `tests-for`.
 
+mod common;
+use common::{offline_anneal as anneal, strings};
+
+use common::write_file;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
 
 use serde_json::Value;
 
-fn anneal(root: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_anneal"))
-        .env("ANNEAL_STORE_DIR", "local")
-        .env_remove("ANNEAL_REMOTE_CACHE")
-        .arg("--workspace-root")
-        .arg(root)
-        .args(args)
-        .output()
-        .expect("run anneal")
-}
-
 fn ok(root: &Path, args: &[&str]) -> String {
-    let out = anneal(root, args);
-    assert!(
-        out.status.success(),
-        "{args:?} failed (code {:?}):\nstdout:\n{}\nstderr:\n{}",
-        out.status.code(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
-    String::from_utf8(out.stdout).unwrap()
+    common::success(anneal(root, args), args)
 }
 
 fn ok_json(root: &Path, args: &[&str]) -> Value {
-    let raw = ok(root, args);
-    let val: Value =
-        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("invalid JSON ({e}):\n{raw}"));
-    assert_eq!(val["version"], 1, "{val}");
-    assert_eq!(val["ok"], true, "{val}");
-    val
+    common::success_report(&ok(root, args))
 }
 
 fn err_json(root: &Path, args: &[&str]) -> Value {
@@ -57,22 +36,6 @@ fn err_json(root: &Path, args: &[&str]) -> Value {
     val
 }
 
-fn write_file(root: &Path, rel: &str, contents: &str) {
-    let path = root.join(rel);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, contents).unwrap();
-}
-
-fn strings(val: &Value) -> Vec<String> {
-    val.as_array()
-        .expect("expected JSON array")
-        .iter()
-        .map(|v| v.as_str().expect("expected JSON string").to_owned())
-        .collect()
-}
-
 fn polyglot_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../examples/polyglot")
@@ -82,22 +45,18 @@ fn polyglot_root() -> PathBuf {
 
 #[test]
 fn describe_reports_targets_kinds_supports_deps_commands_routes_and_aliases() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    write_file(
-        root,
-        "src/BUILD",
-        "filegroup(name = \"raw\", srcs = [\"a.txt\"])\n",
-    );
-    write_file(
-        root,
-        "gen/BUILD",
-        "genrule(name = \"schema\", outs = [\"schema.json\"], cmd = \"true\")\n",
-    );
-    write_file(
-        root,
-        "app/BUILD",
-        r#"
+    let tmp = common::workspace(&[
+        (
+            "src/BUILD",
+            "filegroup(name = \"raw\", srcs = [\"a.txt\"])\n",
+        ),
+        (
+            "gen/BUILD",
+            "genrule(name = \"schema\", outs = [\"schema.json\"], cmd = \"true\")\n",
+        ),
+        (
+            "app/BUILD",
+            r#"
 cargo_workspace(
     name = "api",
     data = {
@@ -108,7 +67,9 @@ cargo_workspace(
 alias(name = "api_alias", actual = "//app:api")
 command_test(name = "smoke", deps = ["//app:api"], cmd = "true")
 "#,
-    );
+        ),
+    ]);
+    let root = tmp.path();
 
     let all = ok_json(root, &["describe", "--json"]);
     assert_eq!(all["command"], "describe");
@@ -190,28 +151,19 @@ command_test(name = "smoke", deps = ["//app:api"], cmd = "true")
 
 #[test]
 fn deps_and_rdeps_are_direct_only_with_canonical_labels() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = common::workspace(&[
+        ("base/BUILD", "genrule(name = \"base\", outs = [\"b.txt\"], cmd = \"true\")\n"),
+        (
+            "mid/BUILD",
+            "cargo_workspace(name = \"mid\", data = {\"//base:base\": \"gen/b.txt\"})\n",
+        ),
+        (
+            "top/BUILD",
+            "genrule(name = \"top\", deps = [\"//mid:mid[bin:tool]\"], outs = [\"t.txt\"], cmd = \"true\")\n",
+        ),
+        ("other/BUILD", "genrule(name = \"other\", outs = [\"o.txt\"], cmd = \"true\")\n"),
+    ]);
     let root = tmp.path();
-    write_file(
-        root,
-        "base/BUILD",
-        "genrule(name = \"base\", outs = [\"b.txt\"], cmd = \"true\")\n",
-    );
-    write_file(
-        root,
-        "mid/BUILD",
-        "cargo_workspace(name = \"mid\", data = {\"//base:base\": \"gen/b.txt\"})\n",
-    );
-    write_file(
-        root,
-        "top/BUILD",
-        "genrule(name = \"top\", deps = [\"//mid:mid[bin:tool]\"], outs = [\"t.txt\"], cmd = \"true\")\n",
-    );
-    write_file(
-        root,
-        "other/BUILD",
-        "genrule(name = \"other\", outs = [\"o.txt\"], cmd = \"true\")\n",
-    );
 
     let top_deps = ok_json(root, &["deps", "//top:top", "--json"]);
     assert_eq!(top_deps["command"], "deps");
@@ -261,26 +213,24 @@ fn deps_and_rdeps_are_direct_only_with_canonical_labels() {
 
 #[test]
 fn owners_is_package_level_including_nested_root_unowned_and_generated_routes() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    write_file(
-        root,
-        "pkg/BUILD",
-        r#"
+    let tmp = common::workspace(&[
+        (
+            "pkg/BUILD",
+            r#"
 genrule(name = "gen", outs = ["g.json"], cmd = "true")
 command_test(name = "check", deps = ["//pkg:gen"], cmd = "true")
 "#,
-    );
-    write_file(
-        root,
-        "pkg/sub/BUILD",
-        "filegroup(name = \"sub\", srcs = [\"a.txt\"])\n",
-    );
-    write_file(
-        root,
-        "app/BUILD",
-        "cargo_workspace(name = \"app\", data = {\"//pkg:gen\": \"generated/g.json\"})\n",
-    );
+        ),
+        (
+            "pkg/sub/BUILD",
+            "filegroup(name = \"sub\", srcs = [\"a.txt\"])\n",
+        ),
+        (
+            "app/BUILD",
+            "cargo_workspace(name = \"app\", data = {\"//pkg:gen\": \"generated/g.json\"})\n",
+        ),
+    ]);
+    let root = tmp.path();
 
     let pkg_owner = ok_json(root, &["owners", "pkg/src/lib.rs", "--json"]);
     assert_eq!(pkg_owner["command"], "owners");
@@ -352,36 +302,32 @@ command_test(name = "check", deps = ["//pkg:gen"], cmd = "true")
 
 #[test]
 fn tests_for_returns_conservative_downstream_tests_and_unowned_fallback() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    write_file(
-        root,
-        "proto/BUILD",
-        "genrule(name = \"gen\", outs = [\"api.rs\"], cmd = \"true\")\n",
-    );
-    write_file(
-        root,
-        "api/BUILD",
-        r#"
+    let tmp = common::workspace(&[
+        (
+            "proto/BUILD",
+            "genrule(name = \"gen\", outs = [\"api.rs\"], cmd = \"true\")\n",
+        ),
+        (
+            "api/BUILD",
+            r#"
 cargo_workspace(name = "api", data = {"//proto:gen": "src/gen.rs"})
 alias(name = "api_alias", actual = "//api:api")
 "#,
-    );
-    write_file(
-        root,
-        "smoke/BUILD",
-        "command_test(name = \"smoke\", deps = [\"//api:api\"], cmd = \"true\")\n",
-    );
-    write_file(
-        root,
-        "isolated/BUILD",
-        "genrule(name = \"iso\", outs = [\"x\"], cmd = \"true\")\n",
-    );
-    write_file(
-        root,
-        "other/BUILD",
-        "command_test(name = \"other_test\", cmd = \"true\")\n",
-    );
+        ),
+        (
+            "smoke/BUILD",
+            "command_test(name = \"smoke\", deps = [\"//api:api\"], cmd = \"true\")\n",
+        ),
+        (
+            "isolated/BUILD",
+            "genrule(name = \"iso\", outs = [\"x\"], cmd = \"true\")\n",
+        ),
+        (
+            "other/BUILD",
+            "command_test(name = \"other_test\", cmd = \"true\")\n",
+        ),
+    ]);
+    let root = tmp.path();
 
     let proto = ok_json(root, &["tests-for", "proto/schema.proto", "--json"]);
     assert_eq!(proto["command"], "tests-for");
@@ -565,4 +511,154 @@ fn polyglot_example_discovery_reports_data_routes_and_is_deterministic() {
         had_anneal,
         "discovery must not create .anneal in examples/polyglot"
     );
+}
+
+#[test]
+fn impact_traces_generation_and_separates_required_policy_without_git_or_tools() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let example = polyglot_root().parent().unwrap().join("api-client");
+    for file in [
+        "api/BUILD.anneal",
+        "web/BUILD.anneal",
+        "codegen/BUILD.anneal",
+        "anneal.toml",
+    ] {
+        write_file(root, file, &fs::read_to_string(example.join(file)).unwrap());
+    }
+    let query = |path: &str| ok_json(root, &["impact", path, "--json"]);
+    let report = query("./api/schema.py");
+    assert_eq!(report["package"], "//api");
+    assert_eq!(report["affected"][0]["explicit_input"], true);
+    assert_eq!(
+        strings(&report["affected"][2]["chain"]),
+        ["//api:schema", "//codegen:client", "//web:app"]
+    );
+    assert_eq!(report["required"][0]["target"], "//web:app");
+    assert_eq!(report["required"][0]["kind"], "test");
+    let routes = report["downstream_routes"].as_array().unwrap();
+    assert_eq!(routes.len(), 2);
+    assert_eq!(routes[0]["path"], "codegen/item.json");
+    assert_eq!(routes[1]["path"], "web/client");
+    assert_eq!(
+        routes[1]["refresh"],
+        "anneal materialize //web:app --refresh"
+    );
+    let generated = query("web/client/item.mjs");
+    assert_eq!(
+        generated["generated_inputs"][0]["producer"],
+        "//codegen:client"
+    );
+    assert_eq!(generated["affected"].as_array().unwrap().len(), 1);
+    assert_eq!(generated["required"], serde_json::json!([]));
+    assert!(ok(root, &["impact", "api/schema.py"])
+        .contains("//api:schema → //codegen:client → //web:app"));
+    assert!(!root.join(".anneal").exists());
+}
+
+#[test]
+fn impact_excludes_other_producers_and_does_not_invent_edges_for_unowned_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    assert_eq!(
+        ok_json(root, &["impact", "a", "--json"])["configured"],
+        false
+    );
+    for pkg in ["left", "right"] {
+        write_file(
+            root,
+            &format!("{pkg}/BUILD"),
+            r#"genrule(name="g", outs=["x"], cmd="false")"#,
+        );
+    }
+    write_file(
+        root,
+        "client/BUILD",
+        r#"cargo_workspace(name="app", data={"//left:g":"left.txt","//right:g":"right.txt"})"#,
+    );
+    write_file(
+        root,
+        "compat/BUILD",
+        r#"command_test(name="old", cmd="false")"#,
+    );
+    write_file(
+        root,
+        "anneal.toml",
+        r#"[[verify.required]]
+target="//compat:old"
+kind="test"
+when=["//left:g"]
+"#,
+    );
+    let r = ok_json(root, &["impact", "left/input", "--json"]);
+    assert_eq!(r["affected"].as_array().unwrap().len(), 2);
+    assert_eq!(r["required"][0]["target"], "//compat:old");
+    assert_eq!(r["downstream_routes"].as_array().unwrap().len(), 1);
+    assert_eq!(r["downstream_routes"][0]["path"], "client/left.txt");
+    let fallback = ok_json(root, &["impact", "unowned", "--json"]);
+    assert_eq!(fallback["workspace_wide"], true);
+    assert_eq!(fallback["affected"].as_array().unwrap().len(), 4);
+    assert_eq!(fallback["downstream_routes"], serde_json::json!([]));
+    err_json(root, &["impact", "../outside", "--json"]);
+    assert!(!root.join(".anneal").exists());
+}
+
+#[test]
+fn impact_prefers_explicit_schema_over_a_release_in_the_same_package() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write_file(
+        root,
+        "api/BUILD",
+        r#"
+genrule(name="archive", srcs=["old.proto"], outs=["old"], cmd="false")
+genrule(name="current", srcs=["new.proto"], outs=["new"], cmd="false")
+command_test(name="check", deps=["//api:archive","//api:current"], cmd="false")
+"#,
+    );
+    let report = ok_json(root, &["impact", "api/new.proto", "--json"]);
+    let targets = &report["affected"];
+    assert_eq!(
+        strings(&targets[1]["chain"]),
+        ["//api:current", "//api:check"]
+    );
+    assert_eq!(targets[1]["via_explicit_input"], true);
+    assert_eq!(targets[2]["target"], "//api:archive");
+    assert_eq!(targets[2]["via_explicit_input"], false);
+}
+
+#[test]
+fn typecheck_policy_points_to_the_check_action() {
+    let tmp = common::workspace(&[
+        (
+            "web/BUILD",
+            r#"npm_workspace(name="app",scripts={"typecheck":{"kind":"build"}})"#,
+        ),
+        (
+            "anneal.toml",
+            "[[verify.required]]\ntarget='//web:app'\nkind='build'\n",
+        ),
+    ]);
+    let root = tmp.path();
+    let report = err_json(root, &["impact", "web/client.ts", "--json"]);
+    assert!(
+        report["error"].to_string().contains("typecheck script"),
+        "{report}"
+    );
+}
+
+#[test]
+fn owners_separates_the_nearest_package_from_possible_enclosing_readers() {
+    let tmp = common::workspace(&[
+        (
+            "BUILD",
+            r#"cargo_workspace(name="ws")
+command_test(name="other",cmd="true")"#,
+        ),
+        ("member/BUILD", r#"command_test(name="docs",cmd="true")"#),
+    ]);
+    let root = tmp.path();
+    let report = ok_json(root, &["owners", "member/src/lib.rs", "--json"]);
+    assert_eq!(strings(&report["targets"]), vec!["//member:docs"]);
+    assert_eq!(strings(&report["enclosing_readers"]), vec!["//:ws"]);
 }

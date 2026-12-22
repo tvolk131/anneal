@@ -1,0 +1,123 @@
+# Wave Corpus: kgabis/parson master (c)
+# kgabis/parson C JSON library running all 362 upstream C assertions + allocation failure tests with json_parse_string fault.
+
+version = 1
+name = "wave-parson"
+description = "kgabis/parson C JSON library running all 362 upstream C assertions + allocation failure tests with json_parse_string fault."
+initial_source = "pinned"
+
+[sources.pinned]
+workspace = "scripts/fixtures/corpus/wave/sources"
+target = "//:wave_parson"
+
+[setup]
+
+[[setup.edits]]
+path = "anneal.toml"
+content = "# Anneal workspace configuration for kgabis/parson master.\n"
+
+[[setup.edits]]
+path = "BUILD.anneal"
+content = '''
+PARSON_TEST_DATA = [
+    "parson.c",
+    "parson.h",
+    "tests.c",
+    "tests/test_1_1.txt",
+    "tests/test_1_2.txt",
+    "tests/test_1_3.txt",
+    "tests/test_2.txt",
+    "tests/test_2_comments.txt",
+    "tests/test_2_pretty.txt",
+    "tests/test_5.txt",
+]
+
+genrule(
+    name = "parson_obj",
+    srcs = ["parson.c", "parson.h"],
+    outs = ["parson.o"],
+    toolchains = ["rust", "posix-runtime"],
+    cmd = "cc -O2 -I. -c parson.c -o parson.o",
+    deterministic = True,
+)
+
+command_test(
+    name = "parson_c_tests",
+    srcs = PARSON_TEST_DATA,
+    toolchains = ["rust", "posix-runtime", "python"],
+    cmd = """set -u
+mkdir -p "$TMPDIR/bin"
+cc -O2 -I. -DTESTS_MAIN parson.c tests.c -lm -o "$TMPDIR/bin/parson_tests" || exit 2
+python3 - << 'PYEOF'
+import os, re, subprocess, sys
+from pathlib import Path
+p = subprocess.run([str(Path(os.environ["TMPDIR"]) / "bin" / "parson_tests")], capture_output=True, text=True)
+out = p.stdout + p.stderr
+m_pass = re.search(r"Tests passed:\s*(\d+)", out)
+m_fail = re.search(r"Tests failed:\s*(\d+)", out)
+passed = int(m_pass.group(1)) if m_pass else 0
+failed = int(m_fail.group(1)) if m_fail else (0 if p.returncode == 0 else 1)
+total = max(1, passed + failed)
+print("TAP version 13")
+print(f"1..{total}")
+for i in range(1, passed + 1):
+    print(f"ok {i} - parson_assertion_{i}")
+for j in range(1, failed + 1):
+    print(f"not ok {passed + j} - parson_failure_{j}")
+if passed == 0 and failed == 0:
+    print("not ok 1 - parson_runner_no_output")
+    sys.exit(1)
+sys.exit(0 if (p.returncode == 0 and failed == 0) else 1)
+PYEOF
+""",
+)
+'''
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:parson_obj", "//:parson_c_tests"]
+min_total_cases = 1
+failed_cases_count = 0
+
+[[steps]]
+name = "inject-parson-parse-string-fault"
+kind = "edit"
+path = "parson.c"
+replace = "    return parse_value((const char**)&string, 0);"
+with = "    return NULL;"
+expected_matches = 1
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+targets_contain = ["//:parson_c_tests"]
+min_failed_cases = 1
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:parson_obj", "//:parson_c_tests"]
+min_total_cases = 1
+failed_cases_count = 0

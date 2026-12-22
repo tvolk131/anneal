@@ -10,9 +10,10 @@
 
 - [ ] Repeat the [3–10 worker edit study](docs/benchmarks/concurrent-edits.md)
       on a dedicated host with disk queue telemetry and matched cold-start order.
-- [ ] Extend the [warm edit profile](docs/benchmarks/warm-edits.md) to large Cargo
-      workspaces. Split sandbox and Cargo startup, workspace build scripts, linking
-      and private checkpoint walks. Compare clone-capable and copying filesystems.
+- [ ] Repeat the [large workspace study](docs/benchmarks/workspace-cache.md)
+      on Linux with and without filesystem clones. Measure the cost of restoring
+      incremental files that cached workspace libraries never use, and the cost
+      of starting one wrapper per fresh Cargo fingerprint.
 - [ ] Extend the [multi-worktree recovery tests](docs/benchmarks/concurrent-recovery.md)
       to sustained Cargo builds, compiler slot cancellation and warm tree retention.
 - [ ] Investigate cold-start contention at ten workers in the
@@ -62,7 +63,7 @@ Current benchmark methodology and indicative measurements live in
 
 ### Python and Protobuf
 
-- [ ] Add pinned registry wheels and native dependency builds for Python.
+- [ ] Support Python source distributions and native dependency builds beyond pinned registry wheels.
 - [ ] Validate generated Tonic clients and servers over HTTP/2 and TLS.
 
 ### Generic rules

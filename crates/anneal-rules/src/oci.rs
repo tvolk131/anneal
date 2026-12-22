@@ -81,7 +81,9 @@ impl Rule for OciImage {
         let workdir = ctx.attrs().string_opt("workdir")?.map(str::to_owned);
         let user = ctx.attrs().string_opt("user")?.map(str::to_owned);
         let labels = extract_string_dict(ctx, "labels")?;
-        let exposed_ports: Vec<String> = ctx.attrs().string_list_opt("exposed_ports")?.to_vec();
+        let mut exposed_ports: Vec<String> = ctx.attrs().string_list_opt("exposed_ports")?.to_vec();
+        exposed_ports.sort();
+        exposed_ports.dedup();
         let os = ctx.attrs().string_opt("os")?.unwrap_or("linux").to_owned();
         let arch = ctx
             .attrs()
@@ -100,7 +102,7 @@ impl Rule for OciImage {
             inputs.push(ctx.source_artifact(Path::new(src))?);
         }
         inputs.extend(resolve_routed_deps(ctx, "deps", "oci_image")?);
-        inputs.sort_by(|a, b| a.path.cmp(&b.path));
+        let inputs = crate::pkg::canonicalize_archive_inputs("oci_image", inputs)?;
 
         let base_label = match ctx.attrs().get("base") {
             Some(AttrValue::Label(l)) => Some(l),
@@ -151,6 +153,15 @@ impl Rule for OciImage {
         let base_input = if let Some(base) = base_artifact {
             let base_key = "__anneal_oci_base__".to_owned();
             let base_path = PathBuf::from(".anneal-oci-base/base.oci.tar");
+            if inputs
+                .iter()
+                .any(|a| a.path == base_path || a.path.to_string_lossy() == base_key)
+            {
+                return Err(RuleError::Message(
+                    "oci_image: layer input collides with reserved base image staging path"
+                        .to_owned(),
+                ));
+            }
             builder = match base.source {
                 ArtifactSource::Source(d) => builder.source_input(base_key.clone(), base_path, d),
                 ArtifactSource::Output { action, name } => {

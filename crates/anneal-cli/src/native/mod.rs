@@ -125,7 +125,8 @@ pub(crate) fn discover(root: &Path, changed: &[PathBuf]) -> Vec<Project> {
 
 pub(crate) fn discover_at(root: &Path, changed: &[PathBuf], line: Option<u32>) -> Vec<Project> {
     let mut projects = Vec::new();
-    for candidate in crate::init::projects(root) {
+    let mut web_ancestors = BTreeMap::new();
+    for candidate in crate::workspace::scan::projects(root) {
         let rel = &candidate.dir;
         let dir = root.join(rel);
         let local: Vec<_> = changed
@@ -139,7 +140,9 @@ pub(crate) fn discover_at(root: &Path, changed: &[PathBuf], line: Option<u32>) -
         let tests = match candidate.manifest {
             "Cargo.toml" if candidate.starter.is_some() => cargo(&dir, &local),
             "pyproject.toml" => python::suggest(&dir, &local, line, &mut coverage),
-            "package.json" => web::suggest(&dir, &local, line, &mut coverage),
+            "package.json" => {
+                web::suggest_cached(root, rel, &local, line, &mut coverage, &mut web_ancestors)
+            }
             _ => Vec::new(),
         };
         if tests.is_empty() && candidate.starter.is_none() && !rel.as_os_str().is_empty() {
@@ -151,7 +154,7 @@ pub(crate) fn discover_at(root: &Path, changed: &[PathBuf], line: Option<u32>) -
 }
 
 fn project(
-    candidate: crate::init::Project,
+    candidate: crate::workspace::scan::Project,
     mut tests: Vec<Test>,
     coverage: Option<coverage::Coverage>,
     line: Option<u32>,
@@ -213,13 +216,16 @@ fn project(
 struct ManagedCoverage {
     cargo: BTreeSet<PathBuf>,
     python_test: BTreeSet<PathBuf>,
-    pnpm_scripts: BTreeMap<PathBuf, BTreeSet<String>>,
+    node_scripts: BTreeMap<PathBuf, BTreeSet<String>>,
 }
 
 impl ManagedCoverage {
     fn from_graph(graph: &TargetGraph) -> Self {
         let mut cov = Self::default();
         for decl in graph.targets() {
+            if decl.attrs.label("src").is_ok() {
+                continue;
+            }
             let pkg = PathBuf::from(decl.label.package());
             match decl.kind.as_str() {
                 "cargo_workspace" => {
@@ -234,9 +240,9 @@ impl ManagedCoverage {
                 {
                     cov.python_test.insert(pkg);
                 }
-                "pnpm_workspace" => {
+                "pnpm_workspace" | "npm_workspace" => {
                     if let Ok(Some(scripts)) = decl.attrs.dict_opt("scripts") {
-                        let entry = cov.pnpm_scripts.entry(pkg).or_default();
+                        let entry = cov.node_scripts.entry(pkg).or_default();
                         for (name, spec) in scripts {
                             let Some(kind) = spec
                                 .as_dict()
@@ -332,23 +338,40 @@ pub(crate) fn discover_partial(
     let mut js_workspaces: Vec<WebWorkspace> = Vec::new();
     let mut projects = Vec::new();
 
-    for candidate in crate::init::projects(root) {
+    for candidate in crate::workspace::scan::projects(root) {
         let rel = &candidate.dir;
         let dir = root.join(rel);
 
         // Suppress duplicates for genuine managed workspace test coverage
         // before doing any deeper directory scans.
+        let mut pyproject_doc = None;
         match candidate.manifest {
             "Cargo.toml" if cov.cargo.contains(rel) => continue,
             "pyproject.toml" if cov.python_test.contains(rel) => continue,
+            "pyproject.toml"
+                if rel
+                    .to_str()
+                    .is_some_and(|pkg| crate::audit::shared_pytest_env(graph, pkg)) =>
+            {
+                if let Some(doc) = python::read_pyproject(&dir) {
+                    if python::dependency_only_doc(&dir, &doc) {
+                        continue;
+                    }
+                    pyproject_doc = Some(doc);
+                }
+            }
             _ => {}
         }
 
-        let ws_patterns = if candidate.manifest == "package.json" {
-            web::workspaces(&dir)
+        let pkg_doc = if candidate.manifest == "package.json" {
+            web::read_pkg(&dir)
         } else {
-            Vec::new()
+            None
         };
+        let ws_patterns = pkg_doc
+            .as_ref()
+            .map(|pkg| web::workspaces_from_dir(&dir, pkg))
+            .unwrap_or_default();
 
         let (local, proj_scope) = match &scope {
             PartialScope::Full => (Vec::new(), "full"),
@@ -374,16 +397,23 @@ pub(crate) fn discover_partial(
         let mut coverage = None;
         let tests = match candidate.manifest {
             "Cargo.toml" if candidate.eligible => cargo(&dir, &local),
-            "pyproject.toml" => python::suggest(&dir, &local, None, &mut coverage),
+            "pyproject.toml" => match pyproject_doc.as_ref() {
+                Some(doc) => python::suggest_with_doc(&dir, doc, &local, None, &mut coverage),
+                None => python::suggest(&dir, &local, None, &mut coverage),
+            },
             "package.json" => {
-                let skip = cov.pnpm_scripts.get(rel).unwrap_or(&empty_scripts);
+                let Some(pkg) = pkg_doc.as_ref() else {
+                    continue;
+                };
+                let skip = cov.node_scripts.get(rel).unwrap_or(&empty_scripts);
                 let parent = js_workspaces.iter().rev().find(|ws| ws.contains(rel));
                 // A workspace build alone says nothing about its members' tests.
                 if parent.is_some_and(|ws| ws.tests) {
                     continue;
                 }
-                web::suggest_with_options(
+                web::suggest_with_pkg(
                     &dir,
+                    pkg,
                     &local,
                     None,
                     &mut coverage,

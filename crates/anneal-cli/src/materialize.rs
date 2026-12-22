@@ -1,8 +1,11 @@
 //! Export generated files for native tools. Materialize mirrors routed inputs,
 //! while stage publishes a producer's manifests for the next analysis.
 
+mod generate;
 mod refresh;
 mod setup;
+pub(crate) mod verification;
+pub(crate) use generate::{generate, owned_paths};
 pub(crate) use refresh::{configured, entries, Entry};
 pub(crate) use setup::setup;
 
@@ -19,7 +22,9 @@ use std::path::{Component, Path, PathBuf};
 
 use anneal_action::{Action, ArtifactKind};
 use anneal_core::{Configuration, Digest, Label};
-use anneal_exec::materialize::{ApplyReport, CheckReport, MaterializeStore, TreeState};
+use anneal_exec::materialize::{
+    ApplyReport, CheckReport, Generated, MaterializeStore, Tag, TreeState,
+};
 use anneal_exec::{ActionResult, LocalExecutor};
 use anneal_rules::{Artifact, ArtifactSource};
 
@@ -82,9 +87,11 @@ fn apply_inner(
         return Ok(0);
     }
 
-    let Some(files) = run_producers("materialize", &pipeline, routed)? else {
+    let Some(expanded) = run_producers("materialize", &pipeline, routed)? else {
         return Ok(1);
     };
+    print_skipped(&expanded.skipped);
+    let files = expanded.files;
     if files.is_empty() && tracked.is_empty() {
         println!("{label}'s routed data is all source-backed — already in the tree");
         return Ok(0);
@@ -92,10 +99,13 @@ fn apply_inner(
 
     let local_root = pipeline.exec.store().local_root();
     let staged = stage_store(local_root, root)?.paths();
-    for (path, _) in &files {
+    for entry in &files {
+        let path = &entry.path;
         validate_destination(path)?;
         if tracked.is_empty() {
-            destination_exists(root, path, "materialize")?;
+            // The store replaces (never follows) a final symlink it owns, and
+            // refuses a foreign one; a symlinked parent is always an error.
+            destination_state(root, path, "materialize", true)?;
         }
         if staged.contains(path) {
             return Err(format!("{} is owned by anneal stage", path.display()));
@@ -107,13 +117,14 @@ fn apply_inner(
     let mut store = MaterializeStore::open(local_root, root)
         .map_err(|e| format!("reading materialize manifest: {e}"))?;
     if !tracked.is_empty() {
+        let files = regular_files(&files)?;
         return refresh::tracked(root, &pipeline.exec, &store, tracked, &files, check);
     }
     let owner = label.to_string();
 
     if check {
         let report = store
-            .check(&owner, &files)
+            .check_entries(&owner, &files)
             .map_err(|e| format!("checking materialized files: {e}"))?;
         return Ok(print_check(report));
     }
@@ -121,7 +132,7 @@ fn apply_inner(
     check_destinations(root, &store, Some(&owner), &files, force)?;
 
     let report = store
-        .apply(&owner, &files, pipeline.exec.cas(), force)
+        .apply_entries(&owner, &files, pipeline.exec.cas(), force)
         .map_err(|e| format!("materializing: {e}"))?;
     let status = print_apply(root, report);
     if status != 0 && matches!(mode, Mode::Setup { .. }) {
@@ -138,15 +149,15 @@ fn check_destinations(
     root: &Path,
     store: &MaterializeStore,
     owner: Option<&str>,
-    files: &[(PathBuf, Digest)],
+    files: &[Generated],
     force: bool,
 ) -> Result<(), String> {
     let entries = store.entries();
-    let mut paths: BTreeSet<_> = files.iter().map(|(path, _)| path.as_path()).collect();
+    let mut paths: BTreeSet<_> = files.iter().map(|entry| entry.path.as_path()).collect();
     for entry in &entries {
         if owner.is_none_or(|label| label == entry.label) {
             validate_destination(&entry.path)?;
-            destination_exists(root, &entry.path, "materialize")?;
+            destination_state(root, &entry.path, "materialize", true)?;
             paths.insert(entry.path.as_path());
         }
     }
@@ -244,9 +255,10 @@ pub fn stage(
         output.path = Path::new(label.package()).join(&output.path);
         validate_stage_path(&output.path)?;
     }
-    let Some(files) = run_producers("stage", &pipeline, &outputs)? else {
+    let Some(expanded) = run_producers("stage", &pipeline, &outputs)? else {
         return Ok(1);
     };
+    let files = regular_files(&expanded.files)?;
 
     let owner = label.to_string();
     let local_root = pipeline.exec.store().local_root();
@@ -339,11 +351,16 @@ fn validate_stage_path(path: &Path) -> Result<(), String> {
     if !matches!(
         path.file_name().and_then(|n| n.to_str()),
         Some(
-            "Cargo.toml" | "Cargo.lock" | "package.json" | "pnpm-lock.yaml" | "pnpm-workspace.yaml"
+            "Cargo.toml"
+                | "Cargo.lock"
+                | "package.json"
+                | "package-lock.json"
+                | "pnpm-lock.yaml"
+                | "pnpm-workspace.yaml"
         )
     ) {
         return Err(format!(
-            "stage requires Cargo or pnpm manifests and lockfiles: {}",
+            "stage requires Cargo, npm or pnpm manifests and lockfiles: {}",
             path.display()
         ));
     }
@@ -371,11 +388,25 @@ fn validate_destination(path: &Path) -> Result<(), String> {
 // Never follow a link through a destination's parent or its final component,
 // even for a missing file or an orphan that would be pruned.
 fn destination_exists(root: &Path, path: &Path, operation: &str) -> Result<bool, String> {
+    destination_state(root, path, operation, false)
+}
+
+// As above, but a final symlink is an existing destination rather than an
+// error. Only the digest-guarded store may then replace (never follow) it.
+fn destination_state(
+    root: &Path,
+    path: &Path,
+    operation: &str,
+    allow_leaf_link: bool,
+) -> Result<bool, String> {
     let mut dest = root.to_path_buf();
     let mut components = path.components().peekable();
     while let Some(component) = components.next() {
         dest.push(component);
         match fs::symlink_metadata(&dest) {
+            Ok(meta) if meta.is_symlink() && allow_leaf_link && components.peek().is_none() => {
+                return Ok(true)
+            }
             Ok(meta) if meta.is_symlink() => {
                 return Err(format!("{operation} refused symlink: {}", dest.display()))
             }
@@ -453,13 +484,54 @@ pub fn clean(
     Ok(if report.refused.is_empty() { 0 } else { 1 })
 }
 
-type GeneratedFiles = Vec<(PathBuf, Digest)>;
+/// Everything a set of routed artifacts expands to in a checkout. Unsafe
+/// symlinks from tree outputs are listed separately and never written.
+#[derive(Default)]
+pub(crate) struct Expanded {
+    pub files: Vec<Generated>,
+    pub skipped: Vec<Skipped>,
+}
+
+/// A tree symlink that is absolute, escapes its tree, loops or is malformed.
+pub(crate) struct Skipped {
+    pub path: PathBuf,
+    pub target: String,
+    pub risk: &'static str,
+}
+
+fn print_skipped(skipped: &[Skipped]) {
+    for link in skipped {
+        eprintln!(
+            "   skipped    {} -> {} — unsafe symlink ({}), never recreated outside the sandbox",
+            link.path.display(),
+            link.target.escape_debug(),
+            link.risk
+        );
+    }
+}
+
+/// Plain `(path, digest)` pairs for flows that only handle regular files.
+fn regular_files(files: &[Generated]) -> Result<Vec<(PathBuf, Digest)>, String> {
+    files
+        .iter()
+        .map(|entry| {
+            if entry.kind.tag() == Tag::Symlink {
+                Err(format!(
+                    "{} is a symlink; tracked and staged copies support regular files only",
+                    entry.path.display()
+                ))
+            } else {
+                Ok((entry.path.clone(), entry.digest))
+            }
+        })
+        .collect()
+}
 
 fn run_producers(
     command: &str,
     pipeline: &Pipeline,
     artifacts: &[Artifact],
-) -> Result<Option<GeneratedFiles>, String> {
+) -> Result<Option<Expanded>, String> {
     let producers = producer_subgraph(&pipeline.actions, artifacts);
     let results = pipeline
         .exec
@@ -498,10 +570,10 @@ fn generated_files(
     actions: &[Action],
     results: &[ActionResult],
     exec: &LocalExecutor,
-) -> Result<GeneratedFiles, String> {
+) -> Result<Expanded, String> {
     let result_by_action: HashMap<&str, &ActionResult> =
         actions.iter().map(|a| a.name()).zip(results).collect();
-    let mut files = Vec::new();
+    let mut out = Expanded::default();
     for artifact in artifacts {
         match &artifact.source {
             ArtifactSource::Source(_) => continue,
@@ -515,24 +587,47 @@ fn generated_files(
                     .ok_or_else(|| format!("action {action:?} did not produce output {name:?}"))?;
                 match artifact.kind {
                     ArtifactKind::File | ArtifactKind::Executable => {
-                        files.push((artifact.path.clone(), *digest));
+                        out.files.push(Generated::file(
+                            artifact.path.clone(),
+                            *digest,
+                            artifact.kind == ArtifactKind::Executable,
+                        ));
                     }
-                    ArtifactKind::Tree => {
-                        let expanded =
-                            anneal_exec::tree::files_under(exec.cas(), digest, &artifact.path)
-                                .map_err(|e| {
-                                    format!(
-                                        "expanding tree artifact `{}`: {e}",
-                                        artifact.path.display()
-                                    )
-                                })?;
-                        files.extend(expanded);
-                    }
+                    ArtifactKind::Tree => expand_tree(exec, digest, &artifact.path, &mut out)?,
                 }
             }
         }
     }
-    Ok(files)
+    Ok(out)
+}
+
+/// Expand a tree output with its executable bits and its contained relative
+/// symlinks. Link safety is decided against the tree manifest alone (see
+/// `anneal_exec::tree::link_risk`), so a link can never reach a sibling of
+/// the tree in the checkout.
+fn expand_tree(
+    exec: &LocalExecutor,
+    digest: &Digest,
+    prefix: &Path,
+    out: &mut Expanded,
+) -> Result<(), String> {
+    use anneal_exec::tree::Leaf;
+    let leaves = anneal_exec::tree::leaves_under(exec.cas(), digest, prefix)
+        .map_err(|e| format!("expanding tree artifact `{}`: {e}", prefix.display()))?;
+    for (path, leaf) in leaves {
+        match leaf {
+            Leaf::File { digest, executable } => {
+                out.files.push(Generated::file(path, digest, executable))
+            }
+            Leaf::Symlink { target } => out.files.push(Generated::symlink(path, target)),
+            Leaf::UnsafeSymlink { target, risk } => out.skipped.push(Skipped {
+                path,
+                target,
+                risk: risk.as_str(),
+            }),
+        }
+    }
+    Ok(())
 }
 
 fn git_tracked<'p>(
@@ -543,10 +638,13 @@ fn git_tracked<'p>(
 }
 
 fn warn_unignored<'p>(root: &Path, paths: impl Iterator<Item = &'p PathBuf>) {
-    let unignored: Vec<PathBuf> = paths
-        .filter(|path| !anneal_query::changes::ignored(root, path))
-        .cloned()
-        .collect();
+    let unignored = match anneal_query::changes::unignored(root, paths.map(PathBuf::as_path)) {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("note: could not check generated paths against .gitignore: {error}");
+            return;
+        }
+    };
     if !unignored.is_empty() {
         eprintln!(
             "note: not gitignored: {} — add to .gitignore so generated copies don't dirty \

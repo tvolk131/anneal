@@ -21,19 +21,29 @@ docker_args=(
   -w /work
 )
 
+if [[ -n "${ANNEAL_LINUX_RESULTS_DIR:-}" ]]; then
+  mkdir -p "$ANNEAL_LINUX_RESULTS_DIR"
+  docker_args+=(-v "$ANNEAL_LINUX_RESULTS_DIR:/results")
+fi
+
 if [[ "${ANNEAL_LINUX_NIX:-0}" == 1 ]]; then
   # A Darwin Nix store cannot supply Linux executables. Resolve the locked
   # flake inside Docker and give the test container read-only access to it.
   nix_volume="${ANNEAL_LINUX_NIX_VOLUME:-anneal-linux-sandbox-nix}"
   nix_image="nixos/nix@sha256:c6d705b3a31501522d4492c4c136d785618a593ea0f30a6be1cbf3e5d8e0fc90"
+  shell="${ANNEAL_LINUX_SHELL:-default}"
   resolved="$(docker run --rm -v "$nix_volume:/nix" \
     -v "$repo/flake.nix:/src/flake.nix:ro" -v "$repo/flake.lock:/src/flake.lock:ro" \
     -w /src "$nix_image" nix --extra-experimental-features 'nix-command flakes' \
-    --option sandbox false develop --command printenv ANNEAL_TOOLCHAIN_MANIFEST PATH)"
-  # The dev shell prints a greeting before the two requested variables.
+    --option sandbox false develop ".#$shell" --command printenv ANNEAL_TOOLCHAIN_MANIFEST PATH)"
+  # Read the final two lines even when a shell hook prints a greeting.
   ANNEAL_TOOLCHAIN_MANIFEST="$(printf '%s\n' "$resolved" | tail -2 | head -1)"
   ANNEAL_LINUX_TEST_PATH="${resolved##*$'\n'}:/usr/bin:/bin"
-  if [[ "$ANNEAL_TOOLCHAIN_MANIFEST" != /nix/store/*-anneal-toolchains.json || \
+  manifest_name="anneal-toolchains.json"
+  if [[ "$shell" == services ]]; then
+    manifest_name="anneal-service-toolchains.json"
+  fi
+  if [[ "$ANNEAL_TOOLCHAIN_MANIFEST" != /nix/store/*-"$manifest_name" || \
         "$ANNEAL_LINUX_TEST_PATH" != /nix/store/* ]]; then
     echo "Could not resolve the Linux toolchain from nix develop" >&2
     exit 1

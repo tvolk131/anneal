@@ -8,13 +8,6 @@ use std::process::{Command, Stdio};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Verification {
-    #[serde(default)]
-    native: Vec<Check>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct Check {
     pub name: String,
     pub cwd: PathBuf,
@@ -73,15 +66,9 @@ pub(crate) fn validate(root: &Path, cwd: &Path, argv: &[String], key: &str) -> R
     Ok(())
 }
 
-pub fn configured(root: &Path) -> Result<Vec<Check>, String> {
-    let Some(table) = crate::settings::read(&root.join("anneal.toml"))?.remove("verify") else {
-        return Ok(Vec::new());
-    };
-    let spec: Verification = table
-        .try_into()
-        .map_err(|e| format!("anneal.toml [verify]: {e}"))?;
+pub(crate) fn validate_checks(root: &Path, checks: &[Check]) -> Result<(), String> {
     let mut names = BTreeSet::new();
-    for check in &spec.native {
+    for check in checks {
         let name = &check.name;
         if name.is_empty()
             || name.len() > 128
@@ -102,7 +89,7 @@ pub fn configured(root: &Path) -> Result<Vec<Check>, String> {
         }
         validate(root, &check.cwd, &check.argv, "verify.native")?;
     }
-    Ok(spec.native)
+    Ok(())
 }
 
 impl Check {

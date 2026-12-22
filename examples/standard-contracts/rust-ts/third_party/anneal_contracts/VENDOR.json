@@ -1,0 +1,27 @@
+{
+  "files": {
+    "BUILD.anneal": "66ff6ad2161172a55be47f2b40c5fa305a27f657c5ef0c4acfb0a0684bac3741",
+    "README.md": "ed829b97bbe068bdee1ba8deba14969249c0ddd093e28a51bd2cb5ad564c03e4",
+    "core.bzl": "aee3b3741ebd4601dc2efbba873e4d60b29d6d45a00e24b5c730a0ac6046bb4d",
+    "deploy.bzl": "7e87e3c714a5387fd5085440058ac85fb15306f9bef59a1c7d787a09f8630718",
+    "graphql.bzl": "bbf3d9225d5db565d7ebcdedb83c173cbeb42bca25cfe267e7b80722d3b62d3e",
+    "location.bzl": "b75019601c4e6a798a17104115272570c556e8fddf6dc3eceb7caccc4fe2226c",
+    "openapi.bzl": "353883f7d5a220867774de87429a8cb5db1bad8174502abeee4cfc292a2d381b",
+    "postgres.bzl": "87abd5c3af3550ee85e05da6eba444cf684089648cec04a3a0e530ac4d319c59",
+    "protobuf.bzl": "357e644ef58d4e637640113659dc56cd7e95813bd958db19a3a99faa8cc1075a",
+    "rust.bzl": "91bfd5e81565c40f46d3294870d1e7b1e616b2af4bff31347f7a77d12cb44cc0",
+    "tools/graphql_contract.mjs": "1d83cd78af4cea057ae028014911f48b9afccf920f04988b2723f697f19c5f52",
+    "tools/json_contract.py": "0e75303786c1b295bcde80d4787b71c1fa95fb6efd6100e52e49959017c0d739",
+    "tools/k8s_contract.py": "7b7a548063d50d9f9d77ef671e1957fe19abede02ab8829dc36d49411dedcc2c",
+    "tools/openapi_diff.py": "ba1fe234e3108c71049ae808243ce588bfa0d596727fbfa10c359d2c79928931",
+    "tools/openapi_export.py": "d0ea833c7738d3d225ddf48a1e928607725d780ecad7bc6fa1a854f5859f6787",
+    "tools/pg_contract.py": "005002b9b085b33f84aaf73d3d75505b19c0cc7c963c8f53677efbdf2bcce078",
+    "tools/pg_migrate.sh": "06b6973e36f586679db9c79f05bd1a7b8d16d4e22114e9cea54e399e634fc926",
+    "tools/stage_extension.py": "6e6e19830379edea04abb224db1457837f9935a1bff47299d6c679d23473ce0d",
+    "tools/verify_vendor.py": "1cd57b3c94d2f6abb15845a348859ed197204ae765b1b580465be32e5d355088"
+  },
+  "library": "anneal-contracts",
+  "package": "//third_party/anneal_contracts",
+  "source": "stdlib/contracts",
+  "version": "0.1.0"
+}

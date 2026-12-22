@@ -2,7 +2,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anneal_core::{Configuration, Digest};
+use anneal_core::Configuration;
+use anneal_exec::materialize::Generated;
 use anneal_query::changes;
 use serde::Deserialize;
 
@@ -35,15 +36,9 @@ fn installs(root: &Path) -> Result<Vec<Install>, String> {
     Ok(setup.install)
 }
 
-pub(super) fn require_ignored(root: &Path, files: &[(PathBuf, Digest)]) -> Result<(), String> {
-    if !changes::has_git_worktree(root).map_err(|e| e.to_string())? {
-        return Ok(());
-    }
-    let unignored: Vec<_> = files
-        .iter()
-        .filter(|(p, _)| !changes::ignored(root, p))
-        .map(|(p, _)| p.clone())
-        .collect();
+pub(super) fn require_ignored(root: &Path, files: &[Generated]) -> Result<(), String> {
+    let unignored = changes::unignored(root, files.iter().map(|entry| entry.path.as_path()))
+        .map_err(|e| format!("checking generated paths against .gitignore: {e}"))?;
     if !unignored.is_empty() {
         return Err(format!("setup requires untracked, gitignored destinations. Check .gitignore and the Git index for: {}", super::join_paths(&unignored)));
     }

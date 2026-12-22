@@ -1,0 +1,78 @@
+# PostgreSQL migrations -> generated Python bindings -> application tests.
+# Add each new migration to MIGRATIONS (BUILD files have no glob).
+
+MIGRATIONS = [
+    "db/migrations/0001_create_accounts_invoices.sql",
+    "db/migrations/0002_invoice_status.sql",
+]
+
+APP = ["app/__init__.py", "app/db.py", "app/billing.py", "app/test_billing.py"]
+
+# Cached and sealed: initdb + `postgres --single` applies every migration and
+# PREPAREs every named query, then emits typed bindings from the catalog.
+genrule(
+    name = "bindings",
+    srcs = ["tools/gen_bindings.py", "db/queries.sql"] + MIGRATIONS,
+    outs = ["bindings.py"],
+    toolchains = ["postgres", "python"],
+    cmd = "python3 tools/gen_bindings.py bindings.py db/queries.sql " + " ".join(MIGRATIONS),
+    deterministic = True,
+)
+
+# A brand-new database built from every migration.
+service(
+    name = "db_fresh",
+    preset = "postgres",
+    srcs = ["db/migrate.sh"] + MIGRATIONS,
+    toolchains = ["postgres"],
+    init_cmd = "sh db/migrate.sh",
+)
+
+# An existing database: schema 0001 with production-shaped rows, then upgraded.
+service(
+    name = "db_upgrade",
+    preset = "postgres",
+    srcs = ["db/migrate.sh", "db/legacy_data.sql"] + MIGRATIONS,
+    toolchains = ["postgres"],
+    init_cmd = """
+        sh db/migrate.sh --to 1
+        psql -X -q -v ON_ERROR_STOP=1 -f db/legacy_data.sql
+        sh db/migrate.sh --from 2
+    """,
+)
+
+PG_ENV = """
+    set -eu
+    export PGHOST="$ANNEAL_SERVICE_{SLUG}_PGHOST" PGPORT="$ANNEAL_SERVICE_{SLUG}_PGPORT"
+    export PGUSER="$ANNEAL_SERVICE_{SLUG}_PGUSER" PGDATABASE="$ANNEAL_SERVICE_{SLUG}_PGDATABASE"
+"""
+
+command_test(
+    name = "app_fresh",
+    srcs = APP,
+    deps = {"//:bindings": "generated/bindings.py"},
+    services = ["//:db_fresh"],
+    toolchains = ["postgres", "python"],
+    env = {"CONTRACTS_DB_MODE": "fresh"},
+    cmd = PG_ENV.replace("{SLUG}", "DB_FRESH") + "python3 -m unittest -v app.test_billing",
+)
+
+command_test(
+    name = "app_upgrade",
+    srcs = APP,
+    deps = {"//:bindings": "generated/bindings.py"},
+    services = ["//:db_upgrade"],
+    toolchains = ["postgres", "python"],
+    env = {"CONTRACTS_DB_MODE": "upgrade"},
+    cmd = PG_ENV.replace("{SLUG}", "DB_UPGRADE") + "python3 -m unittest -v app.test_billing",
+)
+
+command_test(
+    name = "upgrade_contract",
+    srcs = ["app/__init__.py", "app/db.py", "tools/check_upgrade.py"] + MIGRATIONS,
+    deps = {"//:bindings": "generated/bindings.py"},
+    services = ["//:db_upgrade"],
+    toolchains = ["postgres", "python"],
+    cmd = PG_ENV.replace("{SLUG}", "DB_UPGRADE") +
+          "python3 -m tools.check_upgrade $(for f in db/migrations/*.sql; do basename \"$f\" .sql; done)",
+)

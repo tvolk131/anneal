@@ -1,0 +1,11 @@
+fragment OrderRow on Order {
+  id
+  total
+  status
+}
+
+query RecentOrders($first: Int!) {
+  orders(first: $first) {
+    ...OrderRow
+  }
+}

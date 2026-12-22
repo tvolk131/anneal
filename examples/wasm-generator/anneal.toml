@@ -1,0 +1,4 @@
+# Standalone Anneal workspace for the restricted WebAssembly generator research prototype.
+#
+# Toolchains resolve from `ANNEAL_TOOLCHAIN_MANIFEST` inside `nix develop` (`node`).
+[toolchains]

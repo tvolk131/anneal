@@ -1,0 +1,16 @@
+# Digest-pinned upstream fastapi/full-stack-fastapi-template 0.8.0.
+# Both the 40-character Git commit SHA (`rev`) and compressed GitHub archive
+# SHA-256 digest (`sha256`) are pinned.
+
+github_repository(
+    name = "fastapi_0_8_0",
+    repo = "fastapi/full-stack-fastapi-template",
+    rev = "2eb8f5b624e60d4074318dec6f33400080eceef9",
+    sha256 = "a4db2e35a6e6fb9b4d084be155b63a6878a2ef3f0786d6b704bcbe0569eacca4",
+)
+
+tar_pkg(
+    name = "export_fastapi_0_8_0",
+    deps = {"//:fastapi_0_8_0": "repo"},
+    out = "fastapi_0_8_0.tar.gz",
+)

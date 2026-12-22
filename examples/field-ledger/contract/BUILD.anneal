@@ -1,0 +1,6 @@
+npm_workspace(
+    name = "ledger",
+    scripts = {
+        "build": {"kind": "build", "outputs": ["ledger.json"], "deterministic": True},
+    },
+)

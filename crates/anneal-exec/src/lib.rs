@@ -31,12 +31,20 @@
 //! Linux.
 //! The precise sealed-mode contract lives in `docs/sandbox-contract.md`.
 
+mod admission;
+pub use admission::Admission;
 mod budget;
+/// Structured collection of Cargo unit-test executables from JSON messages.
+mod cargo_artifacts;
 /// Demand-driven pruning: which actions an operation may run (backward
 /// reachability from demanded outputs over the scheduler's edge set).
 mod demand;
 mod error;
 mod executor;
+pub mod hermit;
+pub mod normalize;
+mod policy;
+pub use policy::ExecutionPolicy;
 /// Native fixed-output downloads (§FOD): the executor fetches pinned blobs
 /// in-process (rustls + embedded Mozilla roots) — no curl, no sandbox, no
 /// host trust configuration. See the module docs for the trust argument.
@@ -51,15 +59,20 @@ pub mod materialize;
 /// Built-in daemonless deterministic OCI image packager.
 mod oci;
 mod process;
+pub use process::diagnosis as failure_diagnosis;
 /// Tool queries (DESIGN.md §3.6, spiked): sealed, network-denied, stdout-captured
 /// actions whose output feeds analysis. See the module docs for the sandbox-root
 /// stability contract.
 mod query;
+mod reclaim;
 /// Content-addressed remote cache client (`docs/proposals/remote-cache.md`).
 mod remote;
+/// Read-only machine-wide resource observability, host pressure, and recovery hints.
+pub mod resources;
 /// Parent-side Unix-socket RPC server for `anneal-rustc-wrapper` (`RUSTC_WRAPPER`).
 mod rustc_cache;
 mod sandbox;
+mod sandbox_files;
 mod scheduler;
 mod staging;
 mod test_artifacts;
@@ -78,6 +91,7 @@ mod warm;
 /// Built-in deterministic pure-Rust `.zip` extractor and inspector.
 mod zip_extract;
 
+pub use cargo_artifacts::MARKER as CARGO_UNIT_ARTIFACTS_MARKER;
 pub use demand::{demanded, Terminal, TEST_RESULT_OUTPUT};
 pub use error::{ExecError, SandboxError};
 pub use executor::{ActionResult, Executor, LocalExecutor, PhaseTimings};

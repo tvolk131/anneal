@@ -1,0 +1,11 @@
+fragment UserCard on User {
+  id
+  name
+  email
+}
+
+query Profile($id: ID!) {
+  user(id: $id) {
+    ...UserCard
+  }
+}

@@ -2,23 +2,13 @@
 //! `list`, `clean`, refusal safety, consumer-subgraph selection, tree outputs,
 //! and alias rejection).
 
+mod common;
+
+use common::anneal;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::{Command, Output};
-
-fn anneal(root: &Path, args: &[&str]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_anneal"));
-    cmd.env("ANNEAL_STORE_DIR", "local");
-    if std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none() {
-        cmd.env("ANNEAL_HOST_TOOLCHAINS", "1");
-    }
-    cmd.arg("--workspace-root")
-        .arg(root)
-        .args(args)
-        .output()
-        .expect("run anneal")
-}
+use std::process::Command;
 
 fn workspace(build: &str) -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
@@ -644,7 +634,14 @@ argv = ["sh", "-c", "cat native/config > installed"]
     assert_eq!(String::from_utf8(status.stdout).unwrap(), " M pkg/value\n");
     fs::remove_file(&native).unwrap();
     fs::write(&native, "user change").unwrap();
-    verify();
+    // The test still consumes the generator output. Verification additionally
+    // reports the hand-edited checkout copy, without replacing it.
+    assert!(anneal(root, &["test", "//pkg:uses_config"])
+        .status
+        .success());
+    let edited = anneal(root, &["verify", "--full"]);
+    assert_eq!(edited.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&edited.stdout).contains("edited_generated"));
     assert_eq!(anneal(root, &["setup", "--check"]).status.code(), Some(1));
     let refusal = anneal(root, &["setup", "--install"]);
     assert!(!refusal.status.success());

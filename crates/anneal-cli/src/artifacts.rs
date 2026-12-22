@@ -91,14 +91,9 @@ impl Products {
                     let bytes = if a.kind == ArtifactKind::Tree {
                         None
                     } else {
-                        store
-                            .cas()
-                            .open_blob(digest)
-                            .ok()
-                            .flatten()?
-                            .metadata()
-                            .ok()
-                            .map(|m| m.len())
+                        // The executor already verified these outputs. This
+                        // report reads only their size, never their bytes.
+                        store.cas().blob_size(digest).ok()?
                     };
                     Some(Item {
                         path: a.path.to_str()?.into(),

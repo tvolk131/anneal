@@ -56,7 +56,24 @@ pub fn build_file_rel_path(package: &str, file_name: &str) -> String {
 /// Exact on-disk entry names are compared so that on case-insensitive
 /// filesystems (e.g. macOS APFS), a `build/` directory or a lowercase `build`
 /// file is never misidentified as `BUILD`.
+///
+/// When a directory has no build file on disk but is an installed virtual package
+/// (opt-in manifest inference, see [`crate::install_virtual_packages`]), this reports
+/// `Found` with the name the virtual source stands in for, so package-boundary and
+/// ownership callers treat it as a package. Reading the file is the loader's job:
+/// the loader itself resolves on-disk files first and never reads a virtual path.
 pub fn inspect_build_file(dir: &Path) -> io::Result<BuildFileResolution> {
+    let on_disk = inspect_build_file_on_disk(dir)?;
+    if on_disk == BuildFileResolution::None {
+        if let Some(name) = crate::virtual_packages::virtual_build_file_at(dir) {
+            return Ok(BuildFileResolution::Found(name));
+        }
+    }
+    Ok(on_disk)
+}
+
+/// [`inspect_build_file`] restricted to regular files on disk (ignores virtual packages).
+pub(crate) fn inspect_build_file_on_disk(dir: &Path) -> io::Result<BuildFileResolution> {
     // Most directories on an ownership walk are not packages. Avoid a
     // directory listing unless a possible declaration actually exists.
     let mut candidate = false;
@@ -93,7 +110,7 @@ pub fn resolve_package_build_file(
     package: &str,
 ) -> Result<&'static str, LoadError> {
     let dir = workspace_root.join(package);
-    match inspect_build_file(&dir) {
+    match inspect_build_file_on_disk(&dir) {
         Ok(BuildFileResolution::Found(name)) => Ok(name),
         Ok(BuildFileResolution::Ambiguous) => Err(ambiguous_build_file_error(package)),
         Ok(BuildFileResolution::None) => {

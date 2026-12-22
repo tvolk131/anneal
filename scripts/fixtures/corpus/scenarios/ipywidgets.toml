@@ -1,0 +1,96 @@
+# Corpus #9 (Prior, promoted to pure anneal scenario): jupyter-widgets/ipywidgets 8.1.7.
+# Exercises: fresh adoption with all 5 generated version files out of Git (nickel_eval -> genrule routing),
+# locked Python 3.13 uv.lock python_workspace executing all 319 widget protocol pytest cases (zero host venv),
+# semantic protocol version fault in Widget.handle_comm_opened, recovery, and clean-vs-warm parity.
+
+version = 1
+name = "corpus-ipywidgets"
+description = "jupyter-widgets/ipywidgets 8.1.7 polyglot Nickel version generation + locked Python 3.13 319-case protocol pytest suite, fault, recovery, and clean-vs-warm parity."
+initial_source = "v8_1_7"
+
+[sources.v8_1_7]
+workspace = "scripts/fixtures/corpus/sources"
+target = "//:ipywidgets_8_1_7"
+
+[setup]
+patches = ["scripts/fixtures/corpus/patches/ipywidgets-adopt.patch"]
+
+[[setup.edits]]
+path = "packages/base/src/version.ts"
+delete = true
+
+[[setup.edits]]
+path = "packages/controls/src/version.ts"
+delete = true
+
+[[setup.edits]]
+path = "python/ipywidgets/ipywidgets/_version.py"
+delete = true
+
+[[setup.edits]]
+path = "python/jupyterlab_widgets/jupyterlab_widgets/_version.py"
+delete = true
+
+[[setup.edits]]
+path = "python/widgetsnbextension/widgetsnbextension/_version.py"
+delete = true
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+min_total_cases = 319
+failed_cases_count = 0
+
+[[steps.expect.actions]]
+action = "python_workspace test //python/ipywidgets:protocol_pytest"
+code = "ok"
+cases_total = 319
+cases_failed = 0
+
+[[steps]]
+name = "inject-protocol-version-fault"
+kind = "edit"
+path = "python/ipywidgets/ipywidgets/widgets/widget.py"
+replace = "        if version.split('.')[0] != PROTOCOL_VERSION_MAJOR:"
+with = "        if version.split('.')[0] == PROTOCOL_VERSION_MAJOR:"
+expected_matches = 1
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+min_total_cases = 319
+failed_cases_count = 7
+failed_actions = ["python_workspace test //python/ipywidgets:protocol_pytest"]
+
+[[steps.expect.actions]]
+action = "python_workspace test //python/ipywidgets:protocol_pytest"
+code = "test_failed"
+cases_total = 319
+cases_failed = 7
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+min_total_cases = 319
+failed_cases_count = 0

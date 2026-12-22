@@ -1,23 +1,203 @@
-//! Independent daily schedules for shared cache GC and local warm tree expiry.
+//! Independent daily schedules for shared cache GC and local warm tree expiry,
+//! plus opt-in relief when the filesystem holding the store runs low.
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
+use crate::gc::{dir_size, scan_warm_dirs, WarmScan};
 use crate::{GcPolicy, GcReport, Store};
 
 pub(crate) const DAY: Duration = Duration::from_secs(86_400);
+const GIB: u64 = 1 << 30;
+
+/// Minimum spacing between automatic pressure passes for one cache or
+/// worktree. Pressure that persists after a pass cannot be fixed by deleting
+/// more of the same eligible data, so retrying on every build only adds scans.
+pub const PRESSURE_COOLDOWN: Duration = Duration::from_secs(3600);
+/// Automatic relief never removes warm trees used within this window.
+pub const PRESSURE_WARM_GRACE: Duration = DAY;
+/// Below this free space Anneal prints a one-line advisory when no floor is
+/// configured. Matches the `disk_critical` resource hint. Nothing is deleted.
+pub const ADVISORY_FREE_BYTES: u64 = 2 * GIB;
+/// Largest accepted floor. A floor above half the filesystem would turn
+/// "keep some headroom" into "delete the whole cache" on a busy disk.
+pub const MAX_FLOOR_PERCENT: u8 = 50;
 
 /// All limits are opt-in. `max_bytes` applies only to shared cache data.
 /// Warm trees can be removed only by setting an explicit local age limit,
 /// except saved selected Cargo test checkpoints which also honor
-/// `test_max_bytes`.
+/// `test_max_bytes`, and stale warm trees under `min_free` pressure.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MaintenancePolicy {
     pub max_bytes: Option<u64>,
     pub max_age: Option<Duration>,
     pub warm_max_age: Option<Duration>,
     pub test_max_bytes: Option<u64>,
+    /// Free-space floor. Below it, an hourly-rate-limited pass reclaims
+    /// space until free space reaches the floor plus headroom.
+    pub min_free: Option<FreeSpaceFloor>,
+}
+
+/// Free space to keep on the filesystem holding the store or worktree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FreeSpaceFloor {
+    Bytes(u64),
+    /// Percent of the filesystem's size, 1 to [`MAX_FLOOR_PERCENT`].
+    Percent(u8),
+}
+
+impl FreeSpaceFloor {
+    /// Reject floors that are zero or larger than half of `total`.
+    pub fn resolve(self, total: u64) -> io::Result<u64> {
+        let bytes = match self {
+            FreeSpaceFloor::Bytes(bytes) => bytes,
+            FreeSpaceFloor::Percent(pct) if (1..=MAX_FLOOR_PERCENT).contains(&pct) => {
+                (u128::from(total) * u128::from(pct) / 100) as u64
+            }
+            FreeSpaceFloor::Percent(_) => 0,
+        };
+        if bytes == 0 || bytes > total / 2 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "free-space floor must be positive and at most {MAX_FLOOR_PERCENT}% of the filesystem ({total} bytes)"
+                ),
+            ));
+        }
+        Ok(bytes)
+    }
+}
+
+/// Stop relieving at the floor plus 10% (at most 2 GiB), so the next build
+/// does not land just under the floor and trigger another pass.
+pub fn pressure_target(floor: u64) -> u64 {
+    floor.saturating_add((floor / 10).min(2 * GIB))
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiskSpace {
+    /// Bytes available to unprivileged writers.
+    pub available: u64,
+    pub total: u64,
+}
+
+/// Measures the filesystem. Tests substitute a simulated disk.
+pub trait DiskProbe {
+    fn space(&self, path: &Path) -> io::Result<DiskSpace>;
+    /// Bytes that deleting this tree would return to the filesystem: blocks
+    /// shared with clones or other hard links are excluded. `None` when the
+    /// filesystem cannot say, in which case logical sizes are used.
+    fn private_bytes(&self, _path: &Path) -> Option<u64> {
+        None
+    }
+    /// Whether freeing space under `a` also frees space under `b`.
+    fn same_filesystem(&self, a: &Path, b: &Path) -> io::Result<bool> {
+        Ok(fs::metadata(a)?.dev() == fs::metadata(b)?.dev())
+    }
+}
+
+/// `statvfs` without clone accounting. The CLI adds APFS clone accounting.
+pub struct HostDisk;
+
+impl DiskProbe for HostDisk {
+    fn space(&self, path: &Path) -> io::Result<DiskSpace> {
+        statvfs(path)
+    }
+}
+
+pub fn statvfs(path: &Path) -> io::Result<DiskSpace> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c = CString::new(path.as_os_str().as_bytes())?;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: valid NUL-terminated path and a writable statvfs buffer.
+    if unsafe { libc::statvfs(c.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: statvfs returned 0 and initialized the buffer.
+    let s = unsafe { stats.assume_init() };
+    let block = u128::from(s.f_frsize);
+    let clamp = |blocks: u128| (blocks * block).min(u128::from(u64::MAX)) as u64;
+    Ok(DiskSpace {
+        available: clamp(u128::from(s.f_bavail)),
+        total: clamp(u128::from(s.f_blocks)),
+    })
+}
+
+/// What a pressure pass did with one warm tree it considered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarmDecision {
+    pub key: String,
+    pub age_secs: Option<u64>,
+    pub evict: bool,
+    /// `stale`, `recent`, `unknown-age`, `clone-shared` or `relieved`.
+    pub reason: &'static str,
+    /// Logical bytes of the tree and commit record, when measured.
+    pub logical_bytes: Option<u64>,
+    /// Bytes deleting it would return, when the filesystem can tell.
+    pub physical_bytes: Option<u64>,
+}
+
+/// Bytes a tier freed (or would free in a dry run) and how that was known.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TierOutcome {
+    pub ran: bool,
+    pub items: u64,
+    /// Logical bytes removed.
+    pub logical_bytes: u64,
+    /// Measured change in free space (real passes), or the physical
+    /// estimate (dry runs, when known).
+    pub freed_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PressureReport {
+    pub dry_run: bool,
+    pub automatic: bool,
+    pub floor_bytes: u64,
+    pub target_bytes: u64,
+    pub same_filesystem: bool,
+    pub store: DiskSpace,
+    pub local: DiskSpace,
+    /// Bytes needed to bring each filesystem back to the target.
+    pub store_deficit: u64,
+    pub local_deficit: u64,
+    pub garbage: TierOutcome,
+    pub warm: TierOutcome,
+    pub cache: TierOutcome,
+    pub decisions: Vec<WarmDecision>,
+    /// Free space after a real pass.
+    pub store_after: Option<u64>,
+    pub local_after: Option<u64>,
+    /// Real pass: measured. Dry run: estimated from the plan.
+    pub relieved: bool,
+    pub gc: GcReport,
+}
+
+impl PressureReport {
+    pub fn under_pressure(&self) -> bool {
+        self.store_deficit > 0 || self.local_deficit > 0
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MaintenanceOutcome {
+    pub gc: GcReport,
+    pub pressure: Option<PressureReport>,
+}
+
+pub struct PressureOptions {
+    pub floor: FreeSpaceFloor,
+    pub dry_run: bool,
+    /// Automatic passes keep entries and warm trees younger than a day.
+    /// Manual passes, like manual GC, only exclude running builds via locks.
+    pub automatic: bool,
+    /// Allow the garbage and shared cache tiers.
+    pub shared: bool,
+    /// Allow this worktree's warm tier.
+    pub local: bool,
 }
 
 impl Store {
@@ -25,9 +205,18 @@ impl Store {
     /// Returns None if disabled, recently attempted, or busy. Never waits on
     /// another build. An admitted pass runs synchronously under exclusive GC locks.
     pub fn try_maintain(&self, policy: &MaintenancePolicy) -> io::Result<Option<GcReport>> {
+        Ok(self.try_maintain_with(policy, &HostDisk)?.map(|o| o.gc))
+    }
+
+    /// [`Store::try_maintain`] with an explicit disk probe.
+    pub fn try_maintain_with(
+        &self,
+        policy: &MaintenancePolicy,
+        probe: &dyn DiskProbe,
+    ) -> io::Result<Option<MaintenanceOutcome>> {
         let cache = policy.max_bytes.is_some() || policy.max_age.is_some();
         let warm = policy.warm_max_age.is_some() || policy.test_max_bytes.is_some();
-        if !cache && !warm {
+        if !cache && !warm && policy.min_free.is_none() {
             return Ok(None);
         }
         if policy.max_bytes == Some(0)
@@ -44,7 +233,23 @@ impl Store {
         }
         let cache_stamp = self.store_root().join(".last-auto-gc");
         let warm_stamp = self.local_root().join(".last-auto-warm-gc");
-        if !(cache && due(&cache_stamp)? || warm && due(&warm_stamp)?) {
+        // Shared tiers and this worktree's warm tier are rate-limited
+        // separately, like the daily schedules.
+        let shared_stamp = self.store_root().join(".last-pressure-gc");
+        let local_stamp = self.local_root().join(".last-pressure-warm-gc");
+        // Probing is two statvfs calls. A failed probe deletes nothing.
+        let pressured = match policy.min_free {
+            Some(floor) => self.pressured(floor, probe)?,
+            None => false,
+        };
+        let soon = |path: &Path| -> io::Result<bool> {
+            Ok(pressured && due_after(path, PRESSURE_COOLDOWN)?)
+        };
+        if !(cache && due(&cache_stamp)?
+            || warm && due(&warm_stamp)?
+            || soon(&shared_stamp)?
+            || soon(&local_stamp)?)
+        {
             return Ok(None);
         }
         let Some(guard) = self.try_lock_exclusive_store()? else {
@@ -54,14 +259,20 @@ impl Store {
         // or failing pass cannot trigger a retry storm from other worktrees.
         let cache = cache && due(&cache_stamp)?;
         let warm = warm && due(&warm_stamp)?;
-        if !cache && !warm {
+        let shared_relief = soon(&shared_stamp)?;
+        let local_relief = soon(&local_stamp)?;
+        if !cache && !warm && !shared_relief && !local_relief {
             return Ok(None);
         }
-        if warm {
-            stamp(&warm_stamp)?;
-        }
-        if cache {
-            stamp(&cache_stamp)?;
+        for (due, path) in [
+            (warm, &warm_stamp),
+            (cache, &cache_stamp),
+            (shared_relief, &shared_stamp),
+            (local_relief, &local_stamp),
+        ] {
+            if due {
+                stamp(path)?;
+            }
         }
         let limits = GcPolicy {
             max_age: if cache { policy.max_age } else { None },
@@ -77,7 +288,261 @@ impl Store {
         if let Some(budget) = policy.test_max_bytes.filter(|_| warm) {
             guard.trim_test_checkpoints(budget, &mut report)?;
         }
-        Ok(Some(report))
+        let mut outcome = MaintenanceOutcome {
+            gc: report,
+            pressure: None,
+        };
+        if let Some(floor) = policy.min_free.filter(|_| shared_relief || local_relief) {
+            // The scheduled pass may already have freed enough; the relief
+            // pass re-measures before choosing anything.
+            let relief = guard.relieve_pressure(
+                &PressureOptions {
+                    floor,
+                    dry_run: false,
+                    automatic: true,
+                    shared: shared_relief,
+                    local: local_relief,
+                },
+                probe,
+            )?;
+            outcome.gc = outcome.gc.merged(&relief.gc);
+            outcome.pressure = Some(relief);
+        }
+        Ok(Some(outcome))
+    }
+
+    fn pressured(&self, floor: FreeSpaceFloor, probe: &dyn DiskProbe) -> io::Result<bool> {
+        for root in [self.store_root(), self.local_root()] {
+            let space = probe.space(root)?;
+            if space.available < floor.resolve(space.total)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// Read-only check for the advisory printed when no floor is configured.
+pub fn low_space_advisory(space: DiskSpace) -> bool {
+    space.available < ADVISORY_FREE_BYTES && space.available < space.total / 20
+}
+
+impl crate::WorkspaceGuard {
+    /// Reclaim space in tiers until each pressured filesystem reaches
+    /// [`pressure_target`], re-measuring free space after every real tier:
+    ///
+    /// 1. Unreferenced blobs and abandoned staging files. Loses nothing.
+    /// 2. This worktree's warm trees, least recently committed first, when
+    ///    deleting them returns real blocks. A tree mostly made of clones of
+    ///    CAS blobs frees little and is kept, since losing it costs a full
+    ///    rebuild in this checkout without relieving the disk.
+    /// 3. Shared cache roots, least recently used first. This affects every
+    ///    checkout using the store, so it comes last.
+    ///
+    /// Requires the exclusive store lock. A dry run deletes and stamps nothing.
+    pub fn relieve_pressure(
+        &self,
+        opts: &PressureOptions,
+        probe: &dyn DiskProbe,
+    ) -> io::Result<PressureReport> {
+        if !self.exclusive_store {
+            return Err(io::Error::other(
+                "pressure relief requires Store::lock_exclusive_store()",
+            ));
+        }
+        let store = self.store();
+        let (store_root, local_root) = (store.store_root(), store.local_root());
+        let same_filesystem = probe.same_filesystem(store_root, local_root)?;
+        let store_space = probe.space(store_root)?;
+        let local_space = probe.space(local_root)?;
+        let store_floor = opts.floor.resolve(store_space.total)?;
+        let local_floor = opts.floor.resolve(local_space.total)?;
+        let deficit = |space: DiskSpace, floor: u64| {
+            if space.available < floor {
+                pressure_target(floor) - space.available
+            } else {
+                0
+            }
+        };
+        let mut report = PressureReport {
+            dry_run: opts.dry_run,
+            automatic: opts.automatic,
+            floor_bytes: store_floor,
+            target_bytes: pressure_target(store_floor),
+            same_filesystem,
+            store: store_space,
+            local: local_space,
+            store_deficit: deficit(store_space, store_floor),
+            local_deficit: deficit(local_space, local_floor),
+            gc: GcReport {
+                dry_run: opts.dry_run,
+                ..GcReport::default()
+            },
+            ..PressureReport::default()
+        };
+        if same_filesystem {
+            let d = report.store_deficit.max(report.local_deficit);
+            report.store_deficit = d;
+            report.local_deficit = d;
+        }
+        if !report.under_pressure() {
+            report.relieved = true;
+            return Ok(report);
+        }
+        // Remaining need on (store, local). Real passes re-measure; dry runs
+        // subtract estimates. On one filesystem both shrink together. Space
+        // consumed by concurrent builds never raises the need mid-pass, so
+        // one pass evicts at most the deficit measured at its start.
+        let mut need = (report.store_deficit, report.local_deficit);
+        let free = || -> io::Result<(u64, u64)> {
+            Ok((
+                probe.space(store_root)?.available,
+                probe.space(local_root)?.available,
+            ))
+        };
+        let remeasure = |need: &mut (u64, u64), now: (u64, u64)| {
+            need.0 = pressure_target(store_floor)
+                .saturating_sub(now.0)
+                .min(need.0);
+            need.1 = pressure_target(local_floor)
+                .saturating_sub(now.1)
+                .min(need.1);
+        };
+        let credit = |need: &mut (u64, u64), store_side: bool, bytes: u64| {
+            if same_filesystem || store_side {
+                need.0 = need.0.saturating_sub(bytes);
+            }
+            if same_filesystem || !store_side {
+                need.1 = need.1.saturating_sub(bytes);
+            }
+        };
+        let gc = GcPolicy {
+            dry_run: opts.dry_run,
+            ..GcPolicy::default()
+        };
+
+        // Tier 1: garbage on the store filesystem.
+        let mut garbage = GcReport::default();
+        if need.0 > 0 && opts.shared {
+            let before = free()?;
+            garbage = self.gc_reclaim(&gc, opts.automatic, Some(0))?;
+            report.garbage = TierOutcome {
+                ran: true,
+                items: garbage.blobs_removed
+                    + garbage.staging_files_removed
+                    + garbage.actions_removed,
+                logical_bytes: garbage.total_bytes_freed(),
+                freed_bytes: None,
+            };
+            if opts.dry_run {
+                credit(&mut need, true, garbage.total_bytes_freed());
+            } else {
+                let after = free()?;
+                report.garbage.freed_bytes = Some(after.0.saturating_sub(before.0));
+                remeasure(&mut need, after);
+            }
+        }
+
+        // Tier 2: stale warm trees in this worktree.
+        if need.1 > 0 && opts.local {
+            report.warm.ran = true;
+            let before = free()?;
+            let need_before = need;
+            let mut estimate = Some(0u64);
+            let now = SystemTime::now();
+            let grace = if opts.automatic {
+                PRESSURE_WARM_GRACE
+            } else {
+                Duration::ZERO
+            };
+            let mut dirs = scan_warm_dirs(store, WarmScan::Expire)?;
+            dirs.sort_by_key(|w| w.modified.unwrap_or(SystemTime::UNIX_EPOCH));
+            for w in &dirs {
+                let age = w.modified.and_then(|m| now.duration_since(m).ok());
+                let mut decision = WarmDecision {
+                    key: w.name.clone(),
+                    age_secs: age.map(|a| a.as_secs()),
+                    evict: false,
+                    reason: "stale",
+                    logical_bytes: None,
+                    physical_bytes: None,
+                };
+                match age {
+                    None if opts.automatic => decision.reason = "unknown-age",
+                    Some(a) if a < grace => decision.reason = "recent",
+                    _ if need.1 == 0 => decision.reason = "relieved",
+                    _ => {
+                        let meta = dir_size(&w.meta_dir);
+                        let logical = dir_size(&w.warm_path).saturating_add(meta);
+                        let physical = probe
+                            .private_bytes(&w.warm_path)
+                            .map(|p| p.saturating_add(meta));
+                        decision.logical_bytes = Some(logical);
+                        decision.physical_bytes = physical;
+                        // Keep trees that would return under 1/8 of their size.
+                        if physical.is_some_and(|p| p < logical / 8) {
+                            decision.reason = "clone-shared";
+                        } else {
+                            decision.evict = true;
+                            if !opts.dry_run {
+                                w.remove()?;
+                            }
+                            let gain = physical.unwrap_or(logical);
+                            estimate = estimate.zip(physical).map(|(e, p)| e + p);
+                            report.warm.items += 1;
+                            report.warm.logical_bytes =
+                                report.warm.logical_bytes.saturating_add(logical);
+                            credit(&mut need, false, gain);
+                        }
+                    }
+                }
+                report.decisions.push(decision);
+            }
+            report.gc.warm_dirs_removed = report.warm.items;
+            report.gc.warm_bytes_freed = report.warm.logical_bytes;
+            if opts.dry_run {
+                report.warm.freed_bytes = estimate;
+            } else {
+                let after = free()?;
+                report.warm.freed_bytes = Some(after.1.saturating_sub(before.1));
+                // Replace the running estimates with the measurement.
+                need = need_before;
+                remeasure(&mut need, after);
+            }
+        }
+
+        // Tier 3: shared cache LRU, last because other checkouts lose hits.
+        if need.0 > 0 && opts.shared {
+            let before = free()?;
+            let mut cache = self.gc_reclaim(&gc, opts.automatic, Some(need.0))?;
+            if opts.dry_run {
+                // The dry garbage tier did not delete anything, so this
+                // report repeats it. Count only the additional roots.
+                cache = cache.without(&garbage);
+                credit(&mut need, true, cache.total_bytes_freed());
+            }
+            report.cache = TierOutcome {
+                ran: true,
+                items: cache.actions_removed + cache.snapshots_removed + cache.blobs_removed,
+                logical_bytes: cache.total_bytes_freed(),
+                freed_bytes: None,
+            };
+            if !opts.dry_run {
+                let after = free()?;
+                report.cache.freed_bytes = Some(after.0.saturating_sub(before.0));
+                remeasure(&mut need, after);
+            }
+            report.gc = report.gc.merged(&cache);
+        }
+        report.gc = report.gc.merged(&garbage);
+        report.gc.dry_run = opts.dry_run;
+        if !opts.dry_run {
+            let after = free()?;
+            report.store_after = Some(after.0);
+            report.local_after = Some(after.1);
+        }
+        report.relieved = need == (0, 0);
+        Ok(report)
     }
 }
 
@@ -164,9 +629,13 @@ impl crate::WorkspaceGuard {
 }
 
 fn due(path: &Path) -> io::Result<bool> {
+    due_after(path, DAY)
+}
+
+fn due_after(path: &Path, interval: Duration) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() && meta.len() == 0 => {
-            Ok(meta.modified()?.elapsed().unwrap_or_default() >= DAY)
+            Ok(meta.modified()?.elapsed().unwrap_or_default() >= interval)
         }
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -332,7 +801,18 @@ mod tests {
             fs::rename(&dir, &outside).unwrap();
             symlink(&outside, &dir).unwrap();
             assert!(store.try_maintain(&policy).is_err(), "{name}");
-            assert!(store.cas().has(&blob));
+            if name == "objects" {
+                // Metadata probes refuse to follow a substituted CAS root.
+                // Check the original file directly to prove GC preserved it.
+                assert!(!store.cas().has(&blob));
+                let hex = blob.to_hex();
+                assert_eq!(
+                    fs::read(outside.join(&hex[..2]).join(&hex[2..])).unwrap(),
+                    b"keep"
+                );
+            } else {
+                assert!(store.cas().has(&blob));
+            }
             assert!(dir.is_symlink());
         }
 
@@ -534,6 +1014,7 @@ mod tests {
         let entry = crate::WarmEntry {
             digest: input,
             mtime_nanos: 0,
+            ctime_nanos: 0,
             size: 5,
         };
         guard
@@ -591,6 +1072,7 @@ mod tests {
                     WarmEntry {
                         digest: Digest::of(path.as_bytes()),
                         mtime_nanos: 0,
+                        ctime_nanos: 0,
                         size: 0,
                     },
                 )

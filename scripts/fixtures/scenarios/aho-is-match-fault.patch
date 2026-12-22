@@ -1,0 +1,13 @@
+diff --git a/src/ahocorasick.rs b/src/ahocorasick.rs
+index 6226681..a1b2c3d 100644
+--- a/src/ahocorasick.rs
++++ b/src/ahocorasick.rs
+@@ -309,7 +309,7 @@ impl AhoCorasick {
+     /// assert!(!ac.is_match("xxx qux xxx"));
+     /// ```
+     pub fn is_match<'h, I: Into<Input<'h>>>(&self, input: I) -> bool {
+-        self.aut
++        !self.aut
+             .try_find(&input.into().earliest(true))
+             .expect("AhoCorasick::try_find is not expected to fail")
+             .is_some()

@@ -397,6 +397,60 @@ class MalformedRecordTests(unittest.TestCase):
         rows.append(rows[0])
         self._assert_malformed(rows, "duplicate record")
 
+    def test_impossible_per_job_cache_counters(self):
+        stores_gt_misses = _make_record("4", "fresh")
+        stores_gt_misses["jobs"][0]["misses"] = 1
+        stores_gt_misses["jobs"][0]["stores"] = 2
+        self._assert_malformed([stores_gt_misses], "stores=2 exceeds misses=1")
+
+        edit_store_no_miss = _make_record("4", "edit")
+        edit_store_no_miss["jobs"][1]["misses"] = 0
+        edit_store_no_miss["jobs"][1]["stores"] = 1
+        self._assert_malformed([edit_store_no_miss], "stores=1 exceeds misses=0")
+
+        noop_hits = _make_record("4", "noop")
+        noop_hits["jobs"][0]["hits"] = 1
+        self._assert_malformed([noop_hits], "executed=0")
+
+        noop_optional = _make_record("4", "noop")
+        noop_optional["jobs"][1]["peer_reuses"] = 2
+        noop_optional["jobs"][1]["shared_artifacts"] = 1
+        self._assert_malformed([noop_optional], "peer_reuses=2, shared_artifacts=1")
+
+        edit_zero_exec_miss = _make_record("4", "edit")
+        edit_zero_exec_miss["jobs"][0]["executed"] = 0
+        edit_zero_exec_miss["jobs"][0]["hits"] = 0
+        edit_zero_exec_miss["jobs"][0]["misses"] = 1
+        edit_zero_exec_miss["jobs"][0]["stores"] = 0
+        self._assert_malformed([edit_zero_exec_miss], "executed=0")
+
+        # Invalid int on jobs[0] must not crash or suppress invariant checks on jobs[1].
+        mixed = _make_record("4", "fresh")
+        mixed["jobs"][0]["stores"] = "bad"
+        mixed["jobs"][1]["misses"] = 1
+        mixed["jobs"][1]["stores"] = 3
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write_jsonl(Path(tmp) / "mixed.jsonl", [mixed])
+            ok, report, failures = check_agents.check_runs([path])
+            self.assertFalse(ok, report)
+            self.assertTrue(any("jobs[0]" in f and "'stores'" in f for f in failures), failures)
+            self.assertTrue(
+                any("jobs[1]" in f and "stores=3 exceeds misses=1" in f for f in failures),
+                failures,
+            )
+
+        # Boundary: stores == misses is valid, and omitted optional counters with executed=0 are valid.
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = _make_tool_run("4")
+            rows[0]["jobs"][0]["misses"] = 2
+            rows[0]["jobs"][0]["stores"] = 2
+            del rows[1]["jobs"][0]["peer_reuses"]
+            del rows[1]["jobs"][0]["shared_artifacts"]
+            path = _write_jsonl(Path(tmp) / "valid_boundary.jsonl", rows)
+            ok, report, failures = check_agents.check_runs([path])
+            self.assertTrue(ok, report)
+            self.assertEqual(failures, [])
+
     def test_missing_file_fails_cleanly(self):
         ok, _, failures = check_agents.check_runs([Path("/nonexistent/agents.jsonl")])
         self.assertFalse(ok)

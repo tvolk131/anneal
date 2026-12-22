@@ -1,32 +1,17 @@
 //! End-to-end tests for read-only `anneal plan` through the real CLI.
 
+mod common;
+use common::{offline_anneal as anneal, strings};
+
+use common::write_file;
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Command;
 
 use serde_json::Value;
 
-fn anneal(root: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_anneal"))
-        .env("ANNEAL_STORE_DIR", "local")
-        .env_remove("ANNEAL_REMOTE_CACHE")
-        .arg("--workspace-root")
-        .arg(root)
-        .args(args)
-        .output()
-        .expect("run anneal")
-}
-
 fn ok(root: &Path, args: &[&str]) -> String {
-    let out = anneal(root, args);
-    assert!(
-        out.status.success(),
-        "{args:?} failed (code {:?}):\nstdout:\n{}\nstderr:\n{}",
-        out.status.code(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
-    String::from_utf8(out.stdout).unwrap()
+    common::success(anneal(root, args), args)
 }
 
 fn ok_json(root: &Path, args: &[&str]) -> Value {
@@ -61,22 +46,6 @@ fn init_repo() -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
     git_ok(tmp.path(), &["init", "-q", "-b", "main"]);
     tmp
-}
-
-fn write_file(root: &Path, rel: &str, contents: &str) {
-    let path = root.join(rel);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, contents).unwrap();
-}
-
-fn strings(val: &Value) -> Vec<String> {
-    val.as_array()
-        .expect("expected JSON array")
-        .iter()
-        .map(|v| v.as_str().expect("expected JSON string").to_owned())
-        .collect()
 }
 
 fn suggestion_argvs(report: &Value) -> Vec<Vec<String>> {
@@ -903,11 +872,26 @@ fn native_read_only_queries_keep_registry_python_and_project_scripts_separate() 
         .contains("tests/test_parse.py"));
     let js = &report["native"][1];
     assert_eq!(js["cwd"], "web");
-    assert_eq!(js["managed"]["proposed_target"], "//web:www");
+    // The native runner can add one-shot flags. Managed execution invokes
+    // the declared script verbatim and must decline both watch defaults.
+    assert!(js["managed"].is_null(), "{js}");
     let command = js["tests"][0]["command"].as_str().unwrap();
     assert!(
         command.contains("pnpm") && command.contains("view.spec.ts"),
         "{command}"
+    );
+    // Once there is an explicit one-shot fallback, restore the managed proposal.
+    let pkg = root.join("web/package.json");
+    let scripts = fs::read_to_string(&pkg).unwrap();
+    fs::write(
+        pkg,
+        scripts.replace("vitest --project", "vitest run --project"),
+    )
+    .unwrap();
+    let updated = ok_json(root, &["plan", "--json"]);
+    assert_eq!(
+        updated["native"][1]["managed"]["proposed_target"], "//web:www",
+        "{updated}"
     );
     assert!(!root.join("web/RAN").exists());
     assert!(!root.join("anneal.toml").exists());
@@ -1442,4 +1426,26 @@ fn setuptools_nested_tests_are_visible_beside_custom_checks() {
         "[options.extras_require]\ntest = pytest-cov\n",
     );
     assert!(ok_json(root, &["plan", "--json"]).get("native").is_none());
+}
+
+#[test]
+fn unavailable_historical_graph_is_explained_consistently_across_commands() {
+    let repo = init_repo();
+    let root = repo.path();
+    write_file(root, "a/BUILD", "old_unavailable_rule(name='a')\n");
+    write_file(root, "b/BUILD", "command_test(name='b', cmd='true')\n");
+    git_ok(root, &["add", "."]);
+    git_ok(root, &["commit", "-qm", "previous build rules"]);
+    write_file(root, "a/BUILD", "command_test(name='a', cmd='true')\n");
+    let affected = ok_json(root, &["affected", "--since", "HEAD", "--format", "json"]);
+    let plan = ok_json(root, &["plan", "--base", "HEAD", "--json"]);
+    let why = ok(root, &["why", "//b:b", "--since", "HEAD"]);
+    assert!(why.contains("workspace-wide"), "{why}");
+    assert!(!root.join(".anneal").exists());
+    let verified = ok_json(root, &["verify", "--explain", "--json"]);
+    for scope in [&affected, &plan, &verified["scope"]] {
+        assert_eq!(scope["workspace_wide"], true, "{scope}");
+        assert!(scope["fallback_reason"].is_string(), "{scope}");
+        assert_eq!(strings(&scope["targets"]), ["//a:a", "//b:b"], "{scope}");
+    }
 }

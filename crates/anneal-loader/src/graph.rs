@@ -28,6 +28,9 @@ pub struct TargetGraph {
     /// Workspace-relative build file path per loaded package (e.g. `"BUILD"`,
     /// `"BUILD.anneal"`, `"app/BUILD"`, or `"app/BUILD.anneal"`).
     build_files: BTreeMap<String, String>,
+    /// Packages supplied by an installed virtual package (no build file on disk),
+    /// with the origin description (e.g. `inferred from web/package.json`).
+    virtual_origins: BTreeMap<String, String>,
 }
 
 impl TargetGraph {
@@ -46,6 +49,19 @@ impl TargetGraph {
         self.build_files.get(package).map(String::as_str)
     }
 
+    /// `Some(origin)` when `package` was loaded from an in-memory virtual package
+    /// (opt-in manifest inference) rather than a build file on disk.
+    pub fn virtual_origin(&self, package: &str) -> Option<&str> {
+        self.virtual_origins.get(package).map(String::as_str)
+    }
+
+    /// All packages loaded from virtual packages, with their origins, in package order.
+    pub fn virtual_packages(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
+        self.virtual_origins
+            .iter()
+            .map(|(p, o)| (p.as_str(), o.as_str()))
+    }
+
     pub fn len(&self) -> usize {
         self.targets.len()
     }
@@ -62,9 +78,14 @@ impl TargetGraph {
         self.build_files.insert(package, path);
     }
 
+    pub(crate) fn record_virtual_origin(&mut self, package: String, origin: String) {
+        self.virtual_origins.insert(package, origin);
+    }
+
     /// Merge another graph's targets and package build-file metadata into `self`.
     pub(crate) fn merge(&mut self, other: TargetGraph) {
         self.build_files.extend(other.build_files);
+        self.virtual_origins.extend(other.virtual_origins);
         self.targets.extend(other.targets);
     }
 }

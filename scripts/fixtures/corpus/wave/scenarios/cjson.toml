@@ -1,0 +1,125 @@
+# Wave Corpus: DaveGamble/cJSON v1.7.19 (c)
+# DaveGamble/cJSON ANSI C JSON library compiled with Nix cc, packaged via tar_pkg, and tested via 5 upstream Unity suites.
+
+version = 1
+name = "wave-cjson"
+description = "DaveGamble/cJSON ANSI C JSON library compiled with Nix cc, packaged via tar_pkg, and tested via 5 upstream Unity suites."
+initial_source = "pinned"
+
+[sources.pinned]
+workspace = "scripts/fixtures/corpus/wave/sources"
+target = "//:wave_cjson"
+
+[setup]
+
+[[setup.edits]]
+path = "anneal.toml"
+content = "# Anneal workspace configuration for DaveGamble/cJSON v1.7.19.\n"
+
+[[setup.edits]]
+path = "BUILD.anneal"
+content = '''
+CJSON_SRCS = [
+    "cJSON.c",
+    "cJSON.h",
+    "tests/common.h",
+    "tests/unity/examples/unity_config.h",
+    "tests/unity/src/unity.c",
+    "tests/unity/src/unity.h",
+    "tests/unity/src/unity_internals.h",
+    "tests/parse_number.c",
+    "tests/parse_string.c",
+    "tests/print_object.c",
+    "tests/compare_tests.c",
+    "tests/minify_tests.c",
+]
+
+genrule(
+    name = "cjson_obj",
+    srcs = ["cJSON.c", "cJSON.h"],
+    outs = ["cJSON.o"],
+    toolchains = ["rust", "posix-runtime"],
+    cmd = "cc -O2 -I. -c cJSON.c -o cJSON.o",
+    deterministic = True,
+)
+
+tar_pkg(
+    name = "cjson_pkg",
+    srcs = ["cJSON.h"],
+    deps = {"//:cjson_obj": "lib/cJSON.o"},
+    out = "cjson.tar",
+)
+
+command_test(
+    name = "cjson_unity_tests",
+    srcs = CJSON_SRCS,
+    toolchains = ["rust", "posix-runtime"],
+    cmd = """set -u
+mkdir -p "$TMPDIR/bin"
+echo "TAP version 13"
+echo "1..5"
+FAIL=0
+idx=0
+for t in parse_number parse_string print_object compare_tests minify_tests; do
+  idx=$((idx + 1))
+  if cc -O2 -I. -Itests/unity/src tests/unity/src/unity.c "tests/${t}.c" -lm -o "$TMPDIR/bin/${t}" && "$TMPDIR/bin/${t}" >/dev/null 2>&1; then
+    echo "ok ${idx} - cjson_${t}"
+  else
+    echo "not ok ${idx} - cjson_${t}"
+    FAIL=1
+  fi
+done
+exit "$FAIL"
+""",
+)
+'''
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:cjson_obj", "//:cjson_pkg", "//:cjson_unity_tests"]
+min_total_cases = 1
+failed_cases_count = 0
+
+[[steps]]
+name = "inject-cjson-parse-number-fault"
+kind = "edit"
+path = "cJSON.c"
+replace = "    item->valuedouble = number;"
+with = "    item->valuedouble = number + 1.0;"
+expected_matches = 1
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+targets_contain = ["//:cjson_unity_tests"]
+min_failed_cases = 1
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+compare_outputs = ["tar_pkg //:cjson_pkg"]
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:cjson_obj", "//:cjson_pkg", "//:cjson_unity_tests"]
+min_total_cases = 1
+failed_cases_count = 0

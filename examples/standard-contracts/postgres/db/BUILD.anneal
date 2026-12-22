@@ -1,0 +1,21 @@
+load("//third_party/anneal_contracts:postgres.bzl", "pg_bindings", "pg_database", "pg_schema")
+
+# BUILD files have no glob: list each new migration here, in order.
+MIGRATIONS = [
+    "migrations/0001_customers_invoices.sql",
+    "migrations/0002_invoice_status.sql",
+]
+
+# Producers. Each declares only its own output: the schema contract and the
+# bindings rendered from it. None of them names a consumer or a consumer path.
+pg_schema(name = "schema", migrations = MIGRATIONS, queries = "queries.sql")
+
+pg_bindings(name = "py", schema = "//db:schema", lang = "python")
+
+pg_bindings(name = "ts", schema = "//db:schema", lang = "typescript")
+
+# Test databases (services). `upgrade` loads production-shaped rows written by
+# the first migration, then applies the rest.
+pg_database(name = "fresh", migrations = MIGRATIONS)
+
+pg_database(name = "upgrade", migrations = MIGRATIONS, seed = "legacy_data.sql", seed_after = 1)

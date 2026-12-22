@@ -1,0 +1,2 @@
+# Standalone digest-pinned upstream source for FastAPI -> OpenAPI -> TypeScript.
+# Matches scripts/fixtures/corpus/sources/BUILD.anneal (`fastapi_0_8_0`).

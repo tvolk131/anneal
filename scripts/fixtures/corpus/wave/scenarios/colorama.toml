@@ -1,0 +1,149 @@
+# Wave Corpus: tartley/colorama 0.4.6 (python)
+# tartley/colorama ANSI terminal library packaged via tar_pkg and running all 52 upstream unittest cases with CSI fault.
+
+version = 1
+name = "wave-colorama"
+description = "tartley/colorama ANSI terminal library packaged via tar_pkg and running all 52 upstream unittest cases with CSI fault."
+initial_source = "pinned"
+
+[sources.pinned]
+workspace = "scripts/fixtures/corpus/wave/sources"
+target = "//:wave_colorama"
+
+[setup]
+
+[[setup.edits]]
+path = "anneal.toml"
+content = "# Anneal workspace configuration for tartley/colorama 0.4.6.\n"
+
+[[setup.edits]]
+path = "BUILD.anneal"
+content = '''
+COLORAMA_LIB = [
+    "colorama/__init__.py",
+    "colorama/ansi.py",
+    "colorama/ansitowin32.py",
+    "colorama/initialise.py",
+    "colorama/win32.py",
+    "colorama/winterm.py"
+]
+COLORAMA_ALL = [
+    "colorama/__init__.py",
+    "colorama/ansi.py",
+    "colorama/ansitowin32.py",
+    "colorama/initialise.py",
+    "colorama/tests/__init__.py",
+    "colorama/tests/ansi_test.py",
+    "colorama/tests/ansitowin32_test.py",
+    "colorama/tests/initialise_test.py",
+    "colorama/tests/isatty_test.py",
+    "colorama/tests/utils.py",
+    "colorama/tests/winterm_test.py",
+    "colorama/win32.py",
+    "colorama/winterm.py"
+]
+
+tar_pkg(
+    name = "colorama_src_tar",
+    srcs = COLORAMA_LIB,
+    out = "colorama-src.tar",
+)
+
+command_test(
+    name = "colorama_unittest",
+    srcs = COLORAMA_ALL,
+    toolchains = ["python", "posix-runtime"],
+    cmd = """python3 - << 'PYEOF'
+import sys, unittest
+sys.path.insert(0, ".")
+import os, sys, unittest
+
+class TapResult(unittest.TestResult):
+    def __init__(self):
+        super().__init__()
+        self.events = []
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        self.events.append(("ok", test.id(), ""))
+    def addFailure(self, test, err):
+        super().addFailure(test, err)
+        self.events.append(("not ok", test.id(), str(err[1]).splitlines()[0] if err[1] else "failure"))
+    def addError(self, test, err):
+        super().addError(test, err)
+        self.events.append(("not ok", test.id(), str(err[1]).splitlines()[0] if err[1] else "error"))
+    def addSkip(self, test, reason):
+        super().addSkip(test, reason)
+        self.events.append(("ok", test.id(), f"# SKIP {reason}"))
+    def addExpectedFailure(self, test, err):
+        super().addExpectedFailure(test, err)
+        self.events.append(("ok", test.id(), "# TODO expected failure"))
+    def addUnexpectedSuccess(self, test):
+        super().addUnexpectedSuccess(test)
+        self.events.append(("not ok", test.id(), "unexpected success"))
+
+def run_suite(suite):
+    res = TapResult()
+    suite.run(res)
+    print("TAP version 13")
+    print(f"1..{len(res.events)}")
+    for idx, (status, name, note) in enumerate(res.events, 1):
+        suffix = f" {note}" if note else ""
+        print(f"{status} {idx} - {name}{suffix}")
+    sys.exit(0 if res.wasSuccessful() else 1)
+
+suite = unittest.defaultTestLoader.discover(start_dir="colorama/tests", pattern="*_test.py", top_level_dir=".")
+run_suite(suite)
+PYEOF
+""",
+)
+'''
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:colorama_src_tar", "//:colorama_unittest"]
+min_total_cases = 1
+failed_cases_count = 0
+
+[[steps]]
+name = "inject-colorama-csi-suffix-fault"
+kind = "edit"
+path = "colorama/ansi.py"
+replace = "    return CSI + str(code) + 'm'"
+with = "    return CSI + str(code) + 'x'"
+expected_matches = 1
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+targets_contain = ["//:colorama_unittest"]
+min_failed_cases = 1
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+compare_outputs = ["tar_pkg //:colorama_src_tar"]
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:colorama_src_tar", "//:colorama_unittest"]
+min_total_cases = 1
+failed_cases_count = 0

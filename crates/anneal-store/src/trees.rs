@@ -1,15 +1,29 @@
 //! Derived filesystem views of immutable tree artifacts. These are never cache
 //! roots: the action result and its CAS manifest remain authoritative.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anneal_core::{Digest, DigestHasher};
+use anneal_snapshot::{
+    tree::{decode_manifest, TreeEntryKind},
+    verify_members,
+};
+use rustix::{
+    fs::{openat, readlinkat, Dir, Mode, OFlags, CWD},
+    io::Errno,
+};
 
 use crate::gc::{store_digest, sweep_entries};
 use crate::WorkspaceGuard;
+
+mod template;
 
 const STAGE_PREFIX: &str = ".tmp-";
 const STAGE_SUFFIX_LEN: usize = 6;
@@ -18,14 +32,36 @@ impl WorkspaceGuard {
     /// Return a mount source for a **read-only** bind, valid while the store
     /// lock is held. Never expose this directory through a writable mount.
     pub fn tree_mount(&self, digest: &Digest) -> io::Result<PathBuf> {
-        self.publish_view(digest.to_hex(), |stage| {
-            anneal_snapshot::tree::materialize(
-                self.store().cas(),
-                digest,
-                &stage.join("root"),
-                false,
-            )
-        })
+        self.tree_view(digest, false)
+    }
+
+    /// A lower layer for a disposable Linux overlay. Mode bits must permit
+    /// writes after copy-up. Never bind this path writable or hand it to
+    /// a process outside an overlay.
+    #[cfg(target_os = "linux")]
+    pub fn tree_overlay_lower(&self, digest: &Digest) -> io::Result<PathBuf> {
+        self.tree_view(digest, true)
+    }
+
+    fn tree_view(&self, digest: &Digest, overlay: bool) -> io::Result<PathBuf> {
+        let name = if overlay {
+            format!("overlay-{digest}")
+        } else {
+            digest.to_hex()
+        };
+        self.publish_view(
+            name,
+            None,
+            |root_fd| matches_manifest_fd(self.store().cas(), digest, root_fd, overlay),
+            |stage| {
+                anneal_snapshot::tree::materialize(
+                    self.store().cas(),
+                    digest,
+                    &stage.join("root"),
+                    overlay,
+                )
+            },
+        )
     }
 
     /// Publish one immutable directory for an exact set of named sibling
@@ -50,48 +86,68 @@ impl WorkspaceGuard {
         let name = format!("set-{key}");
         // Concurrent cold checkouts should only link the package set once.
         // Publication is still atomic if locks are unavailable or time out.
-        let root = self
-            .store()
-            .store_root()
-            .join("trees")
-            .join(&name)
-            .join("root");
-        if root.is_dir() {
-            return Ok(root);
-        }
-        let _claim = self
-            .claim_producer(&key, std::time::Duration::from_secs(10))
-            .ok();
-        self.publish_view(name, |stage| {
-            // Materialize from the original manifests, without a second copy
-            // of the individual package views or any mutable workspace data.
-            let root = stage.join("root");
-            fs::create_dir_all(&root)?;
-            let mut members = String::new();
-            for (name, digest) in packages {
-                anneal_snapshot::tree::materialize(
-                    self.store().cas(),
-                    digest,
-                    &root.join(name),
-                    false,
-                )?;
-                members.push_str(&digest.to_hex());
-                members.push('\n');
-            }
-            fs::write(stage.join("members"), members)
-        })
+        self.publish_view(
+            name,
+            Some(&key),
+            |root_fd| matches_tree_set_fd(self.store().cas(), packages, root_fd),
+            |stage| {
+                // Materialize from the original manifests, without a second copy
+                // of the individual package views or any mutable workspace data.
+                let root = stage.join("root");
+                fs::create_dir_all(&root)?;
+                let mut members = String::with_capacity(packages.len().saturating_mul(65));
+                for (name, digest) in packages {
+                    anneal_snapshot::tree::materialize(
+                        self.store().cas(),
+                        digest,
+                        &root.join(name),
+                        false,
+                    )?;
+                    members.push_str(&digest.to_hex());
+                    members.push('\n');
+                }
+                fs::write(stage.join("members"), members)
+            },
+        )
     }
 
     fn publish_view(
         &self,
         name: String,
-        populate: impl FnOnce(&std::path::Path) -> io::Result<()>,
+        claim_key: Option<&Digest>,
+        validate: impl Fn(OwnedFd) -> io::Result<bool>,
+        populate: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<PathBuf> {
         let views = self.store().store_root().join("trees");
         let dest = views.join(name);
         let root = dest.join("root");
-        if root.is_dir() {
-            return Ok(root);
+
+        let mut existing = probe_view_root(&dest)?;
+        let _claim = if matches!(existing, ViewProbe::Missing) {
+            if let Some(key) = claim_key {
+                let claim = self
+                    .claim_producer(key, std::time::Duration::from_secs(10))
+                    .ok();
+                existing = probe_view_root(&dest)?;
+                claim
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        match existing {
+            ViewProbe::Root(root_fd) => {
+                if validate(root_fd)? {
+                    return Ok(root);
+                }
+                return self.recover_view(populate);
+            }
+            ViewProbe::Invalid => {
+                return self.recover_view(populate);
+            }
+            ViewProbe::Missing => {}
         }
 
         fs::create_dir_all(&views)?;
@@ -103,22 +159,43 @@ impl WorkspaceGuard {
         populate(&stage)?;
         // Publish a nonempty envelope even for an empty tree. A competing
         // checkout cannot replace a published view, including during a bind.
-        match fs::rename(stage, dest) {
+        match fs::rename(stage, &dest) {
             Ok(()) => Ok(root),
             Err(e)
                 if matches!(
                     e.kind(),
                     io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::AlreadyExists
-                ) && root.is_dir() =>
+                ) =>
             {
-                Ok(root)
+                match probe_view_root(&dest)? {
+                    ViewProbe::Root(root_fd) => {
+                        if validate(root_fd)? {
+                            Ok(root)
+                        } else {
+                            Err(e)
+                        }
+                    }
+                    _ => Err(e),
+                }
             }
             Err(e) => Err(e),
         }
     }
 
+    fn recover_view(&self, populate: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<PathBuf> {
+        // A concurrent process can still be mounting this directory.
+        // Don't edit or delete it. Reconstruct a private replacement
+        // from verified objects, swept on the next workspace lock.
+        let tmp = tempfile::Builder::new()
+            .prefix("tree-recovery-")
+            .tempdir_in(self.store().sandboxes_root())?;
+        populate(tmp.path())?;
+        Ok(tmp.keep().join("root"))
+    }
+
     /// Called only by exclusive GC, so even abandoned staging dirs are idle.
     pub(crate) fn sweep_tree_mounts(&self, live: impl Fn(&Digest) -> bool) -> io::Result<()> {
+        self.sweep_tree_templates(&live)?;
         let views = self.store().store_root().join("trees");
         let Some(entries) = sweep_entries(&views)? else {
             return Ok(());
@@ -139,9 +216,16 @@ impl WorkspaceGuard {
                     if view_layout(&stage)?.is_some() {
                         fs::remove_dir_all(stage)?;
                         let _ = fs::remove_dir(path);
+                    } else {
+                        // A crash right after renaming `view` into place (or
+                        // before populating it) leaves an empty `.tmp-XXXXXX`
+                        // envelope. `remove_dir` succeeds only when empty, so
+                        // non-empty foreign directories are never disturbed.
+                        let _ = fs::remove_dir(path);
                     }
                 }
-            } else if let Some(digest) = store_digest(name) {
+            } else if let Some(digest) = store_digest(name.strip_prefix("overlay-").unwrap_or(name))
+            {
                 if !live(&digest) && view_layout(&path)? == Some(View::Single) {
                     fs::remove_dir_all(path)?;
                 }
@@ -167,6 +251,172 @@ impl WorkspaceGuard {
         }
         Ok(())
     }
+}
+
+enum ViewProbe {
+    Missing,
+    Invalid,
+    Root(OwnedFd),
+}
+
+const DIRECTORY: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+/// An unrelated entry, a missing member, or a symlink in place of a
+/// directory invalidates the view. Propagate other I/O failures.
+fn probe_view_root(dest: &Path) -> io::Result<ViewProbe> {
+    let envelope = match openat(CWD, dest, DIRECTORY, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(ViewProbe::Missing),
+        Err(Errno::LOOP | Errno::NOTDIR | Errno::ACCESS) => return Ok(ViewProbe::Invalid),
+        Err(e) => return Err(e.into()),
+    };
+    match openat(envelope, "root", DIRECTORY, Mode::empty()) {
+        Ok(fd) => Ok(ViewProbe::Root(fd)),
+        Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR | Errno::ACCESS) => Ok(ViewProbe::Invalid),
+        Err(e) => Err(e.into()),
+    }
+}
+
+// Walk from an already-open root one component at a time. A malicious
+// manifest must not force recursion or one live file descriptor per level.
+fn open_directory(root: &OwnedFd, path: &Path) -> io::Result<Option<OwnedFd>> {
+    let mut current = None;
+    for part in path.iter() {
+        let parent = current.as_ref().unwrap_or(root);
+        match openat(parent, part, DIRECTORY, Mode::empty()) {
+            Ok(fd) => current = Some(fd),
+            Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(current)
+}
+
+/// Exact byte names matter even on case-insensitive filesystems.
+fn exact_members(
+    dir: &OwnedFd,
+    expected: usize,
+    contains: impl Fn(&OsStr) -> bool,
+) -> io::Result<bool> {
+    let mut count = 0;
+    for entry in Dir::read_from(dir)? {
+        let entry = entry?;
+        let bytes = entry.file_name().to_bytes();
+        if matches!(bytes, b"." | b"..") {
+            continue;
+        }
+        count += 1;
+        if count > expected || !contains(OsStr::from_bytes(bytes)) {
+            return Ok(false);
+        }
+    }
+    Ok(count == expected)
+}
+
+fn matches_tree_set_fd(
+    cas: &anneal_cas::Cas,
+    packages: &BTreeMap<PathBuf, Digest>,
+    root: OwnedFd,
+) -> io::Result<bool> {
+    #[cfg(target_os = "macos")]
+    if rustix::fs::fstat(&root)?.st_flags != 0 {
+        return Ok(false);
+    }
+    if !exact_members(&root, packages.len(), |name| {
+        packages.contains_key(Path::new(name))
+    })? {
+        return Ok(false);
+    }
+    let packages: Vec<_> = packages.iter().collect();
+    verify_members(&packages, |(name, digest)| {
+        let Some(package) = open_directory(&root, name)? else {
+            return Ok(false);
+        };
+        matches_manifest_fd(cas, digest, package, false)
+    })
+}
+
+// Group entries by parent once, including implicit directories. Each worker
+// checks one directory relative to the pinned root. A large flat directory
+// can use the same bounded helper budget to hash files in parallel.
+fn matches_manifest_fd(
+    cas: &anneal_cas::Cas,
+    digest: &Digest,
+    root: OwnedFd,
+    overlay: bool,
+) -> io::Result<bool> {
+    let entries = decode_manifest(cas, digest)?;
+    let mut dirs: HashMap<&Path, HashMap<&OsStr, &TreeEntryKind>> = HashMap::new();
+    dirs.entry(Path::new("")).or_default();
+    for entry in &entries {
+        let mut path = entry.path.as_path();
+        let mut kind = &entry.kind;
+        if matches!(kind, TreeEntryKind::Dir) {
+            dirs.entry(path).or_default();
+        }
+        while let Some(parent) = path.parent() {
+            let children = dirs.entry(parent).or_default();
+            let name = path.file_name().expect("validated normal path");
+            if children.insert(name, kind).is_some() {
+                break;
+            }
+            path = parent;
+            kind = &TreeEntryKind::Dir;
+        }
+    }
+    let dirs: Vec<_> = dirs.into_iter().collect();
+    verify_members(&dirs, |(path, children)| {
+        let opened = open_directory(&root, path)?;
+        if opened.is_none() && !path.as_os_str().is_empty() {
+            return Ok(false);
+        }
+        let dir = opened.as_ref().unwrap_or(&root);
+        #[cfg(target_os = "macos")]
+        if rustix::fs::fstat(dir)?.st_flags != 0 {
+            return Ok(false);
+        }
+        if overlay && rustix::fs::fstat(dir)?.st_mode & 0o700 != 0o700 {
+            return Ok(false);
+        }
+        if !exact_members(dir, children.len(), |n| children.contains_key(n))? {
+            return Ok(false);
+        }
+        let entries: Vec<_> = children.iter().collect();
+        verify_members(&entries, |(name, kind)| match kind {
+            TreeEntryKind::Dir => Ok(true), // opened and checked separately, including empty dirs
+            TreeEntryKind::Symlink(target) => match readlinkat(dir, **name, Vec::new()) {
+                Ok(link) => Ok(link.as_bytes() == target.as_bytes()),
+                Err(Errno::INVAL | Errno::NOENT) => Ok(false),
+                Err(e) => Err(e.into()),
+            },
+            TreeEntryKind::File { digest, executable } => {
+                let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+                let mut file = match openat(dir, **name, flags, Mode::empty()) {
+                    Ok(fd) => fs::File::from(fd),
+                    Err(
+                        Errno::NOENT | Errno::LOOP | Errno::ISDIR | Errno::NXIO | Errno::OPNOTSUPP,
+                    ) => return Ok(false),
+                    Err(e) => return Err(e.into()),
+                };
+                let meta = file.metadata()?;
+                #[cfg(target_os = "macos")]
+                {
+                    use std::os::macos::fs::MetadataExt as _;
+                    if meta.st_flags() != 0 || meta.st_nlink() != 1 {
+                        return Ok(false);
+                    }
+                }
+                let expected =
+                    (if *executable { 0o555 } else { 0o444 }) | if overlay { 0o200 } else { 0 };
+                Ok(meta.is_file()
+                    && meta.permissions().mode() & 0o7777 == expected
+                    && anneal_cas::hash_reader_streaming(&mut file)? == *digest)
+            }
+        })
+    })
 }
 
 #[derive(PartialEq, Eq)]
@@ -199,6 +449,40 @@ mod tests {
     use super::*;
     use crate::{GcPolicy, Store, StoredResult};
     use std::fs;
+
+    #[test]
+    fn stale_derived_views_are_never_mounted_after_repair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path().join(".anneal")).unwrap();
+        let guard = store.lock().unwrap();
+        let dir = tmp.path().join("src");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("lib"), b"good").unwrap();
+        let digest = anneal_snapshot::tree::capture(store.cas(), &dir).unwrap();
+        let view = guard.tree_mount(&digest).unwrap();
+        fs::remove_file(view.join("lib")).unwrap();
+        fs::write(view.join("lib"), b"evil").unwrap();
+        let fresh = guard.tree_mount(&digest).unwrap();
+        assert_ne!(fresh, view);
+        assert_eq!(fs::read(fresh.join("lib")).unwrap(), b"good");
+        let packages = BTreeMap::from([(PathBuf::from("pkg"), digest)]);
+        let set = guard.tree_set_mount(&packages).unwrap();
+        let file = set.join("pkg/lib");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        let repaired = guard.tree_set_mount(&packages).unwrap();
+        assert_ne!(repaired, set);
+        assert!(repaired
+            .join("pkg/lib")
+            .metadata()
+            .unwrap()
+            .permissions()
+            .readonly());
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::write(set.join("stray"), b"unexpected").unwrap();
+        let fresh = guard.tree_set_mount(&packages).unwrap();
+        assert!(!fresh.join("stray").exists());
+        assert_eq!(fs::read(fresh.join("pkg/lib")).unwrap(), b"good");
+    }
 
     #[test]
     fn exact_tree_sets_are_atomic_and_gc_tracks_every_member() {

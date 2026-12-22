@@ -160,6 +160,13 @@ impl std::error::Error for ExecError {
 /// Failure setting up the OS sandbox backend before the action command starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SandboxError {
+    /// Read-only mounts exceed bubblewrap's argument budget. Grouping their
+    /// directory would prevent a declared write.
+    TooManyReadOnlyMounts {
+        directory: PathBuf,
+        inputs: usize,
+        limit: usize,
+    },
     /// Linux sealed execution needs `bwrap` to be installed on the host.
     BubblewrapNotFound,
     /// `bwrap` was present, but a small namespace self-test failed.
@@ -172,11 +179,21 @@ pub enum SandboxError {
     SyntheticEtcFailed { message: String },
     /// The child process could not be prepared with sealed/permeable fd hardening.
     ProcessHardeningFailed { message: String },
+    /// The action requires isolated local IPC (e.g. private TCP loopback or sealed
+    /// Unix sockets), which cannot be provided safely without falling back to host networking.
+    IsolatedLoopbackUnavailable { reason: String },
+    /// Preparing the private per-action service socket directory failed.
+    ServiceIpcSetupFailed { message: String },
 }
 
 impl fmt::Display for SandboxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            SandboxError::TooManyReadOnlyMounts { directory, inputs, limit } => write!(
+                f,
+                "cannot seal {} read-only inputs under `{}` within the bubblewrap limit of {}. Group inputs in a tree or move writable paths to a separate directory",
+                inputs, directory.display(), limit
+            ),
             SandboxError::BubblewrapNotFound => write!(
                 f,
                 "sealed Linux execution requires bubblewrap (`bwrap`) on PATH"
@@ -211,6 +228,15 @@ impl fmt::Display for SandboxError {
                 write!(
                     f,
                     "failed to prepare sandboxed process file descriptors: {message}"
+                )
+            }
+            SandboxError::IsolatedLoopbackUnavailable { reason } => {
+                write!(f, "isolated service networking unavailable: {reason}")
+            }
+            SandboxError::ServiceIpcSetupFailed { message } => {
+                write!(
+                    f,
+                    "failed to prepare private sandbox service socket directory: {message}"
                 )
             }
         }

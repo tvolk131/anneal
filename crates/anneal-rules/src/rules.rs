@@ -17,9 +17,11 @@ const FILEGROUP_SCHEMA: &[AttrSchema] = &[AttrSchema::required("srcs", AttrType:
 const COMMAND_TEST_SCHEMA: &[AttrSchema] = &[
     AttrSchema::optional("srcs", AttrType::StringList),
     AttrSchema::optional("deps", AttrType::LabelOrMap),
+    AttrSchema::optional("services", AttrType::LabelList),
     AttrSchema::optional("toolchains", AttrType::StringList),
     AttrSchema::optional("env", AttrType::Dict),
     AttrSchema::required("cmd", AttrType::String),
+    AttrSchema::optional("timeout_ms", AttrType::Int),
     AttrSchema::optional("deterministic", AttrType::Bool),
 ];
 const ALIAS_SCHEMA: &[AttrSchema] = &[AttrSchema::required("actual", AttrType::Label)];
@@ -263,12 +265,45 @@ impl Rule for CommandTest {
             .join(" ");
         let expanded = cmd.replace("$(SRCS)", &srcs_joined);
 
+        let service_graph = crate::service::resolve_service_graph(ctx, "services", "command_test")?;
+        let timeout_ms =
+            crate::service::int_opt_u64(ctx.attrs(), "timeout_ms", 100, 3_600_000, "command_test")?;
+        let deterministic = ctx.attrs().bool_opt("deterministic")?.unwrap_or(false);
+        if service_graph.is_some() && deterministic {
+            return Err(RuleError::Message(
+                "command_test: `deterministic = True` is not allowed when `services` are declared; \
+                 service-backed tests are always uncached"
+                    .to_owned(),
+            ));
+        }
+        if service_graph.is_some()
+            && inputs
+                .iter()
+                .any(|a| a.path.starts_with(".anneal-services"))
+        {
+            return Err(RuleError::Message(
+                "command_test: inputs under reserved `.anneal-services` directory are not allowed \
+                 when `services` are declared"
+                    .to_owned(),
+            ));
+        }
+
         let runtime = resolve_base_runtime(ctx)?;
         let extra_toolchain_names = ctx.attrs().string_list_opt("toolchains")?;
 
         let action_id = format!("command_test {}", ctx.label());
-        let command = vec!["sh".to_owned(), "-c".to_owned(), expanded];
-        let mut builder = Action::builder(action_id, command)
+        let inner_command = vec!["sh".to_owned(), "-c".to_owned(), expanded];
+        let supervisor_setup = if service_graph.is_some() {
+            Some(crate::service::prepare_supervisor(ctx)?)
+        } else {
+            None
+        };
+        let action_command = supervisor_setup
+            .as_ref()
+            .map(|(_, cmd)| cmd.clone())
+            .unwrap_or_else(|| inner_command.clone());
+
+        let mut builder = Action::builder(action_id, action_command)
             .toolchain(runtime)
             .test_action();
         let mut merged_env: BTreeMap<String, String> = BTreeMap::new();
@@ -290,20 +325,35 @@ impl Rule for CommandTest {
         }
         let user_env = ctx.attrs().string_map_opt("env")?;
         validate_user_env("command_test", &user_env)?;
-        for (k, v) in user_env {
-            merged_env.insert(k, v);
+        if service_graph.is_none() {
+            for (k, v) in &user_env {
+                merged_env.insert(k.clone(), v.clone());
+            }
         }
         for (k, v) in merged_env {
             builder = builder.env(k, v);
         }
         builder = route_data_inputs(builder, &inputs).configured(ctx.config().clone(), Vec::new());
+        if let Some(ms) = timeout_ms {
+            builder = builder.timeout_ms(ms);
+        }
 
-        let deterministic = ctx.attrs().bool_opt("deterministic")?.unwrap_or(false);
-        let builder = if deterministic {
-            builder.cache_policy(anneal_action::CachePolicy::Deterministic)
-        } else {
-            builder.cache_policy(anneal_action::CachePolicy::NonCacheable)
-        };
+        let builder =
+            if let (Some(graph), Some((sup_python, _))) = (service_graph, supervisor_setup) {
+                crate::service::attach_services(
+                    ctx,
+                    builder,
+                    sup_python,
+                    &graph,
+                    inner_command,
+                    &user_env,
+                    "command_test",
+                )?
+            } else if deterministic {
+                builder.cache_policy(anneal_action::CachePolicy::Deterministic)
+            } else {
+                builder.cache_policy(anneal_action::CachePolicy::NonCacheable)
+            };
 
         Ok(Analysis {
             actions: vec![builder.try_build()?],
@@ -358,6 +408,13 @@ pub fn builtin_rules() -> RuleRegistry {
     rules.insert("filegroup", Box::new(FileGroup));
     rules.insert("alias", Box::new(Alias));
     rules.insert("http_file", Box::new(crate::http::HttpFile));
+    rules.insert("github_repository", Box::new(crate::GithubRepository));
+    rules.insert("git_repository", Box::new(crate::GitRepository));
+    rules.insert("patch_tree", Box::new(crate::PatchTree));
+    rules.insert("overlay_tree", Box::new(crate::OverlayTree));
+    rules.insert("subtree", Box::new(crate::Subtree));
+    rules.insert("service", Box::new(crate::Service));
+    rules.insert("browser_test", Box::new(crate::BrowserTest));
     rules.insert("http_archive", Box::new(crate::http::HttpArchive));
     rules.insert("oci_image", Box::new(crate::oci::OciImage));
     rules.insert("tar_pkg", Box::new(crate::pkg::TarPkg));
@@ -366,6 +423,7 @@ pub fn builtin_rules() -> RuleRegistry {
         Box::new(crate::cargo_workspace::CargoWorkspace),
     );
     rules.insert("nickel_eval", Box::new(crate::nickel_eval::NickelEval));
+    rules.insert("npm_workspace", Box::new(crate::NpmWorkspace));
     rules.insert(
         "pnpm_workspace",
         Box::new(crate::pnpm_workspace::PnpmWorkspace),

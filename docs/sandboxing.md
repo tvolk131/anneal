@@ -1,6 +1,6 @@
 # Sandboxing, snapshots, and warm state
 
-> **Status:** Current implementation mechanics, last reconciled July 14, 2026.
+> **Status:** Current implementation mechanics, updated December 17, 2026.
 > The normative rule-author guarantee is the
 > [`Sealed Sandbox Contract`](sandbox-contract.md). This document explains how the executor
 > realizes that boundary and where current limitations remain.
@@ -20,7 +20,7 @@ The materialization model is shared across platforms. The isolation backend is p
 
 | Platform | Ordinary declared input | Writable declared input | CAS safety |
 |---|---|---|---|
-| Linux | Hardlink, overmounted read-only inside sealed Bubblewrap execution | Private copy | Sealed command cannot mutate the shared inode |
+| Linux | Private file or verified tree view, bound read-only by bubblewrap | Private copy by default | No writable bind of a shared view |
 | macOS/APFS | `clonefile` copy-on-write clone plus read-only permissions | Private copy | Clone has a distinct inode; writes cannot modify the CAS blob |
 | Fallback/cross-volume | Copy plus read-only permissions | Private copy | Distinct file |
 
@@ -31,6 +31,39 @@ permission to modify repository or CAS content.
 Declared outputs are captured only from their declared paths. Missing or unexpected outputs are
 handled according to the action's output contract; output path identity still has a known digest
 gap tracked in [`TODO.md`](../TODO.md).
+
+### Directory staging
+
+On APFS, eligible large tree inputs use a private copy-on-write clone of
+a store template. The first use materializes verified blobs. Each later use
+clones the directory and checks the original through a pinned descriptor
+before exposing the clone. The metadata check includes file identity,
+mode, size, modification and status change times, flags and link count.
+This assumes a trusted local store and reliable filesystem timestamps.
+The action can write to its copy without altering the template or the CAS.
+Setting `ANNEAL_TREE_CLONE=0` selects individual file staging for these
+inputs. Unsupported volumes and unsafe link layouts use that path too.
+
+Sealed Linux actions normally bind individual read-only files. When their
+number would exceed bubblewrap's argument limit, Anneal groups inputs
+by directory and keeps declared writes on writable mounts. A directory
+made read-only this way cannot accept an undeclared scratch file.
+Keep temporary writes in `TMPDIR` or a declared writable subtree. If
+the remaining mounts cannot fit, Anneal reports the affected directory.
+An action can request grouping at smaller sizes by declaring
+`ANNEAL_LINUX_GROUP_READ_ONLY_INPUTS=1` in its environment.
+
+A separate experiment allows a writable dependency tree to use a temporary
+Linux overlay. Only uncached, stateless actions declaring
+`ANNEAL_LINUX_WRITABLE_TREE_OVERLAY=1` qualify. The tree must be disjoint
+from all other inputs and outputs. Anneal probes the sandbox filesystem,
+then shares a read-only lower layer and creates a disposable upper directory
+on that filesystem. An unsupported host uses a private copy. Overlay
+directory renames can fail with `EXDEV`. Even chmod can copy an entire
+lower file into the upper directory. The [memory experiment](benchmarks/virtualization-ram.md)
+found that bubblewrap 0.11.2 could not cap the temporary RAM overlay.
+Putting these writes beside the sandbox avoids that unbounded RAM allocation.
+No rule enables this by default. Both Linux settings belong to the action environment.
 
 ### Cargo package trees
 
@@ -61,13 +94,14 @@ In fetch mode, sealed Linux builds mount one read-only `vendor/` directory.
 Its key covers the sorted package directory names and their tree digests.
 Only the selected packages are visible. Checkouts with the same set share
 `store/trees/set-<digest>/root`, published by atomic rename. Changing a pin
-requires linking a new directory from the cached files. Unchanged packages
+requires staging a new directory from the cached files. Unchanged packages
 keep their extraction results. The membership index sits outside the mount
 so exclusive GC can drop a view when any member is no longer live.
 
 Package digests and paths enter the warm key because these files bypass
-per-file synchronization. macOS places files privately using APFS clones
-when available. Both platforms keep writable Cargo `target/` directories private.
+per-file synchronization. On macOS,
+[eligible incremental tests](cargo-check.md#private-package-trees-on-macos)
+can clone the same package set into separate sandboxes. Both platforms keep writable Cargo `target/` directories private.
 
 ### Concurrent package downloads and extraction
 
@@ -121,6 +155,10 @@ The wrapper:
 - supplies normalized UID/GID, hostname, environment, home, temp, and working paths;
 - disconnects parent standard input and closes inherited file descriptors above stderr;
 - fails before command execution if the required sandbox backend cannot be used.
+
+For Linux Node actions backed entirely by Nix closures, Anneal can link
+`/usr/bin/env` and `/bin/sh` to executables in the declared `posix-runtime`.
+This supports Node shebangs and `child_process.exec` without mounting host directories.
 
 Undeclared host paths are structurally absent. Linux sealed execution is graded `Enforced`.
 
@@ -239,7 +277,11 @@ consumers, test executables and build scripts are outside this optimization.
 By default build scripts still run with fresh Cargo fingerprints on source
 edits. The separate [`reuse_test_dependencies` option](cargo-check.md#reusing-registry-builds-between-edits)
 extends the audit to registry build scripts and allows Cargo to reuse
-their outputs. Workspace fingerprints still start fresh on edits.
+their outputs. Workspace fingerprints still start fresh on edits. With that
+option the local compiler cache can also supply ordinary workspace libraries
+without macro dependencies and standalone build script executables. Cargo
+still runs the workspace scripts. Both the manifest and the compiler outputs
+are hash-verified and excluded from remote transfers.
 Omitting the declaration or using the broader `proc_macro_inputs` keeps
 full macro tracking for selected tests. An explicit verification run bypasses
 both the saved verdict and compiler state and runs the test once from clean
@@ -306,10 +348,13 @@ The warm path is:
 1. Lock the state key across threads and processes.
 2. Check the commit record. An absent record means a prior mutation was interrupted, so the
    directory is discarded or restored from the last local snapshot.
-3. Diff the recorded declared-input manifest against the new action inputs.
-4. Delete removed inputs and replace changed inputs with distinct-inode copies carrying fresh
+3. Compare the manifest with the new inputs. Start fresh if a staged tree
+   contains extra entries or its directory or link layout has changed.
+4. Clear the commit record before mutating the directory. Delete removed
+   inputs and replace changed inputs with private copies carrying fresh
    mtimes. Leave unchanged files untouched so native fingerprinting can reuse them.
-5. Clear the commit record before running the command.
+5. Record input sizes and modification times before running the command.
+   This lets the next invocation detect changes made by the command itself.
 6. Capture declared outputs and atomically write the new manifest/commit record only after
    successful completion.
 
@@ -320,6 +365,10 @@ Consumers do not access the mutable warm directory. They restore a committed loc
 into a fresh sandbox.
 
 ## 8. State keys and cleanup
+
+The executor [retires disposable directories](retention.md#temporary-sandbox-cleanup)
+after returning any borrowed inputs and capturing outputs. Cleanup can
+overlap later actions in the same invocation.
 
 State keys include the declaring target and rule-provided shard values such as
 toolchain, lockfile, platform, configuration axes, state kind and attestation

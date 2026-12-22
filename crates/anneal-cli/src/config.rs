@@ -12,6 +12,12 @@ use clap::Args;
 /// invocation. Each is global so it can appear before or after the subcommand.
 #[derive(Args)]
 pub struct ConfigArgs {
+    /// Execution policy for sealed actions (default standard, or ANNEAL_EXECUTION_POLICY).
+    #[arg(long, global = true, value_parser = ["standard", "normalized", "hermit"])]
+    pub execution_policy: Option<String>,
+    /// Rebuild cacheable products and queries cold to check for result conflicts.
+    #[arg(long, global = true)]
+    pub recheck_cache: bool,
     /// Workspace root (defaults to the current directory).
     #[arg(long, global = true, value_name = "DIR")]
     pub workspace_root: Option<PathBuf>,
@@ -104,6 +110,9 @@ pub struct ConfigArgs {
 /// Execution-level runtime options (scheduling, trust floor, toolchains, remote cache).
 #[derive(Clone)]
 pub struct ExecOptions {
+    pub admission: anneal_exec::Admission,
+    pub execution_policy: anneal_exec::ExecutionPolicy,
+    pub recheck_cache: bool,
     pub test: crate::test_options::TestOptions,
     pub auto_maintenance: bool,
     pub maintenance: Result<anneal_store::MaintenancePolicy, String>,
@@ -120,6 +129,92 @@ pub struct ExecOptions {
     pub verbose: bool,
     pub store_dir: Option<PathBuf>,
     pub remote_cache: Option<RemoteCacheConfig>,
+}
+
+impl ConfigArgs {
+    fn policy_name(&self) -> Result<String, String> {
+        if let Some(name) = &self.execution_policy {
+            return Ok(name.clone());
+        }
+        match std::env::var("ANNEAL_EXECUTION_POLICY") {
+            Ok(name) => Ok(name),
+            Err(std::env::VarError::NotPresent) => Ok("standard".into()),
+            Err(_) => Err("ANNEAL_EXECUTION_POLICY must be valid UTF-8".into()),
+        }
+    }
+
+    pub fn resolve_policy(&self) -> Result<anneal_exec::ExecutionPolicy, String> {
+        let policy = anneal_exec::ExecutionPolicy::resolve(&self.policy_name()?)?;
+        if policy.is_hermit()
+            && (self.host_toolchains
+                || self.verify_macro_inputs
+                || !self.incremental_targets.is_empty()
+                || self.exec_mode.as_deref().map(parse_exec_mode).transpose()?
+                    == Some(ExecMode::Incremental))
+        {
+            return Err("hermit requires pinned toolchains and hermetic execution without incremental state".into());
+        }
+        Ok(policy)
+    }
+}
+
+// Key material stays outside the checkout, command line and configuration
+// reports. Reject malformed explicit settings instead of silently weakening
+// the transport policy. The file holds a public key ID and 32 random bytes
+// encoded as lowercase hex. The hex string is the HMAC key.
+fn evidence_key(var: &str) -> Result<Option<(String, String)>, String> {
+    use std::io::Read;
+    let Some(path) = std::env::var_os(var) else {
+        return Ok(None);
+    };
+    let path = std::path::Path::new(&path);
+    if !path.is_absolute() || !path.is_file() {
+        return Err(format!("{var} requires an absolute path to a key file"));
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(256).read_to_string(&mut text))
+        .map_err(|_| format!("cannot read {var} key file"))?;
+    let invalid = || format!("{var} requires id:64-lowercase-hex-digits");
+    let (id, key) = text
+        .trim_end_matches(['\r', '\n'])
+        .split_once(':')
+        .ok_or_else(invalid)?;
+    if text.len() >= 256
+        || id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        || key.len() != 64
+        || !key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(invalid());
+    }
+    Ok(Some((id.to_owned(), key.to_owned())))
+}
+
+fn remote_evidence(mut cfg: RemoteCacheConfig, policy: &str) -> Result<RemoteCacheConfig, String> {
+    cfg = cfg.with_execution_policy(policy);
+    if let Some((id, key)) = evidence_key("ANNEAL_REMOTE_SIGNING_KEY_FILE")? {
+        cfg = cfg.with_signing_key(id, key);
+    }
+    if let Some((id, key)) = evidence_key("ANNEAL_REMOTE_VERIFY_KEY_FILE")? {
+        cfg = cfg
+            .with_trusted_key(id, key)
+            .with_require_signed_evidence(true);
+    }
+    match std::env::var("ANNEAL_REMOTE_TRUST_VALIDATION").as_deref() {
+        Ok("1") if cfg.require_signed_evidence() => cfg = cfg.with_trust_remote_validation(true),
+        Ok("1") => {
+            return Err(
+                "ANNEAL_REMOTE_TRUST_VALIDATION=1 requires ANNEAL_REMOTE_VERIFY_KEY_FILE".into(),
+            )
+        }
+        Ok("0") | Err(std::env::VarError::NotPresent) => {}
+        _ => return Err("ANNEAL_REMOTE_TRUST_VALIDATION must be 0 or 1".into()),
+    }
+    Ok(cfg)
 }
 
 pub fn build_exec_options(
@@ -176,11 +271,16 @@ pub fn build_exec_options(
                 .or_else(|| std::env::var("ANNEAL_REMOTE_CACHE_NAMESPACE").ok())
                 .filter(|s| !s.trim().is_empty());
             cfg.read_only = args.remote_cache_read_only;
-            Some(cfg)
+            Some(remote_evidence(cfg, &args.policy_name()?)?)
         }
         None => None,
     };
+    let execution_policy = args.resolve_policy()?;
+    let hermit = execution_policy.is_hermit();
     Ok(ExecOptions {
+        admission: settings.admission()?,
+        execution_policy,
+        recheck_cache: args.recheck_cache,
         test: Default::default(),
         auto_maintenance: true,
         machine_jobs: settings.machine_jobs(),
@@ -190,8 +290,9 @@ pub fn build_exec_options(
         explain: false,
         verify_macro_inputs,
         jobs: settings.jobs(),
-        require_enforced: args.require_enforced,
-        auto_cone: args.exec_mode.is_none()
+        require_enforced: args.require_enforced || hermit,
+        auto_cone: !hermit
+            && args.exec_mode.is_none()
             && (!args.verify_macro_inputs || !args.incremental_targets.is_empty()),
         incremental_targets: args.incremental_targets.clone(),
         host_toolchains: args.host_toolchains,
@@ -257,7 +358,7 @@ pub fn open_workspace_store(
         .map_err(|e| format!("opening .anneal store: {e}"))
 }
 
-fn default_shared_store_dir() -> Option<PathBuf> {
+pub(crate) fn default_shared_store_dir() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
@@ -293,6 +394,9 @@ pub fn build_config(args: &ConfigArgs) -> Result<Configuration, String> {
     }
     if let Some(s) = &args.exec_mode {
         axes.exec_mode = parse_exec_mode(s)?;
+    }
+    if args.policy_name()? == "hermit" {
+        axes.exec_mode = ExecMode::Hermetic;
     }
     let platform = match &args.platform {
         Some(triple) => Platform::new(triple.clone(), triple.clone()),

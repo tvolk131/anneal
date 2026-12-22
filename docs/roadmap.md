@@ -8,7 +8,7 @@
 
 Anneal provides a pre-1.0 polyglot build system with these capabilities.
 
-- Native Cargo, pnpm, Python and Nickel tools run inside a shared target and
+- Native Cargo, npm, pnpm, Python and Nickel tools run inside a shared target and
   action graph. Starlark macros compose rules, including the
   [Protobuf and gRPC example](protobuf.md).
 - Generated files and directories flow between rules. `anneal materialize`
@@ -18,6 +18,8 @@ Anneal provides a pre-1.0 polyglot build system with these capabilities.
   [pnpm packages](pnpm-sharing.md) and eligible compiler outputs. Each keeps
   its own writable state. [Shared budgets](agents-and-ci.md) and
   [automatic retention](retention.md) are opt-in.
+- [Self-hosting](self-hosting.md), [coverage and strict auditing](audit.md) and
+  [toolchain provisioning](toolchains.md) support onboarding.
 - [First-run setup](onboarding.md), [verification plans](plan.md),
   [affected verification, history and retry](verify.md),
   [opt-in native verification](verify.md#run-declared-native-checks),
@@ -26,6 +28,9 @@ Anneal provides a pre-1.0 polyglot build system with these capabilities.
 - Linux uses Bubblewrap and macOS uses Seatbelt with different enforcement
   grades. The local store supports crash recovery, inspection and garbage
   collection. HTTP and GitHub Actions caches verify digests before admission.
+- [Cold replay](reproducibility.md) compares stock and custom generators.
+  Projects can require [evidence for cache reuse](cache-assurance.md) and
+  [challenge a sample of hits](cache-challenges.md).
 - Toolchains come from the Nix manifest, pinned workspace toolchains, or
   explicit local-only host discovery.
 
@@ -35,6 +40,17 @@ The [backlog](../TODO.md) tracks remaining hardening and ecosystem work.
 
 ### Cache and state correctness
 
+- Keep native tools responsible for dependency resolution, compilation and
+  freshness. Use [release comparisons](benchmarks/architecture.md) and the
+  [Cargo compatibility matrix](cargo-compatibility.md) to decide which
+  private state can be reused safely.
+- Track the [cost of sandbox staging and cleanup](benchmarks/virtualization.md)
+  on macOS and Linux. Distinguish first publication from repeated use and
+  count deletion time through process exit.
+
+- Add more language and toolchain combinations to the [rule suite](rule-assurance.md).
+  Compare the [restricted Wasm prototype](wasm-research.md) across architectures
+  before considering an executor-owned rule.
 - Broaden comparisons of cold builds and warm builds after dependency edits.
 - Extend the [interrupted producer trials](benchmarks/concurrent-recovery.md)
   to compiler permits and long-running workloads on Linux.

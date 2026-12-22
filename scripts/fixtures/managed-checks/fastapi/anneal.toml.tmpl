@@ -1,0 +1,30 @@
+# Managed Anneal workspace configuration for FastAPI (f2 + f5).
+#
+# Uses ANNEAL_TOOLCHAIN_MANIFEST for nickel/node/python/posix-runtime and
+# locally provisioned explicit read-only toolchain roots for the locked
+# backend Python environment and frontend npm tools/dependencies.
+# No [[verify.native]] entries are needed: OpenAPI export, TypeScript client
+# generation, TypeScript type-checking, Vite build, and offline tests run
+# inside the managed sealed graph.
+[toolchains]
+
+[toolchains.fastapi_py]
+root = "@FASTAPI_PY_VENV@"
+tools = { python = "bin/python" }
+read_only_roots = ["@FASTAPI_PY_BASE@"]
+env = { FASTAPI_PYTHON = "@FASTAPI_PY_VENV@/bin/python" }
+
+[toolchains.fastapi_node_deps]
+root = "@FASTAPI_NODE_ENV@"
+tools = { openapi-ts = "node_modules/.bin/openapi-ts", biome = "node_modules/.bin/biome", tsc = "node_modules/.bin/tsc", vite = "node_modules/.bin/vite" }
+env = { FASTAPI_NODE_MODULES = "@FASTAPI_NODE_MODULES@" }
+
+# Materialize ignored generated files for editors and native tools via `anneal setup`:
+# - backend/app/core/generated_constants.py
+# - frontend/src/generatedConstants.ts
+# - frontend/src/client/ (all generated OpenAPI TypeScript client files)
+[[materialize]]
+target = "//backend:check"
+
+[[materialize]]
+target = "//frontend:typecheck"

@@ -1,0 +1,16 @@
+pnpm_workspace(
+    name = "web",
+    data = {
+        "//src-tauri:ts_bindings": "src/generated/tauri-contract.ts",
+    },
+    scripts = {
+        "typecheck": {
+            "kind": "build",
+            "deterministic": True,
+        },
+        "test": {
+            "kind": "test",
+            "deterministic": True,
+        },
+    },
+)

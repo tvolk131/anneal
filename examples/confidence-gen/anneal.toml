@@ -1,0 +1,15 @@
+# Standalone `anneal gen` confidence workspace: a Rust binary exports
+# OpenAPI, a Node generator turns it into a TypeScript client package, and a
+# TypeScript frontend consumes that package. Builds read the generated files
+# from the store. `anneal gen` copies them into the checkout for editors.
+[toolchains]
+
+# Ignored editor copy of the generated client package.
+[[materialize]]
+target = "//web:web"
+
+# A committed OpenAPI document kept for reviewers. Refreshed only when the
+# committed copy is clean.
+[[materialize]]
+target = "//docs:openapi"
+tracked = ["docs/openapi.json"]

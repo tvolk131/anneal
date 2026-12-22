@@ -1,0 +1,6 @@
+# Domain schema: user accounts
+schema User
+field id u64
+field email string
+field role string
+field active bool

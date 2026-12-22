@@ -6,33 +6,23 @@
 //! - Strict preservation of existing user files and symlinks
 //! - Collision-free target naming in mixed directories and exact `uv` toolchain hint detection
 
+mod common;
+use common::assert_ok;
+
+use common::anneal;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::Path;
-use std::process::{Command, Output};
 
-fn anneal(root: &Path, args: &[&str]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_anneal"));
-    cmd.env("ANNEAL_STORE_DIR", "local");
-    if std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none() {
-        cmd.env("ANNEAL_HOST_TOOLCHAINS", "1");
-    }
-    cmd.arg("--workspace-root")
-        .arg(root)
-        .args(args)
-        .output()
-        .expect("run anneal")
-}
-
-fn assert_ok(out: &Output, ctx: &str) -> String {
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        out.status.success(),
-        "{ctx} failed (status {:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
-        out.status.code()
-    );
-    stdout
+// These examples are independent workspaces. Only the outer onboarding
+// suite runs them, while the sealed self-build type-checks all test targets.
+fn api_client_fixture(path: &str) -> String {
+    fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/api-client")
+            .join(path),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -757,4 +747,259 @@ fn pinning_refuses_redirected_config_before_scaffolding() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("symlink"));
     assert!(!ws.path().join("BUILD").exists());
     assert!(fs::read(outside.path()).unwrap().is_empty());
+}
+
+#[test]
+fn init_proposes_real_runners_without_installing_or_running_scripts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let python = root.join("backend");
+    let node = root.join("frontend");
+    fs::create_dir_all(python.join("app/tests")).unwrap();
+    fs::create_dir_all(&node).unwrap();
+    fs::write(
+        python.join("app/tests/test_model.py"),
+        "def test_model(): assert True",
+    )
+    .unwrap();
+    fs::write(
+        python.join("pyproject.toml"),
+        "[project]\nname='backend'\nversion='0.1.0'\ndependencies=['pytest']",
+    )
+    .unwrap();
+    fs::write(python.join("uv.lock"), format!(r#"version = 1
+[[package]]
+name = "backend"
+version = "0.1.0"
+source = {{ virtual = "." }}
+[[package]]
+name = "pytest"
+version = "8.3.2"
+source = {{ registry = "https://pypi.org/simple" }}
+wheels = [{{url="https://files.pythonhosted.org/packages/pytest-8.3.2-py3-none-any.whl", hash="sha256:{}"}}]
+"#, "a".repeat(64))).unwrap();
+    fs::write(
+        node.join("package.json"),
+        r#"{"name":"frontend","scripts":{"test":"touch RAN","typecheck":"touch RAN"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        node.join("package-lock.json"),
+        r#"{"name":"frontend","lockfileVersion":3,"packages":{"":{"name":"frontend"}}}"#,
+    )
+    .unwrap();
+    let preview = assert_ok(&anneal(root, &["init", "--dry-run"]), "preview");
+    assert!(
+        preview.contains(r#"test = ["-m", "pytest", "-q"]"#),
+        "{preview}"
+    );
+    assert!(preview.contains("npm_workspace("), "{preview}");
+    assert!(!python.join("BUILD").exists() && !node.join("BUILD").exists());
+    assert_ok(&anneal(root, &["init"]), "scaffold");
+    assert_ok(&anneal(root, &["describe"]), "load graph");
+    assert!(!python.join(".venv").exists() && !node.join("node_modules").exists());
+    assert!(!node.join("RAN").exists());
+}
+
+#[test]
+fn python_test_fixtures_are_private_and_must_be_declared_sources() {
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path();
+    fs::create_dir_all(root.join("tests/res/templates")).unwrap();
+    fs::write(
+        root.join("pyproject.toml"),
+        "[project]\nname='schema'\nversion='0.1.0'\nrequires-python='>=3.10'\n",
+    )
+    .unwrap();
+    fs::write(root.join("uv.lock"), api_client_fixture("api/uv.lock")).unwrap();
+    let file = root.join("tests/res/templates/Hello World.html");
+    fs::write(&file, "original").unwrap();
+    fs::write(root.join("tests/res/.secret.txt"), "hidden").unwrap();
+    symlink(&file, root.join("tests/res/link.txt")).unwrap();
+    fs::write(
+        root.join("tests/test_data.py"),
+        r#"import unittest
+from pathlib import Path
+
+class TemplateTest(unittest.TestCase):
+    def test_private(self):
+        p = Path("tests/res/templates/Hello World.html")
+        self.assertEqual(p.read_text(), "original")
+        p.write_text("changed")
+        self.assertEqual(p.read_text(), "changed")
+"#,
+    )
+    .unwrap();
+    assert_ok(&anneal(root, &["init"]), "init");
+    let build = fs::read_to_string(root.join("BUILD")).unwrap();
+    assert!(
+        build.contains(r#"writable_test_srcs = ["tests/res/templates/Hello World.html"]"#),
+        "{build}"
+    );
+    assert!(!build.contains(".secret") && !build.contains("link.txt"));
+    for _ in 0..2 {
+        assert_ok(&anneal(root, &["verify", "--full"]), "verify");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "original");
+    }
+    fs::write(
+        root.join("BUILD"),
+        build.replace(
+            r#"writable_test_srcs = ["tests/res/templates/Hello World.html"]"#,
+            r#"writable_test_srcs = ["uv.lock"]"#,
+        ),
+    )
+    .unwrap();
+    let bad = anneal(root, &["verify", "--full"]);
+    assert!(!bad.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("writable_test_srcs"),
+        "{bad:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn node_executable_uses_the_declared_nix_runtime_for_its_shebang() {
+    use std::os::unix::fs::PermissionsExt;
+    if std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none() {
+        return;
+    }
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path();
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"web","version":"1.0.0","scripts":{"test":"./fixture"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("package-lock.json"),
+        api_client_fixture("web/package-lock.json"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("BUILD"),
+        r#"npm_workspace(name="web", scripts={"test":{"kind":"test"}})"#,
+    )
+    .unwrap();
+    let fixture = root.join("fixture");
+    let source =
+        "#!/usr/bin/env node\nconsole.log('TAP version 13\\nok 1 - direct executable\\n1..1');\n";
+    fs::write(&fixture, source).unwrap();
+    fs::set_permissions(&fixture, fs::Permissions::from_mode(0o755)).unwrap();
+    let report = assert_ok(
+        &anneal(root, &["--require-enforced", "verify", "--full", "--json"]),
+        "verify",
+    );
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report["test_suites"]["//:web"]["non_skipped_cases"], 1);
+    assert_eq!(fs::read_to_string(fixture).unwrap(), source);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn node_child_process_uses_declared_shell_without_executable_inputs() {
+    if std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none() {
+        return;
+    }
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path();
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"web","version":"1.0.0","scripts":{"test":"node test.cjs"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("package-lock.json"),
+        api_client_fixture("web/package-lock.json"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("BUILD"),
+        r#"npm_workspace(name="web", scripts={"test":{"kind":"test"}})"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("test.cjs"),
+        r#"
+const assert = require("node:assert");
+const {execSync} = require("node:child_process");
+assert.match(require("node:fs").realpathSync("/bin/sh"), /^\/nix\/store\//);
+assert.equal(execSync("printf verified").toString(), "verified");
+console.log("TAP version 13\nok 1 - child process\n1..1");
+"#,
+    )
+    .unwrap();
+    let json = assert_ok(
+        &anneal(root, &["--require-enforced", "verify", "--full", "--json"]),
+        "verify",
+    );
+    let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(report["test_suites"]["//:web"]["non_skipped_cases"], 1);
+}
+
+#[test]
+fn uv_sync_preserves_project_and_package_cutoffs_and_checks_lock_freshness() {
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path();
+    let project = "[project]\nname='schema'\nversion='0.1.0'\nrequires-python='>=3.10'\n[tool.uv]\nexclude-newer='2025-01-01T00:00:00Z'\n[tool.uv.exclude-newer-package]\ndemo=false\n";
+    fs::write(root.join("pyproject.toml"), project).unwrap();
+    fs::write(root.join("uv.lock"), api_client_fixture("api/uv.lock").replace("[[package]]", "[options]\nexclude-newer='2025-01-01T00:00:00Z'\n[options.exclude-newer-package]\ndemo=false\n\n[[package]]")).unwrap();
+    fs::write(
+        root.join("BUILD"),
+        "python_workspace(name='schema',srcs=[])",
+    )
+    .unwrap();
+    assert_ok(&anneal(root, &["check", "//:schema"]), "check");
+    fs::write(
+        root.join("pyproject.toml"),
+        project.replace("2025-01", "2025-02"),
+    )
+    .unwrap();
+    assert!(!anneal(root, &["check", "//:schema"]).status.success());
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn linux_python_wheel_runtime_is_declared_and_available_in_the_sandbox() {
+    let Some(manifest) = std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST") else {
+        return;
+    };
+    let tools: serde_json::Value = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
+    if tools["toolchains"]["python"]["env"]["ANNEAL_PYTHON_ELF_INTERPRETER"].is_null() {
+        return;
+    }
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path();
+    fs::write(
+        root.join("pyproject.toml"),
+        api_client_fixture("api/pyproject.toml"),
+    )
+    .unwrap();
+    fs::write(root.join("uv.lock"), api_client_fixture("api/uv.lock")).unwrap();
+    fs::write(
+        root.join("BUILD"),
+        r#"python_workspace(name="wheel",srcs=["smoke.py"],test=["smoke.py"])"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("smoke.py"),
+        r#"
+import ctypes, os, platform
+from pathlib import Path
+interpreter = Path(os.environ["ANNEAL_PYTHON_ELF_INTERPRETER"])
+assert interpreter.is_relative_to("/nix/store")
+guest_dir = "/lib64" if platform.machine() == "x86_64" else "/lib"
+assert (Path(guest_dir) / interpreter.name).samefile(interpreter)
+ctypes.CDLL("libstdc++.so.6")
+print("TAP version 13\nok 1 - wheel runtime\n1..1")
+"#,
+    )
+    .unwrap();
+    assert_ok(
+        &anneal(root, &["--require-enforced", "test", "//:wheel"]),
+        "wheel runtime",
+    );
 }

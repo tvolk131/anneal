@@ -1,0 +1,103 @@
+# Corpus #10 (Prior, promoted to pure anneal scenario): fastapi/full-stack-fastapi-template 0.8.0.
+# Exercises: fresh adoption with frontend/src/client/ out of Git, Nickel contract -> Python 3.13 python_workspace
+# (OpenAPI export + SQLite pytest) -> npm_workspace (openapi-ts client codegen -> tsc typecheck + node --test),
+# cross-language breaking model edit in backend/app/models.py caught across Python + TypeScript + Node,
+# recovery, and clean-vs-warm parity.
+
+version = 1
+name = "corpus-fastapi"
+description = "fastapi/full-stack-fastapi-template 0.8.0 polyglot Nickel + Python 3.13 + npm OpenAPI-to-TS client pipeline, cross-language fault, recovery, and clean-vs-warm parity."
+initial_source = "v0_8_0"
+
+[sources.v0_8_0]
+workspace = "scripts/fixtures/corpus/sources"
+target = "//:fastapi_0_8_0"
+
+[setup]
+patches = ["scripts/fixtures/corpus/patches/fastapi-adopt.patch"]
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+total_cases = 14
+failed_cases_count = 0
+
+[[steps.expect.actions]]
+action = "python_workspace test //backend:openapi"
+code = "ok"
+cases_total = 11
+cases_failed = 0
+
+[[steps.expect.actions]]
+action = "npm_workspace build //frontend:app typecheck"
+code = "ok"
+
+[[steps.expect.actions]]
+action = "npm_workspace test //frontend:app test"
+code = "ok"
+cases_total = 3
+cases_failed = 0
+
+[[steps]]
+name = "inject-drop-has-description-fault"
+kind = "edit"
+path = "backend/app/models.py"
+replace = """    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def has_description(self) -> bool:
+        return bool(self.description and self.description.strip())"""
+with = "    # fault: has_description removed"
+expected_matches = 1
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+failure_codes = ["action_failed", "test_failed"]
+failed_actions = [
+    "npm_workspace build //frontend:app typecheck",
+    "npm_workspace test //frontend:app test",
+    "python_workspace test //backend:openapi",
+]
+
+[[steps.expect.actions]]
+action = "python_workspace test //backend:openapi"
+code = "test_failed"
+cases_total = 11
+cases_failed = 11
+
+[[steps.expect.actions]]
+action = "npm_workspace build //frontend:app typecheck"
+code = "action_failed"
+
+[[steps.expect.actions]]
+action = "npm_workspace test //frontend:app test"
+code = "test_failed"
+cases_total = 3
+cases_failed = 1
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+total_cases = 14
+failed_cases_count = 0

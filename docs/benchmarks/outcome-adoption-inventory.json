@@ -1,0 +1,340 @@
+{
+  "catalog": "scripts/fixtures/corpus/graduates/catalog.toml",
+  "count": 7,
+  "ecosystems": {
+    "node-npm": 1,
+    "python-uv": 3,
+    "rust": 3
+  },
+  "entries": [
+    {
+      "ci_gaps_count": 3,
+      "ecosystem": "rust",
+      "graduated_from": "survey",
+      "id": "anyhow",
+      "mode": "executable_scenario",
+      "native_parity": {
+        "allow_loopback": false,
+        "parser": "cargo",
+        "setup_commands": [
+          [
+            "cargo",
+            "fetch",
+            "--locked"
+          ]
+        ],
+        "test_command": [
+          "cargo",
+          "test",
+          "--locked",
+          "--offline"
+        ]
+      },
+      "patches": [
+        "scripts/fixtures/corpus/graduates/patches/anyhow-lock.patch"
+      ],
+      "pins": [
+        {
+          "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+          "repo": "dtolnay/anyhow",
+          "rev": "d31ea48146d747359f550c4df79914b9c75aeefe",
+          "sha256": "801f2efe776ad57c263a06a32ad2631b5b8d050370bed3802da2933a5c38ca1a",
+          "target": "//:survey_anyhow"
+        }
+      ],
+      "ref": "d31ea48146d7",
+      "scenario": "scripts/fixtures/corpus/graduates/scenarios/anyhow.toml",
+      "scope_notes": "Adds a reviewed Cargo.lock (omitted and gitignored upstream) and excludes anyhow:compiletest (1 nightly-only trybuild UI test always ignored on stable rustc 1.95) via cargo_workspace exclude_integration_tests; runs 100 default std unit, integration, and doc tests (99 passed, 1 ignored; native cargo test reports 99 passed + 2 ignored = 101).",
+      "tags": [
+        "cargo_workspace",
+        "rust"
+      ],
+      "tier": "graduates",
+      "upstream": "dtolnay/anyhow"
+    },
+    {
+      "ci_gaps_count": 2,
+      "ecosystem": "python-uv",
+      "graduated_from": "survey",
+      "id": "attrs",
+      "mode": "executable_scenario",
+      "native_parity": {
+        "allow_loopback": false,
+        "parser": "pytest",
+        "setup_commands": [
+          [
+            "uv",
+            "sync",
+            "--frozen",
+            "--no-build",
+            "--no-install-project"
+          ]
+        ],
+        "test_command": [
+          ".venv/bin/python",
+          "-m",
+          "pytest",
+          "-q",
+          "--ignore=tests/test_packaging.py"
+        ]
+      },
+      "patches": [],
+      "pins": [
+        {
+          "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+          "repo": "python-attrs/attrs",
+          "rev": "89350d09c3756e115917cf5c472cdb1313a239fd",
+          "sha256": "ea33bf4c46f7ee42b55135f5005170662add63b09176d1df4495a1b09696bccc",
+          "target": "//:survey_attrs"
+        }
+      ],
+      "ref": "89350d09c375",
+      "scenario": "scripts/fixtures/corpus/graduates/scenarios/attrs.toml",
+      "scope_notes": "Runs 1,414 upstream pytest cases (1,407 passed, 7 skipped/xfailed) against unmodified uv.lock; ignores tests/test_packaging.py (5 importlib.metadata cases) due to --no-install-project.",
+      "tags": [
+        "python",
+        "python-uv",
+        "python_workspace"
+      ],
+      "tier": "graduates",
+      "upstream": "python-attrs/attrs"
+    },
+    {
+      "ci_gaps_count": 3,
+      "ecosystem": "rust",
+      "graduated_from": "survey",
+      "id": "bytes",
+      "mode": "executable_scenario",
+      "native_parity": {
+        "allow_loopback": false,
+        "parser": "cargo",
+        "setup_commands": [
+          [
+            "cargo",
+            "fetch",
+            "--locked"
+          ]
+        ],
+        "test_command": [
+          "cargo",
+          "test",
+          "--locked",
+          "--offline"
+        ]
+      },
+      "patches": [
+        "scripts/fixtures/corpus/graduates/patches/bytes-lock.patch"
+      ],
+      "pins": [
+        {
+          "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+          "repo": "tokio-rs/bytes",
+          "rev": "67edc2b999d669eb4f471aff576e213dbcb58871",
+          "sha256": "5e8550aef0fa635cfd398e4a12a51487426edb1ab01f7684b485be839d8d8c93",
+          "target": "//:survey_bytes"
+        }
+      ],
+      "ref": "67edc2b999d6",
+      "scenario": "scripts/fixtures/corpus/graduates/scenarios/bytes.toml",
+      "scope_notes": "Adds a reviewed Cargo.lock and excludes benches/ (#![feature(test)] nightly benchmarks) via cargo_workspace exclude; runs all 1,328 default-feature unit, integration, and doc tests.",
+      "tags": [
+        "cargo_workspace",
+        "rust"
+      ],
+      "tier": "graduates",
+      "upstream": "tokio-rs/bytes"
+    },
+    {
+      "ci_gaps_count": 3,
+      "ecosystem": "node-npm",
+      "graduated_from": "survey",
+      "id": "commander",
+      "mode": "executable_scenario",
+      "native_parity": {
+        "allow_loopback": false,
+        "parser": "node_test",
+        "setup_commands": [
+          [
+            "npm",
+            "ci",
+            "--ignore-scripts"
+          ]
+        ],
+        "test_command": [
+          "node",
+          "--test",
+          "--test-reporter=tap",
+          "--test-skip-pattern=(default executable command|has no suffix then lookup succeeds|is (?:double )?symlink then lookup succeeds|executable subcommand signals|when executableSubcommand succeeds then call exitOverride)"
+        ]
+      },
+      "patches": [],
+      "pins": [
+        {
+          "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+          "repo": "tj/commander.js",
+          "rev": "6d7d1143f1a681dae2116f216cf255212a6208f8",
+          "sha256": "891ade0f6b1c279093210e2f896e9a99f0f182b90dc3c84f5b103e0cefe7dfb7",
+          "target": "//:survey_commander"
+        }
+      ],
+      "ref": "6d7d1143f1a6",
+      "scenario": "scripts/fixtures/corpus/graduates/scenarios/commander.toml",
+      "scope_notes": "Runs full upstream `npm run check` (tsc JS+TS, tsd, eslint, prettier) and 1,414 node:test cases; skips 15 executable-fixture cases affected by baseline archive materialization stripping +x bits on tests/fixtures/pm* and 2 symlink lookup cases still blocked by local source sweeps skipping symlinks (tests/fixtures/pmlink*).",
+      "tags": [
+        "javascript",
+        "node-npm",
+        "npm_workspace",
+        "typescript"
+      ],
+      "tier": "graduates",
+      "upstream": "tj/commander.js"
+    },
+    {
+      "ci_gaps_count": 3,
+      "ecosystem": "rust",
+      "graduated_from": "survey",
+      "id": "dialoguer",
+      "mode": "executable_scenario",
+      "native_parity": {
+        "allow_loopback": false,
+        "parser": "cargo",
+        "setup_commands": [
+          [
+            "cargo",
+            "fetch",
+            "--locked"
+          ]
+        ],
+        "test_command": [
+          "cargo",
+          "test",
+          "--locked",
+          "--offline"
+        ]
+      },
+      "patches": [],
+      "pins": [
+        {
+          "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+          "repo": "console-rs/dialoguer",
+          "rev": "37ad35d0a40e9e443a9a2c7f690d3d74f09dcf8b",
+          "sha256": "80ae1992087e3ba95660de5cad953179e5f31c7f669de16066d70d250944fe20",
+          "target": "//:survey_dialoguer"
+        }
+      ],
+      "ref": "37ad35d0a40e",
+      "scenario": "scripts/fixtures/corpus/graduates/scenarios/dialoguer.toml",
+      "scope_notes": "Runs default features (editor, password) unit and doc tests on stable rustc 1.95; omits optional fuzzy-select/history/completion feature matrix and examples.",
+      "tags": [
+        "cargo_workspace",
+        "rust"
+      ],
+      "tier": "graduates",
+      "upstream": "console-rs/dialoguer"
+    },
+    {
+      "ci_gaps_count": 3,
+      "ecosystem": "python-uv",
+      "graduated_from": "survey",
+      "id": "flask",
+      "mode": "executable_scenario",
+      "native_parity": {
+        "allow_loopback": false,
+        "parser": "pytest",
+        "setup_commands": [
+          [
+            "uv",
+            "sync",
+            "--frozen",
+            "--no-build",
+            "--no-install-project"
+          ]
+        ],
+        "test_command": [
+          ".venv/bin/python",
+          "-m",
+          "pytest",
+          "-q",
+          "-k",
+          "not test_get_version"
+        ]
+      },
+      "patches": [],
+      "pins": [
+        {
+          "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+          "repo": "pallets/flask",
+          "rev": "49943b5a94413a530761350f04e896f76e8d620e",
+          "sha256": "560bce8a7dfea66706fc03a15bb308f0e881a52a9e9c32655f6220e41006f65e",
+          "target": "//:survey_flask"
+        }
+      ],
+      "ref": "49943b5a9441",
+      "scenario": "scripts/fixtures/corpus/graduates/scenarios/flask.toml",
+      "scope_notes": "Adds 20 non-.py template/static/dotenv test fixtures omitted by `anneal init` and filters out tests/test_cli.py::test_get_version (1 importlib.metadata case) to run 493 upstream pytest cases.",
+      "tags": [
+        "python",
+        "python-uv",
+        "python_workspace"
+      ],
+      "tier": "graduates",
+      "upstream": "pallets/flask"
+    },
+    {
+      "ci_gaps_count": 2,
+      "ecosystem": "python-uv",
+      "graduated_from": "survey",
+      "id": "pluggy",
+      "mode": "executable_scenario",
+      "native_parity": {
+        "allow_loopback": false,
+        "parser": "pytest",
+        "setup_commands": [
+          [
+            "uv",
+            "sync",
+            "--frozen",
+            "--no-build",
+            "--no-install-project"
+          ]
+        ],
+        "test_command": [
+          ".venv/bin/python",
+          "-m",
+          "pytest",
+          "-q",
+          "--ignore=testing/test_details.py"
+        ]
+      },
+      "patches": [],
+      "pins": [
+        {
+          "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+          "repo": "pytest-dev/pluggy",
+          "rev": "b282bc0d92e1eb51838d2e1d6d78609fc40ba598",
+          "sha256": "ee7bda4dbc804eeed6760d66cfc2a96c7247b5b7f3b7aa907589f171a01b0127",
+          "target": "//:survey_pluggy"
+        }
+      ],
+      "ref": "b282bc0d92e1",
+      "scenario": "scripts/fixtures/corpus/graduates/scenarios/pluggy.toml",
+      "scope_notes": "Runs 212 upstream pytest cases against unmodified uv.lock; ignores testing/test_details.py (17 cases, including 5 importlib.metadata tests failing with PackageNotFoundError) because python_workspace uses uv sync --no-install-project without local .dist-info.",
+      "tags": [
+        "python",
+        "python-uv",
+        "python_workspace"
+      ],
+      "tier": "graduates",
+      "upstream": "pytest-dev/pluggy"
+    }
+  ],
+  "generated_by": "scripts/outcome-adoption/run.py inventory --write",
+  "rules": {
+    "cargo_workspace": 3,
+    "npm_workspace": 1,
+    "python_workspace": 3
+  },
+  "sources_build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+  "tier": "graduates",
+  "version": 1
+}

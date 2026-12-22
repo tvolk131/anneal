@@ -1,0 +1,81 @@
+# Pinned upstream repository sources for the Anneal acceptance corpus.
+#
+# Every entry pins both the full 40-character Git commit SHA (`rev`) and the
+# SHA-256 digest of the compressed GitHub commit archive (`sha256`).
+
+github_repository(
+    name = "aho_corasick_v112",
+    repo = "BurntSushi/aho-corasick",
+    rev = "d84a5073d5108fce1774b375105dfdb13fe4e81c",
+    sha256 = "f56a393e5c851d924000f81ff7856c76a132330c4aab11893c4f62be55a85061",
+)
+
+github_repository(
+    name = "aho_corasick_v113",
+    repo = "BurntSushi/aho-corasick",
+    rev = "56256dca1bcd2365fd1dc987c1c06195429a2e2c",
+    sha256 = "b63614acd239e11a4524b3ac5520ef0a3778c382540470b74a5e8364a969f9fe",
+)
+
+github_repository(
+    name = "click_8_1_8",
+    repo = "pallets/click",
+    rev = "934813e4d421071a1b3db3973c02fe2721359a6e",
+    sha256 = "edfa6cf117bbbe46f6690266a40389b08b12cbf87fad8664d349ebd6eea811a1",
+)
+
+github_repository(
+    name = "fastapi_0_8_0",
+    repo = "fastapi/full-stack-fastapi-template",
+    rev = "2eb8f5b624e60d4074318dec6f33400080eceef9",
+    sha256 = "a4db2e35a6e6fb9b4d084be155b63a6878a2ef3f0786d6b704bcbe0569eacca4",
+)
+
+github_repository(
+    name = "ipywidgets_8_1_7",
+    repo = "jupyter-widgets/ipywidgets",
+    rev = "57ff79dce80b38b6666f66d1c7436153fe7c85b5",
+    sha256 = "3b129e21f69ef8f02d0cb2fd2f101a53725fef718a639d0a82bfad7844e87951",
+)
+
+github_repository(
+    name = "ripgrep_14_1_1",
+    repo = "BurntSushi/ripgrep",
+    rev = "4649aa9700619f94cf9c66876e9549d83420e16c",
+    sha256 = "0e815611527b663310e024ea73e0672c8f6a4fa277207037affad1d8905f515c",
+)
+
+github_repository(
+    name = "serde_json_1_0_149",
+    repo = "serde-rs/json",
+    rev = "4f6dbfac79647d032b0997b5ab73022340c6dab7",
+    sha256 = "16442441a147fd2b5f29082d44b389db51ef4c3e014fe4d41bae554e6fd0dfc6",
+)
+
+github_repository(
+    name = "jinja_3_1_6",
+    repo = "pallets/jinja",
+    rev = "15206881c006c79667fe5154fe80c01c65410679",
+    sha256 = "b88a20dcc2e34072fcf4159325bc6c34cd4b29a81a8b83d15d2f28ba561da296",
+)
+
+github_repository(
+    name = "unified_11_0_5",
+    repo = "unifiedjs/unified",
+    rev = "dfaf172e8be10a021e375ab05acf595f65f5acf0",
+    sha256 = "d1f50c551c6fe6b76a558b0e6796a3d607db728892b3d752ec6ae2417f85ae6b",
+)
+
+github_repository(
+    name = "remark_main",
+    repo = "remarkjs/remark",
+    rev = "1146b3a274fc1f4607111e5d6607a3a769a0e89a",
+    sha256 = "e24472533c78036e7a1f48b78caf31533e4c469eb0c8c5ee3beb0f73dd90e17f",
+)
+
+github_repository(
+    name = "lz4_1_10_0",
+    repo = "lz4/lz4",
+    rev = "ebb370ca83af193212df4dcbadcc5d87bc0de2f0",
+    sha256 = "eb1a93e934d4fd29df6e2061ba0bf447568561764d758f4a5662c0e29370ffa9",
+)

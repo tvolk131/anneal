@@ -1,0 +1,1 @@
+{"headers": ["zlib.h"], "cases": [{"name": "combine", "argv": [], "expect_exit": 0}]}

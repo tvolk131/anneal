@@ -98,21 +98,32 @@ fn relative_workspace_root_scopes_install_to_the_checkout() {
     // Run from each checkout without changing the test runner's working directory.
     let first = fixture();
     let second = fixture();
-    let keys = [first.path(), second.path()].map(|root| {
-        let key = install_key(root);
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "relative_workspace_root_scopes_install_to_the_checkout",
-            ])
-            .current_dir(root)
-            .env("ANNEAL_TEST_INSTALL_KEY", &key)
-            .status()
-            .unwrap();
-        assert!(status.success());
-        key
-    });
-    assert_ne!(keys[0], keys[1]);
+    let keys = || {
+        [first.path(), second.path()].map(|root| {
+            let key = install_key(root);
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "relative_workspace_root_scopes_install_to_the_checkout",
+                ])
+                .current_dir(root)
+                .env("ANNEAL_TEST_INSTALL_KEY", &key)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            key
+        })
+    };
+    let portable = keys();
+    assert_eq!(portable[0], portable[1]);
+    // An out-of-package reference can resolve differently in each checkout.
+    for root in [first.path(), second.path()] {
+        let local = LOCK.replacen("  .:", "  .:\n    optionalDependencies:\n      outside:\n        specifier: link:../outside\n        version: link:../outside", 1);
+        assert_ne!(local, LOCK);
+        fs::write(root.join("web/pnpm-lock.yaml"), local).unwrap();
+    }
+    let private = keys();
+    assert_ne!(private[0], private[1]);
 }
 
 #[test]

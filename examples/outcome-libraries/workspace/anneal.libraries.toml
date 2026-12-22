@@ -1,0 +1,8 @@
+# Where releases come from. Index paths are relative to this workspace.
+[sources]
+example = { path = "../index" }
+
+# Aliases this workspace may load as `@alias//...`. `web_rules` brings its own
+# `shell_kit` dependency, which only `web_rules` can load.
+[libraries]
+web = { library = "web_rules", version = "^2.0" }

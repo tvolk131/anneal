@@ -1,0 +1,8 @@
+# Real browser integration test example.
+# Runs only inside Linux private loopback (`bwrap --unshare-net`) with a pinned
+# `playwright` toolchain in `ANNEAL_TOOLCHAIN_MANIFEST` or `[toolchains.playwright]`.
+# Fails closed on macOS and whenever no pinned browser toolchain is configured.
+[[verify.required]]
+target = "//:ui_e2e"
+kind = "test"
+min_cases = 1

@@ -184,10 +184,15 @@ fn make_npm_tgz(value: u32) -> (Vec<u8>, String) {
     std::fs::create_dir_all(&pkg).unwrap();
     std::fs::write(
         pkg.join("package.json"),
-        "{\"name\":\"tiny\",\"version\":\"1.0.0\",\"main\":\"index.js\"}\n",
+        "{\"name\":\"tiny\",\"version\":\"1.0.0\",\"main\":\"index.js\",\"bin\":{\"tiny\":\"cli.js\"}}\n",
     )
     .unwrap();
     std::fs::write(pkg.join("index.js"), format!("module.exports = {value};\n")).unwrap();
+    fs::write(
+        pkg.join("cli.js"),
+        "#!/usr/bin/env node\nif (require('./index') !== 42) process.exit(1);\n",
+    )
+    .unwrap();
     let tgz_path = dir.path().join("tiny-1.0.0.tgz");
     let status = std::process::Command::new("tar")
         .args(["czf", tgz_path.to_str().unwrap(), "package"])
@@ -239,7 +244,7 @@ fn external_npm_fod_fetch_installs_offline_emits_tree_output_and_caches_determin
         app.join("package.json"),
         "{\n  \"name\": \"app\",\n  \"version\": \"0.0.0\",\n  \"private\": true,\n  \
          \"dependencies\": { \"tiny\": \"1.0.0\" },\n  \
-         \"scripts\": { \"test\": \"node test.js\", \"build\": \"node build.js\" }\n}\n",
+         \"scripts\": { \"test\": \"node test.js\", \"build\": \"tiny && node build.js\" }\n}\n",
     )
     .unwrap();
     std::fs::write(
@@ -247,7 +252,7 @@ fn external_npm_fod_fetch_installs_offline_emits_tree_output_and_caches_determin
         format!(
             "lockfileVersion: '9.0'\n\n\
              importers:\n  .:\n    dependencies:\n      tiny:\n        specifier: 1.0.0\n        version: 1.0.0\n\n\
-             packages:\n\n  tiny@1.0.0:\n    resolution: {{integrity: {sri}, tarball: {tarball_url}}}\n\n\
+             packages:\n\n  tiny@1.0.0:\n    resolution: {{integrity: {sri}, tarball: {tarball_url}}}\n    hasBin: true\n\n\
              snapshots:\n  tiny@1.0.0: {{}}\n"
         ),
     )
@@ -608,6 +613,31 @@ fn two_pnpm_workspaces_sharing_npm_package_do_not_collide_and_share_fod_cache() 
     let seed_b = &res_b[idx(&acts_b, "pnpm_workspace store-seed")];
     assert!(!seed_a.cache_hit && seed_b.cache_hit);
     assert_eq!(seed_a.outputs["store"], seed_b.outputs["store"]);
+
+    // Drop just the extraction mapping. The only HTTP server is gone, so
+    // this reuses the pinned tarball but must reconstruct the pnpm index.
+    let cache = exec.store().actions();
+    let seed_entry = cache
+        .list_entries()
+        .unwrap()
+        .into_iter()
+        .find(|e| e.result.outputs.get("store") == Some(&seed_a.outputs["store"]))
+        .unwrap();
+    assert!(cache.remove_entry(&seed_entry.key).unwrap());
+    let extraction: Vec<_> = acts_b
+        .iter()
+        .filter(|a| {
+            a.name().starts_with("pnpm_workspace fetch")
+                || a.name().starts_with("pnpm_workspace store-seed")
+        })
+        .cloned()
+        .collect();
+    let replay = exec.execute_graph(&extraction).unwrap();
+    let rebuilt = &replay[idx(&extraction, "pnpm_workspace store-seed")];
+    assert!(rebuilt.success(), "{:?}", rebuilt.failure_output);
+    assert!(!rebuilt.cache_hit);
+    assert_eq!(rebuilt.outputs["store"], seed_a.outputs["store"]);
+
     assert!(!res_b[idx(&acts_b, "pnpm_workspace install")].cache_hit);
     assert_eq!(
         exec.cas()
@@ -651,7 +681,7 @@ fn build_script_without_outputs_or_output_dirs_is_rejected() {
 }
 
 #[test]
-fn fresh_checkout_uses_seed_but_has_independent_store_and_modules() {
+fn fresh_checkout_reuses_portable_install_and_mutates_only_private_copies() {
     use anneal_exec::tree::{decode_manifest, TreeEntryKind};
 
     let original = tempfile::tempdir().unwrap();
@@ -759,13 +789,11 @@ fs.writeFileSync(require.resolve('tiny'), 'throw Error("script mutation")');
     );
 
     let root = checkout.path();
-    let (reused, other_state) = run(root, &second, true, false, b"42");
+    // The second checkout needs no mutable install directory. Even a
+    // non-deterministic script gets a private copy of the immutable snapshot.
+    let (reused, other_state) = run(root, &second, true, true, b"42");
     assert_eq!(seed, reused);
-    assert_ne!(state, other_state);
-    assert_eq!(
-        fs::read(working_copy(&second).join(store_file)).unwrap(),
-        b"module.exports = 42;\n"
-    );
+    assert_eq!(state, other_state);
 
     let script = root.join("app/build.js");
     fs::write(
@@ -783,6 +811,11 @@ fs.writeFileSync(require.resolve('tiny'), 'throw Error("script mutation")');
     )
     .unwrap();
     run(root, &second, true, false, b"43");
+    // A changed manifest does require a new, clean working store.
+    assert_eq!(
+        fs::read(working_copy(&second).join(store_file)).unwrap(),
+        b"module.exports = 42;\n"
+    );
     let (updated, server) = pinned(99);
     fs::write(root.join("app/pnpm-lock.yaml"), updated).unwrap();
     let (changed, _) = run(root, &second, false, false, b"100");
@@ -821,4 +854,106 @@ fn check_group_demand_runs_only_declared_checker_and_propagates_failure() {
             .name()
             .ends_with(" build"));
     }
+}
+
+/// Exercise npm ci against the same tiny tarball used by the pnpm tests.
+/// Redirect just the fetch transport so the test requires no public registry.
+#[test]
+fn npm_offline_install_runs_pinned_bins_without_lifecycle_scripts() {
+    use anneal_action::{CachePolicy, ExpectedHash};
+
+    let (bytes, sri) = make_npm_tgz(42);
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let app = root.join("app");
+    fs::create_dir(&app).unwrap();
+    fs::write(
+        app.join("BUILD"),
+        r#"npm_workspace(name="app", scripts={
+        "test": {"kind":"test"}, "typecheck": {"kind":"build"},
+    })"#,
+    )
+    .unwrap();
+    fs::write(
+        app.join("package.json"),
+        r#"{
+        "name":"app","version":"1.0.0","dependencies":{"tiny":"1.0.0"},
+        "scripts":{"postinstall":"exit 41","pretest":"exit 42",
+        "test":"node test.js","typecheck":"tiny"}
+    }"#,
+    )
+    .unwrap();
+    fs::write(
+        app.join("test.js"),
+        r#"
+        const assert = require("node:assert");
+        assert.strictEqual(require("tiny"),42);
+        assert.strictEqual(require("./package-lock.json").lockfileVersion,2);
+    "#,
+    )
+    .unwrap();
+    let registry_url = "https://registry.npmjs.org/tiny/-/tiny-1.0.0.tgz";
+    let lock = format!(
+        r#"{{
+        "lockfileVersion":2,"packages":{{
+            "":{{"name":"app","version":"1.0.0","dependencies":{{"tiny":"1.0.0"}}}},
+            "node_modules/tiny":{{"version":"1.0.0","resolved":"{registry_url}",
+                "integrity":"{sri}","bin":{{"tiny":"cli.js"}}}}
+        }}
+    }}"#
+    );
+    fs::write(app.join("package-lock.json"), &lock).unwrap();
+
+    let registry = builtin_rules();
+    let cfg = debug();
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    let graph = load_package(root, "app", &registry).unwrap();
+    let g = Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+        .analyze(&Label::parse("//app:app").unwrap())
+        .unwrap();
+    let mut actions: Vec<Action> = g.actions().cloned().collect();
+    let fetch = idx(&actions, "npm_workspace fetch");
+    let action = &actions[fetch];
+    assert_eq!(action.fetch_url(), Some(registry_url));
+    let CachePolicy::FixedOutput {
+        expected: ExpectedHash::Sha512(pin),
+    } = action.cache_policy()
+    else {
+        panic!("expected a SHA-512 fetch");
+    };
+    assert_eq!(pin, anneal_core::Sha512Digest::of(&bytes));
+    let (url, server) = serve_once(bytes);
+    actions[fetch] = Action::builder(action.name(), Vec::<String>::new())
+        .output("tgz", &action.outputs()["tgz"])
+        .platform_independent()
+        .fetch_sha512(url, pin)
+        .try_build()
+        .unwrap();
+
+    for repeat in [false, true] {
+        let results = exec.execute_graph(&actions).unwrap();
+        for (action, result) in actions.iter().zip(&results) {
+            assert!(
+                result.success(),
+                "{} failed: {:?}",
+                action.name(),
+                result.failure_output
+            );
+        }
+        assert_eq!(
+            results[idx(&actions, "npm_workspace test")].test_exit_code,
+            Some(0)
+        );
+        assert_eq!(
+            results[idx(&actions, "npm_workspace install")].cache_hit,
+            repeat
+        );
+        assert_eq!(results[fetch].cache_hit, repeat);
+    }
+    server.join().unwrap();
+    assert_eq!(
+        fs::read_to_string(app.join("package-lock.json")).unwrap(),
+        lock
+    );
+    assert!(!app.join("node_modules").exists());
 }

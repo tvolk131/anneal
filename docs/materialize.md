@@ -37,12 +37,73 @@ onboarding instructions, CI jobs and image builds that need the copies.
 target = "//:consumer"
 ```
 
+Use [`anneal gen --check`](generation.md) to detect stale configured copies.
+Run `anneal gen` to update them once or `anneal gen --watch` during development.
+
+## Verification
+
+An ordinary `anneal verify` checks selected consumers after their managed
+actions succeed. It rejects Git-tracked files at generated input paths, even without a
+`[[materialize]]` entry. This includes files below generated directory roots. It detects edits to
+copies previously written by setup. Missing ignored copies and intact copies
+from an earlier generation do not affect the sandbox. Run
+`anneal setup --check` to check native freshness independently, including
+when your only edit is to an ignored file that Git cannot select.
+
+For legacy `tracked` groups, verification compares the entire declared set
+and file bytes with the outputs of the selected graph. Mismatches fail
+without rewriting the checkout. Inspect `generated_issues` in the JSON
+report, or run `anneal failures`. Prefer migrating the group out of Git.
+
+## Directory outputs, executable bits and symlinks
+
+A producer can output a directory tree, such as a `github_repository` or
+`http_archive` checkout. Setup copies it with the same file modes and links
+that it has in the sandbox.
+
+- Copies are read-only. Executable files get mode `0555` and other files
+  get `0444`. A copy written by an older release with the wrong mode is
+  fixed with `chmod`, so its contents and modification time do not change.
+- A relative symlink is recreated with its exact target text when it
+  resolves inside the tree. Resolution follows the links in the tree the
+  way the kernel does, so `a/b/up -> ../..` is kept but `trick -> a/b/up/..`
+  is rejected.
+- Setup skips absolute links, links that escape the tree, loops and
+  malformed targets. Each one is reported on stderr as
+  `skipped <path> -> <target> — unsafe symlink (<reason>)`. The exit status
+  does not change. These links still exist inside the sandbox.
+- Setup never writes through a symlink. It refuses to write when the
+  destination or a parent directory is a symlink it did not create, even
+  with `--force`. Files are written to a temporary name in the same
+  directory and then renamed into place. `--check` reports a retargeted
+  link as `STALE`. Setup refuses to replace it without `--force`, and
+  `anneal materialize --clean` leaves it in place.
+- `tracked` groups and `anneal stage` accept regular files only. They
+  report an error for a symlink in a directory output.
+
+Setup records each copy in `.anneal/materialized`. A manifest that
+contains an executable file or a link uses format v2. Releases before
+this change cannot read v2 and report a corrupt manifest. Run
+`anneal materialize --clean` with the newer release before you downgrade. A
+manifest with only plain files stays in v1.
+
+`http_archive` with `strip_prefix` copies links as links (`cp -R -P`). It
+rejects a prefix that is itself a symlink. This changes the action key, so
+existing archive outputs are fetched again once. Tree digests do not
+change.
+
+Symlinks in your own checkout are not yet inputs: source collection skips
+them. Only links inside fetched or generated trees are kept. See
+[outcome fidelity](benchmarks/outcome-fidelity.md) for measurements and
+the remaining gaps.
+
 ## Find a file's inputs
 
 Run these commands in the [polyglot example](../examples/polyglot).
 Discovery works before you build anything.
 
 ```sh
+anneal impact config/app.ncl
 anneal owners web/packages/app/generated/app-config.json
 anneal describe //web:web --json
 anneal materialize //web:web --check

@@ -234,3 +234,108 @@ fn neutrality_rejects_failed_builds_and_unrelated_warm_trees() {
         );
     }
 }
+
+#[test]
+fn staged_tree_reconciles_modes_link_changes_removal_and_drift() {
+    use anneal_action::InputSource;
+    use std::fs;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let exec = LocalExecutor::new(tmp.path().join("store")).unwrap();
+    let key = Digest::of(b"stable-tree-owner");
+    let src = tmp.path().join("src");
+    fs::create_dir(&src).unwrap();
+    let run = |revision: u8, executable: bool, link: Option<&str>| {
+        fs::write(src.join("tool"), [revision]).unwrap();
+        fs::set_permissions(
+            src.join("tool"),
+            fs::Permissions::from_mode(if executable { 0o755 } else { 0o644 }),
+        )
+        .unwrap();
+        let _ = fs::remove_file(src.join("current"));
+        if let Some(target) = link {
+            symlink(target, src.join("current")).unwrap();
+        }
+        let tree = anneal_snapshot::tree::capture(exec.cas(), &src).unwrap();
+        // A producer-routed data tree is staged even on Linux, unlike a mount.
+        let mut action = support::shell_action(
+            "tree-layout",
+            "mkdir -p cache; if test -x inputs/data/tool; then echo exec; else echo file; fi > out; if test -L inputs/data/current; then readlink inputs/data/current >> out; fi",
+        )
+        .data_tree_input("data", "inputs/data", InputSource::Output {action:"producer".into(),name:"dir".into()})
+        .output("result","out")
+        .state_produce(key, vec![PathBuf::from("cache")])
+        .build();
+        action.resolve_outputs_with(|_, _| Some(tree)).unwrap();
+        let result = exec.execute(&action).unwrap();
+        assert!(result.success() && !result.cache_hit);
+        String::from_utf8(exec.cas().get(&result.outputs["result"]).unwrap().unwrap()).unwrap()
+    };
+    assert_eq!(run(1, true, Some("tool")), "exec\ntool\n");
+    let warm = exec.store().warm_dir(&key);
+    fs::write(warm.join("marker"), b"keep").unwrap();
+    fs::set_permissions(
+        warm.join("inputs/data/tool"),
+        fs::Permissions::from_mode(0o444),
+    )
+    .unwrap();
+    assert_eq!(run(2, true, Some("tool")), "exec\ntool\n");
+    assert!(
+        warm.join("marker").exists(),
+        "content-only edit should retain the warm tree"
+    );
+    fs::write(warm.join("inputs/data/undeclared"), b"stale").unwrap();
+    assert_eq!(run(6, true, Some("tool")), "exec\ntool\n");
+    assert!(!warm.join("inputs/data/undeclared").exists());
+    assert!(
+        !warm.join("marker").exists(),
+        "unexpected files require cold staging"
+    );
+    assert_eq!(run(2, false, Some("tool")), "file\ntool\n");
+    assert_eq!(run(2, false, Some("missing")), "file\nmissing\n");
+    fs::remove_file(warm.join("inputs/data/current")).unwrap();
+    symlink("drift", warm.join("inputs/data/current")).unwrap();
+    assert_eq!(run(3, false, Some("missing")), "file\nmissing\n");
+    assert_eq!(run(4, true, None), "exec\n");
+
+    // A substituted implicit parent must not redirect the next sync.
+    let outside = tmp.path().join("outside");
+    fs::rename(warm.join("inputs"), &outside).unwrap();
+    symlink(&outside, warm.join("inputs")).unwrap();
+    assert_eq!(run(5, true, None), "exec\n");
+    assert_eq!(fs::read(outside.join("data/tool")).unwrap(), [4]);
+    assert!(!warm.join("inputs").is_symlink());
+}
+
+#[test]
+fn command_edits_do_not_become_the_next_input_baseline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let exec = LocalExecutor::new(tmp.path().join("store")).unwrap();
+    let key = Digest::of(b"modified-after-staging");
+    let source = exec.cas().put(b"source").unwrap();
+    for edit in [b"1", b"2"] {
+        let action = support::shell_action(
+            "mutating-tool",
+            // Linux can protect the staged file with a read-only mount.
+            // On macOS the directory entry is replaceable.
+            "mkdir -p cache && cat src > out && if rm src; then echo modified > src && chmod 444 src; else test \"$(cat src)\" = source; fi",
+        )
+        .source_input("src", "src", source)
+        .source_input("edit", "edit", exec.cas().put(edit).unwrap())
+        .output("result", "out")
+        .state_produce(key, vec![PathBuf::from("cache")])
+        .build();
+        let result = exec.execute(&action).unwrap();
+        assert!(result.success() && !result.cache_hit, "{result:?}");
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            std::fs::read(exec.store().warm_dir(&key).join("src")).unwrap(),
+            b"modified\n"
+        );
+        assert_eq!(
+            exec.cas().get(&result.outputs["result"]).unwrap().unwrap(),
+            b"source"
+        );
+    }
+}

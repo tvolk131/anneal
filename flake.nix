@@ -141,12 +141,27 @@
           nodejs_22
           pnpm
         ];
-        nodeToolNames = [ "pnpm" "node" ];
+        nodeToolNames = [ "pnpm" "node" "npm" ];
 
         nickelToolPackages = with pkgs; [
           nickel
         ];
         nickelToolNames = [ "nickel" ];
+
+        clippyToolPackages = with pkgs; [
+          clippy
+        ];
+        clippyToolNames = [ "cargo-clippy" "clippy-driver" ];
+
+        rustfmtToolPackages = with pkgs; [
+          rustfmt
+        ];
+        rustfmtToolNames = [ "cargo-fmt" "rustfmt" ];
+
+        gitToolPackages = with pkgs; [
+          git
+        ];
+        gitToolNames = [ "git" ];
 
         # zlib: a real, broadly-useful native lib (libz-sys / flate2's zlib backend)
         # and the worked example exercised by the cargo_workspace native_libs tests.
@@ -156,9 +171,20 @@
         rustClosure = pkgs.closureInfo { rootPaths = rustToolPackages; };
         runtimeClosure = pkgs.closureInfo { rootPaths = runtimeToolPackages; };
         nodeClosure = pkgs.closureInfo { rootPaths = nodeToolPackages; };
-        pythonClosure = pkgs.closureInfo { rootPaths = [ pkgs.python3 ]; };
+        # Linux wheels such as pyzmq expect libstdc++.so.6 at load time.
+        # Sealed actions have no system library search path.
+        pythonRuntime = lib.optionals pkgs.stdenv.isLinux [ pkgs.stdenv.cc.cc.lib ];
+        pythonEnv = lib.optionalAttrs pkgs.stdenv.isLinux {
+          LD_LIBRARY_PATH = lib.makeLibraryPath pythonRuntime;
+          # Standalone executables in manylinux wheels use a fixed ELF interpreter path.
+          ANNEAL_PYTHON_ELF_INTERPRETER = pkgs.stdenv.cc.bintools.dynamicLinker;
+        };
+        pythonClosure = pkgs.closureInfo { rootPaths = [ pkgs.python3 ] ++ pythonRuntime; };
         uvClosure = pkgs.closureInfo { rootPaths = [ pkgs.uv ]; };
         nickelClosure = pkgs.closureInfo { rootPaths = nickelToolPackages; };
+        clippyClosure = pkgs.closureInfo { rootPaths = clippyToolPackages; };
+        rustfmtClosure = pkgs.closureInfo { rootPaths = rustfmtToolPackages; };
+        gitClosure = pkgs.closureInfo { rootPaths = gitToolPackages; };
 
         shellWordList = names: lib.concatStringsSep " " names;
 
@@ -169,6 +195,9 @@
               ++ runtimeToolPackages
               ++ nodeToolPackages
               ++ nickelToolPackages
+              ++ clippyToolPackages
+              ++ rustfmtToolPackages
+              ++ gitToolPackages
               ++ zlibLib.packages
               ++ [ pkgs.jq pkgs.python3 pkgs.uv ];
           }
@@ -222,6 +251,12 @@
             node_roots="$(json_roots ${nodeClosure}/store-paths ${shellWordList nodeToolNames})"
             nickel_tools="$(json_tools ${shellWordList nickelToolNames})"
             nickel_roots="$(json_roots ${nickelClosure}/store-paths ${shellWordList nickelToolNames})"
+            clippy_tools="$(json_tools ${shellWordList clippyToolNames})"
+            clippy_roots="$(json_roots ${clippyClosure}/store-paths ${shellWordList clippyToolNames})"
+            rustfmt_tools="$(json_tools ${shellWordList rustfmtToolNames})"
+            rustfmt_roots="$(json_roots ${rustfmtClosure}/store-paths ${shellWordList rustfmtToolNames})"
+            git_tools="$(json_tools ${shellWordList gitToolNames})"
+            git_roots="$(json_roots ${gitClosure}/store-paths ${shellWordList gitToolNames})"
             rust_env="$(cat ${rustLinkEnv})"
             zlib_tools="$(json_tools ${shellWordList zlibLib.toolNames})"
             zlib_roots="$(json_roots ${zlibLib.closure}/store-paths ${shellWordList zlibLib.toolNames})"
@@ -237,10 +272,17 @@
               --argjson node_roots "$node_roots" \
               --argjson python_tools "$(json_tools python3)" \
               --argjson python_roots "$(json_roots ${pythonClosure}/store-paths python3)" \
+              --argjson python_env '${builtins.toJSON pythonEnv}' \
               --argjson uv_tools "$(json_tools uv)" \
               --argjson uv_roots "$(json_roots ${uvClosure}/store-paths uv)" \
               --argjson nickel_tools "$nickel_tools" \
               --argjson nickel_roots "$nickel_roots" \
+              --argjson clippy_tools "$clippy_tools" \
+              --argjson clippy_roots "$clippy_roots" \
+              --argjson rustfmt_tools "$rustfmt_tools" \
+              --argjson rustfmt_roots "$rustfmt_roots" \
+              --argjson git_tools "$git_tools" \
+              --argjson git_roots "$git_roots" \
               --argjson zlib_tools "$zlib_tools" \
               --argjson zlib_roots "$zlib_roots" \
               --argjson zlib_env "$zlib_env" \
@@ -262,11 +304,26 @@
                     read_only_roots: $node_roots,
                     env: {}
                   },
-                  python: {tools: $python_tools, read_only_roots: $python_roots, env: {}},
+                  python: {tools: $python_tools, read_only_roots: $python_roots, env: $python_env},
                   uv: {tools: $uv_tools, read_only_roots: $uv_roots, env: {}},
                   nickel: {
                     tools: $nickel_tools,
                     read_only_roots: $nickel_roots,
+                    env: {}
+                  },
+                  clippy: {
+                    tools: $clippy_tools,
+                    read_only_roots: $clippy_roots,
+                    env: {}
+                  },
+                  rustfmt: {
+                    tools: $rustfmt_tools,
+                    read_only_roots: $rustfmt_roots,
+                    env: {}
+                  },
+                  git: {
+                    tools: $git_tools,
+                    read_only_roots: $git_roots,
                     env: {}
                   },
                   zlib: {
@@ -283,14 +340,109 @@
         # (the two things a consumer needs — see packages below). Tests are
         # skipped: they exercise real cargo/pnpm against the network and the
         # sandbox, which the Nix build sandbox forbids.
+        #
+        # `anneal-rustc-wrapper` runs inside the sandbox of every Cargo action,
+        # whatever the project toolchain is. It must not need `/nix/store`
+        # files at load time: a non-Nix project toolchain (pinned archive or
+        # local root) does not mount them.
+        #   * macOS: rustc passes `-liconv` for every Apple target and Nix
+        #     resolves it to a store libiconv. The wrapper uses no iconv
+        #     symbol, so `-dead_strip_dylibs` drops the load command; only
+        #     `/usr/lib/libSystem.B.dylib` remains (in the dyld shared cache).
+        #   * Linux: a static glibc build has no `PT_INTERP` and no `NEEDED`.
+        #     The wrapper uses no NSS or `dlopen`.
+        # `postInstall` fails the build if any `/nix/store` load dependency is left.
+        portableRustcWrapper = pkgs.rustPlatform.buildRustPackage ({
+          pname = "anneal-rustc-wrapper";
+          version = "0.0.0";
+          src = self;
+          cargoLock.lockFile = ./Cargo.lock;
+          cargoBuildFlags = [ "-p" "anneal-rustc-wrapper" ];
+          doCheck = false;
+          postInstall = if pkgs.stdenv.isDarwin then ''
+            if otool -L "$out/bin/anneal-rustc-wrapper" | tail -n +2 | grep -q /nix/store; then
+              otool -L "$out/bin/anneal-rustc-wrapper"
+              echo "anneal-rustc-wrapper still loads /nix/store libraries" >&2
+              exit 1
+            fi
+          '' else ''
+            if readelf -lW "$out/bin/anneal-rustc-wrapper" | grep -q 'Requesting program interpreter'; then
+              readelf -lW "$out/bin/anneal-rustc-wrapper"
+              echo "anneal-rustc-wrapper is not static" >&2
+              exit 1
+            fi
+          '';
+        } // (if pkgs.stdenv.isDarwin then {
+          RUSTFLAGS = "-C link-arg=-Wl,-dead_strip_dylibs";
+        } else {
+          # Cargo passes these flags only to target crates. Adding static
+          # libc to buildInputs also links it into dynamic host build scripts.
+          RUSTFLAGS = "-C target-feature=+crt-static -L native=${pkgs.glibc.static}/lib";
+          nativeBuildInputs = [ pkgs.binutils ];
+        }));
+
+        # `anneal` finds the wrapper beside its own executable.
         annealPackage = pkgs.rustPlatform.buildRustPackage {
           pname = "anneal";
           version = "0.0.0";
           src = self;
           cargoLock.lockFile = ./Cargo.lock;
-          cargoBuildFlags = [ "-p" "anneal-cli" "-p" "anneal-rustc-wrapper" ];
+          cargoBuildFlags = [ "-p" "anneal-cli" ];
           doCheck = false;
+          postInstall = ''
+            install -m 0755 ${portableRustcWrapper}/bin/anneal-rustc-wrapper "$out/bin/"
+          '';
         };
+
+        # Keep databases out of the default contributor closure. The service
+        # example opts into both executables and their read-only runtime roots.
+        serviceManifest = let
+          postgres = pkgs.postgresql_16;
+          redis = pkgs.redis;
+          pgRoots = pkgs.closureInfo { rootPaths = [ postgres ]; };
+          redisRoots = pkgs.closureInfo { rootPaths = [ redis ]; };
+        in pkgs.runCommand "anneal-service-toolchains.json" { nativeBuildInputs = [ pkgs.jq ]; } ''
+          jq --rawfile pgRoots ${pgRoots}/store-paths --rawfile redisRoots ${redisRoots}/store-paths '
+            .toolchains.postgres = {
+              tools: {
+                initdb: "${postgres}/bin/initdb",
+                postgres: "${postgres}/bin/postgres",
+                pg_isready: "${postgres}/bin/pg_isready",
+                psql: "${postgres}/bin/psql"
+              },
+              read_only_roots: ($pgRoots | split("\n") | map(select(length > 0)))
+            } |
+            .toolchains.redis = {
+              tools: {
+                "redis-server": "${redis}/bin/redis-server",
+                "redis-cli": "${redis}/bin/redis-cli"
+              },
+              read_only_roots: ($redisRoots | split("\n") | map(select(length > 0)))
+            }
+          ' ${toolchainManifest} > "$out"
+        '';
+
+        # Pin both halves of Playwright through flake.lock. Chromium requires a
+        # private network namespace, so this closure is opt-in on Linux only.
+        browserManifest = let
+          driver = pkgs.playwright-driver;
+          browsers = driver.browsers-chromium;
+          roots = pkgs.closureInfo { rootPaths = [ driver browsers pkgs.nodejs_22 ]; };
+        in pkgs.runCommand "anneal-toolchains.json" { nativeBuildInputs = [ pkgs.jq ]; } ''
+          chromium=$(find -L ${browsers}/chromium-* -type f -name chrome -print -quit)
+          test -x "$chromium"
+          jq --arg chromium "$chromium" --rawfile roots ${roots}/store-paths '
+            .toolchains.playwright = {
+              tools: {node: "${pkgs.nodejs_22}/bin/node"},
+              env: {
+                ANNEAL_PLAYWRIGHT_CORE: "${driver}",
+                ANNEAL_CHROMIUM: $chromium,
+                PLAYWRIGHT_BROWSERS_PATH: "${browsers}"
+              },
+              read_only_roots: ($roots | split("\n") | map(select(length > 0)))
+            }
+          ' ${toolchainManifest} > "$out"
+        '';
 
         devShellPackages =
           rustToolPackages
@@ -317,6 +469,7 @@
         packages = {
           toolchain-manifest = toolchainManifest;
           anneal = annealPackage;
+          anneal-rustc-wrapper = portableRustcWrapper;
           default = annealPackage;
         };
 
@@ -326,13 +479,34 @@
         #   - Rust            : the build system itself + cargo_workspace
         #   - Nickel          : nickel_eval, the Nickel -> TS routing demo
         #   - Node + pnpm     : pnpm_workspace, the TS consumer side
-        devShells.default = pkgs.mkShell {
-          packages = devShellPackages;
-          ANNEAL_TOOLCHAIN_MANIFEST = "${toolchainManifest}";
+        devShells = {
+          # Keep reporting dependencies out of the build toolchain.
+          size = pkgs.mkShellNoCC {
+            packages = [
+              pkgs.tokei
+              (pkgs.python3.withPackages (ps: [ ps.tree-sitter ps.tree-sitter-rust ]))
+            ];
+          };
+          services = pkgs.mkShell {
+            packages = devShellPackages;
+            ANNEAL_TOOLCHAIN_MANIFEST = "${serviceManifest}";
+          };
 
-          shellHook = ''
-            echo "anneal dev shell — rustc $(rustc --version | cut -d' ' -f2), nickel $(nickel --version 2>/dev/null | cut -d' ' -f2), node $(node --version), pnpm $(pnpm --version)"
-          '';
+          default = pkgs.mkShell {
+            packages = devShellPackages;
+            ANNEAL_TOOLCHAIN_MANIFEST = "${toolchainManifest}";
+
+            shellHook = ''
+              if [ -t 1 ]; then
+                echo "anneal dev shell — rustc $(rustc --version | cut -d' ' -f2), nickel $(nickel --version 2>/dev/null | cut -d' ' -f2), node $(node --version), pnpm $(pnpm --version)" >&2
+              fi
+            '';
+          };
+        } // lib.optionalAttrs pkgs.stdenv.isLinux {
+          browser = pkgs.mkShell {
+            packages = devShellPackages;
+            ANNEAL_TOOLCHAIN_MANIFEST = "${browserManifest}";
+          };
         };
       }) // {
         # System-independent: the helper a consumer flake uses to add a native

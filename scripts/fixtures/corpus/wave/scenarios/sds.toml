@@ -1,0 +1,108 @@
+# Wave Corpus: antirez/sds 2.0.0 (c)
+# antirez/sds Simple Dynamic Strings C library (used in Redis) running all 44 upstream SDS_TEST_MAIN tests with sdscmp inversion fault.
+
+version = 1
+name = "wave-sds"
+description = "antirez/sds Simple Dynamic Strings C library (used in Redis) running all 44 upstream SDS_TEST_MAIN tests with sdscmp inversion fault."
+initial_source = "pinned"
+
+[sources.pinned]
+workspace = "scripts/fixtures/corpus/wave/sources"
+target = "//:wave_sds"
+
+[setup]
+
+[[setup.edits]]
+path = "anneal.toml"
+content = "# Anneal workspace configuration for antirez/sds 2.0.0.\n"
+
+[[setup.edits]]
+path = "BUILD.anneal"
+content = '''
+genrule(
+    name = "sds_obj",
+    srcs = ["sds.c", "sds.h", "sdsalloc.h"],
+    outs = ["sds.o"],
+    toolchains = ["rust", "posix-runtime"],
+    cmd = "cc -O2 -I. -c sds.c -o sds.o",
+    deterministic = True,
+)
+
+command_test(
+    name = "sds_c_tests",
+    srcs = ["sds.c", "sds.h", "sdsalloc.h", "testhelp.h"],
+    toolchains = ["rust", "posix-runtime", "python"],
+    cmd = """set -u
+mkdir -p "$TMPDIR/bin"
+cc -O2 -DSDS_TEST_MAIN -I. sds.c -o "$TMPDIR/bin/sds_test" || exit 2
+python3 - << 'PYEOF'
+import os, re, subprocess, sys
+from pathlib import Path
+p = subprocess.run([str(Path(os.environ["TMPDIR"]) / "bin" / "sds_test")], capture_output=True, text=True)
+lines = [l for l in (p.stdout + p.stderr).splitlines() if ": PASSED" in l or ": FAILED" in l]
+print("TAP version 13")
+print(f"1..{max(1, len(lines))}")
+failed = 0
+for idx, line in enumerate(lines, 1):
+    ok = ": PASSED" in line
+    name = re.sub(r"[^a-zA-Z0-9_()-]+", "_", line.split(":", 1)[0].strip())
+    print(f"{'ok' if ok else 'not ok'} {idx} - {name}")
+    if not ok:
+        failed += 1
+if not lines:
+    print("not ok 1 - sds_test_no_output")
+    sys.exit(1)
+sys.exit(0 if (p.returncode == 0 and failed == 0) else 1)
+PYEOF
+""",
+)
+'''
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:sds_obj", "//:sds_c_tests"]
+min_total_cases = 1
+failed_cases_count = 0
+
+[[steps]]
+name = "inject-sds-cmp-sign-fault"
+kind = "edit"
+path = "sds.c"
+replace = "    return cmp;"
+with = "    return -cmp;"
+expected_matches = 1
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+targets_contain = ["//:sds_c_tests"]
+min_failed_cases = 1
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:sds_obj", "//:sds_c_tests"]
+min_total_cases = 1
+failed_cases_count = 0

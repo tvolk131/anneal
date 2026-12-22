@@ -12,7 +12,7 @@ exit status and elapsed time. Agent reports supplied the context, including
 shell errors that happened before the wrapper ran. No absolute timings are
 compared. The projects, edits and documentation access varied between runs.
 
-The [command trace](agent-workflows.jsonl) groups the recorded Anneal
+The [command trace](history.zip "ZIP member agent-workflows.jsonl") groups the recorded Anneal
 invocations by task and build in completion order. It omits setup probes,
 manual replays, local paths and timings. Exit codes include intentional
 failures and experiments. In particular, the repeat Python agent spent

@@ -1,0 +1,9 @@
+{
+  "name": "web",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "generate": "node codegen.mjs client contract.graphql operations client",
+    "test": "node --test --test-reporter=tap profile.test.mjs"
+  }
+}

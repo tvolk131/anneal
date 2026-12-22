@@ -34,9 +34,9 @@ Anneal. The prompt asked for a scoped code edit, so avoiding a build system
 migration was reasonable. These tasks give little evidence about willingness
 to adopt managed execution for repeated work or CI.
 
-The [new trace](agent-native.jsonl) covers 45 completed calls. It includes
+The [new trace](history.zip "ZIP member agent-native.jsonl") covers 45 completed calls. It includes
 the arguments of wrapped native commands to distinguish looking at advice
-from running a matching command. The [earlier trace](agent-adoption.jsonl)
+from running a matching command. The [earlier trace](history.zip "ZIP member agent-adoption.jsonl")
 retained only the first argument. Both omit setup and control runs, and
 share the capture limits in the earlier study. The agents were free to
 choose tools and received no instructions about the new features.

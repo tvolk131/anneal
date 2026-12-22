@@ -10,6 +10,7 @@
 //!    probes `PATH` with `host:` identity prefix ([`host`]), capped at
 //!    `CacheTier::Local` and rejected under `--require-enforced`.
 
+mod fingerprint;
 mod host;
 mod nix;
 mod toml_archive;
@@ -54,6 +55,26 @@ const POSIX_RUNTIME_TOOLS: &[&str] = &[
     // `z` flag execs it from PATH (the §FOD vendor assembly).
     "sh", "cat", "chmod", "cp", "curl", "grep", "gzip", "head", "mkdir", "sed", "tar",
 ];
+
+/// Give analysis-only tests explicit local tools. No commands run, and a
+/// sealed test process has neither system binaries nor a host manifest.
+#[cfg(test)]
+pub(crate) fn seed_analysis_tools(root: &Path) {
+    let mut config = String::new();
+    for (name, tools) in [
+        ("posix-runtime", POSIX_RUNTIME_TOOLS),
+        ("node", &["node", "npm"][..]),
+    ] {
+        config.push_str(&format!(
+            "[toolchains.{name}]\nroot = '.'\n[toolchains.{name}.tools]\n"
+        ));
+        for tool in tools {
+            config.push_str(&format!("{tool} = 'analysis-tool'\n"));
+        }
+    }
+    std::fs::write(root.join("analysis-tool"), b"fixture").unwrap();
+    std::fs::write(root.join("anneal.toml"), config).unwrap();
+}
 
 /// Resolve the minimal POSIX shell/runtime toolchain for first-party scripts.
 pub(crate) fn resolve_base_runtime(ctx: &RuleContext) -> Result<Toolchain, RuleError> {
@@ -106,7 +127,23 @@ pub(crate) fn resolve_named_toolchain(
     name: &str,
 ) -> Result<(Toolchain, BTreeMap<String, String>), RuleError> {
     let ws_root = ctx.workspace_root();
-    resolve_named_toolchain_inner(&ws_root, ctx.host_toolchains(), name)
+    resolve_named_toolchain_inner(
+        &ws_root,
+        HostPolicy::Configured(ctx.host_toolchains()),
+        name,
+    )
+}
+
+/// Resolve a named toolchain strictly from pinned sources (`ANNEAL_TOOLCHAIN_MANIFEST`
+/// or explicit `[toolchains.<name>]` in `anneal.toml`). Never probes ambient host
+/// `PATH`, even if `--host-toolchains`, `ANNEAL_HOST_TOOLCHAINS=1`, or
+/// `provider = "host"` is configured.
+pub(crate) fn resolve_pinned_toolchain(
+    ctx: &RuleContext,
+    name: &str,
+) -> Result<(Toolchain, BTreeMap<String, String>), RuleError> {
+    let ws_root = ctx.workspace_root();
+    resolve_named_toolchain_inner(&ws_root, HostPolicy::Deny, name)
 }
 
 /// Resolve the environment variables a toolchain declares (e.g. `DEVELOPER_DIR`
@@ -159,7 +196,7 @@ fn resolve_toolchain_inner(
             return Err(RuleError::Message(format!(
                 "`anneal.toml` does not declare toolchain `{name}`; add `[toolchains.{name}]` \
                  (e.g. via `anneal toolchain add {name} <version>`) \
-                 or set `provider = \"host\"` / pass `--host-toolchains`"
+                 or set `provider = \"host\"` / pass `--host-toolchains`. Run `anneal toolchain doctor` for setup steps"
             )));
         }
     }
@@ -175,11 +212,29 @@ fn resolve_toolchain_inner(
     Err(RuleError::Message(missing_toolchain_manifest_message()))
 }
 
-fn resolve_named_toolchain_inner(
-    ws_root: &Path,
-    host_flag: bool,
+/// Provision a declared toolchain using the same Nix and workspace resolution
+/// as build rules. This entry point never probes PATH, even with host opt-in.
+pub fn provision_toolchain(
+    root: &Path,
     name: &str,
 ) -> Result<(Toolchain, BTreeMap<String, String>), RuleError> {
+    resolve_named_toolchain_inner(root, HostPolicy::Deny, name)
+}
+
+enum HostPolicy {
+    Deny,
+    Configured(bool),
+}
+
+fn resolve_named_toolchain_inner(
+    ws_root: &Path,
+    host: HostPolicy,
+    name: &str,
+) -> Result<(Toolchain, BTreeMap<String, String>), RuleError> {
+    let allow_host = |configured: bool| match host {
+        HostPolicy::Deny => false,
+        HostPolicy::Configured(flag) => flag || configured || env_host_toolchains_enabled(),
+    };
     let mut nix_missing_err = None;
     if let Some(manifest_path) = nix_manifest_env_path() {
         let manifest = load_nix_manifest_cached(&manifest_path)?;
@@ -207,10 +262,10 @@ fn resolve_named_toolchain_inner(
         if let Some(err) = nix_missing_err {
             return Err(err);
         }
-        if !toml_host_fallback && !host_flag && !env_host_toolchains_enabled() {
+        if !allow_host(toml_host_fallback) {
             return Err(RuleError::Message(format!(
                 "`anneal.toml` does not declare toolchain `{name}`; add `[toolchains.{name}]` \
-                 or set `provider = \"host\"` / pass `--host-toolchains`"
+                 or set `provider = \"host\"` / pass `--host-toolchains`. Run `anneal toolchain doctor` for setup steps"
             )));
         }
     }
@@ -219,7 +274,7 @@ fn resolve_named_toolchain_inner(
         return Err(err);
     }
 
-    if host_flag || toml_host_fallback || env_host_toolchains_enabled() {
+    if allow_host(toml_host_fallback) {
         return probe_host_toolchain(name, &[name]).map(ResolvedToolchain::into_named);
     }
 
@@ -260,7 +315,7 @@ pub(crate) fn missing_toolchain_manifest_message() -> String {
         "`{TOOLCHAIN_MANIFEST_ENV}` must be set for first-party toolchain resolution \
          (run under `nix develop` or set it to the Nix-built `.#toolchain-manifest` output), \
          or declare pinned toolchains in `anneal.toml`, \
-         or opt in explicitly with `--host-toolchains` / `{HOST_TOOLCHAINS_ENV}=1`"
+         or opt in explicitly with `--host-toolchains` / `{HOST_TOOLCHAINS_ENV}=1`. Run `anneal toolchain doctor` for setup steps"
     )
 }
 
@@ -272,15 +327,9 @@ pub(crate) fn push_unique(paths: &mut Vec<PathBuf>, path: PathBuf) {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::process::Command;
-
-    use anneal_core::Digest;
-
     use super::nix::{
         load_nix_manifest_from_env, nix_store_root, ManifestToolchain, ToolchainManifest,
     };
-    use super::toml_archive::TomlToolchainEntry;
     use super::*;
 
     fn nix_store_toolchain(name: &str, tools: &[&str]) -> Result<Toolchain, RuleError> {
@@ -448,208 +497,20 @@ mod tests {
     }
 
     #[test]
-    fn anneal_toml_resolves_pinned_archive_and_rejects_hash_mismatch() {
-        use std::io::{BufRead, BufReader, Write};
-        use std::net::TcpListener;
-
-        let src = tempfile::tempdir().unwrap();
-        let tool_dir = src.path().join("mytool-1.0/bin");
-        fs::create_dir_all(&tool_dir).unwrap();
-        let tool_bin = tool_dir.join("mytool");
-        fs::write(&tool_bin, b"#!/bin/sh\necho ok\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&tool_bin, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let tarball = src.path().join("mytool.tar.gz");
-        assert!(Command::new("tar")
-            .args(["-czf"])
-            .arg(&tarball)
-            .args(["-C"])
-            .arg(src.path())
-            .arg("mytool-1.0")
-            .status()
-            .unwrap()
-            .success());
-        let bytes = fs::read(&tarball).unwrap();
-        let good_digest = Digest::of(&bytes);
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let serve_bytes = bytes.clone();
-        let handle = std::thread::spawn(move || {
-            for _ in 0..2 {
-                if let Ok((mut stream, _)) = listener.accept() {
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut line = String::new();
-                    let _ = reader.read_line(&mut line);
-                    let hdr = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        serve_bytes.len()
-                    );
-                    let _ = stream.write_all(hdr.as_bytes());
-                    let _ = stream.write_all(&serve_bytes);
-                    let _ = stream.flush();
-                }
-            }
-        });
-
-        let ws = tempfile::tempdir().unwrap();
-        let bad_entry = TomlToolchainEntry {
-            url: Some(format!("http://{addr}/mytool.tar.gz")),
-            sha256: Some(Digest::of(b"wrong").to_hex()),
-            strip_prefix: Some("mytool-1.0".to_owned()),
-            tools: BTreeMap::from([("mytool".to_owned(), PathBuf::from("bin/mytool"))]),
-            ..TomlToolchainEntry::default()
-        };
-        let err = materialize_toml_toolchain(ws.path(), "mytool", &bad_entry, None).unwrap_err();
-        assert!(err.to_string().contains("SHA-256 mismatch"), "{err}");
-
-        let good_entry = TomlToolchainEntry {
-            url: Some(format!("http://{addr}/mytool.tar.gz")),
-            sha256: Some(good_digest.to_hex()),
-            strip_prefix: Some("mytool-1.0".to_owned()),
-            tools: BTreeMap::from([("mytool".to_owned(), PathBuf::from("bin/mytool"))]),
-            env: BTreeMap::from([("MYTOOL_FLAG".to_owned(), "1".to_owned())]),
-            ..TomlToolchainEntry::default()
-        };
-        let (tc, env) = materialize_toml_toolchain(ws.path(), "mytool", &good_entry, None)
-            .unwrap()
-            .into_named();
-        assert!(!tc.is_host_probed());
-        assert!(tc
-            .identity()
-            .starts_with(&format!("archive:{}", good_digest.to_hex())));
-        assert!(
-            !tc.identity()
-                .contains(&ws.path().to_string_lossy().to_string()),
-            "pinned archive identity must be portable across checkouts, got: {}",
-            tc.identity()
-        );
-        assert!(tc.identity().contains("mytool=bin/mytool"));
-        assert_eq!(env.get("MYTOOL_FLAG").map(String::as_str), Some("1"));
-        assert!(tc.bin_dirs()[0].join("mytool").is_file());
-
-        // Materializing the exact same pinned archive from a different workspace
-        // produces the exact same portable identity.
-        let ws2 = tempfile::tempdir().unwrap();
-        let (tc2, _) = materialize_toml_toolchain(ws2.path(), "mytool", &good_entry, None)
-            .unwrap()
-            .into_named();
-        assert_eq!(tc.identity(), tc2.identity());
-
-        let _ = handle.join();
-    }
-
-    #[test]
-    fn multi_component_rust_dist_layout_merges_cleanly() {
-        use std::io::{BufRead, BufReader, Write};
-        use std::net::TcpListener;
-
-        use super::toml_archive::TomlToolchainComponent;
-
-        let src = tempfile::tempdir().unwrap();
-        // Component 1: rustc-1.85.0/rustc/bin/rustc
-        let c1_bin = src.path().join("rustc-1.85.0/rustc/bin");
-        fs::create_dir_all(&c1_bin).unwrap();
-        fs::write(c1_bin.join("rustc"), b"#!/bin/sh\necho rustc 1.85.0\n").unwrap();
-        let tar1 = src.path().join("rustc.tar.gz");
-        assert!(Command::new("tar")
-            .args(["-czf"])
-            .arg(&tar1)
-            .args(["-C"])
-            .arg(src.path())
-            .arg("rustc-1.85.0")
-            .status()
-            .unwrap()
-            .success());
-        let bytes1 = fs::read(&tar1).unwrap();
-        let d1 = Digest::of(&bytes1);
-
-        // Component 2: cargo-1.85.0/cargo/bin/cargo
-        let c2_bin = src.path().join("cargo-1.85.0/cargo/bin");
-        fs::create_dir_all(&c2_bin).unwrap();
-        fs::write(c2_bin.join("cargo"), b"#!/bin/sh\necho cargo 1.85.0\n").unwrap();
-        let tar2 = src.path().join("cargo.tar.gz");
-        assert!(Command::new("tar")
-            .args(["-czf"])
-            .arg(&tar2)
-            .args(["-C"])
-            .arg(src.path())
-            .arg("cargo-1.85.0")
-            .status()
-            .unwrap()
-            .success());
-        let bytes2 = fs::read(&tar2).unwrap();
-        let d2 = Digest::of(&bytes2);
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let b1 = bytes1.clone();
-        let b2 = bytes2.clone();
-        let handle = std::thread::spawn(move || {
-            for _ in 0..2 {
-                if let Ok((mut stream, _)) = listener.accept() {
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    let mut req_line = String::new();
-                    let _ = reader.read_line(&mut req_line);
-                    let body = if req_line.contains("rustc.tar.gz") {
-                        &b1
-                    } else {
-                        &b2
-                    };
-                    let hdr = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = stream.write_all(hdr.as_bytes());
-                    let _ = stream.write_all(body);
-                    let _ = stream.flush();
-                }
-            }
-        });
-
-        let ws = tempfile::tempdir().unwrap();
-        let entry = TomlToolchainEntry {
-            components: vec![
-                TomlToolchainComponent {
-                    url: format!("http://{addr}/rustc.tar.gz"),
-                    sha256: d1.to_hex(),
-                    subdir: Some("rustc".to_owned()),
-                    strip_prefix: None,
-                },
-                TomlToolchainComponent {
-                    url: format!("http://{addr}/cargo.tar.gz"),
-                    sha256: d2.to_hex(),
-                    subdir: Some("cargo".to_owned()),
-                    strip_prefix: None,
-                },
-            ],
-            host_abi: Some("none".to_owned()),
-            tools: BTreeMap::from([
-                ("rustc".to_owned(), PathBuf::from("bin/rustc")),
-                ("cargo".to_owned(), PathBuf::from("bin/cargo")),
-            ]),
-            ..TomlToolchainEntry::default()
-        };
-        let (tc, _) =
-            materialize_toml_toolchain(ws.path(), "rust", &entry, Some(&["rustc", "cargo"]))
-                .unwrap()
-                .into_named();
-        assert!(!tc.is_host_probed());
-        assert!(tc.bin_dirs()[0].join("rustc").is_file());
-        assert!(tc.bin_dirs()[0].join("cargo").is_file());
-        assert!(tc.identity().starts_with("archive:"));
-        assert!(tc.identity().contains("cargo=bin/cargo"));
-        assert!(tc.identity().contains("rustc=bin/rustc"));
-
-        let _ = handle.join();
-    }
-
-    #[test]
     fn system_posix_runtime_is_not_host_probed_and_finds_sh() {
-        let tc = system_posix_runtime(&["sh", "cat"]).unwrap().toolchain;
+        let result = system_posix_runtime(&["sh", "cat"]);
+        if !["/bin/sh", "/usr/bin/sh"]
+            .iter()
+            .any(|p| Path::new(p).is_file())
+        {
+            assert!(result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("could not find `sh`"));
+            return;
+        }
+        let tc = result.unwrap().toolchain;
         assert!(!tc.is_host_probed());
         assert!(tc.identity().starts_with("sys-posix:"));
         assert!(!tc.bin_dirs().is_empty());
@@ -657,9 +518,7 @@ mod tests {
 
     #[test]
     fn host_probed_toolchain_marks_is_host_probed() {
-        let (tc, _) = probe_host_toolchain("posix-runtime", &["sh"])
-            .unwrap()
-            .into_named();
+        let (tc, _) = probe_host_toolchain("git", &["git"]).unwrap().into_named();
         assert!(
             tc.is_host_probed(),
             "host toolchain must mark is_host_probed"

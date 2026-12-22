@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "profile": "debug-local",
+  "description": "Explicit configurable performance budgets for incremental verification across CLI discovery, analysis, staging, execution, and reporting. Override via --budgets PATH, --budget key=value, or ANNEAL_LATENCY_BUDGET_<UPPER_KEY>.",
+  "max_scratch_mib": 890.0,
+  "budgets": {
+    "fastapi_openapi_ts_ui_executions_max": 0,
+    "fastapi_ui_warm_materialize_max_ms": 2500.0,
+    "fastapi_ui_warm_teardown_max_ms": 50.0,
+    "fastapi_ui_warm_overhead_max_ms": 2500.0,
+    "fastapi_ui_warm_overhead_speedup_min_x": 3.0,
+    "fastapi_ui_warm_wall_max_ms": 18000.0,
+    "fastapi_ui_warm_speedup_min_x": 1.25,
+    "fastapi_discover_max_ms": 250.0,
+    "offline_npm_openapi_gen_ui_executions_max": 0,
+    "offline_npm_warm_teardown_max_ms": 50.0,
+    "offline_npm_warm_edit_wall_max_ms": 2000.0,
+    "rust_warm_edit_frontend_max_ms": 600.0,
+    "rust_warm_edit_materialize_max_ms": 100.0,
+    "rust_warm_edit_wall_max_ms": 3500.0,
+    "rust_repeat_wall_max_ms": 600.0,
+    "rust_repeat_receipt_wall_max_ms": 1200.0,
+    "multipkg_describe_single_max_ms": 120.0,
+    "multipkg_deps_single_max_ms": 120.0,
+    "multipkg_verify_edit_frontend_max_ms": 300.0,
+    "multipkg_verify_edit_wall_max_ms": 800.0
+  }
+}

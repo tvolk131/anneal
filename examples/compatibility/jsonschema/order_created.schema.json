@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "order.created event, version 1.2",
+  "type": "object",
+  "required": ["event_id", "occurred_at", "order"],
+  "properties": {
+    "event_id": {"type": "string", "format": "uuid"},
+    "occurred_at": {"type": "string", "format": "date-time"},
+    "source": {"type": "string", "maxLength": 64},
+    "order": {"$ref": "#/$defs/Order"}
+  },
+  "$defs": {
+    "Order": {
+      "type": "object",
+      "required": ["id", "amount_cents", "currency", "lines"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^ord-[0-9]+$", "examples": ["ord-42"]},
+        "amount_cents": {"type": "integer", "minimum": 0},
+        "currency": {"enum": ["EUR", "USD"]},
+        "channel": {"enum": ["web", "store", "phone"]},
+        "lines": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/Line"}},
+        "coupon": {"anyOf": [{"type": "string", "maxLength": 32}, {"type": "null"}]}
+      }
+    },
+    "Line": {
+      "type": "object",
+      "required": ["sku", "quantity"],
+      "properties": {
+        "sku": {"type": "string", "minLength": 1, "maxLength": 40},
+        "quantity": {"type": "integer", "minimum": 1}
+      }
+    }
+  }
+}

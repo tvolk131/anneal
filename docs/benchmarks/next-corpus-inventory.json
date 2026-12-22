@@ -1,0 +1,2440 @@
+{
+ "entries": [
+  {
+   "id": "aho-corasick",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/sources/BUILD.anneal",
+     "repo": "BurntSushi/aho-corasick",
+     "rev": "d84a5073d5108fce1774b375105dfdb13fe4e81c",
+     "sha256": "f56a393e5c851d924000f81ff7856c76a132330c4aab11893c4f62be55a85061",
+     "target": "//:aho_corasick_v112"
+    },
+    {
+     "build": "scripts/fixtures/corpus/sources/BUILD.anneal",
+     "repo": "BurntSushi/aho-corasick",
+     "rev": "56256dca1bcd2365fd1dc987c1c06195429a2e2c",
+     "sha256": "b63614acd239e11a4524b3ac5520ef0a3778c382540470b74a5e8364a969f9fe",
+     "target": "//:aho_corasick_v113"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/scenarios/aho-corasick.toml",
+   "tags": [
+    "cargo_workspace",
+    "rust"
+   ],
+   "tier": "core",
+   "upstream": "BurntSushi/aho-corasick"
+  },
+  {
+   "id": "click",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/sources/BUILD.anneal",
+     "repo": "pallets/click",
+     "rev": "934813e4d421071a1b3db3973c02fe2721359a6e",
+     "sha256": "edfa6cf117bbbe46f6690266a40389b08b12cbf87fad8664d349ebd6eea811a1",
+     "target": "//:click_8_1_8"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/scenarios/click.toml",
+   "tags": [
+    "command_test",
+    "python",
+    "python_workspace"
+   ],
+   "tier": "core",
+   "upstream": "pallets/click"
+  },
+  {
+   "id": "ipywidgets",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/sources/BUILD.anneal",
+     "repo": "jupyter-widgets/ipywidgets",
+     "rev": "57ff79dce80b38b6666f66d1c7436153fe7c85b5",
+     "sha256": "3b129e21f69ef8f02d0cb2fd2f101a53725fef718a639d0a82bfad7844e87951",
+     "target": "//:ipywidgets_8_1_7"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/scenarios/ipywidgets.toml",
+   "tags": [
+    "command_test",
+    "genrule",
+    "nickel",
+    "nickel_eval",
+    "python",
+    "python_workspace",
+    "typescript"
+   ],
+   "tier": "core",
+   "upstream": "jupyter-widgets/ipywidgets"
+  },
+  {
+   "id": "fastapi",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/sources/BUILD.anneal",
+     "repo": "fastapi/full-stack-fastapi-template",
+     "rev": "2eb8f5b624e60d4074318dec6f33400080eceef9",
+     "sha256": "a4db2e35a6e6fb9b4d084be155b63a6878a2ef3f0786d6b704bcbe0569eacca4",
+     "target": "//:fastapi_0_8_0"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/scenarios/fastapi.toml",
+   "tags": [
+    "nickel",
+    "nickel_eval",
+    "npm_workspace",
+    "python",
+    "python_workspace",
+    "typescript"
+   ],
+   "tier": "core",
+   "upstream": "fastapi/full-stack-fastapi-template"
+  },
+  {
+   "id": "ripgrep",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/sources/BUILD.anneal",
+     "repo": "BurntSushi/ripgrep",
+     "rev": "4649aa9700619f94cf9c66876e9549d83420e16c",
+     "sha256": "0e815611527b663310e024ea73e0672c8f6a4fa277207037affad1d8905f515c",
+     "target": "//:ripgrep_14_1_1"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/scenarios/ripgrep.toml",
+   "tags": [
+    "cargo_workspace",
+    "rust"
+   ],
+   "tier": "core",
+   "upstream": "BurntSushi/ripgrep"
+  },
+  {
+   "id": "serde-json",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/sources/BUILD.anneal",
+     "repo": "serde-rs/json",
+     "rev": "4f6dbfac79647d032b0997b5ab73022340c6dab7",
+     "sha256": "16442441a147fd2b5f29082d44b389db51ef4c3e014fe4d41bae554e6fd0dfc6",
+     "target": "//:serde_json_1_0_149"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/scenarios/serde-json.toml",
+   "tags": [
+    "cargo_workspace",
+    "rust"
+   ],
+   "tier": "core",
+   "upstream": "serde-rs/json"
+  },
+  {
+   "id": "jinja",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/sources/BUILD.anneal",
+     "repo": "pallets/jinja",
+     "rev": "15206881c006c79667fe5154fe80c01c65410679",
+     "sha256": "b88a20dcc2e34072fcf4159325bc6c34cd4b29a81a8b83d15d2f28ba561da296",
+     "target": "//:jinja_3_1_6"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/scenarios/jinja.toml",
+   "tags": [
+    "python",
+    "python_workspace"
+   ],
+   "tier": "core",
+   "upstream": "pallets/jinja"
+  },
+  {
+   "id": "unified",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/sources/BUILD.anneal",
+     "repo": "unifiedjs/unified",
+     "rev": "dfaf172e8be10a021e375ab05acf595f65f5acf0",
+     "sha256": "d1f50c551c6fe6b76a558b0e6796a3d607db728892b3d752ec6ae2417f85ae6b",
+     "target": "//:unified_11_0_5"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/scenarios/unified.toml",
+   "tags": [
+    "npm_workspace",
+    "typescript"
+   ],
+   "tier": "core",
+   "upstream": "unifiedjs/unified"
+  },
+  {
+   "id": "remark",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/sources/BUILD.anneal",
+     "repo": "remarkjs/remark",
+     "rev": "1146b3a274fc1f4607111e5d6607a3a769a0e89a",
+     "sha256": "e24472533c78036e7a1f48b78caf31533e4c469eb0c8c5ee3beb0f73dd90e17f",
+     "target": "//:remark_main"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/scenarios/remark.toml",
+   "tags": [
+    "pnpm_workspace",
+    "typescript"
+   ],
+   "tier": "core",
+   "upstream": "remarkjs/remark"
+  },
+  {
+   "id": "lz4",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/sources/BUILD.anneal",
+     "repo": "lz4/lz4",
+     "rev": "ebb370ca83af193212df4dcbadcc5d87bc0de2f0",
+     "sha256": "eb1a93e934d4fd29df6e2061ba0bf447568561764d758f4a5662c0e29370ffa9",
+     "target": "//:lz4_1_10_0"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/scenarios/lz4.toml",
+   "tags": [
+    "c",
+    "command_test",
+    "genrule"
+   ],
+   "tier": "core",
+   "upstream": "lz4/lz4"
+  },
+  {
+   "id": "rust-shlex",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/wave/sources/BUILD.anneal",
+     "repo": "comex/rust-shlex",
+     "rev": "4a0724b0b62ef715467875b040a890ce75a8a829",
+     "sha256": "6078165f89f3c518844fda09e3cd2bfb0f0d3eb867dce988b2018e7dd51001c2",
+     "target": "//:wave_rust_shlex"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/wave/scenarios/rust-shlex.toml",
+   "tags": [
+    "cargo_workspace",
+    "rust"
+   ],
+   "tier": "wave",
+   "upstream": "comex/rust-shlex"
+  },
+  {
+   "id": "rust-fnv",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/wave/sources/BUILD.anneal",
+     "repo": "servo/rust-fnv",
+     "rev": "4b4784ebfd3332dc61f0640764d6f1140e03a9ab",
+     "sha256": "a04f6a43f6a3fca689c870adfb741ff97286c3181b9434918922688c8e6d8cc9",
+     "target": "//:wave_rust_fnv"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/wave/scenarios/rust-fnv.toml",
+   "tags": [
+    "cargo_workspace",
+    "rust"
+   ],
+   "tier": "wave",
+   "upstream": "servo/rust-fnv"
+  },
+  {
+   "id": "rustc-hash",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/wave/sources/BUILD.anneal",
+     "repo": "rust-lang/rustc-hash",
+     "rev": "10a4c073f35fa1d18d7b9d7b4389ecd92d4a9225",
+     "sha256": "f2382d9ee9f22a1685879e1b816a87d5113d238a61b2d2adaf8b93a6a1a9c093",
+     "target": "//:wave_rustc_hash"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/wave/scenarios/rustc-hash.toml",
+   "tags": [
+    "cargo_workspace",
+    "rust"
+   ],
+   "tier": "wave",
+   "upstream": "rust-lang/rustc-hash"
+  },
+  {
+   "id": "semver",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/wave/sources/BUILD.anneal",
+     "repo": "dtolnay/semver",
+     "rev": "7625c7aa3f0e8ba21e099d1765bcebcb72aa8816",
+     "sha256": "071246867adb1eafe6b47d072d9c74b36516e7474269a45fe448633d41bb735a",
+     "target": "//:wave_semver"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/wave/scenarios/semver.toml",
+   "tags": [
+    "cargo_workspace",
+    "rust"
+   ],
+   "tier": "wave",
+   "upstream": "dtolnay/semver"
+  },
+  {
+   "id": "itoa",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/wave/sources/BUILD.anneal",
+     "repo": "dtolnay/itoa",
+     "rev": "9339ca99a43c550b5ee36e2afe524d1c90413461",
+     "sha256": "4c7fa3bec34f3d13057336c0e628ce040061dbcc534fe659b6003f89a2a32cce",
+     "target": "//:wave_itoa"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/wave/scenarios/itoa.toml",
+   "tags": [
+    "cargo_workspace",
+    "rust"
+   ],
+   "tier": "wave",
+   "upstream": "dtolnay/itoa"
+  },
+  {
+   "id": "cjson",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/wave/sources/BUILD.anneal",
+     "repo": "DaveGamble/cJSON",
+     "rev": "c859b25da02955fef659d658b8f324b5cde87be3",
+     "sha256": "880a86445ad5cf38f877bac31198268d8fac5d2ce996ebf55d3066a4109ddd8d",
+     "target": "//:wave_cjson"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/wave/scenarios/cjson.toml",
+   "tags": [
+    "c",
+    "command_test",
+    "genrule",
+    "tar_pkg"
+   ],
+   "tier": "wave",
+   "upstream": "DaveGamble/cJSON"
+  },
+  {
+   "id": "xxhash",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/wave/sources/BUILD.anneal",
+     "repo": "Cyan4973/xxHash",
+     "rev": "c87183a77d67f7d37e3d2d1b7eaac5e7c695e4f0",
+     "sha256": "ed9fa05b338a5b308eca0c25e93fe4ba8e3adfaa6f94bedf1f39b0a0d1010751",
+     "target": "//:wave_xxhash"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/wave/scenarios/xxhash.toml",
+   "tags": [
+    "c",
+    "command_test",
+    "genrule",
+    "tar_pkg"
+   ],
+   "tier": "wave",
+   "upstream": "Cyan4973/xxHash"
+  },
+  {
+   "id": "inih",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/wave/sources/BUILD.anneal",
+     "repo": "benhoyt/inih",
+     "rev": "523093ea012a3591550a676f9d811557a1243ee0",
+     "sha256": "6d0ba0ff0e4e2c466fdb9147749cc8e03c773fe74283f3936eafdb9d22da2e37",
+     "target": "//:wave_inih"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/wave/scenarios/inih.toml",
+   "tags": [
+    "c",
+    "command_test",
+    "genrule"
+   ],
+   "tier": "wave",
+   "upstream": "benhoyt/inih"
+  },
+  {
+   "id": "tiny-aes-c",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/wave/sources/BUILD.anneal",
+     "repo": "kokke/tiny-AES-c",
+     "rev": "e72b6eff0884673997d0ca6385169bbd9b31936d",
+     "sha256": "ed9099a1e25880eaaaba1da98ff2ff68b21498f0bf35b38ef0ebf7223448d265",
+     "target": "//:wave_tiny_aes_c"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/wave/scenarios/tiny-aes-c.toml",
+   "tags": [
+    "c",
+    "command_test",
+    "genrule"
+   ],
+   "tier": "wave",
+   "upstream": "kokke/tiny-AES-c"
+  },
+  {
+   "id": "tiny-regex-c",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/wave/sources/BUILD.anneal",
+     "repo": "kokke/tiny-regex-c",
+     "rev": "f2632c6d9ed25272987471cdb8b70395c2460bdb",
+     "sha256": "a79fe8748a56023c800a8e7356d30fee503f3e1ba4a69aca9d892b4a8bb18fa3",
+     "target": "//:wave_tiny_regex_c"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/wave/scenarios/tiny-regex-c.toml",
+   "tags": [
+    "c",
+    "command_test",
+    "genrule"
+   ],
+   "tier": "wave",
+   "upstream": "kokke/tiny-regex-c"
+  },
+  {
+   "id": "parson",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/wave/sources/BUILD.anneal",
+     "repo": "kgabis/parson",
+     "rev": "ec53fb6528b45811df9db0db22cab96a94a96a11",
+     "sha256": "9ca55b19539a019dd86234543a965be4533be600a8d2539d0046322888df4a41",
+     "target": "//:wave_parson"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/wave/scenarios/parson.toml",
+   "tags": [
+    "c",
+    "command_test",
+    "genrule"
+   ],
+   "tier": "wave",
+   "upstream": "kgabis/parson"
+  },
+  {
+   "id": "jsmn",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/wave/sources/BUILD.anneal",
+     "repo": "zserge/jsmn",
+     "rev": "fdcef3ebf886fa210d14956d3c068a653e76a24e",
+     "sha256": "7ac0d49baf12cf338e63c12a303a352b81dd024b4f0ed705af67ef37138b0b9f",
+     "target": "//:wave_jsmn"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/wave/scenarios/jsmn.toml",
+   "tags": [
+    "c",
+    "command_test",
+    "genrule",
+    "tar_pkg"
+   ],
+   "tier": "wave",
+   "upstream": "zserge/jsmn"
+  },
+  {
+   "id": "sds",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/wave/sources/BUILD.anneal",
+     "repo": "antirez/sds",
+     "rev": "f74b9b785b63c6d8ea312d7e7864df5267149c85",
+     "sha256": "b7083bb54872a8678d84c7272c33605c9a107fb63cb69438044011d781e70a02",
+     "target": "//:wave_sds"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/wave/scenarios/sds.toml",
+   "tags": [
+    "c",
+    "command_test",
+    "genrule"
+   ],
+   "tier": "wave",
+   "upstream": "antirez/sds"
+  },
+  {
+   "id": "tomli",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/wave/sources/BUILD.anneal",
+     "repo": "hukkin/tomli",
+     "rev": "a2a578949199336ebc3884eeba4aede87da41ef2",
+     "sha256": "c6ca7f274322ebf8ebce465c4f4e4ae4b46a755fe198667b1bc863ccef474042",
+     "target": "//:wave_tomli"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/wave/scenarios/tomli.toml",
+   "tags": [
+    "command_test",
+    "python",
+    "tar_pkg"
+   ],
+   "tier": "wave",
+   "upstream": "hukkin/tomli"
+  },
+  {
+   "id": "colorama",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/wave/sources/BUILD.anneal",
+     "repo": "tartley/colorama",
+     "rev": "3de9f013df4b470069d03d250224062e8cf15c49",
+     "sha256": "6a13fc364f7b15a5a517816411b3cd21f263ddf3f8cf38314d89050e8ec1932f",
+     "target": "//:wave_colorama"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/wave/scenarios/colorama.toml",
+   "tags": [
+    "command_test",
+    "python",
+    "tar_pkg"
+   ],
+   "tier": "wave",
+   "upstream": "tartley/colorama"
+  },
+  {
+   "id": "bottle",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/wave/sources/BUILD.anneal",
+     "repo": "bottlepy/bottle",
+     "rev": "e76044bced5e3926f7584668bbee092ef319a4a3",
+     "sha256": "0230374be380368d60657479d018bd37af00c02da2726de6ffec75cb704f470f",
+     "target": "//:wave_bottle"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/wave/scenarios/bottle.toml",
+   "tags": [
+    "command_test",
+    "python",
+    "tar_pkg"
+   ],
+   "tier": "wave",
+   "upstream": "bottlepy/bottle"
+  },
+  {
+   "id": "jmespath",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/wave/sources/BUILD.anneal",
+     "repo": "jmespath/jmespath.py",
+     "rev": "6ff419a8b171d055a9bfc6904605bceb8b7a80ef",
+     "sha256": "31fe620543249d142fc2ad977dc445661b45b3c49d5e8b640f83b3ad3a878213",
+     "target": "//:wave_jmespath"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/wave/scenarios/jmespath.toml",
+   "tags": [
+    "command_test",
+    "python",
+    "tar_pkg"
+   ],
+   "tier": "wave",
+   "upstream": "jmespath/jmespath.py"
+  },
+  {
+   "id": "trough",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/wave/sources/BUILD.anneal",
+     "repo": "wooorm/trough",
+     "rev": "f5b7dbf722a7df379d0247a6ab07bd41d0db376d",
+     "sha256": "ab137a5498a1b7cbc0e1a6fddf7d0fc9316d4bb305aabb141ba37ea59ca0e2ab",
+     "target": "//:wave_trough"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/wave/scenarios/trough.toml",
+   "tags": [
+    "command_test",
+    "javascript",
+    "tar_pkg"
+   ],
+   "tier": "wave",
+   "upstream": "wooorm/trough"
+  },
+  {
+   "id": "comma-separated-tokens",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/wave/sources/BUILD.anneal",
+     "repo": "wooorm/comma-separated-tokens",
+     "rev": "1c089f821008a95b4c001b5c288fa705506ea784",
+     "sha256": "5175deb48facd8c0c191fd41cd3529f27fe86d2fda185197287848e228600e85",
+     "target": "//:wave_comma_separated_tokens"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/wave/scenarios/comma-separated-tokens.toml",
+   "tags": [
+    "command_test",
+    "javascript",
+    "tar_pkg"
+   ],
+   "tier": "wave",
+   "upstream": "wooorm/comma-separated-tokens"
+  },
+  {
+   "id": "space-separated-tokens",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/wave/sources/BUILD.anneal",
+     "repo": "wooorm/space-separated-tokens",
+     "rev": "faaabb2a4d24bf5c61cc7125484ca805ad0aae67",
+     "sha256": "94e9150c96f1dcc43e285f47f8c34a204512966ffce03a9bc64b4f57e132367c",
+     "target": "//:wave_space_separated_tokens"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/wave/scenarios/space-separated-tokens.toml",
+   "tags": [
+    "command_test",
+    "javascript",
+    "tar_pkg"
+   ],
+   "tier": "wave",
+   "upstream": "wooorm/space-separated-tokens"
+  },
+  {
+   "id": "zwitch",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/wave/sources/BUILD.anneal",
+     "repo": "wooorm/zwitch",
+     "rev": "7a4992d2fd34772bf7caf3f755ba9a767cf79771",
+     "sha256": "5301afbc20c7f330def477e03e86f1e7e8237925f1579e3094bb97587c4318b8",
+     "target": "//:wave_zwitch"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/wave/scenarios/zwitch.toml",
+   "tags": [
+    "command_test",
+    "javascript",
+    "tar_pkg"
+   ],
+   "tier": "wave",
+   "upstream": "wooorm/zwitch"
+  },
+  {
+   "id": "longest-streak",
+   "mode": "executable_scenario",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/wave/sources/BUILD.anneal",
+     "repo": "wooorm/longest-streak",
+     "rev": "fe3a930de34ad4a792d343fe6d1bcf390627881f",
+     "sha256": "55b72279fc8393bd982f92ba476fab29aa8d92300bf041a2f8606638a4ccb128",
+     "target": "//:wave_longest_streak"
+    }
+   ],
+   "scenario": "scripts/fixtures/corpus/wave/scenarios/longest-streak.toml",
+   "tags": [
+    "command_test",
+    "javascript",
+    "tar_pkg"
+   ],
+   "tier": "wave",
+   "upstream": "wooorm/longest-streak"
+  },
+  {
+   "archive_bytes": 102446,
+   "id": "antfu-ni",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "antfu-collective/ni",
+     "rev": "d27dccd94e04acd1bef06e679f50cdca78c6a6eb",
+     "sha256": "42bee4e1a41f2fc1b84353417dadad57ceb87876501f4a007f039674d311e0d9",
+     "target": "//:survey_antfu_ni"
+    }
+   ],
+   "tags": [
+    "node-pnpm"
+   ],
+   "tier": "survey",
+   "upstream": "antfu-collective/ni"
+  },
+  {
+   "archive_bytes": 46553,
+   "id": "anyhow",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "dtolnay/anyhow",
+     "rev": "d31ea48146d747359f550c4df79914b9c75aeefe",
+     "sha256": "801f2efe776ad57c263a06a32ad2631b5b8d050370bed3802da2933a5c38ca1a",
+     "target": "//:survey_anyhow"
+    }
+   ],
+   "tags": [
+    "rust"
+   ],
+   "tier": "survey",
+   "upstream": "dtolnay/anyhow"
+  },
+  {
+   "archive_bytes": 1023147,
+   "id": "attrs",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "python-attrs/attrs",
+     "rev": "89350d09c3756e115917cf5c472cdb1313a239fd",
+     "sha256": "ea33bf4c46f7ee42b55135f5005170662add63b09176d1df4495a1b09696bccc",
+     "target": "//:survey_attrs"
+    }
+   ],
+   "tags": [
+    "python-other"
+   ],
+   "tier": "survey",
+   "upstream": "python-attrs/attrs"
+  },
+  {
+   "archive_bytes": 1760044,
+   "id": "axios",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "axios/axios",
+     "rev": "d0b4227ce75fd93ff069aecda4b45361db4371cb",
+     "sha256": "3f6aa209f0ad8f275d7a6e3bfdad505f65c0e1eaa275e2067ac6991d03355f65",
+     "target": "//:survey_axios"
+    }
+   ],
+   "tags": [
+    "node-npm-other"
+   ],
+   "tier": "survey",
+   "upstream": "axios/axios"
+  },
+  {
+   "archive_bytes": 2230553,
+   "id": "bat",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "sharkdp/bat",
+     "rev": "b6818f5a163832963cb0b9ce928c12c41956333a",
+     "sha256": "c378e2a57f2410dbf74d6fa6cde2ebdee73a43f54e9d3ef95ce501b1f03c0773",
+     "target": "//:survey_bat"
+    }
+   ],
+   "tags": [
+    "rust"
+   ],
+   "tier": "survey",
+   "upstream": "sharkdp/bat"
+  },
+  {
+   "archive_bytes": 80648,
+   "id": "bytes",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "tokio-rs/bytes",
+     "rev": "67edc2b999d669eb4f471aff576e213dbcb58871",
+     "sha256": "5e8550aef0fa635cfd398e4a12a51487426edb1ab01f7684b485be839d8d8c93",
+     "target": "//:survey_bytes"
+    }
+   ],
+   "tags": [
+    "rust"
+   ],
+   "tier": "survey",
+   "upstream": "tokio-rs/bytes"
+  },
+  {
+   "archive_bytes": 312609,
+   "id": "cattrs",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "python-attrs/cattrs",
+     "rev": "150d96fa9ed27bafd5e7be744e236e6e1efc214d",
+     "sha256": "e0627861ecb6fad4065ef60f0c846fa316cf6a41171f1d6f6fd27aa05566bcc4",
+     "target": "//:survey_cattrs"
+    }
+   ],
+   "tags": [
+    "python-uv"
+   ],
+   "tier": "survey",
+   "upstream": "python-attrs/cattrs"
+  },
+  {
+   "archive_bytes": 315765,
+   "id": "chalk",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "chalk/chalk",
+     "rev": "72110019e147683f60e13fa0ff5c14a0c27cd9fe",
+     "sha256": "a6da8c26aba52945ecb94bc6412add78c6171007e97860005c86d88b3b830f15",
+     "target": "//:survey_chalk"
+    }
+   ],
+   "tags": [
+    "node-npm-other"
+   ],
+   "tier": "survey",
+   "upstream": "chalk/chalk"
+  },
+  {
+   "archive_bytes": 646550,
+   "id": "clap",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "clap-rs/clap",
+     "rev": "275db34ea9ac56b0f07bba784ab77a535bb492cc",
+     "sha256": "1a5d8c59e7ffd921a083abfd63b2017eea5ecac7c2852d3f0cab4fe5301b421b",
+     "target": "//:survey_clap"
+    }
+   ],
+   "tags": [
+    "rust"
+   ],
+   "tier": "survey",
+   "upstream": "clap-rs/clap"
+  },
+  {
+   "archive_bytes": 172644,
+   "id": "cleo",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "python-poetry/cleo",
+     "rev": "30df50748e7cf52195cf2f22262b432e6320fe21",
+     "sha256": "35795bbc81874fe42b31f7b0dd136087655d906c80a8de1d868857d69d7134e3",
+     "target": "//:survey_cleo"
+    }
+   ],
+   "tags": [
+    "python-other"
+   ],
+   "tier": "survey",
+   "upstream": "python-poetry/cleo"
+  },
+  {
+   "archive_bytes": 205054,
+   "id": "cobra",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "spf13/cobra",
+     "rev": "27be41434d8149d6d08273b751ec070ad9bf6479",
+     "sha256": "73a293dd13c27ad6a6b8fc2ffc47f41e3d83b7d4f1a4586eda0f9c31663016b3",
+     "target": "//:survey_cobra"
+    }
+   ],
+   "tags": [
+    "unmodeled"
+   ],
+   "tier": "survey",
+   "upstream": "spf13/cobra"
+  },
+  {
+   "archive_bytes": 207413,
+   "id": "commander",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "tj/commander.js",
+     "rev": "6d7d1143f1a681dae2116f216cf255212a6208f8",
+     "sha256": "891ade0f6b1c279093210e2f896e9a99f0f182b90dc3c84f5b103e0cefe7dfb7",
+     "target": "//:survey_commander"
+    }
+   ],
+   "tags": [
+    "node-npm-other"
+   ],
+   "tier": "survey",
+   "upstream": "tj/commander.js"
+  },
+  {
+   "archive_bytes": 632555,
+   "id": "consola",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "unjs/consola",
+     "rev": "c47faac1738b7383971c6c20b5a34ffa15e7cc3b",
+     "sha256": "be09275d35c3c863d9ad82ca5a0859a21f2519d18154c6f3c8758f460a3944b4",
+     "target": "//:survey_consola"
+    }
+   ],
+   "tags": [
+    "node-pnpm"
+   ],
+   "tier": "survey",
+   "upstream": "unjs/consola"
+  },
+  {
+   "archive_bytes": 32253,
+   "id": "dialoguer",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "console-rs/dialoguer",
+     "rev": "37ad35d0a40e9e443a9a2c7f690d3d74f09dcf8b",
+     "sha256": "80ae1992087e3ba95660de5cad953179e5f31c7f669de16066d70d250944fe20",
+     "target": "//:survey_dialoguer"
+    }
+   ],
+   "tags": [
+    "rust"
+   ],
+   "tier": "survey",
+   "upstream": "console-rs/dialoguer"
+  },
+  {
+   "archive_bytes": 6396055,
+   "id": "eslint",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "eslint/eslint",
+     "rev": "9eb40102eb8a7facf35e79e03ae9cf61c1de2396",
+     "sha256": "1206eaa3b9fc81a37cf4397fa1d8a9d0bc185e08abd639d807cae4b1f3d87585",
+     "target": "//:survey_eslint"
+    }
+   ],
+   "tags": [
+    "node-npm-other"
+   ],
+   "tier": "survey",
+   "upstream": "eslint/eslint"
+  },
+  {
+   "archive_bytes": 424490,
+   "id": "execa",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "sindresorhus/execa",
+     "rev": "6f856d55bd3ea8b3f240a7fc4502d2ac50697eec",
+     "sha256": "735b33327cf06a3ce8056367738de72df0744b8dbb75d637e459c6af3e16087e",
+     "target": "//:survey_execa"
+    }
+   ],
+   "tags": [
+    "node-npm-other"
+   ],
+   "tier": "survey",
+   "upstream": "sindresorhus/execa"
+  },
+  {
+   "archive_bytes": 136171,
+   "id": "express",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "expressjs/express",
+     "rev": "43fca52d28a422c8be48fd489cbd4f2d6152bab6",
+     "sha256": "0907a1731d24be4424787c250d90b9178a60bacc9e4cf331e56ba0e84a032a76",
+     "target": "//:survey_express"
+    }
+   ],
+   "tags": [
+    "node-npm-other"
+   ],
+   "tier": "survey",
+   "upstream": "expressjs/express"
+  },
+  {
+   "archive_bytes": 1434991,
+   "id": "eza",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "eza-community/eza",
+     "rev": "471bfbc7b03cbac8c738e8d9050edb06ee79132a",
+     "sha256": "e79ca92ade932673c250a43f494da8bb67bec64fab90e2e0d533b5c8f51e84ff",
+     "target": "//:survey_eza"
+    }
+   ],
+   "tags": [
+    "rust"
+   ],
+   "tier": "survey",
+   "upstream": "eza-community/eza"
+  },
+  {
+   "archive_bytes": 580756,
+   "id": "fastify",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "fastify/fastify",
+     "rev": "87b14fe8c2320ec9cbb3c1c3e09a62f07640916f",
+     "sha256": "116bdc2b03f3992c0782bc1074b6dd49dec41d26bf21688b5f040b030b3417b9",
+     "target": "//:survey_fastify"
+    }
+   ],
+   "tags": [
+    "node-npm-other"
+   ],
+   "tier": "survey",
+   "upstream": "fastify/fastify"
+  },
+  {
+   "archive_bytes": 147066,
+   "id": "fd",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "sharkdp/fd",
+     "rev": "d5e53849ce96ee1dd8a9a8daa50942bc820d7811",
+     "sha256": "af3f5a86828edd6a26ff1847d318f2b08a1e7589636d6bc30d1690e29fc2d383",
+     "target": "//:survey_fd"
+    }
+   ],
+   "tags": [
+    "rust"
+   ],
+   "tier": "survey",
+   "upstream": "sharkdp/fd"
+  },
+  {
+   "archive_bytes": 740214,
+   "id": "flask",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "pallets/flask",
+     "rev": "49943b5a94413a530761350f04e896f76e8d620e",
+     "sha256": "560bce8a7dfea66706fc03a15bb308f0e881a52a9e9c32655f6220e41006f65e",
+     "target": "//:survey_flask"
+    }
+   ],
+   "tags": [
+    "python-other"
+   ],
+   "tier": "survey",
+   "upstream": "pallets/flask"
+  },
+  {
+   "archive_bytes": 776779,
+   "id": "fmt",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "fmtlib/fmt",
+     "rev": "2fc1b791713ef2f933afae35870577581f3e008d",
+     "sha256": "b73395974f91a643e5fe5c7714e8b2d5fa591c123878ed90fad5dab594561eca",
+     "target": "//:survey_fmt"
+    }
+   ],
+   "tags": [
+    "unmodeled"
+   ],
+   "tier": "survey",
+   "upstream": "fmtlib/fmt"
+  },
+  {
+   "archive_bytes": 518933,
+   "id": "fzf",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "junegunn/fzf",
+     "rev": "afbcb9450b2d2e644930ea4180ae054557fec324",
+     "sha256": "3b1aba451f2ac5e96025521fff1b7e3671f22c3242cea10ffded6a46224f483d",
+     "target": "//:survey_fzf"
+    }
+   ],
+   "tags": [
+    "unmodeled"
+   ],
+   "tier": "survey",
+   "upstream": "junegunn/fzf"
+  },
+  {
+   "archive_bytes": 15912100,
+   "id": "gh-cli",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "cli/cli",
+     "rev": "2f28d66fec4786d7e0fe6e549407932b73435b81",
+     "sha256": "9acde209b1dbde4d69fd249c58443906e02f45ac116a405ba61ff53e43774433",
+     "target": "//:survey_gh_cli"
+    }
+   ],
+   "tags": [
+    "unmodeled"
+   ],
+   "tier": "survey",
+   "upstream": "cli/cli"
+  },
+  {
+   "archive_bytes": 892203,
+   "id": "got",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "sindresorhus/got",
+     "rev": "4167819633e1f340d1279e35a9996676dcbbc35f",
+     "sha256": "23d0595b75d14bc7a477e9780649a7a327b9a0c26b20643a43d1694aaf7c8c26",
+     "target": "//:survey_got"
+    }
+   ],
+   "tags": [
+    "node-npm-other"
+   ],
+   "tier": "survey",
+   "upstream": "sindresorhus/got"
+  },
+  {
+   "archive_bytes": 71903,
+   "id": "gum",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "charmbracelet/gum",
+     "rev": "b4a8eceee6552a61d683934ff736b998e3d4c80b",
+     "sha256": "fea57044614ebb3547a0bbb344c8169c8b95fb542900e5f155f078e17e0dd11a",
+     "target": "//:survey_gum"
+    }
+   ],
+   "tags": [
+    "unmodeled"
+   ],
+   "tier": "survey",
+   "upstream": "charmbracelet/gum"
+  },
+  {
+   "archive_bytes": 702375,
+   "id": "h3",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "unjs/h3",
+     "rev": "b5265033a121286baab97951fac0ed6deeb6e880",
+     "sha256": "626fff582cc7642124d6d2bac9a25cb4ac29ef24a4193f3b83f784d3e4f8a31a",
+     "target": "//:survey_h3"
+    }
+   ],
+   "tags": [
+    "node-pnpm"
+   ],
+   "tier": "survey",
+   "upstream": "unjs/h3"
+  },
+  {
+   "archive_bytes": 1810446,
+   "id": "hono",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "honojs/hono",
+     "rev": "aa9467bcdbb4fc82e2b94c12d6d7cf2692c432d6",
+     "sha256": "a8e645d37ec05cd206dd0ae6c438639d9ceade2752a48f08168436b937d667d8",
+     "target": "//:survey_hono"
+    }
+   ],
+   "tags": [
+    "node-npm-other"
+   ],
+   "tier": "survey",
+   "upstream": "honojs/hono"
+  },
+  {
+   "archive_bytes": 133859,
+   "id": "http",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "hyperium/http",
+     "rev": "e8e7ef18e368a8a3a1f89a29a43aa0a3f181845d",
+     "sha256": "c636e12e4bb4cb848af6772c75ffe99f0677d29dedc9b20fa0ae50a2b94b585a",
+     "target": "//:survey_http"
+    }
+   ],
+   "tags": [
+    "rust"
+   ],
+   "tier": "survey",
+   "upstream": "hyperium/http"
+  },
+  {
+   "archive_bytes": 2299307,
+   "id": "httpx",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "encode/httpx",
+     "rev": "e347fb5e93b91f7cf63a575f595f33db8d90fe20",
+     "sha256": "40a5d440754822f9f7514544ed0f62671e002a4f20fc2b7b5cfa60e867c1d5e1",
+     "target": "//:survey_httpx"
+    }
+   ],
+   "tags": [
+    "python-other"
+   ],
+   "tier": "survey",
+   "upstream": "encode/httpx"
+  },
+  {
+   "archive_bytes": 1001648,
+   "id": "immer",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "immerjs/immer",
+     "rev": "f7ed8c8f61d4bff2b91ad4876dcd36b4514ed8bc",
+     "sha256": "36ecf195bae9637fb27b5cd38f7b15137c96b5aafc198d1a7e58d9f096bf578b",
+     "target": "//:survey_immer"
+    }
+   ],
+   "tags": [
+    "node-npm-other"
+   ],
+   "tier": "survey",
+   "upstream": "immerjs/immer"
+  },
+  {
+   "archive_bytes": 1539941,
+   "id": "insta",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "mitsuhiko/insta",
+     "rev": "25b0dd30d42da186459c30672dac10ba8fc09889",
+     "sha256": "67bcb1f98b3b59c4105aa46bff3b534c7cb523febc2d00b672f7c714726a050a",
+     "target": "//:survey_insta"
+    }
+   ],
+   "tags": [
+    "rust"
+   ],
+   "tier": "survey",
+   "upstream": "mitsuhiko/insta"
+  },
+  {
+   "archive_bytes": 1216788,
+   "id": "jiff",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "BurntSushi/jiff",
+     "rev": "151f098d435a65f8ebac9d2ec51147195756ab01",
+     "sha256": "73af83ea4eecd4363eb310c720e7e76649909b1b6afead2ef885c0afcd690d33",
+     "target": "//:survey_jiff"
+    }
+   ],
+   "tags": [
+    "rust"
+   ],
+   "tier": "survey",
+   "upstream": "BurntSushi/jiff"
+  },
+  {
+   "archive_bytes": 296635,
+   "id": "jinja",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "pallets/jinja",
+     "rev": "5ef70112a1ff19c05324ff889dd30405b1002044",
+     "sha256": "76434a7f09c8a761d857853fa8d836037bc44ceb5d164a97507b4d765713e18a",
+     "target": "//:survey_jinja"
+    }
+   ],
+   "tags": [
+    "python-other"
+   ],
+   "tier": "survey",
+   "upstream": "pallets/jinja"
+  },
+  {
+   "archive_bytes": 1787237,
+   "id": "jotai",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "pmndrs/jotai",
+     "rev": "cee57633e01e301cf5a60226f073f9de37544d39",
+     "sha256": "c1de67a80a176daaa6876cd9b2b719095c4640bac4ba6324ceeaa5e2151901ff",
+     "target": "//:survey_jotai"
+    }
+   ],
+   "tags": [
+    "node-pnpm"
+   ],
+   "tier": "survey",
+   "upstream": "pmndrs/jotai"
+  },
+  {
+   "archive_bytes": 837056,
+   "id": "just",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "casey/just",
+     "rev": "856a2d59d7994413b01884f0b40f606b3034b4c8",
+     "sha256": "2c59c440c5d1e147ba9d91a01d57433506759d1bb1e1a9675139d9fd590280a4",
+     "target": "//:survey_just"
+    }
+   ],
+   "tags": [
+    "rust"
+   ],
+   "tier": "survey",
+   "upstream": "casey/just"
+  },
+  {
+   "archive_bytes": 39684,
+   "id": "kleur",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "lukeed/kleur",
+     "rev": "fa3454483899ddab550d08c18c028e6db1aab0e5",
+     "sha256": "f89639d261e294cfe8ce5f865dcfb764414c9130530c3b9156e2b63e1c492314",
+     "target": "//:survey_kleur"
+    }
+   ],
+   "tags": [
+    "node-npm-other"
+   ],
+   "tier": "survey",
+   "upstream": "lukeed/kleur"
+  },
+  {
+   "archive_bytes": 421055,
+   "id": "ky",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "sindresorhus/ky",
+     "rev": "1feef4d0774c3704a5bf1e36f3c9f4e10367b72a",
+     "sha256": "6de7e87d7a52e61e3f52a013d47fc45e5df796693c3aba50eb8e0eb437134474",
+     "target": "//:survey_ky"
+    }
+   ],
+   "tags": [
+    "node-npm-other"
+   ],
+   "tier": "survey",
+   "upstream": "sindresorhus/ky"
+  },
+  {
+   "archive_bytes": 3481519,
+   "id": "litestar",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "litestar-org/litestar",
+     "rev": "99bb1215087346b59e885a523939275551ef43d1",
+     "sha256": "e218bfa26c639abe2418547c38744b4e5558d2314f95afdd5013b9f2e4667e4e",
+     "target": "//:survey_litestar"
+    }
+   ],
+   "tags": [
+    "python-uv"
+   ],
+   "tier": "survey",
+   "upstream": "litestar-org/litestar"
+  },
+  {
+   "archive_bytes": 378490,
+   "id": "marked",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "markedjs/marked",
+     "rev": "ef301d363cfc2b6363ad9066f4b2c75b5ee38fc2",
+     "sha256": "eeac16f81433a34f92622d252ebf9e02c283e3d9340ebc71646e2547638ff751",
+     "target": "//:survey_marked"
+    }
+   ],
+   "tags": [
+    "node-npm-other"
+   ],
+   "tier": "survey",
+   "upstream": "markedjs/marked"
+  },
+  {
+   "archive_bytes": 962408,
+   "id": "maturin",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "PyO3/maturin",
+     "rev": "583d339ecd1564e3d90d02a6bc08a7d9008237c2",
+     "sha256": "52e44b37549560ca27c2b8d297d8ac8e64db221c3aff962b9804484c4f54900b",
+     "target": "//:survey_maturin"
+    }
+   ],
+   "tags": [
+    "polyglot"
+   ],
+   "tier": "survey",
+   "upstream": "PyO3/maturin"
+  },
+  {
+   "archive_bytes": 4372719,
+   "id": "mcp-python-sdk",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "modelcontextprotocol/python-sdk",
+     "rev": "ef34c57c9cf1f517ec48cab55b097bf805b10bbb",
+     "sha256": "e34b74b19a7f3b337ccebb5ff5985236e002d53cba6f235cbe61bebbbafd7218",
+     "target": "//:survey_mcp_python_sdk"
+    }
+   ],
+   "tags": [
+    "python-uv"
+   ],
+   "tier": "survey",
+   "upstream": "modelcontextprotocol/python-sdk"
+  },
+  {
+   "archive_bytes": 3846372,
+   "id": "napi-rs",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "napi-rs/napi-rs",
+     "rev": "b9f6dd4beed0269f8480e9a45dfb1998f58919cc",
+     "sha256": "77fa98bfad6fd78dbb70bba9600ad33a54335783e4b0957c8633a1d043f05972",
+     "target": "//:survey_napi_rs"
+    }
+   ],
+   "tags": [
+    "polyglot"
+   ],
+   "tier": "survey",
+   "upstream": "napi-rs/napi-rs"
+  },
+  {
+   "archive_bytes": 1359375,
+   "id": "nickel",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "tweag/nickel",
+     "rev": "ad5669bf135725665e611402359c33aea5621d0a",
+     "sha256": "4b70a7defc99ed0a707bd0922704f343fdd7bd94c36ef9860202310fd8a4b7c5",
+     "target": "//:survey_nickel"
+    }
+   ],
+   "tags": [
+    "polyglot"
+   ],
+   "tier": "survey",
+   "upstream": "tweag/nickel"
+  },
+  {
+   "archive_bytes": 2071236,
+   "id": "nitro",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "nitrojs/nitro",
+     "rev": "0008d73acd96b68f639cc1e3daef9ea86c8e9a72",
+     "sha256": "55d174685db10cf31fec4834748fc99572d98e2739e165bde4e96145100009de",
+     "target": "//:survey_nitro"
+    }
+   ],
+   "tags": [
+    "node-pnpm"
+   ],
+   "tier": "survey",
+   "upstream": "nitrojs/nitro"
+  },
+  {
+   "archive_bytes": 154392,
+   "id": "ofetch",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "unjs/ofetch",
+     "rev": "1dbc37fd1ceab832fc7c90cad81b1091c95ba563",
+     "sha256": "02ba142e86297fd71ace00eade3c3a98aa4a441d6d1e31cc3ad502c92d842adc",
+     "target": "//:survey_ofetch"
+    }
+   ],
+   "tags": [
+    "node-pnpm"
+   ],
+   "tier": "survey",
+   "upstream": "unjs/ofetch"
+  },
+  {
+   "archive_bytes": 7818212,
+   "id": "openai-agents-python",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "openai/openai-agents-python",
+     "rev": "bbf4012e409c813a27366911991d5362cdee1c62",
+     "sha256": "44171715a82bfaf3efcab21d5d8c6b8f20dd4603f8a5fccec5734ebc15ef19bc",
+     "target": "//:survey_openai_agents_python"
+    }
+   ],
+   "tags": [
+    "python-uv"
+   ],
+   "tier": "survey",
+   "upstream": "openai/openai-agents-python"
+  },
+  {
+   "archive_bytes": 897252,
+   "id": "orjson",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "ijl/orjson",
+     "rev": "bd00937c5c46ab20eb5d7fe1cfc034b906c4578f",
+     "sha256": "00145316d1931ddfe41d22512c90a96a4533722bf0effc562259af0aa75d0568",
+     "target": "//:survey_orjson"
+    }
+   ],
+   "tags": [
+    "polyglot"
+   ],
+   "tier": "survey",
+   "upstream": "ijl/orjson"
+  },
+  {
+   "archive_bytes": 406336,
+   "id": "packaging",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "pypa/packaging",
+     "rev": "6d717f61c220a9369ecfeb03a18e9d05d88ef8d0",
+     "sha256": "570d394ab93861016c65bc57612813e0d52e5c5b7c889970367795e4b433296f",
+     "target": "//:survey_packaging"
+    }
+   ],
+   "tags": [
+    "python-other"
+   ],
+   "tier": "survey",
+   "upstream": "pypa/packaging"
+  },
+  {
+   "archive_bytes": 9544,
+   "id": "picocolors",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "alexeyraspopov/picocolors",
+     "rev": "0e7c4af2de299dd7bc5916f2bddd151fa2f66740",
+     "sha256": "ec16e2a05b55309a91538f0616cdc0a7cdbb7682696ddf710961f873622e4de6",
+     "target": "//:survey_picocolors"
+    }
+   ],
+   "tags": [
+    "node-npm-other"
+   ],
+   "tier": "survey",
+   "upstream": "alexeyraspopov/picocolors"
+  },
+  {
+   "archive_bytes": 1101222,
+   "id": "pinia",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "vuejs/pinia",
+     "rev": "fd007fb559466f4b699ea3794b1f945369c0d8c9",
+     "sha256": "fdc26ed5bed4958dd947df6d5f33388af23647a13619b3c12c102fda9a414dde",
+     "target": "//:survey_pinia"
+    }
+   ],
+   "tags": [
+    "node-pnpm"
+   ],
+   "tier": "survey",
+   "upstream": "vuejs/pinia"
+  },
+  {
+   "archive_bytes": 118829,
+   "id": "pluggy",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "pytest-dev/pluggy",
+     "rev": "b282bc0d92e1eb51838d2e1d6d78609fc40ba598",
+     "sha256": "ee7bda4dbc804eeed6760d66cfc2a96c7247b5b7f3b7aa907589f171a01b0127",
+     "target": "//:survey_pluggy"
+    }
+   ],
+   "tags": [
+    "python-other"
+   ],
+   "tier": "survey",
+   "upstream": "pytest-dev/pluggy"
+  },
+  {
+   "archive_bytes": 5999995,
+   "id": "prettier",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "prettier/prettier",
+     "rev": "dd5bd8d16413e139224d0f998db64046dcbe331c",
+     "sha256": "2eb0fc9683ea5a01a5b2733746862ccf03289482aa1f658c5c62d1b4a842409d",
+     "target": "//:survey_prettier"
+    }
+   ],
+   "tags": [
+    "node-npm-other"
+   ],
+   "tier": "survey",
+   "upstream": "prettier/prettier"
+  },
+  {
+   "archive_bytes": 523688,
+   "id": "pydantic-core",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "pydantic/pydantic-core",
+     "rev": "383eb95a19433754c0cecf7025b50c26b6d97a36",
+     "sha256": "754b374ef2f1dbec7154e4fa08c9ddca19468ddbaedaa5d6dc688203b5d54c33",
+     "target": "//:survey_pydantic_core"
+    }
+   ],
+   "tags": [
+    "polyglot"
+   ],
+   "tier": "survey",
+   "upstream": "pydantic/pydantic-core"
+  },
+  {
+   "archive_bytes": 267209,
+   "id": "pydantic-extra-types",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "pydantic/pydantic-extra-types",
+     "rev": "c701dff44a999e64e881f3e3d65389372caa0aed",
+     "sha256": "1f89212ca61c9f2275cad97e3e8c6ecc034166afabf07bf23b69eea61fad2183",
+     "target": "//:survey_pydantic_extra_types"
+    }
+   ],
+   "tags": [
+    "python-uv"
+   ],
+   "tier": "survey",
+   "upstream": "pydantic/pydantic-extra-types"
+  },
+  {
+   "archive_bytes": 338506,
+   "id": "pydantic-settings",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "pydantic/pydantic-settings",
+     "rev": "d70bba160dd4e50da9267c92c7a28d84ba78e2dd",
+     "sha256": "055edf2be0473c321680ea33a8a9f740ccba668f18f34389c58b47610806d99a",
+     "target": "//:survey_pydantic_settings"
+    }
+   ],
+   "tags": [
+    "python-uv"
+   ],
+   "tier": "survey",
+   "upstream": "pydantic/pydantic-settings"
+  },
+  {
+   "archive_bytes": 293895,
+   "id": "rayon",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "rayon-rs/rayon",
+     "rev": "599425d4a4c64714632817f48496dbc53f656a90",
+     "sha256": "d05cb32d934be1e9bb25286f2d4f661554bbcb5eae75dd0ac8b127ff0cea93bb",
+     "target": "//:survey_rayon"
+    }
+   ],
+   "tags": [
+    "rust"
+   ],
+   "tier": "survey",
+   "upstream": "rayon-rs/rayon"
+  },
+  {
+   "archive_bytes": 1734245,
+   "id": "regex",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "rust-lang/regex",
+     "rev": "fde4946d4a3cb367338a21493ec91ec7106a12b4",
+     "sha256": "13e4402d6ba8092cf57a3cc4e9ebd17670d208fa5abca06f5080e880be8736b9",
+     "target": "//:survey_regex"
+    }
+   ],
+   "tags": [
+    "rust"
+   ],
+   "tier": "survey",
+   "upstream": "rust-lang/regex"
+  },
+  {
+   "archive_bytes": 3334664,
+   "id": "requests",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "psf/requests",
+     "rev": "76dfda3dbbe33933fa68700320ad889a3b97aa6a",
+     "sha256": "3c6aa8a267b5ed7dde521a55f013238d8f332ba8d3b8bb43ee71b5d3267d634e",
+     "target": "//:survey_requests"
+    }
+   ],
+   "tags": [
+    "python-other"
+   ],
+   "tier": "survey",
+   "upstream": "psf/requests"
+  },
+  {
+   "archive_bytes": 655080,
+   "id": "ripgrep",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "BurntSushi/ripgrep",
+     "rev": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+     "sha256": "4941908703b03d836d49aba11fc4ac12d919969b0bb4b53894ce7d55b4716999",
+     "target": "//:survey_ripgrep"
+    }
+   ],
+   "tags": [
+    "rust"
+   ],
+   "tier": "survey",
+   "upstream": "BurntSushi/ripgrep"
+  },
+  {
+   "archive_bytes": 201876,
+   "id": "serde",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "serde-rs/serde",
+     "rev": "0233d417233589e5429d6235cacdb93d738d543a",
+     "sha256": "df0187f790a2cfba71559626c76e7685e825ecbd1e336cb8824826fcc91c5d53",
+     "target": "//:survey_serde"
+    }
+   ],
+   "tags": [
+    "rust"
+   ],
+   "tier": "survey",
+   "upstream": "serde-rs/serde"
+  },
+  {
+   "archive_bytes": 303060,
+   "id": "spdlog",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "gabime/spdlog",
+     "rev": "c8143c8df9ba3c3034be0e8f7b0a48409d1914d1",
+     "sha256": "b9e5cd1e458df76c87cb4a0264c3e9ae1c13dbdf96e0d51c849e24d187378151",
+     "target": "//:survey_spdlog"
+    }
+   ],
+   "tags": [
+    "unmodeled"
+   ],
+   "tier": "survey",
+   "upstream": "gabime/spdlog"
+  },
+  {
+   "archive_bytes": 375571,
+   "id": "sqlite-utils",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "simonw/sqlite-utils",
+     "rev": "ede1f8ff4d8b0c3de3559bebe92ee57c2d2bc564",
+     "sha256": "b034134c25ddd60f8a92207fc825ce073eff3d493f3b909dd199fb3cb195f1a2",
+     "target": "//:survey_sqlite_utils"
+    }
+   ],
+   "tags": [
+    "python-other"
+   ],
+   "tier": "survey",
+   "upstream": "simonw/sqlite-utils"
+  },
+  {
+   "archive_bytes": 10951385,
+   "id": "sqlmodel",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "fastapi/sqlmodel",
+     "rev": "318bac7ad67e81a2df743cd2a5a2c196af2fe5e6",
+     "sha256": "d34a16c1e5be45772a578dd12bee1a5ccfe8c78b7224858102be11d92f3e6a2c",
+     "target": "//:survey_sqlmodel"
+    }
+   ],
+   "tags": [
+    "python-uv"
+   ],
+   "tier": "survey",
+   "upstream": "fastapi/sqlmodel"
+  },
+  {
+   "archive_bytes": 2749886,
+   "id": "starlette",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "encode/starlette",
+     "rev": "3b1f01ec1e1900837158b08651377a41d25e9817",
+     "sha256": "fc7f038722d254e39b08bc855f2c0fc16ad37385af01878e4f4b279c02fa2727",
+     "target": "//:survey_starlette"
+    }
+   ],
+   "tags": [
+    "python-other"
+   ],
+   "tier": "survey",
+   "upstream": "encode/starlette"
+  },
+  {
+   "archive_bytes": 1630917,
+   "id": "structlog",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "hynek/structlog",
+     "rev": "3403c4e52671e1945ba2cd354f5b69589c17ef38",
+     "sha256": "32dec68be92d574ef1d1c2f8bc759260dc153866fbd573ef7b6a30e6a7ec19d5",
+     "target": "//:survey_structlog"
+    }
+   ],
+   "tags": [
+    "python-other"
+   ],
+   "tier": "survey",
+   "upstream": "hynek/structlog"
+  },
+  {
+   "archive_bytes": 45037,
+   "id": "thiserror",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "dtolnay/thiserror",
+     "rev": "03042ace0b96464ee6a5798763cda772a06b1259",
+     "sha256": "73a048cc7b6c8fa7b5303b002e4b324dc7174c53f5f7d8d95dc1ce8bf3ccc8b7",
+     "target": "//:survey_thiserror"
+    }
+   ],
+   "tags": [
+    "rust"
+   ],
+   "tier": "survey",
+   "upstream": "dtolnay/thiserror"
+  },
+  {
+   "archive_bytes": 463432,
+   "id": "tinybench",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "tinylibs/tinybench",
+     "rev": "f7b915ab7519b35f73f5e1c337a19ea18a5c92ca",
+     "sha256": "7b373ddfa2c24d95a7d87f7c4680a6ea24ec4be9dcb528b79f9f205ec0ce6300",
+     "target": "//:survey_tinybench"
+    }
+   ],
+   "tags": [
+    "node-pnpm"
+   ],
+   "tier": "survey",
+   "upstream": "tinylibs/tinybench"
+  },
+  {
+   "archive_bytes": 351714,
+   "id": "toml-rs",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "toml-rs/toml",
+     "rev": "bb7cf00b39c785431b978ae1179bbbc888a84f00",
+     "sha256": "1f1abf5f2fbcc0287382d898e812fc0dce13502e5bbc764d1e9a0f241a4a903e",
+     "target": "//:survey_toml_rs"
+    }
+   ],
+   "tags": [
+    "rust"
+   ],
+   "tier": "survey",
+   "upstream": "toml-rs/toml"
+  },
+  {
+   "archive_bytes": 471639,
+   "id": "topiary",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "tweag/topiary",
+     "rev": "26025af5115b272c355e6d117d498cf04069dee9",
+     "sha256": "9395e1b15b9b87ff3df323b92338e606374626dfa7a6f81604409189a12e98bb",
+     "target": "//:survey_topiary"
+    }
+   ],
+   "tags": [
+    "polyglot"
+   ],
+   "tier": "survey",
+   "upstream": "tweag/topiary"
+  },
+  {
+   "archive_bytes": 2098578,
+   "id": "trpc",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "trpc/trpc",
+     "rev": "5f78df5dc8a689833d593c1fad25422e1b9914b0",
+     "sha256": "794a35a3de16c5c958f7e4c531c1673282532293dcb4e318c5fdbea3d81e6902",
+     "target": "//:survey_trpc"
+    }
+   ],
+   "tags": [
+    "node-pnpm"
+   ],
+   "tier": "survey",
+   "upstream": "trpc/trpc"
+  },
+  {
+   "archive_bytes": 532882,
+   "id": "typer",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "fastapi/typer",
+     "rev": "c8d3f0b5973fb9062639aa205ba954fcc7a6caf1",
+     "sha256": "7ddeb8ef75e7fe801929a01ef44242582ff36ed1e0f90752694a11c1303413b1",
+     "target": "//:survey_typer"
+    }
+   ],
+   "tags": [
+    "python-uv"
+   ],
+   "tier": "survey",
+   "upstream": "fastapi/typer"
+  },
+  {
+   "archive_bytes": 918934,
+   "id": "uvicorn",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "encode/uvicorn",
+     "rev": "68d85a7a9ca890f3f1aaf692c7960f9f5ef04d98",
+     "sha256": "df3adc40b873feb74f6f4d39fa5b6ad465e840dea7367e60ff31c6f093b411f9",
+     "target": "//:survey_uvicorn"
+    }
+   ],
+   "tags": [
+    "python-other"
+   ],
+   "tier": "survey",
+   "upstream": "encode/uvicorn"
+  },
+  {
+   "archive_bytes": 13317706,
+   "id": "vite",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "vitejs/vite",
+     "rev": "25517bc10862ddcf6e72a56c4ad48d6d8e1ec3b8",
+     "sha256": "7afbe769e95319d17d6c56f00378d06c61a0c5732ce3f94b40cf1022205824cb",
+     "target": "//:survey_vite"
+    }
+   ],
+   "tags": [
+    "node-pnpm"
+   ],
+   "tier": "survey",
+   "upstream": "vitejs/vite"
+  },
+  {
+   "archive_bytes": 1889698,
+   "id": "vue-router",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "vuejs/router",
+     "rev": "2fbacc72874bcb3e17def7f846a9320f2e8c00c0",
+     "sha256": "a3322a8d125d11205011166e34853c11194111cbb8b289260ce0710dd554ebae",
+     "target": "//:survey_vue_router"
+    }
+   ],
+   "tags": [
+    "node-pnpm"
+   ],
+   "tier": "survey",
+   "upstream": "vuejs/router"
+  },
+  {
+   "archive_bytes": 1213280,
+   "id": "vueuse",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "vueuse/vueuse",
+     "rev": "51bd2047c6eee7338af3f685ee5e8f99d1bf2434",
+     "sha256": "b70aa3726997580b97b129fc67ce487cee4d1833b846987f04d8821ffa1b7b68",
+     "target": "//:survey_vueuse"
+    }
+   ],
+   "tags": [
+    "node-pnpm"
+   ],
+   "tier": "survey",
+   "upstream": "vueuse/vueuse"
+  },
+  {
+   "archive_bytes": 10472464,
+   "id": "zod",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "colinhacks/zod",
+     "rev": "e3309646b9165cffa3e0af305d9c01f6167bc2da",
+     "sha256": "6ea1ed6a04e3a1649cdee0f530afe92a0bcbe0e0be993553e6f085820528f987",
+     "target": "//:survey_zod"
+    }
+   ],
+   "tags": [
+    "node-pnpm"
+   ],
+   "tier": "survey",
+   "upstream": "colinhacks/zod"
+  },
+  {
+   "archive_bytes": 651158,
+   "id": "zoxide",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "ajeetdsouza/zoxide",
+     "rev": "155acd3c836306a662b02983e4b77bcfe3a5e9dd",
+     "sha256": "e473d8160481224192d840b02787affa2de9177f064c1de3787bd2cd8ffd418b",
+     "target": "//:survey_zoxide"
+    }
+   ],
+   "tags": [
+    "rust"
+   ],
+   "tier": "survey",
+   "upstream": "ajeetdsouza/zoxide"
+  },
+  {
+   "archive_bytes": 1018993,
+   "id": "zustand",
+   "mode": "discovery_only",
+   "pins": [
+    {
+     "build": "scripts/fixtures/corpus/survey/sources/BUILD.anneal",
+     "repo": "pmndrs/zustand",
+     "rev": "e76346b36c1e29e4de747996748fda3b22cda6d9",
+     "sha256": "e225c3a96baecb75af241a07c82f08225b47ad8331d6748eac4ba0bbd54e9071",
+     "target": "//:survey_zustand"
+    }
+   ],
+   "tags": [
+    "node-pnpm"
+   ],
+   "tier": "survey",
+   "upstream": "pmndrs/zustand"
+  },
+  {
+   "edit": "db/migrations/0002_invoice_status.sql",
+   "expected": [
+    "test //:app_fresh",
+    "test //:app_upgrade",
+    "test //:upgrade_contract"
+   ],
+   "id": "database",
+   "mode": "offline_contract",
+   "path": "examples/contracts-database",
+   "pins": [],
+   "tags": [
+    "contracts"
+   ],
+   "tier": "examples",
+   "upstream": null
+  },
+  {
+   "edit": "deploy/values.yaml",
+   "expected": [
+    "test //:env_contract",
+    "test //:port_contract",
+    "test //:asset_contract"
+   ],
+   "id": "deploy",
+   "mode": "offline_contract",
+   "path": "examples/contracts-deploy",
+   "pins": [
+    {
+     "build": "examples/contracts-deploy/BUILD.anneal",
+     "repo": "stefanprodan/podinfo",
+     "rev": "6b7aab8a10d6ee8b895b0a5048f4ab0966ed29ff",
+     "sha256": "e3caaabe999062b25b3628d72519df0df46d2e92bbb9a35a4264ed20295591ad",
+     "target": "//:upstream"
+    }
+   ],
+   "tags": [
+    "contracts"
+   ],
+   "tier": "examples",
+   "upstream": null
+  },
+  {
+   "edit": "schema/src/schema.graphql",
+   "expected": [
+    "test //web:app",
+    "test //admin:app"
+   ],
+   "id": "graphql",
+   "mode": "offline_contract",
+   "path": "examples/contracts-graphql",
+   "pins": [],
+   "tags": [
+    "contracts"
+   ],
+   "tier": "examples",
+   "upstream": null
+  },
+  {
+   "edit": "core/src/lib.rs",
+   "expected": [
+    "test //abi:abi",
+    "test //ios:ios",
+    "test //android:android"
+   ],
+   "id": "mobile",
+   "mode": "offline_contract",
+   "path": "examples/contracts-mobile",
+   "pins": [],
+   "tags": [
+    "contracts"
+   ],
+   "tier": "examples",
+   "upstream": null
+  },
+  {
+   "edit": "stage_extension.py",
+   "expected": [
+    "test //py:contract_test"
+   ],
+   "id": "native",
+   "mode": "offline_contract",
+   "path": "examples/contracts-native",
+   "pins": [
+    {
+     "build": "examples/contracts-native/BUILD.anneal",
+     "repo": "PyO3/maturin",
+     "rev": "3bec0a32ae2b67ad4fac0194f762f44141e51473",
+     "sha256": "da9b05ed82a0306692241c6851d631aa4cbe0bf6fa0b40adffebdbcc87629045",
+     "target": "//:maturin_upstream"
+    }
+   ],
+   "tags": [
+    "contracts"
+   ],
+   "tier": "examples",
+   "upstream": null
+  },
+  {
+   "edit": "backend/app/models.py",
+   "expected": [
+    "check //frontend:app"
+   ],
+   "id": "openapi",
+   "mode": "offline_contract",
+   "path": "examples/contracts-openapi",
+   "pins": [
+    {
+     "build": "examples/contracts-openapi/sources/BUILD.anneal",
+     "repo": "fastapi/full-stack-fastapi-template",
+     "rev": "2eb8f5b624e60d4074318dec6f33400080eceef9",
+     "sha256": "a4db2e35a6e6fb9b4d084be155b63a6878a2ef3f0786d6b704bcbe0569eacca4",
+     "target": "//:fastapi_0_8_0"
+    }
+   ],
+   "tags": [
+    "contracts"
+   ],
+   "tier": "examples",
+   "upstream": null
+  },
+  {
+   "edit": "schema/orders.proto",
+   "expected": [
+    "test //python:wire_compat",
+    "test //rust/consumer:consumer"
+   ],
+   "id": "protobuf",
+   "mode": "offline_contract",
+   "path": "examples/contracts-protobuf",
+   "pins": [],
+   "tags": [
+    "contracts"
+   ],
+   "tier": "examples",
+   "upstream": null
+  },
+  {
+   "edit": "src-tauri/src/contract.rs",
+   "expected": [
+    "test //src-tauri:backend",
+    "check //web:web",
+    "test //web:web"
+   ],
+   "id": "tauri",
+   "mode": "offline_contract",
+   "path": "examples/contracts-tauri",
+   "pins": [],
+   "tags": [
+    "contracts"
+   ],
+   "tier": "examples",
+   "upstream": null
+  },
+  {
+   "edit": "rust/src/lib.rs",
+   "expected": [
+    "check //web:typecheck",
+    "test //web:runtime_test"
+   ],
+   "id": "wasm",
+   "mode": "offline_contract",
+   "path": "examples/contracts-wasm",
+   "pins": [],
+   "tags": [
+    "contracts"
+   ],
+   "tier": "examples",
+   "upstream": null
+  }
+ ],
+ "generated_by": "scripts/corpus/corpus.py inventory --write",
+ "overlaps": [
+  {
+   "refs": [
+    {
+     "id": "ripgrep",
+     "rev": "4649aa9700619f94cf9c66876e9549d83420e16c",
+     "target": "//:ripgrep_14_1_1",
+     "tier": "core"
+    },
+    {
+     "id": "ripgrep",
+     "rev": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+     "target": "//:survey_ripgrep",
+     "tier": "survey"
+    }
+   ],
+   "relation": "distinct_revisions",
+   "repo": "burntsushi/ripgrep",
+   "revisions": 2
+  },
+  {
+   "refs": [
+    {
+     "id": "fastapi",
+     "rev": "2eb8f5b624e60d4074318dec6f33400080eceef9",
+     "target": "//:fastapi_0_8_0",
+     "tier": "core"
+    },
+    {
+     "id": "openapi",
+     "rev": "2eb8f5b624e60d4074318dec6f33400080eceef9",
+     "target": "//:fastapi_0_8_0",
+     "tier": "examples"
+    }
+   ],
+   "relation": "shared_revision",
+   "repo": "fastapi/full-stack-fastapi-template",
+   "revisions": 1
+  },
+  {
+   "refs": [
+    {
+     "id": "jinja",
+     "rev": "15206881c006c79667fe5154fe80c01c65410679",
+     "target": "//:jinja_3_1_6",
+     "tier": "core"
+    },
+    {
+     "id": "jinja",
+     "rev": "5ef70112a1ff19c05324ff889dd30405b1002044",
+     "target": "//:survey_jinja",
+     "tier": "survey"
+    }
+   ],
+   "relation": "distinct_revisions",
+   "repo": "pallets/jinja",
+   "revisions": 2
+  },
+  {
+   "refs": [
+    {
+     "id": "maturin",
+     "rev": "583d339ecd1564e3d90d02a6bc08a7d9008237c2",
+     "target": "//:survey_maturin",
+     "tier": "survey"
+    },
+    {
+     "id": "native",
+     "rev": "3bec0a32ae2b67ad4fac0194f762f44141e51473",
+     "target": "//:maturin_upstream",
+     "tier": "examples"
+    }
+   ],
+   "relation": "distinct_revisions",
+   "repo": "pyo3/maturin",
+   "revisions": 2
+  }
+ ],
+ "pins": 115,
+ "tiers": {
+  "core": 10,
+  "examples": 9,
+  "survey": 79,
+  "wave": 22
+ },
+ "version": 1
+}

@@ -1,0 +1,4 @@
+[[verify.required]]
+target = "//:basket"
+kind = "test"
+min_cases = 1

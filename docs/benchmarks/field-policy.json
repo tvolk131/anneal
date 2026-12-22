@@ -1,0 +1,360 @@
+{
+  "binary_sha256": "4b8c7a3235bdd49caf8abb286ca71cd6e227dbe09161fa035f83bd7f9840bbef",
+  "trials": [
+    {
+      "id": "aho-nested-debug-crate",
+      "archive_sha256": "b63614acd239e11a4524b3ac5520ef0a3778c382540470b74a5e8364a969f9fe",
+      "clean": {
+        "exit": 0,
+        "ok": true,
+        "complete": true,
+        "blockers": [],
+        "summary": {
+          "executed": 2,
+          "local_hits": 20,
+          "remote_hits": 0,
+          "skipped": 0
+        }
+      },
+      "default": {
+        "exit": 0,
+        "ok": true,
+        "complete": true,
+        "blockers": [],
+        "summary": {
+          "executed": 2,
+          "local_hits": 20,
+          "remote_hits": 0,
+          "skipped": 0
+        }
+      },
+      "strict": {
+        "exit": 1,
+        "ok": false,
+        "complete": false,
+        "blockers": [
+          "ci_workflow_gap",
+          "ignored_cargo_lock",
+          "uncovered_sources",
+          "unmodeled_cargo_workspace"
+        ],
+        "summary": {
+          "executed": 0,
+          "local_hits": 22,
+          "remote_hits": 0,
+          "skipped": 0
+        }
+      }
+    },
+    {
+      "id": "serde-json-nostd-crate",
+      "archive_sha256": "16442441a147fd2b5f29082d44b389db51ef4c3e014fe4d41bae554e6fd0dfc6",
+      "clean": {
+        "exit": 0,
+        "ok": true,
+        "complete": true,
+        "blockers": [],
+        "summary": {
+          "executed": 2,
+          "local_hits": 190,
+          "remote_hits": 0,
+          "skipped": 0
+        }
+      },
+      "default": {
+        "exit": 0,
+        "ok": true,
+        "complete": true,
+        "blockers": [],
+        "summary": {
+          "executed": 2,
+          "local_hits": 190,
+          "remote_hits": 0,
+          "skipped": 0
+        }
+      },
+      "strict": {
+        "exit": 1,
+        "ok": false,
+        "complete": false,
+        "blockers": [
+          "ci_workflow_gap",
+          "ignored_cargo_lock",
+          "uncovered_sources",
+          "unmodeled_cargo_workspace"
+        ],
+        "summary": {
+          "executed": 0,
+          "local_hits": 192,
+          "remote_hits": 0,
+          "skipped": 0
+        }
+      }
+    },
+    {
+      "id": "semver-serde-feature-and-fuzz",
+      "archive_sha256": "071246867adb1eafe6b47d072d9c74b36516e7474269a45fe448633d41bb735a",
+      "clean": {
+        "exit": 0,
+        "ok": true,
+        "complete": true,
+        "blockers": [],
+        "summary": {
+          "executed": 1,
+          "local_hits": 109,
+          "remote_hits": 0,
+          "skipped": 0
+        }
+      },
+      "default": {
+        "exit": 0,
+        "ok": true,
+        "complete": true,
+        "blockers": [],
+        "summary": {
+          "executed": 1,
+          "local_hits": 109,
+          "remote_hits": 0,
+          "skipped": 0
+        }
+      },
+      "strict": {
+        "exit": 1,
+        "ok": false,
+        "complete": false,
+        "blockers": [
+          "ci_workflow_gap",
+          "ignored_cargo_lock",
+          "uncovered_sources",
+          "unmodeled_cargo_workspace"
+        ],
+        "summary": {
+          "executed": 0,
+          "local_hits": 110,
+          "remote_hits": 0,
+          "skipped": 0
+        }
+      }
+    },
+    {
+      "id": "fastapi-auth-bypass",
+      "archive_sha256": "a4db2e35a6e6fb9b4d084be155b63a6878a2ef3f0786d6b704bcbe0569eacca4",
+      "clean": {
+        "exit": 0,
+        "ok": true,
+        "complete": true,
+        "blockers": [],
+        "summary": {
+          "executed": 6,
+          "local_hits": 402,
+          "remote_hits": 0,
+          "skipped": 0
+        }
+      },
+      "default": {
+        "exit": 0,
+        "ok": true,
+        "complete": true,
+        "blockers": [],
+        "summary": {
+          "executed": 5,
+          "local_hits": 401,
+          "remote_hits": 0,
+          "skipped": 0
+        }
+      },
+      "strict": {
+        "exit": 1,
+        "ok": false,
+        "complete": false,
+        "blockers": [
+          "ci_workflow_gap",
+          "uncovered_sources",
+          "unmodeled_js_scripts",
+          "unmodeled_openapi_generator"
+        ],
+        "summary": {
+          "executed": 3,
+          "local_hits": 403,
+          "remote_hits": 0,
+          "skipped": 0
+        }
+      }
+    },
+    {
+      "id": "fastapi-backend-lint-type",
+      "archive_sha256": "a4db2e35a6e6fb9b4d084be155b63a6878a2ef3f0786d6b704bcbe0569eacca4",
+      "clean": {
+        "exit": 0,
+        "ok": true,
+        "complete": true,
+        "blockers": [],
+        "summary": {
+          "executed": 3,
+          "local_hits": 405,
+          "remote_hits": 0,
+          "skipped": 0
+        }
+      },
+      "default": {
+        "exit": 0,
+        "ok": true,
+        "complete": true,
+        "blockers": [],
+        "summary": {
+          "executed": 5,
+          "local_hits": 401,
+          "remote_hits": 0,
+          "skipped": 0
+        }
+      },
+      "strict": {
+        "exit": 1,
+        "ok": false,
+        "complete": false,
+        "blockers": [
+          "ci_workflow_gap",
+          "uncovered_sources",
+          "unmodeled_js_scripts",
+          "unmodeled_openapi_generator"
+        ],
+        "summary": {
+          "executed": 3,
+          "local_hits": 403,
+          "remote_hits": 0,
+          "skipped": 0
+        }
+      }
+    },
+    {
+      "id": "lz4-unmodeled-frametest",
+      "archive_sha256": "eb1a93e934d4fd29df6e2061ba0bf447568561764d758f4a5662c0e29370ffa9",
+      "clean": {
+        "exit": 0,
+        "ok": true,
+        "complete": true,
+        "blockers": [],
+        "summary": {
+          "executed": 2,
+          "local_hits": 2,
+          "remote_hits": 0,
+          "skipped": 0
+        }
+      },
+      "default": {
+        "exit": 0,
+        "ok": true,
+        "complete": true,
+        "blockers": [],
+        "summary": {
+          "executed": 2,
+          "local_hits": 2,
+          "remote_hits": 0,
+          "skipped": 0
+        }
+      },
+      "strict": {
+        "exit": 1,
+        "ok": false,
+        "complete": false,
+        "blockers": [
+          "ci_workflow_gap",
+          "uncovered_sources"
+        ],
+        "summary": {
+          "executed": 2,
+          "local_hits": 2,
+          "remote_hits": 0,
+          "skipped": 0
+        }
+      }
+    },
+    {
+      "id": "xxhash-unmodeled-cli-sanity",
+      "archive_sha256": "ed9fa05b338a5b308eca0c25e93fe4ba8e3adfaa6f94bedf1f39b0a0d1010751",
+      "clean": {
+        "exit": 0,
+        "ok": true,
+        "complete": true,
+        "blockers": [],
+        "summary": {
+          "executed": 1,
+          "local_hits": 2,
+          "remote_hits": 0,
+          "skipped": 0
+        }
+      },
+      "default": {
+        "exit": 0,
+        "ok": true,
+        "complete": true,
+        "blockers": [],
+        "summary": {
+          "executed": 1,
+          "local_hits": 2,
+          "remote_hits": 0,
+          "skipped": 0
+        }
+      },
+      "strict": {
+        "exit": 1,
+        "ok": false,
+        "complete": false,
+        "blockers": [
+          "ci_workflow_gap",
+          "uncovered_sources"
+        ],
+        "summary": {
+          "executed": 1,
+          "local_hits": 2,
+          "remote_hits": 0,
+          "skipped": 0
+        }
+      }
+    },
+    {
+      "id": "ipywidgets-ts-widget-break",
+      "archive_sha256": "3b129e21f69ef8f02d0cb2fd2f101a53725fef718a639d0a82bfad7844e87951",
+      "clean": {
+        "exit": 0,
+        "ok": true,
+        "complete": true,
+        "blockers": [],
+        "summary": {
+          "executed": 4,
+          "local_hits": 87,
+          "remote_hits": 0,
+          "skipped": 0
+        }
+      },
+      "default": {
+        "exit": 0,
+        "ok": true,
+        "complete": true,
+        "blockers": [],
+        "summary": {
+          "executed": 0,
+          "local_hits": 33,
+          "remote_hits": 0,
+          "skipped": 0
+        }
+      },
+      "strict": {
+        "exit": 1,
+        "ok": false,
+        "complete": false,
+        "blockers": [
+          "ci_workflow_gap",
+          "uncovered_sources",
+          "unmodeled_js_workspace"
+        ],
+        "summary": {
+          "executed": 0,
+          "local_hits": 33,
+          "remote_hits": 0,
+          "skipped": 0
+        }
+      }
+    }
+  ]
+}

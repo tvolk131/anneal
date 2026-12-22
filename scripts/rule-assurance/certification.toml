@@ -1,0 +1,608 @@
+# Anneal Continuous Stock-Rule Certification Manifest (v1).
+#
+# Extends `scripts/rule-assurance/manifest.toml` across offline stock rules,
+# third-party `.bzl` controls, and 9 digest-pinned real upstream repositories
+# spanning C, Nickel, Python, TypeScript/JavaScript (`npm` & `pnpm`), and Rust
+# (`cargo_workspace`) using existing corpus fixtures where possible.
+#
+# Governance contract:
+#   - Every check runs the exact same public `anneal reproducibility check` CLI.
+#   - Empirical agreement across replicates is never blanket trust or universal
+#     proof, and never auto-promotes uncertified rules or remote cache admission.
+#   - Known-divergent stock rules are tracked explicitly in `certification_mode =
+#     "audit"` so they are NEVER silently skipped and NEVER falsely reported as
+#     certified. If an audited rule begins matching, it is flagged as
+#     `candidate_match_requires_review` rather than auto-promoted.
+
+certification_version = 1
+name = "anneal-stock-rule-certification"
+description = "Continuous stock-rule reproducibility certification across offline workspaces and 9 digest-pinned real upstream repositories."
+corpus_catalog = "../fixtures/corpus/catalog.toml"
+corpus_sources_build = "../fixtures/corpus/sources/BUILD.anneal"
+
+[defaults]
+replicates = 2
+policies = ["standard", "normalized"]
+timeout_seconds = 300
+max_scratch_mib = 1536
+
+# ---------------------------------------------------------------------------
+# Explicit inventory of all 20 built-in Anneal rules (zero silent gaps)
+# ---------------------------------------------------------------------------
+
+[rule_inventory]
+tar_pkg = { scope = "certified_in_suite", category = "packaging", note = "Daemonless normalized tar archive builder; exercised offline and across lz4, ipywidgets, fastapi." }
+oci_image = { scope = "certified_in_suite", category = "packaging", note = "Daemonless in-process OCI image builder; exercised offline and across lz4." }
+nickel_eval = { scope = "certified_in_suite", category = "language", note = "Nickel evaluation to JSON/TOML; exercised offline and across ipywidgets, fastapi." }
+python_workspace = { scope = "certified_in_suite", category = "language", note = "Locked uv Python environment + codegen; exercised across click, jinja (C-ext wheel), fastapi." }
+npm_workspace = { scope = "certified_in_suite", category = "language", note = "Locked npm v3 install + scripts; exercised across unified and fastapi (openapi-ts codegen)." }
+pnpm_workspace = { scope = "certified_in_suite", category = "language", note = "Locked pnpm monorepo workspace; audited on remarkjs/remark (historical seed conflict and checkout-scoped typecheck)." }
+cargo_workspace = { scope = "certified_in_suite", category = "language", note = "Offline Cargo workspace builds; audited on aho-corasick and serde-json (checkout-specific debug keys and historical archive conflicts)." }
+github_repository = { scope = "certified_in_suite", category = "acquisition", note = "Digest-pinned GitHub archive fetch+extract; exercised in lz4 DAG and pins all 9 upstream repos." }
+patch_tree = { scope = "certified_in_suite", category = "source_tree", note = "Applies unified diffs to immutable tree; exercised offline in examples/rule-assurance/stock-rules." }
+overlay_tree = { scope = "certified_in_suite", category = "source_tree", note = "Overlays local files onto immutable tree; exercised offline in examples/rule-assurance/stock-rules." }
+subtree = { scope = "certified_in_suite", category = "source_tree", note = "Extracts subdirectory tree; exercised offline in examples/rule-assurance/stock-rules." }
+genrule = { scope = "certified_in_suite", category = "generic", note = "Explicit deterministic=True shell/macro actions and negative controls; exercised offline and upstream." }
+filegroup = { scope = "certified_in_suite", category = "generic", note = "Static FileSet provider consumed by tar_pkg; exercised offline and in ipywidgets." }
+alias = { scope = "certified_in_suite", category = "generic", note = "Target provider forwarding; exercised offline and in fastapi." }
+http_file = { scope = "uncovered_in_suite", category = "acquisition", note = "FixedOutput single-file downloader; not yet wired to a pinned non-GitHub certification fixture." }
+http_archive = { scope = "uncovered_in_suite", category = "acquisition", note = "FixedOutput archive extractor; not yet wired to a pinned non-GitHub certification fixture." }
+git_repository = { scope = "uncovered_in_suite", category = "acquisition", note = "Pinned Git repository fetcher; certification currently exercises github_repository only." }
+command_test = { scope = "out_of_scope_non_build", category = "test_runtime", note = "Test action (is_test=true); excluded from validation evidence by design." }
+service = { scope = "out_of_scope_non_build", category = "test_runtime", note = "Private service supervisor; runtime-only and never cacheable." }
+browser_test = { scope = "out_of_scope_non_build", category = "test_runtime", note = "Uncached loopback browser test (NonCacheable, Linux-only)." }
+
+# ---------------------------------------------------------------------------
+# Suite 1: offline-core (examples/rule-assurance — stock packaging + .bzl + controls)
+# ---------------------------------------------------------------------------
+
+[[checks]]
+id = "offline-stock-tar"
+title = "Offline stock tar_pkg archive"
+suite = "offline-core"
+ecosystem = "offline"
+rule_origin = "stock"
+primary_rule = "tar_pkg"
+stock_rules = ["tar_pkg"]
+workspace_kind = "static"
+workspace = "../../examples/rule-assurance"
+target = "//:stock_tar"
+certification_mode = "gate"
+expected = "match"
+requires_network = false
+tags = ["offline", "stock", "packaging", "tar_pkg"]
+
+[[checks]]
+id = "offline-stock-oci"
+title = "Offline stock oci_image container archive"
+suite = "offline-core"
+ecosystem = "offline"
+rule_origin = "stock"
+primary_rule = "oci_image"
+stock_rules = ["oci_image"]
+workspace_kind = "static"
+workspace = "../../examples/rule-assurance"
+target = "//:stock_oci"
+certification_mode = "gate"
+expected = "match"
+requires_network = false
+tags = ["offline", "stock", "packaging", "oci_image"]
+
+[[checks]]
+id = "offline-bzl-manifest"
+title = "Offline deterministic third-party .bzl genrule"
+suite = "offline-core"
+ecosystem = "offline"
+rule_origin = "third_party"
+primary_rule = "genrule"
+stock_rules = ["genrule"]
+workspace_kind = "static"
+workspace = "../../examples/rule-assurance"
+target = "//:custom_manifest"
+certification_mode = "gate"
+expected = "match"
+requires_network = false
+tags = ["offline", "third-party", "genrule"]
+
+[[checks]]
+id = "offline-mixed-tar"
+title = "Offline stock tar_pkg consuming third-party .bzl output"
+suite = "offline-core"
+ecosystem = "offline"
+rule_origin = "mixed"
+primary_rule = "tar_pkg"
+stock_rules = ["genrule", "tar_pkg"]
+workspace_kind = "static"
+workspace = "../../examples/rule-assurance"
+target = "//:custom_release_tar"
+declared_by = "custom_release"
+certification_mode = "gate"
+expected = "match"
+requires_network = false
+tags = ["offline", "mixed", "tar_pkg"]
+
+[[checks]]
+id = "offline-mixed-oci"
+title = "Offline stock oci_image consuming third-party .bzl output"
+suite = "offline-core"
+ecosystem = "offline"
+rule_origin = "mixed"
+primary_rule = "oci_image"
+stock_rules = ["genrule", "oci_image"]
+workspace_kind = "static"
+workspace = "../../examples/rule-assurance"
+target = "//:custom_release_oci"
+declared_by = "custom_release"
+certification_mode = "gate"
+expected = "match"
+requires_network = false
+tags = ["offline", "mixed", "oci_image"]
+
+[[checks]]
+id = "offline-flawed-manifest"
+title = "Negative control: deliberately flawed .bzl genrule"
+suite = "offline-core"
+ecosystem = "offline"
+rule_origin = "third_party"
+primary_rule = "genrule"
+stock_rules = ["genrule"]
+workspace_kind = "static"
+workspace = "../../examples/rule-assurance"
+target = "//:flawed_manifest"
+certification_mode = "gate"
+is_negative_control = true
+expected = "divergent"
+requires_network = false
+tags = ["offline", "negative-control", "genrule"]
+
+[[checks]]
+id = "offline-flawed-tar-propagation"
+title = "Negative control: nondeterminism propagates through stock tar_pkg"
+suite = "offline-core"
+ecosystem = "offline"
+rule_origin = "mixed"
+primary_rule = "tar_pkg"
+stock_rules = ["genrule", "tar_pkg"]
+workspace_kind = "static"
+workspace = "../../examples/rule-assurance"
+target = "//:flawed_release_tar"
+declared_by = "flawed_release"
+certification_mode = "gate"
+is_negative_control = true
+expected = "divergent"
+requires_network = false
+tags = ["offline", "negative-control", "tar_pkg"]
+
+[[checks]]
+id = "offline-cooperative-sde"
+title = "Policy control: cooperative SOURCE_DATE_EPOCH generator"
+suite = "offline-core"
+ecosystem = "offline"
+rule_origin = "third_party"
+primary_rule = "genrule"
+stock_rules = ["genrule"]
+workspace_kind = "static"
+workspace = "../../examples/rule-assurance"
+target = "//:cooperative_manifest"
+certification_mode = "gate"
+expected = "divergent"
+expected_by_policy = { standard = "divergent", normalized = "match" }
+requires_network = false
+tags = ["offline", "policy-control", "source-date-epoch"]
+
+# ---------------------------------------------------------------------------
+# Suite 2: offline-stock (examples/rule-assurance/stock-rules)
+# ---------------------------------------------------------------------------
+
+[[checks]]
+id = "offline-stock-nickel-alias"
+title = "Offline stock alias -> nickel_eval JSON"
+suite = "offline-stock"
+ecosystem = "offline"
+rule_origin = "stock"
+primary_rule = "nickel_eval"
+stock_rules = ["alias", "nickel_eval"]
+workspace_kind = "static"
+workspace = "../../examples/rule-assurance/stock-rules"
+target = "//:service_config"
+certification_mode = "gate"
+expected = "match"
+requires_network = false
+tags = ["offline", "stock", "nickel_eval", "alias"]
+
+[[checks]]
+id = "offline-stock-source-trees"
+title = "Offline stock patch_tree + overlay_tree + subtree chain"
+suite = "offline-stock"
+ecosystem = "offline"
+rule_origin = "stock"
+primary_rule = "subtree"
+stock_rules = ["genrule", "patch_tree", "overlay_tree", "subtree"]
+workspace_kind = "static"
+workspace = "../../examples/rule-assurance/stock-rules"
+target = "//:banner_subtree"
+certification_mode = "gate"
+expected = "match"
+requires_network = false
+tags = ["offline", "stock", "patch_tree", "overlay_tree", "subtree"]
+
+[[checks]]
+id = "offline-stock-composed-tar"
+title = "Offline stock tar_pkg over filegroup, nickel_eval, alias, and source-tree rules"
+suite = "offline-stock"
+ecosystem = "offline"
+rule_origin = "stock"
+primary_rule = "tar_pkg"
+stock_rules = ["filegroup", "nickel_eval", "alias", "genrule", "patch_tree", "overlay_tree", "subtree", "tar_pkg"]
+workspace_kind = "static"
+workspace = "../../examples/rule-assurance/stock-rules"
+target = "//:stock_composed_tar"
+certification_mode = "gate"
+expected = "match"
+requires_network = false
+tags = ["offline", "stock", "tar_pkg", "composed"]
+
+[[checks]]
+id = "offline-stock-composed-oci"
+title = "Offline stock oci_image over nickel_eval, alias, and source-tree rules"
+suite = "offline-stock"
+ecosystem = "offline"
+rule_origin = "stock"
+primary_rule = "oci_image"
+stock_rules = ["nickel_eval", "alias", "genrule", "patch_tree", "overlay_tree", "subtree", "oci_image"]
+workspace_kind = "static"
+workspace = "../../examples/rule-assurance/stock-rules"
+target = "//:stock_composed_oci"
+certification_mode = "gate"
+expected = "match"
+requires_network = false
+tags = ["offline", "stock", "oci_image", "composed"]
+
+# ---------------------------------------------------------------------------
+# Suite 3: upstream-c (digest-pinned lz4/lz4 v1.10.0)
+# ---------------------------------------------------------------------------
+
+[[checks]]
+id = "upstream-lz4-cli"
+title = "Pinned upstream lz4/lz4 v1.10.0 C CLI compilation"
+suite = "upstream-c"
+ecosystem = "c"
+rule_origin = "third_party"
+primary_rule = "github_repository"
+stock_rules = ["github_repository", "genrule"]
+workspace_kind = "static"
+workspace = "../../examples/rule-assurance/upstream-lz4"
+target = "//:lz4_cli"
+certification_mode = "gate"
+expected = "match"
+requires_network = true
+tags = ["upstream", "c", "lz4", "github_repository"]
+
+[checks.upstream_pin]
+repo = "lz4/lz4"
+rev = "ebb370ca83af193212df4dcbadcc5d87bc0de2f0"
+sha256 = "eb1a93e934d4fd29df6e2061ba0bf447568561764d758f4a5662c0e29370ffa9"
+build_file = "BUILD.anneal"
+target_name = "lz4_upstream"
+
+[[checks]]
+id = "upstream-lz4-release-tar"
+title = "Pinned upstream lz4/lz4 v1.10.0 stock tar_pkg release"
+suite = "upstream-c"
+ecosystem = "c"
+rule_origin = "mixed"
+primary_rule = "tar_pkg"
+stock_rules = ["github_repository", "genrule", "tar_pkg"]
+workspace_kind = "static"
+workspace = "../../examples/rule-assurance/upstream-lz4"
+target = "//:lz4_release_tar"
+certification_mode = "gate"
+expected = "match"
+requires_network = true
+tags = ["upstream", "c", "lz4", "tar_pkg"]
+
+[checks.upstream_pin]
+repo = "lz4/lz4"
+rev = "ebb370ca83af193212df4dcbadcc5d87bc0de2f0"
+sha256 = "eb1a93e934d4fd29df6e2061ba0bf447568561764d758f4a5662c0e29370ffa9"
+build_file = "BUILD.anneal"
+target_name = "lz4_upstream"
+
+[[checks]]
+id = "upstream-lz4-release-oci"
+title = "Pinned upstream lz4/lz4 v1.10.0 stock oci_image release"
+suite = "upstream-c"
+ecosystem = "c"
+rule_origin = "mixed"
+primary_rule = "oci_image"
+stock_rules = ["github_repository", "genrule", "oci_image"]
+workspace_kind = "static"
+workspace = "../../examples/rule-assurance/upstream-lz4"
+target = "//:lz4_release_oci"
+certification_mode = "gate"
+expected = "match"
+requires_network = true
+tags = ["upstream", "c", "lz4", "oci_image"]
+
+[checks.upstream_pin]
+repo = "lz4/lz4"
+rev = "ebb370ca83af193212df4dcbadcc5d87bc0de2f0"
+sha256 = "eb1a93e934d4fd29df6e2061ba0bf447568561764d758f4a5662c0e29370ffa9"
+build_file = "BUILD.anneal"
+target_name = "lz4_upstream"
+
+[[checks]]
+id = "upstream-lz4-flawed-control"
+title = "Negative control: flawed manifest over real upstream lz4/lz4 outputs"
+suite = "upstream-c"
+ecosystem = "c"
+rule_origin = "third_party"
+primary_rule = "genrule"
+stock_rules = ["github_repository", "genrule"]
+workspace_kind = "static"
+workspace = "../../examples/rule-assurance/upstream-lz4"
+target = "//:lz4_release_manifest_flawed"
+certification_mode = "gate"
+is_negative_control = true
+expected = "divergent"
+requires_network = true
+tags = ["upstream", "c", "lz4", "negative-control"]
+
+[checks.upstream_pin]
+repo = "lz4/lz4"
+rev = "ebb370ca83af193212df4dcbadcc5d87bc0de2f0"
+sha256 = "eb1a93e934d4fd29df6e2061ba0bf447568561764d758f4a5662c0e29370ffa9"
+build_file = "BUILD.anneal"
+target_name = "lz4_upstream"
+
+# ---------------------------------------------------------------------------
+# Suite 4: upstream-polyglot (corpus fixtures: ipywidgets + fastapi)
+# ---------------------------------------------------------------------------
+
+[[checks]]
+id = "upstream-ipywidgets-bundle"
+title = "Pinned jupyter-widgets/ipywidgets 8.1.7 Nickel + .bzl + tar_pkg bundle"
+suite = "upstream-polyglot"
+ecosystem = "nickel+python+ts"
+rule_origin = "mixed"
+primary_rule = "nickel_eval"
+stock_rules = ["nickel_eval", "genrule", "filegroup", "tar_pkg"]
+workspace_kind = "corpus_fixture"
+target = "//release:protocol_bundle"
+certification_mode = "gate"
+expected = "match"
+requires_network = true
+tags = ["upstream", "polyglot", "ipywidgets", "nickel_eval", "tar_pkg"]
+
+[checks.corpus_fixture]
+corpus_id = "ipywidgets"
+source_target = "//:ipywidgets_8_1_7"
+patches = ["scripts/fixtures/corpus/patches/ipywidgets-adopt.patch"]
+setup_deletes = [
+    "packages/base/src/version.ts",
+    "packages/controls/src/version.ts",
+    "python/ipywidgets/ipywidgets/_version.py",
+    "python/jupyterlab_widgets/jupyterlab_widgets/_version.py",
+    "python/widgetsnbextension/widgetsnbextension/_version.py",
+]
+
+[[checks]]
+id = "upstream-fastapi-contract"
+title = "Pinned fastapi/full-stack-fastapi-template 0.8.0 Nickel + alias + tar_pkg bundle"
+suite = "upstream-polyglot"
+ecosystem = "nickel+python+ts"
+rule_origin = "mixed"
+primary_rule = "tar_pkg"
+stock_rules = ["nickel_eval", "alias", "genrule", "tar_pkg"]
+workspace_kind = "corpus_fixture"
+target = "//:contract_bundle"
+certification_mode = "gate"
+expected = "match"
+requires_network = true
+tags = ["upstream", "polyglot", "fastapi", "nickel_eval", "alias", "tar_pkg"]
+
+[checks.corpus_fixture]
+corpus_id = "fastapi"
+source_target = "//:fastapi_0_8_0"
+patches = ["scripts/fixtures/corpus/patches/fastapi-adopt.patch"]
+
+[[checks]]
+id = "upstream-fastapi-openapi"
+title = "Pinned fastapi/full-stack-fastapi-template 0.8.0 python_workspace OpenAPI codegen"
+suite = "upstream-polyglot"
+ecosystem = "nickel+python+ts"
+rule_origin = "mixed"
+primary_rule = "python_workspace"
+stock_rules = ["nickel_eval", "genrule", "python_workspace"]
+workspace_kind = "corpus_fixture"
+target = "//backend:openapi"
+certification_mode = "gate"
+expected = "match"
+requires_network = true
+tags = ["upstream", "polyglot", "fastapi", "python_workspace"]
+
+[checks.corpus_fixture]
+corpus_id = "fastapi"
+source_target = "//:fastapi_0_8_0"
+patches = ["scripts/fixtures/corpus/patches/fastapi-adopt.patch"]
+
+[[checks]]
+id = "upstream-fastapi-client"
+title = "Pinned fastapi/full-stack-fastapi-template 0.8.0 end-to-end Nickel->Python->npm client codegen"
+suite = "upstream-polyglot"
+ecosystem = "nickel+python+ts"
+rule_origin = "mixed"
+primary_rule = "npm_workspace"
+stock_rules = ["nickel_eval", "genrule", "python_workspace", "npm_workspace"]
+workspace_kind = "corpus_fixture"
+target = "//frontend:client"
+certification_mode = "gate"
+expected = "match"
+requires_network = true
+timeout_seconds = 420
+tags = ["upstream", "polyglot", "fastapi", "python_workspace", "npm_workspace"]
+
+[checks.corpus_fixture]
+corpus_id = "fastapi"
+source_target = "//:fastapi_0_8_0"
+patches = ["scripts/fixtures/corpus/patches/fastapi-adopt.patch"]
+
+# ---------------------------------------------------------------------------
+# Suite 5: upstream-python (corpus fixtures: click + jinja)
+# ---------------------------------------------------------------------------
+
+[[checks]]
+id = "upstream-click-venv"
+title = "Pinned pallets/click 8.1.8 locked python_workspace environment"
+suite = "upstream-python"
+ecosystem = "python"
+rule_origin = "stock"
+primary_rule = "python_workspace"
+stock_rules = ["python_workspace"]
+workspace_kind = "corpus_fixture"
+target = "//tools/python:env"
+certification_mode = "gate"
+expected = "match"
+requires_network = true
+tags = ["upstream", "python", "click", "python_workspace"]
+
+[checks.corpus_fixture]
+corpus_id = "click"
+source_target = "//:click_8_1_8"
+patches = ["scripts/fixtures/fresh-adoption/click.patch"]
+
+[[checks]]
+id = "upstream-jinja-wheel-venv"
+title = "Pinned pallets/jinja 3.1.6 python_workspace with PEP 425 MarkupSafe C-extension wheel"
+suite = "upstream-python"
+ecosystem = "python"
+rule_origin = "stock"
+primary_rule = "python_workspace"
+stock_rules = ["python_workspace"]
+workspace_kind = "corpus_fixture"
+target = "//tools/python:env"
+certification_mode = "gate"
+expected = "match"
+requires_network = true
+tags = ["upstream", "python", "jinja", "binary-wheel", "python_workspace"]
+
+[checks.corpus_fixture]
+corpus_id = "jinja"
+source_target = "//:jinja_3_1_6"
+patches = ["scripts/fixtures/corpus/patches/jinja-adopt.patch"]
+
+# ---------------------------------------------------------------------------
+# Suite 6: upstream-js (corpus fixtures: unified npm_workspace + remark pnpm_workspace)
+# ---------------------------------------------------------------------------
+
+[[checks]]
+id = "upstream-unified-npm"
+title = "Pinned unifiedjs/unified 11.0.5 npm_workspace install + tsc typecheck"
+suite = "upstream-js"
+ecosystem = "typescript"
+rule_origin = "stock"
+primary_rule = "npm_workspace"
+stock_rules = ["npm_workspace"]
+workspace_kind = "corpus_fixture"
+target = "//:unified[typecheck]"
+certification_mode = "gate"
+expected = "match"
+requires_network = true
+tags = ["upstream", "typescript", "unified", "npm_workspace"]
+
+[checks.corpus_fixture]
+corpus_id = "unified"
+source_target = "//:unified_11_0_5"
+patches = ["scripts/fixtures/corpus/patches/unified-adopt.patch"]
+
+[[checks]]
+id = "upstream-remark-pnpm"
+title = "Pinned remarkjs/remark 4-package pnpm_workspace monorepo"
+suite = "upstream-js"
+ecosystem = "typescript"
+rule_origin = "stock"
+primary_rule = "pnpm_workspace"
+stock_rules = ["pnpm_workspace"]
+workspace_kind = "corpus_fixture"
+target = "//:remark[typecheck]"
+certification_mode = "audit"
+expected = "match"
+known_divergence_reason = "The original same-key conflict in the Remark store seed was fixed by normalizing the pnpm 11 index. The typecheck still consumes a checkout-specific installation and its key drifts. Review required."
+requires_network = true
+tags = ["upstream", "typescript", "remark", "pnpm_workspace", "audit"]
+
+[checks.corpus_fixture]
+corpus_id = "remark"
+source_target = "//:remark_main"
+patches = ["scripts/fixtures/corpus/patches/remark-adopt.patch"]
+
+# ---------------------------------------------------------------------------
+# Suite 7: upstream-rust (corpus fixtures: aho-corasick + serde-json)
+# ---------------------------------------------------------------------------
+
+[[checks]]
+id = "upstream-aho-cargo-default"
+title = "Pinned BurntSushi/aho-corasick 1.1.3 cargo_workspace default build"
+suite = "upstream-rust"
+ecosystem = "rust"
+rule_origin = "stock"
+primary_rule = "cargo_workspace"
+stock_rules = ["cargo_workspace"]
+workspace_kind = "corpus_fixture"
+target = "//:aho-corasick"
+certification_mode = "audit"
+expected = "match"
+known_divergence_reason = "Default incremental debug build on macOS attaches checkout result_scope (Mach-O debug maps -> key_drift) and owns Mutate state (eligible=false); target/debug/libaho_corasick.rlib also diverges across replicates. Not certified."
+requires_network = true
+tags = ["upstream", "rust", "aho-corasick", "cargo_workspace", "audit"]
+
+[checks.corpus_fixture]
+corpus_id = "aho-corasick"
+source_target = "//:aho_corasick_v113"
+patches = ["scripts/fixtures/fresh-adoption/aho.patch"]
+
+[[checks]]
+id = "upstream-aho-cargo-hermetic-nodebug"
+title = "Pinned BurntSushi/aho-corasick 1.1.3 cargo_workspace hermetic + debug-info=none"
+suite = "upstream-rust"
+ecosystem = "rust"
+rule_origin = "stock"
+primary_rule = "cargo_workspace"
+stock_rules = ["cargo_workspace"]
+workspace_kind = "corpus_fixture"
+target = "//:aho-corasick"
+exec_mode = "hermetic"
+debug_info = "none"
+certification_mode = "audit"
+expected = "match"
+known_divergence_reason = "The original no-debug macOS Aho-Corasick archive contained sandbox paths. Remapped runs match under both policies. Review required before promotion."
+requires_network = true
+tags = ["upstream", "rust", "aho-corasick", "cargo_workspace", "hermetic", "audit"]
+
+[checks.corpus_fixture]
+corpus_id = "aho-corasick"
+source_target = "//:aho_corasick_v113"
+patches = ["scripts/fixtures/fresh-adoption/aho.patch"]
+
+[[checks]]
+id = "upstream-serde-json-cargo-hermetic-nodebug"
+title = "Pinned serde-rs/json v1.0.149 cargo_workspace (proc-macros) hermetic + debug-info=none"
+suite = "upstream-rust"
+ecosystem = "rust"
+rule_origin = "stock"
+primary_rule = "cargo_workspace"
+stock_rules = ["cargo_workspace"]
+workspace_kind = "corpus_fixture"
+target = "//:serde-json"
+exec_mode = "hermetic"
+debug_info = "none"
+certification_mode = "audit"
+expected = "match"
+known_divergence_reason = "The original no-debug macOS serde_json archive contained sandbox paths. Remapped runs match under both policies. Review required before promotion."
+requires_network = true
+tags = ["upstream", "rust", "serde-json", "proc-macro", "cargo_workspace", "hermetic", "audit"]
+
+[checks.corpus_fixture]
+corpus_id = "serde-json"
+source_target = "//:serde_json_1_0_149"
+patches = ["scripts/fixtures/corpus/patches/serde-json-adopt.patch"]

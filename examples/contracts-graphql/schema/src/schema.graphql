@@ -1,0 +1,29 @@
+"""Store API schema shared by the web and admin clients."""
+schema {
+  query: Query
+}
+
+type Query {
+  user(id: ID!): User
+  orders(first: Int!): [Order!]!
+}
+
+"""A signed-in customer."""
+type User {
+  id: ID!
+  name: String!
+  email: String!
+}
+
+type Order {
+  id: ID!
+  total: Int!
+  status: OrderStatus!
+  buyer: User!
+}
+
+enum OrderStatus {
+  PENDING
+  PAID
+  SHIPPED
+}

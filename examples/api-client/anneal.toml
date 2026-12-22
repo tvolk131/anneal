@@ -1,0 +1,7 @@
+[[materialize]]
+target = "//web:app"
+
+[[verify.required]]
+target = "//web:app"
+kind = "test"
+when = ["//api:schema"]

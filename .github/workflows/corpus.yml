@@ -1,0 +1,127 @@
+name: Upstream acceptance
+
+on:
+  schedule:
+    - cron: '43 6 * * 6'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    name: Pinned scenarios (${{ matrix.os }}, shard ${{ matrix.shard }}/4)
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04]
+        shard: [1, 2, 3, 4]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: DeterminateSystems/determinate-nix-action@v3
+      - name: Validate all pins and prepare replay
+        run: |
+          nix develop --command bash -ec '
+            python3 -B scripts/corpus/run.py --cohort all --validate-only
+            python3 -B scripts/outcome-adoption/run.py validate --check-inventory
+            echo "manifest=$ANNEAL_TOOLCHAIN_MANIFEST" >> "$GITHUB_OUTPUT"
+            echo "path=$PATH" >> "$GITHUB_OUTPUT"
+          '
+        id: tools
+      - name: Replay on macOS
+        if: runner.os == 'macOS'
+        run: |
+          nix develop --command bash -ec '
+            cargo build --locked -p anneal-cli -p anneal-rustc-wrapper
+            python3 -B scripts/corpus/corpus.py run --profile scheduled --shard ${{ matrix.shard }}/4 --allow-reviewed-execution --anneal target/debug/anneal
+            python3 -B scripts/outcome-adoption/run.py run --shard ${{ matrix.shard }}/4 --anneal target/debug/anneal --native-isolation seatbelt --timeout 900 --keep-going --jsonl target/corpus/results/graduates.jsonl
+            if [[ ${{ matrix.shard }} == 4 ]]; then
+              python3 -B scripts/next-verification/replay.py --anneal target/debug/anneal --skip-pre-overlay --json-out target/corpus/results/regressions.json
+            fi
+          '
+      - name: Verify 35 previously missed regressions and their repairs
+        if: runner.os == 'macOS' && matrix.shard == 3
+        run: |
+          nix develop --command python3 -B scripts/outcome-mutations/cli.py \
+            --regressions --anneal target/debug/anneal \
+            --jsonl-out target/corpus/results/mutations.jsonl \
+            --summary-out target/corpus/results/mutations-summary.json
+      - name: Compare release compatibility with native tools
+        if: runner.os == 'macOS' && matrix.shard == 4
+        run: |
+          nix develop .#services --command bash -ec '
+            python3 -B scripts/outcome-compatibility/run.py --anneal target/debug/anneal --out target/corpus/results/compatibility.jsonl
+            python3 -B scripts/outcome-compatibility/replay.py target/corpus/results/compatibility.jsonl
+          '
+      - name: Replay inside the Linux sandbox test container
+        if: runner.os == 'Linux'
+        env:
+          ANNEAL_TOOLCHAIN_MANIFEST: ${{ steps.tools.outputs.manifest }}
+          ANNEAL_LINUX_TEST_PATH: ${{ steps.tools.outputs.path }}
+          ANNEAL_LINUX_RESULTS_DIR: ${{ github.workspace }}/target/corpus/results
+          ANNEAL_LINUX_SANDBOX_COMMAND: |
+            set -euo pipefail
+            cargo build --locked -p anneal-cli -p anneal-rustc-wrapper
+            # Source targets acquire a workspace lock. Keep the mounted checkout read-only.
+            mkdir /tmp/anneal-self
+            tar --exclude=.git --exclude=.anneal --exclude=target -C /work -cf - . | tar -C /tmp/anneal-self -xf -
+            cd /tmp/anneal-self
+            python3 -B scripts/corpus/corpus.py run --profile scheduled --shard ${{ matrix.shard }}/4 --allow-reviewed-execution --anneal /target/debug/anneal --out-dir /results
+            python3 -B scripts/outcome-adoption/run.py run --shard ${{ matrix.shard }}/4 --anneal /target/debug/anneal --skip-native --max-scratch-mib 2048 --timeout 900 --keep-going --jsonl /results/graduates.jsonl
+            if [[ ${{ matrix.shard }} == 4 ]]; then
+              python3 -B scripts/next-verification/replay.py --anneal /target/debug/anneal --skip-pre-overlay --json-out /results/regressions.json
+            fi
+        run: ./scripts/test-linux-sandbox-docker.sh
+      - name: Save replay results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: corpus-${{ matrix.os }}-${{ matrix.shard }}
+          path: |
+            target/corpus/results/summary.json
+            target/corpus/results/survey.jsonl
+            target/corpus/results/scenarios.jsonl
+            target/corpus/results/regressions.json
+            target/corpus/results/graduates.jsonl
+            target/corpus/results/compatibility.jsonl
+            target/corpus/results/mutations.jsonl
+            target/corpus/results/mutations-summary.json
+
+  acceptance:
+    name: Check full coverage (${{ matrix.platform }})
+    needs: replay
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [macos-15, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: corpus-${{ matrix.platform }}-*
+          path: reports
+      - name: Recheck the macOS mutation and release artifacts
+        if: matrix.platform == 'macos-15'
+        run: |
+          shard=reports/corpus-${{ matrix.platform }}-3
+          python3 -B scripts/outcome-mutations/replay.py --rows "$shard/mutations.jsonl" \
+            --summary "$shard/mutations-summary.json" --scenarios "$shard/scenarios.jsonl"
+          python3 -B scripts/outcome-compatibility/replay.py reports/corpus-${{ matrix.platform }}-4/compatibility.jsonl
+      - name: Check every expected upstream, fault and repair
+        run: |
+          mode=managed
+          if [[ "${{ matrix.platform }}" == macos-* ]]; then mode=parity; fi
+          python3 -B scripts/outcomes/acceptance.py --graduates "$mode" reports/corpus-${{ matrix.platform }}-{1..4} --out acceptance.json
+          echo '### Corpus results for ${{ matrix.platform }}' >> "$GITHUB_STEP_SUMMARY"
+          sed 's/^/    /' acceptance.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: acceptance-${{ matrix.platform }}
+          path: acceptance.json

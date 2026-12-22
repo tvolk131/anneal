@@ -1,0 +1,14 @@
+{
+  "name": "contracts-tauri-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test src/client.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "22.9.4",
+    "typescript": "5.9.3"
+  }
+}

@@ -1,0 +1,118 @@
+# Corpus #6 (NEW): serde-rs/json v1.0.149 (Rust JSON parser/serializer + vendored proc-macros + Cargo.lock dependency update).
+# Exercises: fresh adoption, vendored proc-macro caching (serde_derive, automod, ref-cast),
+# default + preserve_order feature targets, real Cargo.lock dependency upgrade (itoa 1.0.14 -> 1.0.19),
+# semantic write_bool fault in src/ser.rs, recovery, and clean-vs-warm parity.
+
+version = 1
+name = "corpus-serde-json"
+description = "serde-rs/json v1.0.149 with serde_derive proc-macros, feature matrix, itoa Cargo.lock upgrade, write_bool fault, recovery, and clean-vs-warm parity."
+initial_source = "v1_0_149"
+
+[sources.v1_0_149]
+workspace = "scripts/fixtures/corpus/sources"
+target = "//:serde_json_1_0_149"
+
+[setup]
+patches = ["scripts/fixtures/corpus/patches/serde-json-adopt.patch"]
+
+# Upstream test_deserialize_from_stream binds hardcoded TCP localhost:20000,
+# which Anneal's network-denied sealed sandbox rejects (documented in catalog scope_notes).
+[[setup.edits]]
+path = "tests/test.rs"
+replace = """#[cfg(not(miri))]
+#[test]
+fn test_deserialize_from_stream() {"""
+with = """#[cfg(not(miri))]
+#[test]
+#[ignore = "binds TCP localhost:20000; denied in sealed sandbox"]
+fn test_deserialize_from_stream() {"""
+expected_matches = 1
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:serde-json", "//:serde-json-preserve-order"]
+total_cases = 471
+failed_cases_count = 0
+skipped_cases = 4
+allow_zero_case_actions = true
+
+[[steps]]
+name = "update-itoa-dep"
+kind = "apply_patch"
+patch = "scripts/fixtures/corpus/patches/serde-json-dep-update.patch"
+
+[[steps]]
+name = "affected-after-dep-update"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:serde-json", "//:serde-json-preserve-order"]
+total_cases = 471
+failed_cases_count = 0
+skipped_cases = 4
+allow_zero_case_actions = true
+
+[[steps]]
+name = "commit-dep-update"
+kind = "commit"
+message = "Update itoa in Cargo.lock"
+
+[[steps]]
+name = "inject-write-bool-fault"
+kind = "edit"
+path = "src/ser.rs"
+replace = "        let s = if value {"
+with = "        let s = if !value {"
+expected_matches = 1
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+targets = ["//:serde-json", "//:serde-json-preserve-order"]
+total_cases = 471
+failed_cases_count = 8
+failed_actions = [
+    "cargo_workspace test //:serde-json integration",
+    "cargo_workspace test //:serde-json-preserve-order integration",
+]
+failed_cases = [
+    "test_boolean_key",
+    "test_write_bool",
+    "test_write_list",
+    "test_write_object",
+]
+allow_zero_case_actions = true
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:serde-json", "//:serde-json-preserve-order"]
+total_cases = 471
+failed_cases_count = 0
+skipped_cases = 4
+allow_zero_case_actions = true

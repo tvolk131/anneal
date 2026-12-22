@@ -1,0 +1,26 @@
+// FIXTURE: billing SDK contract, current development version.
+syntax = "proto3";
+package billing.v1;
+
+enum Status {
+  STATUS_UNSPECIFIED = 0;
+  STATUS_OPEN = 1;
+  STATUS_PAID = 2;
+  STATUS_VOID = 3;
+}
+
+message LineItem {
+  string sku = 1;
+  int64 quantity = 2;
+  int64 unit_cents = 3;
+  string description = 4;
+}
+
+message Invoice {
+  string id = 1;
+  string customer = 2;
+  repeated LineItem items = 3;
+  Status status = 4;
+  string currency = 5;
+  string memo = 6;
+}

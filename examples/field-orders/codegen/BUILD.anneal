@@ -1,0 +1,7 @@
+npm_workspace(
+    name = "client",
+    data = {"//api:contract": "orders.json"},
+    scripts = {
+        "generate": {"kind": "build", "output_dirs": ["client"], "deterministic": True},
+    },
+)

@@ -1,0 +1,11 @@
+# Anneal workspace configuration for FastAPI -> OpenAPI -> TypeScript verification.
+# Generated frontend/src/client/ stays out of Git and is materialized on demand
+# for editors and native tools via `anneal setup`.
+
+[[materialize]]
+target = "//frontend:app"
+
+[[verify.required]]
+target = "//frontend:app"
+kind = "check"
+when = ["//backend:openapi"]

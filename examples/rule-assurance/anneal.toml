@@ -1,0 +1,5 @@
+# Standalone Anneal workspace for the Rule Assurance developer onboarding example.
+#
+# Toolchains resolve from `ANNEAL_TOOLCHAIN_MANIFEST` inside `nix develop` or CI
+# (`posix-runtime`, `python`).
+[toolchains]

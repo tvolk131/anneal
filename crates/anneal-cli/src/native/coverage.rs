@@ -1,8 +1,9 @@
 //! Historical test-file coverage for native suggestions. Aggregate coverage
 //! cannot identify a test. Never infer a test name from a source basename here.
-use serde::{Deserialize, Serialize};
+use serde::{de, Serialize};
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -133,6 +134,10 @@ impl<'a> Hits<'a> {
         if number == 0 || self.line.is_some_and(|n| n != number) {
             return Some(());
         }
+        if let Some(lines) = self.pairs.get_mut(&(source, test)) {
+            lines.insert(number);
+            return (lines.len() <= 65536).then_some(());
+        }
         // Paths become filter arguments. Accept only literal, portable paths.
         if test.len() > 1024
             || test.starts_with('@')
@@ -146,54 +151,178 @@ impl<'a> Hits<'a> {
         {
             return None;
         }
-        let lines = self.pairs.entry((source, test)).or_default();
+        if self.pairs.len() >= MAX_PAIRS {
+            return None;
+        }
+        let mut lines = BTreeSet::new();
         lines.insert(number);
-        (lines.len() <= 65536 && self.pairs.len() <= MAX_PAIRS).then_some(())
+        self.pairs.insert((source, test), lines);
+        Some(())
     }
 
     fn contexts(&mut self, data: &'a str) -> Option<()> {
         // coverage.py repeats contexts in function and class summaries.
-        // Borrow the original bytes and decode only requested file contexts.
-        #[derive(Deserialize)]
-        struct Report<'a> {
-            #[serde(borrow)]
-            files: BTreeMap<&'a str, &'a RawValue>,
+        // Stream `files` and `contexts` in place so untouched files and
+        // non-matching lines are skipped without building intermediate maps.
+        struct ContextsSeed<'b, 'a> {
+            hits: &'b mut Hits<'a>,
+            source: &'a str,
         }
-        #[derive(Deserialize)]
-        struct File<'a> {
-            #[serde(borrow)]
-            contexts: BTreeMap<u32, &'a RawValue>,
-        }
-        let report: Report = serde_json::from_str(data).ok()?;
-        for (source, file) in report.files {
-            if !self.sources.contains(source) {
-                continue;
+        impl<'de: 'a, 'a> de::DeserializeSeed<'de> for ContextsSeed<'_, 'a> {
+            type Value = ();
+            fn deserialize<D: de::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<(), D::Error> {
+                deserializer.deserialize_map(self)
             }
-            let file: File = serde_json::from_str(file.get()).ok()?;
-            for (number, row) in file.contexts {
-                if self.line.is_some_and(|n| n != number) {
-                    continue;
-                }
-                // Parameter IDs can contain JSON escapes. Only the path before
-                // the first pytest node separator is used to select a file.
-                if row.get().len() > 1 << 20 {
-                    return None;
-                }
-                let contexts: Vec<&RawValue> = serde_json::from_str(row.get()).ok()?;
-                for ctx in contexts {
-                    let name = ctx.get().strip_prefix('"')?.strip_suffix('"')?;
-                    if let Some((test, _)) = name.split_once("::").filter(|(_, id)| !id.is_empty())
-                    {
-                        self.record(source, test, number)?;
+        }
+        impl<'de: 'a, 'a> de::Visitor<'de> for ContextsSeed<'_, 'a> {
+            type Value = ();
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a map of line numbers to context arrays")
+            }
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while let Some(key) = map.next_key::<&'de str>()? {
+                    let number: u32 = key.parse().map_err(de::Error::custom)?;
+                    if self.hits.line.is_some_and(|n| n != number) {
+                        let _ = map.next_value::<de::IgnoredAny>()?;
+                        continue;
+                    }
+                    let row = map.next_value::<&'de RawValue>()?;
+                    // Parameter IDs can contain JSON escapes. Only the path before
+                    // the first pytest node separator is used to select a file.
+                    if row.get().len() > 1 << 20 {
+                        return Err(de::Error::custom("context row too large"));
+                    }
+                    let contexts: Vec<&'de RawValue> =
+                        serde_json::from_str(row.get()).map_err(de::Error::custom)?;
+                    for ctx in contexts {
+                        let name = ctx
+                            .get()
+                            .strip_prefix('"')
+                            .and_then(|s| s.strip_suffix('"'))
+                            .ok_or_else(|| de::Error::custom("expected string context"))?;
+                        if let Some((test, _)) =
+                            name.split_once("::").filter(|(_, id)| !id.is_empty())
+                        {
+                            self.hits
+                                .record(self.source, test, number)
+                                .ok_or_else(|| de::Error::custom("invalid coverage record"))?;
+                        }
                     }
                 }
+                Ok(())
             }
         }
-        Some(())
+
+        struct FileSeed<'b, 'a> {
+            hits: &'b mut Hits<'a>,
+            source: &'a str,
+        }
+        impl<'de: 'a, 'a> de::DeserializeSeed<'de> for FileSeed<'_, 'a> {
+            type Value = ();
+            fn deserialize<D: de::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<(), D::Error> {
+                deserializer.deserialize_map(self)
+            }
+        }
+        impl<'de: 'a, 'a> de::Visitor<'de> for FileSeed<'_, 'a> {
+            type Value = ();
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a coverage.json file entry")
+            }
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                let mut seen_contexts = false;
+                while let Some(key) = map.next_key::<&'de str>()? {
+                    if key == "contexts" {
+                        seen_contexts = true;
+                        map.next_value_seed(ContextsSeed {
+                            hits: self.hits,
+                            source: self.source,
+                        })?;
+                    } else {
+                        let _ = map.next_value::<de::IgnoredAny>()?;
+                    }
+                }
+                if !seen_contexts {
+                    return Err(de::Error::missing_field("contexts"));
+                }
+                Ok(())
+            }
+        }
+
+        struct FilesSeed<'b, 'a>(&'b mut Hits<'a>);
+        impl<'de: 'a, 'a> de::DeserializeSeed<'de> for FilesSeed<'_, 'a> {
+            type Value = ();
+            fn deserialize<D: de::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<(), D::Error> {
+                deserializer.deserialize_map(self)
+            }
+        }
+        impl<'de: 'a, 'a> de::Visitor<'de> for FilesSeed<'_, 'a> {
+            type Value = ();
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a map of files")
+            }
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while let Some(source) = map.next_key::<&'de str>()? {
+                    if self.0.sources.contains(source) {
+                        map.next_value_seed(FileSeed {
+                            hits: self.0,
+                            source,
+                        })?;
+                    } else {
+                        let _ = map.next_value::<de::IgnoredAny>()?;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        struct ReportSeed<'b, 'a>(&'b mut Hits<'a>);
+        impl<'de: 'a, 'a> de::DeserializeSeed<'de> for ReportSeed<'_, 'a> {
+            type Value = ();
+            fn deserialize<D: de::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<(), D::Error> {
+                deserializer.deserialize_map(self)
+            }
+        }
+        impl<'de: 'a, 'a> de::Visitor<'de> for ReportSeed<'_, 'a> {
+            type Value = ();
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a coverage.json report")
+            }
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                let mut seen_files = false;
+                while let Some(key) = map.next_key::<&'de str>()? {
+                    if key == "files" {
+                        seen_files = true;
+                        map.next_value_seed(FilesSeed(self.0))?;
+                    } else {
+                        let _ = map.next_value::<de::IgnoredAny>()?;
+                    }
+                }
+                if !seen_files {
+                    return Err(de::Error::missing_field("files"));
+                }
+                Ok(())
+            }
+        }
+
+        let mut de = serde_json::Deserializer::from_str(data);
+        de::DeserializeSeed::deserialize(ReportSeed(self), &mut de).ok()?;
+        de.end().ok()
     }
 
     fn lcov(&mut self, data: &'a str) -> Option<()> {
-        let (mut test, mut source) = (None, None);
+        let (mut test, mut source, mut wanted) = (None, None, false);
         for row in data.lines() {
             if let Some(name) = row.strip_prefix("TN:") {
                 if source.is_some() {
@@ -204,13 +333,15 @@ impl<'a> Hits<'a> {
                 if source.replace(file).is_some() {
                     return None;
                 }
+                wanted = self.sources.contains(file);
             } else if row == "end_of_record" {
                 source.take()?;
                 test = None;
-            } else if let (Some(test), Some(file), Some(entry)) =
-                (test, source, row.strip_prefix("DA:"))
-            {
-                if self.sources.contains(file) {
+                wanted = false;
+            } else if wanted {
+                if let (Some(test), Some(file), Some(entry)) =
+                    (test, source, row.strip_prefix("DA:"))
+                {
                     let mut cols = entry.split(',');
                     let number = cols.next()?.parse().ok()?;
                     if cols.next()?.parse::<u64>().ok()? > 0 {

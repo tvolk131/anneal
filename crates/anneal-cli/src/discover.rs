@@ -3,15 +3,22 @@
 //! Inspects the loaded `TargetGraph` and package-level ownership without running
 //! analysis, builds, native tools, git, or opening/writing `.anneal/`.
 
-use std::collections::BTreeSet;
+pub(crate) mod impact;
+
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 use anneal_core::Label;
-use anneal_loader::{load_workspace, TargetDecl, TargetGraph};
+use anneal_loader::{
+    inspect_build_file, load_closure, load_workspace, BuildFileResolution, TargetDecl, TargetGraph,
+};
 use anneal_query::affected_explained;
+use anneal_query::interpret::{self, Producer};
 use anneal_rules::{builtin_rules, AttrValue};
 use serde::Serialize;
+
+use crate::plan::shell_arg;
 
 /// Run a read-only discovery command (`describe`, `owners`, `deps`, `rdeps`).
 pub fn show(root: &Path, command: &str, subject: Option<&str>, json: bool) -> Result<i32, String> {
@@ -159,6 +166,8 @@ struct OwnersReport {
     build_file: Option<String>,
     targets: Vec<String>,
     owners: Vec<OwnerTarget>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    enclosing_readers: Vec<String>,
     generated_inputs: Vec<GeneratedRoute>,
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<String>,
@@ -205,6 +214,27 @@ fn load_graph(root: &Path) -> Result<TargetGraph, String> {
     load_workspace(root, &builtin_rules()).map_err(|e| e.to_string())
 }
 
+/// Load only the transitive package closure of a single target, avoiding whole-workspace
+/// BUILD evaluation on `describe //pkg:target` and `deps //pkg:target`.
+fn load_target_closure(root: &Path, label: &Label) -> Result<TargetGraph, String> {
+    let pkg = label.package();
+    let pkg_dir = if pkg.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(pkg)
+    };
+    if matches!(inspect_build_file(&pkg_dir), Ok(BuildFileResolution::None)) {
+        return Err(format!("unknown target {}", label.base()));
+    }
+    match load_closure(root, label, &builtin_rules()) {
+        Ok(graph) => Ok(graph),
+        Err(err) if err.message().contains("no `BUILD`") || err.message().contains("no BUILD") => {
+            load_graph(root)
+        }
+        Err(err) => Err(err.to_string()),
+    }
+}
+
 fn parse_target_label(raw: &str) -> Result<Label, String> {
     Label::parse(raw).map_err(|e| format!("invalid target {raw:?}: {e}"))
 }
@@ -231,7 +261,7 @@ fn build_describe(root: &Path, subject: Option<&str>) -> Result<DescribeReport, 
             }
             Some(raw) => {
                 let label = parse_target_label(raw)?;
-                let graph = load_graph(root)?;
+                let graph = load_target_closure(root, &label)?;
                 let decl = require_target(&graph, &label)?;
                 let base = decl.label.base();
                 let subject_str = base.to_string();
@@ -242,13 +272,22 @@ fn build_describe(root: &Path, subject: Option<&str>) -> Result<DescribeReport, 
     let mut targets = Vec::with_capacity(selected.len());
     let mut descriptions = Vec::with_capacity(selected.len());
     let configured = crate::materialize::entries(root)?;
+    let configured_by_target: HashMap<&str, bool> = {
+        let mut map = HashMap::with_capacity(configured.len());
+        for entry in &configured {
+            map.entry(entry.target.as_str())
+                .and_modify(|native| *native |= entry.native())
+                .or_insert_with(|| entry.native());
+        }
+        map
+    };
     for label in selected {
         let Some(decl) = graph.get(&label) else {
             continue;
         };
         let target = decl.label.base().to_string();
         let pkg = decl.label.package();
-        let supports = crate::plan::supports(&graph, decl);
+        let supports = interpret::supports(&graph, decl);
         let mut commands: Vec<_> = supports
             .iter()
             .map(|&kind| TargetCommand {
@@ -257,32 +296,29 @@ fn build_describe(root: &Path, subject: Option<&str>) -> Result<DescribeReport, 
                 argv: vec!["anneal".to_owned(), kind.to_owned(), target.clone()],
             })
             .collect();
-        if decl.kind != "alias" && configured.iter().any(|e| e.target == target) {
-            if configured.iter().any(|e| e.target == target && e.native()) {
+        if decl.kind != "alias" {
+            if let Some(&has_native) = configured_by_target.get(target.as_str()) {
+                if has_native {
+                    commands.push(TargetCommand {
+                        kind: "setup",
+                        command: "anneal setup".into(),
+                        argv: vec!["anneal".into(), "setup".into()],
+                    });
+                }
                 commands.push(TargetCommand {
-                    kind: "setup",
-                    command: "anneal setup".into(),
-                    argv: vec!["anneal".into(), "setup".into()],
+                    kind: "materialize",
+                    command: format!("anneal materialize {} --refresh", shell_arg(&target)),
+                    argv: vec![
+                        "anneal".into(),
+                        "materialize".into(),
+                        target.clone(),
+                        "--refresh".into(),
+                    ],
                 });
             }
-            commands.push(TargetCommand {
-                kind: "materialize",
-                command: format!("anneal materialize {} --refresh", shell_arg(&target)),
-                argv: vec![
-                    "anneal".into(),
-                    "materialize".into(),
-                    target.clone(),
-                    "--refresh".into(),
-                ],
-            });
         }
         let (alias_actual, resolved_target) = if decl.kind == "alias" {
-            let actual = decl
-                .attrs
-                .label("actual")
-                .ok()
-                .or_else(|| decl.deps.first())
-                .map(ToString::to_string);
+            let actual = interpret::alias_actual(decl).map(ToString::to_string);
             let resolved = resolve_alias_target(&graph, decl).map(|d| d.label.base().to_string());
             (actual, resolved)
         } else {
@@ -325,7 +361,7 @@ fn build_describe(root: &Path, subject: Option<&str>) -> Result<DescribeReport, 
 
 fn build_deps(root: &Path, raw_target: &str) -> Result<DepsReport, String> {
     let label = parse_target_label(raw_target)?;
-    let graph = load_graph(root)?;
+    let graph = load_target_closure(root, &label)?;
     let decl = require_target(&graph, &label)?;
     let base = decl.label.base();
 
@@ -346,7 +382,7 @@ fn build_deps(root: &Path, raw_target: &str) -> Result<DepsReport, String> {
                 target: dep_base.to_string(),
                 declared,
                 kind: dep_decl.map_or_else(|| "unknown".to_owned(), |d| d.kind.clone()),
-                supports: dep_decl.map_or_else(Vec::new, |d| crate::plan::supports(&graph, d)),
+                supports: dep_decl.map_or_else(Vec::new, |d| interpret::supports(&graph, d)),
             }
         })
         .collect();
@@ -401,7 +437,7 @@ fn build_rdeps(root: &Path, raw_target: &str) -> Result<RdepsReport, String> {
                 target: cand_base.to_string(),
                 declared,
                 kind: cand_decl.map_or_else(|| "unknown".to_owned(), |d| d.kind.clone()),
-                supports: cand_decl.map_or_else(Vec::new, |d| crate::plan::supports(&graph, d)),
+                supports: cand_decl.map_or_else(Vec::new, |d| interpret::supports(&graph, d)),
             }
         })
         .collect();
@@ -425,6 +461,15 @@ fn build_owners(root: &Path, raw_path: &str) -> Result<OwnersReport, String> {
     let pkg = anneal_query::owner(root, &query_path);
     let generated_inputs = matching_generated_routes(root, &graph, &rel_str)?;
 
+    let enclosing_readers = pkg
+        .as_deref()
+        .map(|package| {
+            anneal_query::enclosing_readers(&graph, package, &query_path)
+                .into_iter()
+                .map(|label| label.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
     let (owned, package, build_file, targets, owners, note) = match pkg {
         Some(pkg) => {
             let mut targets = Vec::new();
@@ -436,7 +481,7 @@ fn build_owners(root: &Path, raw_path: &str) -> Result<OwnersReport, String> {
                     owners.push(OwnerTarget {
                         target,
                         kind: decl.kind.clone(),
-                        supports: crate::plan::supports(&graph, decl),
+                        supports: interpret::supports(&graph, decl),
                     });
                 }
             }
@@ -473,6 +518,7 @@ fn build_owners(root: &Path, raw_path: &str) -> Result<OwnersReport, String> {
         build_file,
         targets,
         owners,
+        enclosing_readers,
         generated_inputs,
         note,
     })
@@ -516,7 +562,7 @@ fn build_tests_for(
         let Some(decl) = graph.get(&base) else {
             continue;
         };
-        if decl.kind != "alias" && crate::plan::supports(&graph, decl).contains(&"test") {
+        if decl.kind != "alias" && interpret::supports(&graph, decl).contains(&"test") {
             concrete_test_targets.insert(base);
         }
     }
@@ -529,7 +575,7 @@ fn build_tests_for(
         let Some(decl) = graph.get(&base) else {
             continue;
         };
-        if !crate::plan::supports(&graph, decl).contains(&"test") {
+        if !interpret::supports(&graph, decl).contains(&"test") {
             continue;
         }
         if decl.kind == "alias"
@@ -616,69 +662,13 @@ fn build_tests_for(
     })
 }
 
-enum ProducerResolution {
-    SourceOnly,
-    Generated { label: Label, kind: String },
-    Unidentifiable,
+/// The concrete declaration an alias (or direct target) resolves to, if the
+/// chain is well-formed.
+fn resolve_alias_target<'a>(graph: &'a TargetGraph, decl: &TargetDecl) -> Option<&'a TargetDecl> {
+    interpret::resolve_decl(graph, decl).ok().map(|r| r.decl)
 }
 
-fn resolve_alias_target<'a>(
-    graph: &'a TargetGraph,
-    decl: &'a TargetDecl,
-) -> Option<&'a TargetDecl> {
-    resolve_alias_with_subtarget(graph, decl, None).map(|(concrete, _)| concrete)
-}
-
-fn resolve_alias_with_subtarget<'a>(
-    graph: &'a TargetGraph,
-    decl: &'a TargetDecl,
-    initial_subtarget: Option<&str>,
-) -> Option<(&'a TargetDecl, Option<String>)> {
-    let mut current = decl;
-    let mut visited = BTreeSet::new();
-    visited.insert(current.label.base());
-    let mut pinned = initial_subtarget.map(str::to_owned);
-
-    while current.kind == "alias" {
-        let actual = current
-            .attrs
-            .label("actual")
-            .ok()
-            .or_else(|| current.deps.first())?;
-        if let Some(sub) = actual.subtarget() {
-            if pinned.is_some() {
-                return None;
-            }
-            pinned = Some(sub.to_owned());
-        }
-        let next_base = actual.base();
-        if !visited.insert(next_base.clone()) {
-            return None;
-        }
-        current = graph.get(&next_base)?;
-    }
-
-    Some((current, pinned))
-}
-
-fn resolve_producer(graph: &TargetGraph, source: &Label) -> ProducerResolution {
-    let Some(decl) = graph.get(&source.base()) else {
-        return ProducerResolution::Unidentifiable;
-    };
-    let Some(concrete) = resolve_alias_target(graph, decl) else {
-        return ProducerResolution::Unidentifiable;
-    };
-    if concrete.kind == "filegroup" {
-        ProducerResolution::SourceOnly
-    } else if concrete.kind == "command_test" {
-        ProducerResolution::Unidentifiable
-    } else {
-        ProducerResolution::Generated {
-            label: concrete.label.base(),
-            kind: concrete.kind.clone(),
-        }
-    }
-}
+pub(crate) use anneal_query::local_sources;
 
 // Trace only explicit source declarations. Workspace rules can discover
 // additional files during analysis, so these are hints, not a full input set.
@@ -693,13 +683,7 @@ fn declared_sources(graph: &TargetGraph, source: &Label) -> Vec<String> {
         let Some(decl) = graph.get(&label) else {
             continue;
         };
-        let src = decl.attrs.get("src").and_then(AttrValue::as_str);
-        let srcs = decl
-            .attrs
-            .get("srcs")
-            .and_then(AttrValue::as_string_list)
-            .unwrap_or_default();
-        for file in src.into_iter().chain(srcs.iter().map(String::as_str)) {
+        for file in local_sources(decl) {
             if let Some(path) = normalize_dest(file) {
                 paths.insert(Path::new(label.package()).join(path).display().to_string());
             }
@@ -725,6 +709,9 @@ fn filtered_routes(
     include: impl Fn(&Label, Option<&str>, &str) -> bool,
 ) -> Vec<GeneratedRoute> {
     let mut routes = Vec::new();
+    if decl.attrs.label("src").is_ok() {
+        return routes; // The destination only exists inside an external tree.
+    }
     for attr in ["data", "deps"] {
         let Some(AttrValue::LabelKeyedStringDict(pairs)) = decl.attrs.get(attr) else {
             continue;
@@ -733,12 +720,13 @@ fn filtered_routes(
             let Some(destination) = normalize_dest(raw_dest) else {
                 continue;
             };
-            let (producer, producer_kind) = match resolve_producer(graph, source) {
-                ProducerResolution::SourceOnly => continue,
-                ProducerResolution::Generated { label, kind } => {
-                    (Some(label.to_string()), Some(kind))
-                }
-                ProducerResolution::Unidentifiable => (None, None),
+            let (producer, producer_kind) = match interpret::producer(graph, source) {
+                Producer::SourceOnly => continue,
+                Producer::Generated(concrete) => (
+                    Some(concrete.label.base().to_string()),
+                    Some(concrete.kind.clone()),
+                ),
+                Producer::Unidentifiable => (None, None),
             };
             let path = if decl.label.package().is_empty() {
                 destination.clone()
@@ -794,17 +782,14 @@ fn matching_generated_routes(
 }
 
 fn route_may_be_directory(graph: &TargetGraph, source: &Label) -> bool {
-    let Some(decl) = graph.get(&source.base()) else {
+    let Ok(resolved) = interpret::resolve(graph, source) else {
         return false;
     };
-    let Some((concrete, pinned_sub)) =
-        resolve_alias_with_subtarget(graph, decl, source.subtarget())
-    else {
-        return false;
-    };
+    let (concrete, pinned_sub) = (resolved.decl, resolved.subtarget());
     match concrete.kind.as_str() {
-        "http_archive" => true,
-        "genrule" => {
+        "http_archive" | "github_repository" | "git_repository" | "patch_tree" | "overlay_tree"
+        | "subtree" => true,
+        "genrule" | "python_workspace" => {
             let has_dirs = concrete
                 .attrs
                 .string_list_opt("out_dirs")
@@ -817,7 +802,7 @@ fn route_may_be_directory(graph: &TargetGraph, source: &Label) -> bool {
                 .is_some_and(|v| v.len() > 1);
             has_dirs || multi_outs
         }
-        "pnpm_workspace" => {
+        "pnpm_workspace" | "npm_workspace" => {
             let Ok(Some(scripts)) = concrete.attrs.dict_opt("scripts") else {
                 return false;
             };
@@ -838,14 +823,12 @@ fn route_may_be_directory(graph: &TargetGraph, source: &Label) -> bool {
                     .is_some_and(|v| v.len() > 1);
                 has_dirs || multi_outs
             };
-            match pinned_sub.as_deref() {
+            match pinned_sub {
                 Some(name) => scripts.get(name).is_some_and(script_is_dir),
                 None => scripts.values().any(script_is_dir),
             }
         }
-        "cargo_workspace" => !pinned_sub
-            .as_deref()
-            .is_some_and(|sub| sub.starts_with("bin:")),
+        "cargo_workspace" => !pinned_sub.is_some_and(|sub| sub.starts_with("bin:")),
         _ => false,
     }
 }
@@ -984,23 +967,13 @@ fn build_file_path(graph: &TargetGraph, pkg: &str) -> String {
     anneal_loader::build_file_rel_path(pkg, anneal_loader::BUILD_FILE_NAME)
 }
 
-fn shell_arg(value: &str) -> String {
-    if !value.is_empty()
-        && value.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(b, b'/' | b':' | b'.' | b'_' | b'-' | b'@' | b'~' | b'^')
-        })
-    {
-        value.to_owned()
-    } else {
-        format!("'{}'", value.replace('\'', "'\\''"))
-    }
-}
-
 fn print_describe(report: &DescribeReport) {
     if !report.native.is_empty() {
         crate::native::print(&report.native);
         println!("Use `anneal plan` for Git changes or `anneal tests-for PATH` for one file.");
+        if report.native.len() > 1 {
+            println!("Run `anneal init --dry-run` to preview all detected starter targets and adoption notes at once.");
+        }
         return;
     }
     if report.descriptions.is_empty() {
@@ -1120,6 +1093,9 @@ fn print_owners(report: &OwnersReport) {
                 println!("    {} [{}]", owner.target, owner.kind);
             }
         }
+    }
+    for reader in &report.enclosing_readers {
+        println!("  enclosing rule may read this path  {reader}");
     }
     if !report.generated_inputs.is_empty() {
         println!("  generated input routes:");

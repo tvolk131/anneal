@@ -1,0 +1,8 @@
+# Digest-pinned slice of tauri-apps/tauri at tag tauri-v2.13.1
+# (commit e8a798648533627cda58889c09ec970a47e56dc8):
+# examples/api/src-tauri/src/cmd.rs (Apache-2.0 OR MIT).
+http_file(
+    name = "tauri_api_cmd",
+    url = "https://raw.githubusercontent.com/tauri-apps/tauri/e8a798648533627cda58889c09ec970a47e56dc8/examples/api/src-tauri/src/cmd.rs",
+    sha256 = "f07a3f74c18507f25ea565b5566bd9a47582b6459da767e6dabbf20dc5ce8b6e",
+)

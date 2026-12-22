@@ -40,10 +40,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::error::SandboxError;
-use anneal_action::{Action, ExecutionMode};
+use anneal_action::{Action, ExecutionMode, LocalIpc};
 
 #[cfg(target_os = "linux")]
 use std::ffi::OsStr;
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod overlay;
+#[cfg(target_os = "linux")]
+pub(crate) use overlay::host::writable_tree_overlay;
 
 /// The enforcement grade this host's **sealed** backend delivers (DESIGN.md
 /// §2.8). A platform fact, not an action property: Linux bubblewrap is
@@ -138,21 +143,56 @@ const SANDBOX_GID: &str = "1000";
 /// Keep any temporary bind sources alive until the child has finished.
 pub(crate) struct PreparedCommand {
     pub cmd: Command,
-    pub _accounts: Option<tempfile::TempDir>,
+    /// Synthetic account files and disk-backed overlay uppers (Linux).
+    pub _accounts: Option<LaunchFiles>,
+    pub _service_sock_dir: Option<tempfile::TempDir>,
+}
+
+/// Host-side mount sources that must outlive the child. Dropped after the
+/// child has exited, which removes them.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) struct LaunchFiles {
+    _etc: tempfile::TempDir,
+    #[cfg(target_os = "linux")]
+    _uppers: Option<overlay::host::Uppers>,
 }
 
 pub(crate) fn build_command(
     action: &Action,
     spec: &SandboxSpec,
 ) -> Result<PreparedCommand, SandboxError> {
+    if action.local_ipc() != LocalIpc::None && spec.mode != ExecutionMode::Sealed {
+        return Err(SandboxError::IsolatedLoopbackUnavailable {
+            reason: format!(
+                "action requires isolated local IPC (`{:?}`), which is only permitted in \
+                 `sealed` execution mode (refusing to fall back to unisolated host networking)",
+                action.local_ipc()
+            ),
+        });
+    }
+
     #[cfg(target_os = "linux")]
-    let (mut cmd, accounts) = wrap(action, spec)?;
-    #[cfg(not(target_os = "linux"))]
-    let (mut cmd, accounts) = (wrap(action, spec)?, None);
+    let (mut cmd, accounts, service_sock_dir, service_sock_env) = wrap(action, spec)?;
+    #[cfg(target_os = "macos")]
+    let (mut cmd, accounts, service_sock_dir, service_sock_env) = {
+        let (cmd, service_sock_dir, service_sock_env) = wrap(action, spec)?;
+        (cmd, None, service_sock_dir, service_sock_env)
+    };
+    #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
+    let (mut cmd, accounts, service_sock_dir, service_sock_env) = {
+        if action.local_ipc() != LocalIpc::None {
+            return Err(SandboxError::IsolatedLoopbackUnavailable {
+                reason:
+                    "this platform has no sealed sandbox backend capable of isolating service IPC"
+                        .to_owned(),
+            });
+        }
+        (wrap(action, spec)?, None, None, None)
+    };
 
     match spec.mode {
         ExecutionMode::Sealed | ExecutionMode::Permeable => {
-            apply_canonical_env(&mut cmd, spec, env_paths(spec));
+            apply_canonical_env(&mut cmd, spec, env_paths(spec), service_sock_env.as_deref());
             apply_sandbox_process_hardening(&mut cmd)?;
         }
         // Native runs directly with the inherited host environment (§7.2).
@@ -162,6 +202,7 @@ pub(crate) fn build_command(
     Ok(PreparedCommand {
         cmd,
         _accounts: accounts,
+        _service_sock_dir: service_sock_dir,
     })
 }
 
@@ -242,14 +283,46 @@ fn process_hardening_error(error: io::Error) -> SandboxError {
 /// Choose the program to actually launch, wrapping in the OS isolation layer for
 /// sealed mode where available.
 #[cfg(target_os = "macos")]
-fn wrap(action: &Action, spec: &SandboxSpec) -> Result<Command, SandboxError> {
+fn wrap(
+    action: &Action,
+    spec: &SandboxSpec,
+) -> Result<(Command, Option<tempfile::TempDir>, Option<PathBuf>), SandboxError> {
     let argv = spec.command;
     let program = &argv[0];
     let args = &argv[1..];
 
+    let mut service_sock_dir = None;
+    let mut service_sock_env = None;
+
     let mut cmd = match spec.mode {
         ExecutionMode::Sealed => {
-            let profile = macos_profile(action, spec).map_err(process_hardening_error)?;
+            match action.local_ipc() {
+                LocalIpc::None => {}
+                LocalIpc::UnixSockets => {
+                    let dir = tempfile::Builder::new()
+                        .prefix("asvc-")
+                        .tempdir_in("/tmp")
+                        .map_err(|e| SandboxError::ServiceIpcSetupFailed {
+                            message: e.to_string(),
+                        })?;
+                    let canonical =
+                        std::fs::canonicalize(dir.path()).unwrap_or_else(|_| dir.path().to_owned());
+                    service_sock_env = Some(canonical);
+                    service_sock_dir = Some(dir);
+                }
+                LocalIpc::PrivateLoopback => {
+                    return Err(SandboxError::IsolatedLoopbackUnavailable {
+                        reason: "macOS Seatbelt does not provide a private network namespace; \
+                                 isolated TCP loopback requires Linux (`bwrap --unshare-net`). \
+                                 Use Unix domain socket transport (`network = \"unix\"`) for \
+                                 portable macOS+Linux isolated services, or run on Linux \
+                                 (e.g. `scripts/test-linux-sandbox-docker.sh`)."
+                            .to_owned(),
+                    });
+                }
+            }
+            let profile = macos_profile(action, spec, service_sock_dir.as_ref().map(|d| d.path()))
+                .map_err(process_hardening_error)?;
             let mut cmd = Command::new("/usr/bin/sandbox-exec");
             cmd.arg("-p").arg(profile).arg("--").arg(program).args(args);
             cmd
@@ -261,11 +334,15 @@ fn wrap(action: &Action, spec: &SandboxSpec) -> Result<Command, SandboxError> {
         }
     };
     cmd.current_dir(spec.cwd);
-    Ok(cmd)
+    Ok((cmd, service_sock_dir, service_sock_env))
 }
 
 #[cfg(target_os = "macos")]
-fn macos_profile(action: &Action, spec: &SandboxSpec) -> io::Result<String> {
+fn macos_profile(
+    action: &Action,
+    spec: &SandboxSpec,
+    service_sock_dir: Option<&Path>,
+) -> io::Result<String> {
     let mut read_paths = Vec::new();
     let mut write_paths = Vec::new();
 
@@ -299,6 +376,10 @@ fn macos_profile(action: &Action, spec: &SandboxSpec) -> io::Result<String> {
     push_path_and_canonical(&mut write_paths, spec.home);
     push_path_and_canonical(&mut read_paths, spec.tmp);
     push_path_and_canonical(&mut write_paths, spec.tmp);
+    if let Some(sock_dir) = service_sock_dir {
+        push_path_and_canonical(&mut read_paths, sock_dir);
+        push_path_and_canonical(&mut write_paths, sock_dir);
+    }
 
     for toolchain in action.toolchains().values() {
         for root in toolchain.read_only_roots() {
@@ -308,6 +389,9 @@ fn macos_profile(action: &Action, spec: &SandboxSpec) -> io::Result<String> {
 
     if let Some(rc) = spec.rustc_cache {
         push_path_and_canonical(&mut read_paths, &rc.wrapper_host_path);
+        for library in rc.runtime_closure.iter() {
+            push_path_and_canonical(&mut read_paths, library);
+        }
     }
 
     let mut profile = String::from(
@@ -356,6 +440,33 @@ fn macos_profile(action: &Action, spec: &SandboxSpec) -> io::Result<String> {
        (literal "/private/var/run/resolv.conf"))
 "#,
         );
+    }
+
+    if action.local_ipc() == LocalIpc::UnixSockets {
+        // Scope Unix domain sockets strictly to this action's private socket
+        // directory and private TMPDIR. All IP/TCP/UDP and all Unix sockets
+        // outside these private subtrees remain denied.
+        let mut unix_subpaths = Vec::new();
+        push_path_and_canonical(&mut unix_subpaths, spec.tmp);
+        if let Some(sock_dir) = service_sock_dir {
+            push_path_and_canonical(&mut unix_subpaths, sock_dir);
+        }
+        for (op, end) in [
+            ("network-bind", "local"),
+            ("network-inbound", "local"),
+            ("network-outbound", "remote"),
+        ] {
+            profile.push_str("(allow ");
+            profile.push_str(op);
+            for p in &unix_subpaths {
+                profile.push_str("\n       (");
+                profile.push_str(end);
+                profile.push_str(" unix-socket (subpath ");
+                profile.push_str(&sbpl_string(p));
+                profile.push_str("))");
+            }
+            profile.push_str(")\n");
+        }
     }
 
     if let Some(socket) = spec.rustc_cache.and_then(|mount| mount.socket.as_ref()) {
@@ -461,40 +572,102 @@ fn sbpl_string(path: &Path) -> String {
     out
 }
 
+/// Plan the read-only input binds (see `sandbox/overlay.rs` for the
+/// contract). Writable inputs, outputs and state paths stay writable; tree
+/// mounts are placed afterwards.
 #[cfg(target_os = "linux")]
-fn wrap(
+fn plan_binds(
     action: &Action,
     spec: &SandboxSpec,
-) -> Result<(Command, Option<tempfile::TempDir>), SandboxError> {
+    other_args: usize,
+) -> Result<overlay::Plan, SandboxError> {
+    let request = overlay::Request {
+        read_only: action
+            .inputs()
+            .values()
+            .filter(|i| !i.writable && !crate::staging::mount_tree(action, i))
+            .map(|i| i.path.as_path())
+            .collect(),
+        writes: action
+            .outputs()
+            .values()
+            .chain(action.states().iter().flat_map(|s| &s.paths))
+            .chain(
+                action
+                    .inputs()
+                    .values()
+                    .filter(|i| i.writable)
+                    .map(|i| &i.path),
+            )
+            .map(PathBuf::as_path)
+            .collect(),
+        mounts: spec
+            .tree_mounts
+            .keys()
+            .chain(
+                action
+                    .inputs()
+                    .values()
+                    .filter(|i| crate::staging::mount_tree(action, i))
+                    .map(|i| &i.path),
+            )
+            .map(PathBuf::as_path)
+            .collect(),
+        other_args,
+        group: action
+            .env()
+            .get(overlay::GROUP_INPUTS_ENV)
+            .map(String::as_str)
+            == Some("1"),
+    };
+    // Directories under an immutable view must already exist as real
+    // directories. Never follow a symlink into the host for a writable bind.
+    overlay::plan(&request, &mut |rel| {
+        overlay::host::create_real_dir(spec.cwd, rel).is_ok()
+    })
+    .map_err(|o| SandboxError::TooManyReadOnlyMounts {
+        directory: o.directory,
+        inputs: o.inputs,
+        limit: overlay::BWRAP_MAX_ARGS,
+    })
+}
+
+#[cfg(target_os = "linux")]
+type LinuxCommand = (
+    Command,
+    Option<LaunchFiles>,
+    Option<tempfile::TempDir>,
+    Option<PathBuf>,
+);
+
+#[cfg(target_os = "linux")]
+fn wrap(action: &Action, spec: &SandboxSpec) -> Result<LinuxCommand, SandboxError> {
     let argv = spec.command;
     let program = &argv[0];
     let args = &argv[1..];
 
     let mut accounts = None;
+    let mut uppers: Option<overlay::host::Uppers> = None;
+    let mut service_sock_env = None;
     let cmd = match spec.mode {
         ExecutionMode::Sealed => {
             let bwrap = bwrap_program()?;
             ensure_bwrap_works(&bwrap, action.allows_network())?;
-            let synthetic_etc = accounts.insert(prepare_synthetic_etc()?).path();
-            let mut cmd = Command::new(bwrap);
-            cmd.arg("--die-with-parent")
-                .arg("--unshare-pid")
-                .arg("--unshare-ipc")
-                .arg("--unshare-uts")
-                .arg("--unshare-cgroup-try")
-                .arg("--unshare-user")
-                .arg("--uid")
-                .arg(SANDBOX_UID)
-                .arg("--gid")
-                .arg(SANDBOX_GID)
-                .arg("--new-session")
-                .arg("--cap-drop")
-                .arg("ALL")
-                .arg("--hostname")
-                .arg("anneal");
-            if !action.allows_network() {
-                cmd.arg("--unshare-net");
+            let include_hosts = action.local_ipc() == LocalIpc::PrivateLoopback;
+            let synthetic_etc = accounts
+                .insert(prepare_synthetic_etc(include_hosts)?)
+                .path();
+            if action.local_ipc() != LocalIpc::None {
+                let host_sock_dir = spec.tmp.join("asvc");
+                std::fs::create_dir_all(&host_sock_dir).map_err(|e| {
+                    SandboxError::ServiceIpcSetupFailed {
+                        message: e.to_string(),
+                    }
+                })?;
+                service_sock_env = Some(PathBuf::from(GUEST_TMP).join("asvc"));
             }
+            let mut cmd = Command::new(bwrap);
+            bwrap_isolation_args(&mut cmd, "anneal", action.allows_network());
 
             cmd.arg("--dir")
                 .arg(GUEST_ROOT)
@@ -522,25 +695,88 @@ fn wrap(
                 .arg("--ro-bind")
                 .arg(synthetic_etc.join("group"))
                 .arg("/etc/group");
-
-            let cwd = guest_cwd(spec);
-            for input in action
-                .inputs()
-                .values()
-                .filter(|i| !i.writable && !crate::staging::mount_tree(action, i))
-            {
+            if include_hosts {
                 cmd.arg("--ro-bind")
-                    .arg(spec.cwd.join(&input.path))
-                    .arg(cwd.join(&input.path));
-            }
-            for (path, source) in spec.tree_mounts {
-                cmd.arg("--ro-bind").arg(source).arg(cwd.join(path));
+                    .arg(synthetic_etc.join("hosts"))
+                    .arg("/etc/hosts");
             }
 
-            for toolchain in action.toolchains().values() {
-                for root in toolchain.read_only_roots() {
-                    add_parent_dirs(&mut cmd, root);
-                    cmd.arg("--ro-bind").arg(root).arg(root);
+            // Toolchains often share closure paths (glibc, zlib, ...). Bind
+            // each distinct root once and skip roots inside another declared
+            // root: the guest sees the same host files at the same paths,
+            // with fewer mounts and arguments. Every later bind rescans the
+            // mount table, so this also cheapens per-input binds.
+            let mut parents = std::collections::BTreeSet::new();
+            for root in distinct_roots(
+                action
+                    .toolchains()
+                    .values()
+                    .flat_map(|t| t.read_only_roots()),
+            ) {
+                for dir in parent_dirs(root) {
+                    if parents.insert(dir.clone()) {
+                        cmd.arg("--dir").arg(dir);
+                    }
+                }
+                cmd.arg("--ro-bind").arg(root).arg(root);
+            }
+
+            // Wheel executables such as Ruff request the system ELF loader by
+            // absolute path. Only alias a loader in the Python Nix closure.
+            // Its declared path is also part of the action environment and key.
+            if let (Some(python), Some(loader)) = (
+                action.toolchains().get("python"),
+                action.env().get("ANNEAL_PYTHON_ELF_INTERPRETER"),
+            ) {
+                let loader = Path::new(loader);
+                let guest = match std::env::consts::ARCH {
+                    "aarch64" => Some("/lib/ld-linux-aarch64.so.1"),
+                    "x86_64" => Some("/lib64/ld-linux-x86-64.so.2"),
+                    _ => None,
+                };
+                if let Some(guest) = guest.map(Path::new) {
+                    if !python.is_host_probed()
+                        && loader.starts_with("/nix/store")
+                        && loader.file_name() == guest.file_name()
+                        && !loader
+                            .components()
+                            .any(|c| c == std::path::Component::ParentDir)
+                        && python
+                            .read_only_roots()
+                            .iter()
+                            .any(|r| loader.starts_with(r))
+                        && loader.is_file()
+                    {
+                        cmd.arg("--dir")
+                            .arg(guest.parent().unwrap())
+                            .arg("--symlink")
+                            .arg(loader)
+                            .arg(guest);
+                    }
+                }
+            }
+
+            // Node uses /bin/sh for child_process.exec, and checked-in CLIs
+            // commonly use #!/usr/bin/env node. Expose only the tools in
+            // the declared Nix runtime, never the host directories.
+            // PostgreSQL initdb also uses /bin/sh through popen to check
+            // the adjacent postgres executable. It needs no env alias.
+            if let Some(runtime) = action.nix_shell_runtime() {
+                for (tool, dir) in [("env", "/usr/bin"), ("sh", "/bin")] {
+                    if tool == "env" && action.node_shebang_runtime().is_none() {
+                        continue;
+                    }
+                    if let Some(path) = runtime
+                        .bin_dirs()
+                        .iter()
+                        .filter(|bin| runtime.read_only_roots().iter().any(|r| bin.starts_with(r)))
+                        .map(|bin| bin.join(tool))
+                        .find(|path| path.is_file())
+                    {
+                        cmd.args(["--dir", dir, "--symlink"])
+                            .arg(path)
+                            .arg(Path::new(dir).join(tool));
+                    }
                 }
             }
 
@@ -575,6 +811,19 @@ fn wrap(
                         .flat_map(|t| t.read_only_roots())
                         .any(|r| r == p)
                 };
+                // Nix-built wrappers can accompany independently pinned Cargo.
+                // Expose only the files needed by the wrapper's loader.
+                for library in rc.runtime_closure.iter() {
+                    if !action
+                        .toolchains()
+                        .values()
+                        .flat_map(|t| t.read_only_roots())
+                        .any(|root| library.starts_with(root))
+                    {
+                        add_parent_dirs(&mut cmd, library);
+                        cmd.arg("--ro-bind").arg(library).arg(library);
+                    }
+                }
                 for sys in [
                     "/lib",
                     "/lib64",
@@ -587,6 +836,60 @@ fn wrap(
                         add_parent_dirs(&mut cmd, p);
                         cmd.arg("--ro-bind").arg(p).arg(p);
                     }
+                }
+            }
+
+            let cwd = guest_cwd(spec);
+            let join = |base: &Path, rel: &Path| {
+                if rel.as_os_str().is_empty() {
+                    base.to_path_buf()
+                } else {
+                    base.join(rel)
+                }
+            };
+            // Include every toolchain bind, the nine trailing bwrap arguments
+            // and each tree mount: a read-only bind takes three arguments,
+            // `--overlay-src SRC --overlay UPPER WORK DEST` six.
+            let tree_args: usize = spec
+                .tree_mounts
+                .keys()
+                .map(|path| match overlay::host::writable_input(action, path) {
+                    Some(_) => 6,
+                    None => 3,
+                })
+                .sum();
+            let other_args = cmd.get_args().len() + 9 + argv.len() + tree_args;
+            for bind in plan_binds(action, spec, other_args)?.binds {
+                cmd.arg(match bind.access {
+                    overlay::Access::ReadOnly => "--ro-bind",
+                    overlay::Access::Writable => "--bind",
+                })
+                .arg(join(spec.cwd, &bind.path))
+                .arg(join(&cwd, &bind.path));
+            }
+            for (path, source) in spec.tree_mounts {
+                if overlay::host::writable_input(action, path).is_some() {
+                    // Experimental (`overlay::host::writable_tree_overlay`):
+                    // writes land in a per-launch disk upper beside the
+                    // sandbox root, never in `source` and never in RAM.
+                    // Without overlay support the launch fails; a writable
+                    // input is never silently mounted read-only, nor a store
+                    // path writable.
+                    let uppers = match &mut uppers {
+                        Some(uppers) => uppers,
+                        None => uppers.insert(overlay_uppers(spec.root)?),
+                    };
+                    let (upper, work) = uppers
+                        .add(source)
+                        .map_err(|e| overlay_unavailable(spec.root, &e.to_string()))?;
+                    cmd.arg("--overlay-src")
+                        .arg(source)
+                        .arg("--overlay")
+                        .arg(upper)
+                        .arg(work)
+                        .arg(cwd.join(path));
+                } else {
+                    cmd.arg("--ro-bind").arg(source).arg(cwd.join(path));
                 }
             }
 
@@ -609,7 +912,44 @@ fn wrap(
             cmd
         }
     };
-    Ok((cmd, accounts))
+    let files = accounts.map(|etc| LaunchFiles {
+        _etc: etc,
+        _uppers: uppers,
+    });
+    Ok((cmd, files, None, service_sock_env))
+}
+
+/// Disk-backed overlay uppers for a sandbox at `root`: a hidden sibling of
+/// the root, so the guest never sees it and store recovery sweeps it after a
+/// crash. Staging only routes a tree here after a successful probe; this
+/// rechecks the actual directory and fails the launch rather than fall back
+/// to an unbounded RAM upper.
+#[cfg(target_os = "linux")]
+fn overlay_uppers(root: &Path) -> Result<overlay::host::Uppers, SandboxError> {
+    let parent = root
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| overlay_unavailable(root, "the sandbox root has no parent directory"))?;
+    if !overlay::host::overlay_supported(parent) {
+        return Err(overlay_unavailable(
+            root,
+            "its parent directory cannot hold an overlayfs upper",
+        ));
+    }
+    overlay::host::Uppers::create_in(parent).map_err(|e| overlay_unavailable(root, &e.to_string()))
+}
+
+#[cfg(target_os = "linux")]
+fn overlay_unavailable(root: &Path, reason: &str) -> SandboxError {
+    SandboxError::BubblewrapProbeFailed {
+        program: bwrap_program().unwrap_or_else(|_| PathBuf::from("bwrap")),
+        status: None,
+        stderr: format!(
+            "writable tree overlay ({}=1) for sandbox `{}`: {reason}",
+            overlay::WRITABLE_OVERLAY_ENV,
+            root.display()
+        ),
+    }
 }
 
 #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
@@ -620,7 +960,7 @@ fn wrap(_action: &Action, spec: &SandboxSpec) -> Result<Command, SandboxError> {
 }
 
 #[cfg(target_os = "linux")]
-fn prepare_synthetic_etc() -> Result<tempfile::TempDir, SandboxError> {
+fn prepare_synthetic_etc(include_hosts: bool) -> Result<tempfile::TempDir, SandboxError> {
     // Never put read-only backing files inside the persistent work tree.
     // An unprivileged host cannot rewrite or clean up a 0555 directory.
     let etc = tempfile::tempdir().map_err(synthetic_etc_error)?;
@@ -634,6 +974,12 @@ fn prepare_synthetic_etc() -> Result<tempfile::TempDir, SandboxError> {
     std::fs::write(&group, format!("anneal:x:{SANDBOX_GID}:\n")).map_err(synthetic_etc_error)?;
     set_permissions(&passwd, 0o444)?;
     set_permissions(&group, 0o444)?;
+    if include_hosts {
+        let hosts = etc.path().join("hosts");
+        std::fs::write(&hosts, "127.0.0.1 localhost\n::1 localhost\n")
+            .map_err(synthetic_etc_error)?;
+        set_permissions(&hosts, 0o444)?;
+    }
     Ok(etc)
 }
 
@@ -735,9 +1081,11 @@ pub(crate) fn test_artifact_view(root: &Path) -> Option<tempfile::TempDir> {
     }
 }
 
+/// The namespace, identity and capability isolation shared by sandboxed runs
+/// and the `bwrap` capability probe, so the probe exercises exactly the
+/// isolation a real run requests.
 #[cfg(target_os = "linux")]
-fn probe_bwrap(program: &Path, network_allowed: bool) -> Result<(), SandboxError> {
-    let mut cmd = Command::new(program);
+fn bwrap_isolation_args(cmd: &mut Command, hostname: &str, network_allowed: bool) {
     cmd.arg("--die-with-parent")
         .arg("--unshare-pid")
         .arg("--unshare-ipc")
@@ -752,10 +1100,16 @@ fn probe_bwrap(program: &Path, network_allowed: bool) -> Result<(), SandboxError
         .arg("--cap-drop")
         .arg("ALL")
         .arg("--hostname")
-        .arg("anneal-probe");
+        .arg(hostname);
     if !network_allowed {
         cmd.arg("--unshare-net");
     }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_bwrap(program: &Path, network_allowed: bool) -> Result<(), SandboxError> {
+    let mut cmd = Command::new(program);
+    bwrap_isolation_args(&mut cmd, "anneal-probe", network_allowed);
     cmd.arg("--ro-bind")
         .arg("/")
         .arg("/")
@@ -780,8 +1134,31 @@ fn probe_bwrap(program: &Path, network_allowed: bool) -> Result<(), SandboxError
     })
 }
 
+/// Distinct toolchain roots without any root nested in another. Sorted
+/// component-wise, an ancestor directly precedes all of its descendants.
+#[cfg(target_os = "linux")]
+fn distinct_roots<'a>(roots: impl Iterator<Item = &'a PathBuf>) -> Vec<&'a Path> {
+    let sorted: std::collections::BTreeSet<&Path> = roots.map(PathBuf::as_path).collect();
+    let mut kept: Vec<&Path> = Vec::with_capacity(sorted.len());
+    for root in sorted {
+        if !kept.last().is_some_and(|outer| root.starts_with(outer)) {
+            kept.push(root);
+        }
+    }
+    kept
+}
+
 #[cfg(target_os = "linux")]
 fn add_parent_dirs(cmd: &mut Command, path: &Path) {
+    for dir in parent_dirs(path) {
+        cmd.arg("--dir").arg(dir);
+    }
+}
+
+/// Ancestors of `path` that bubblewrap must create before binding it.
+#[cfg(target_os = "linux")]
+fn parent_dirs(path: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
     let mut cur = PathBuf::from("/");
     for component in path.components().skip(1) {
         cur.push(component.as_os_str());
@@ -794,8 +1171,9 @@ fn add_parent_dirs(cmd: &mut Command, path: &Path) {
         ) {
             continue;
         }
-        cmd.arg("--dir").arg(&cur);
+        dirs.push(cur.clone());
     }
+    dirs
 }
 
 fn env_paths(spec: &SandboxSpec) -> EnvPaths {
@@ -830,7 +1208,12 @@ fn guest_cwd(spec: &SandboxSpec) -> PathBuf {
 
 /// Clear the environment and set canonical, deterministic values (§7.4), then layer
 /// the action's declared `env` on top.
-fn apply_canonical_env(cmd: &mut Command, spec: &SandboxSpec, paths: EnvPaths) {
+fn apply_canonical_env(
+    cmd: &mut Command,
+    spec: &SandboxSpec,
+    paths: EnvPaths,
+    service_sock_dir: Option<&Path>,
+) {
     cmd.env_clear();
     cmd.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
     cmd.env("LANG", "C.UTF-8");
@@ -847,6 +1230,9 @@ fn apply_canonical_env(cmd: &mut Command, spec: &SandboxSpec, paths: EnvPaths) {
     for (key, value) in spec.env {
         cmd.env(key, value);
     }
+    if let Some(sock_dir) = service_sock_dir {
+        cmd.env("ANNEAL_SERVICE_SOCK_DIR", sock_dir);
+    }
 
     if let Some(rc) = spec.rustc_cache {
         cmd.env("RUSTC_WRAPPER", &rc.wrapper_guest_path);
@@ -862,6 +1248,7 @@ fn apply_canonical_env(cmd: &mut Command, spec: &SandboxSpec, paths: EnvPaths) {
         }
         cmd.env("ANNEAL_RUSTC_SANDBOX_ROOT", &rc.sandbox_root_guest);
         cmd.env("ANNEAL_RUSTC_IDENTITY", &rc.rustc_identity);
+        cmd.env("ANNEAL_COMPILER_CONTEXT", &rc.compiler_context);
         cmd.env("ANNEAL_MACRO_CONTEXT", &rc.macro_context);
         if let Some(context) = &rc.vendor_macro_context {
             cmd.env("ANNEAL_VENDOR_MACRO_CONTEXT", context);
@@ -912,7 +1299,13 @@ mod tests {
                 rustc_cache: None,
                 artifact_mount: Some(mount),
             };
-            let output = crate::process::run_command(&action, &spec).unwrap();
+            let output = crate::process::run_command(
+                &action,
+                &spec,
+                #[cfg(target_os = "macos")]
+                None,
+            )
+            .unwrap();
             assert_eq!(output.exit_code, 0, "{:?}", output.failure_output);
             assert_eq!(std::fs::read_to_string(&library).unwrap(), "original\n");
         };
@@ -936,6 +1329,279 @@ mod tests {
             "#,
             );
         }
+    }
+
+    /// A scratch directory whose filesystem can hold a disk overlay upper:
+    /// the system temp directory, else beside the test binary (a Docker
+    /// container's root filesystem is itself overlayfs).
+    fn overlay_scratch() -> Option<tempfile::TempDir> {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf));
+        [Some(std::env::temp_dir()), exe_dir]
+            .into_iter()
+            .flatten()
+            .find_map(|dir| {
+                let tmp = tempfile::tempdir_in(dir).ok()?;
+                overlay::host::overlay_supported(tmp.path()).then_some(tmp)
+            })
+    }
+
+    fn sibling_uppers(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with(".anneal-overlay-"))
+            })
+            .collect()
+    }
+
+    /// Experimental writable-tree overlay (`overlay::host::writable_tree_overlay`):
+    /// writes, creates, deletes and file renames work and vanish; the lower is
+    /// never written. The upper is a host directory beside the sandbox root,
+    /// not RAM, and is removed after each launch even when the guest made
+    /// directories unreadable. Pins the two known gaps: renaming a lower
+    /// directory fails with `EXDEV`, and copy-up keeps a read-only lower
+    /// file's mode.
+    #[test]
+    fn writable_tree_overlay_is_private_disposable_and_pins_its_gaps() {
+        let Some(tmp) = overlay_scratch().filter(|_| Path::new("/usr/bin/sh").is_file()) else {
+            assert!(std::env::var_os("ANNEAL_REQUIRE_TEST_OVERLAY").is_none());
+            return;
+        };
+        let lower = tmp.path().join("lower");
+        std::fs::create_dir_all(lower.join("dir")).unwrap();
+        std::fs::write(lower.join("a.txt"), "lower\n").unwrap();
+        std::fs::write(lower.join("dir/b.txt"), "b\n").unwrap();
+        std::fs::write(lower.join("ro.txt"), "ro\n").unwrap();
+        std::fs::set_permissions(lower.join("ro.txt"), std::fs::Permissions::from_mode(0o444))
+            .unwrap();
+        std::fs::set_permissions(&lower, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let snapshot = |root: &Path| {
+            let mut entries = Vec::new();
+            for entry in walk(root) {
+                let meta = std::fs::symlink_metadata(&entry).unwrap();
+                let body = if meta.is_file() {
+                    std::fs::read(&entry).unwrap()
+                } else {
+                    Vec::new()
+                };
+                entries.push((entry, meta.permissions().mode(), body));
+            }
+            entries
+        };
+        let before = snapshot(&lower);
+        let perl = ["/usr/bin/perl", "/bin/perl"]
+            .into_iter()
+            .find(|p| Path::new(p).is_file());
+        let rename_dir = match perl {
+            // `mv` copies on EXDEV; rename(2) itself must fail.
+            Some(perl) => format!(
+                "if {perl} -e 'rename(\"tree/dir\", \"tree/dir2\") or exit 1'; then exit 3; fi"
+            ),
+            None => String::new(),
+        };
+        let script = format!(
+            r#"
+            read -r v < tree/a.txt; test "$v" = lower
+            echo changed > tree/a.txt; read -r v < tree/a.txt; test "$v" = changed
+            echo new > tree/new.txt
+            mv tree/a.txt tree/moved.txt; test ! -e tree/a.txt
+            rm tree/dir/b.txt
+            mkdir tree/fresh; mv tree/fresh tree/fresh2
+            if (echo x > tree/ro.txt) 2>/dev/null; then exit 4; fi
+            {rename_dir}
+            # The merged root looks like the lower root.
+            test "$(stat -c %a tree)" = 750
+            # Writes go to a host directory (disk), not bubblewrap's tmpfs.
+            line=$(grep " $PWD/tree " /proc/self/mountinfo)
+            case "$line" in *" - overlay "*upperdir=/oldroot/*) ;; *) echo "$line"; exit 5;; esac
+            dd if=/dev/zero of=tree/big bs=1048576 count=8 2>/dev/null
+            # Cleanup must survive directories the guest locked.
+            mkdir -p tree/locked/deep; echo x > tree/locked/deep/f
+            chmod 000 tree/locked/deep tree/locked
+            "#
+        );
+        let roots = ["/usr", "/lib", "/lib64"]
+            .map(PathBuf::from)
+            .into_iter()
+            .filter(|p| p.exists())
+            .collect();
+        let runtime =
+            anneal_action::Toolchain::new("sh", "system", vec!["/usr/bin".into()], roots).unwrap();
+        let action = Action::builder("overlay", ["/usr/bin/sh", "-ec", script.as_str()])
+            .toolchain(runtime.clone())
+            .env(overlay::WRITABLE_OVERLAY_ENV, "1")
+            .writable_dependency_tree_input("tree", "tree", "producer", "out")
+            .build();
+        let input = action.inputs().values().next().unwrap();
+        assert!(overlay::host::writable_tree_overlay(
+            &action,
+            input,
+            tmp.path()
+        ));
+        let unkeyed = Action::builder("overlay", ["/usr/bin/sh"])
+            .toolchain(runtime)
+            .writable_dependency_tree_input("tree", "tree", "producer", "out")
+            .build();
+        let input = unkeyed.inputs().values().next().unwrap();
+        assert!(!overlay::host::writable_tree_overlay(
+            &unkeyed,
+            input,
+            tmp.path()
+        ));
+
+        for _ in 0..2 {
+            let work = tempfile::tempdir_in(tmp.path()).unwrap();
+            let mounts = BTreeMap::from([(PathBuf::from("tree"), lower.clone())]);
+            let spec = SandboxSpec {
+                command: action.command(),
+                mode: ExecutionMode::Sealed,
+                root: work.path(),
+                cwd: work.path(),
+                home: work.path(),
+                tmp: work.path(),
+                env: action.env(),
+                tree_mounts: &mounts,
+                rustc_cache: None,
+                artifact_mount: None,
+            };
+            let output = crate::process::run_command(&action, &spec).unwrap();
+            assert_eq!(output.exit_code, 0, "{:?}", output.failure_output);
+            assert_eq!(snapshot(&lower), before);
+            assert_eq!(sibling_uppers(tmp.path()), Vec::<PathBuf>::new());
+            assert!(!work.path().join("tree").join("big").exists());
+        }
+    }
+
+    /// The sandbox never falls back to an unbounded RAM upper: a sandbox
+    /// whose parent cannot hold an overlay upper fails before launch.
+    #[test]
+    fn writable_tree_overlay_without_a_disk_upper_fails_before_launch() {
+        let message = match overlay_uppers(Path::new("/proc/anneal/root")) {
+            Ok(_) => panic!("procfs cannot hold an overlay upper"),
+            Err(error) => error.to_string(),
+        };
+        assert!(message.contains(overlay::WRITABLE_OVERLAY_ENV), "{message}");
+    }
+
+    #[test]
+    fn toolchain_roots_are_bound_once_and_never_inside_another_root() {
+        let roots: Vec<PathBuf> = [
+            "/nix/store/b-zlib",
+            "/nix/store/a-glibc",
+            "/usr/lib",
+            "/nix/store/a-glibc",
+            "/usr",
+            "/usr-local",
+            "/usr/lib/x",
+        ]
+        .map(PathBuf::from)
+        .into();
+        assert_eq!(
+            distinct_roots(roots.iter()),
+            [
+                "/nix/store/a-glibc",
+                "/nix/store/b-zlib",
+                "/usr",
+                "/usr-local"
+            ]
+            .map(Path::new)
+        );
+    }
+
+    /// Two toolchains that share closure roots get one mount per distinct
+    /// root, and a root inside another root is not mounted separately.
+    #[test]
+    fn shared_toolchain_roots_mount_once_with_the_same_view() {
+        if !Path::new("/usr/bin/sh").is_file() || bwrap_program().is_err() {
+            return;
+        }
+        let existing = |paths: &[&str]| -> Vec<PathBuf> {
+            paths
+                .iter()
+                .map(PathBuf::from)
+                .filter(|p| p.exists())
+                .collect()
+        };
+        let a = anneal_action::Toolchain::new(
+            "a",
+            "system-a",
+            vec!["/usr/bin".into()],
+            existing(&["/usr", "/lib", "/lib64"]),
+        )
+        .unwrap();
+        let b = anneal_action::Toolchain::new(
+            "b",
+            "system-b",
+            vec!["/usr/bin".into()],
+            existing(&["/usr", "/usr/bin", "/lib"]),
+        )
+        .unwrap();
+        let script = r#"
+            test "$(grep -c ' /usr ' /proc/self/mountinfo)" = 1
+            test "$(grep -c ' /lib ' /proc/self/mountinfo)" = 1
+            test "$(grep -c ' /usr/bin ' /proc/self/mountinfo)" = 0
+            test -x /usr/bin/sh
+            if (: > /usr/bin/anneal-probe) 2>/dev/null; then exit 3; fi
+        "#;
+        let action = Action::builder("roots", ["/usr/bin/sh", "-ec", script])
+            .toolchain(a)
+            .toolchain(b)
+            .build();
+        let work = tempfile::tempdir().unwrap();
+        let spec = SandboxSpec {
+            command: action.command(),
+            mode: ExecutionMode::Sealed,
+            root: work.path(),
+            cwd: work.path(),
+            home: work.path(),
+            tmp: work.path(),
+            env: action.env(),
+            tree_mounts: &BTreeMap::new(),
+            rustc_cache: None,
+            artifact_mount: None,
+        };
+        let output = crate::process::run_command(&action, &spec).unwrap();
+        assert_eq!(output.exit_code, 0, "{:?}", output.failure_output);
+    }
+
+    #[test]
+    fn overlay_uppers_are_removed_even_when_unreadable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lower = tmp.path().join("lower");
+        std::fs::create_dir(&lower).unwrap();
+        let mut uppers = overlay::host::Uppers::create_in(tmp.path()).unwrap();
+        let (upper, work) = uppers.add(&lower).unwrap();
+        let locked = upper.join("a/b");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("f"), "x").unwrap();
+        std::fs::create_dir(work.join("work")).unwrap();
+        for dir in [locked.as_path(), &upper.join("a"), &work.join("work")] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let dir = uppers.path().to_path_buf();
+        drop(uppers);
+        assert!(!dir.exists());
+    }
+
+    fn walk(root: &Path) -> Vec<PathBuf> {
+        let mut out = vec![root.to_path_buf()];
+        let mut i = 0;
+        while i < out.len() {
+            if out[i].is_dir() && !out[i].is_symlink() {
+                let mut children: Vec<_> = std::fs::read_dir(&out[i])
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .collect();
+                children.sort();
+                out.extend(children);
+            }
+            i += 1;
+        }
+        out
     }
 
     #[test]

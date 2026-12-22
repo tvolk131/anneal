@@ -1,0 +1,6 @@
+# One locked installation (openapi-typescript, typescript) shared by every
+# Node step through `//tools:npm[env]`. `check` prints the pinned versions.
+npm_workspace(
+    name = "npm",
+    scripts = {"check": {"kind": "build", "deterministic": True}},
+)

@@ -1,0 +1,68 @@
+load("//tools/anneal:macros.bzl", "generated_version_file", "python_syntax_test", "ts_package_targets")
+
+LAB_PY_SRCS = [
+    "jupyterlab_widgets/__init__.py",
+]
+
+generated_version_file(
+    name = "generated_version",
+    pkg = "python/jupyterlab_widgets",
+    kind = "jupyterlab_widgets_py",
+    out = "_version.py",
+)
+
+ts_package_targets(
+    name = "jupyterlab_widgets",
+    pkg = "python/jupyterlab_widgets",
+    npm_key = "jupyterlab_manager",
+    srcs = [
+        "src/index.ts",
+        "src/manager.ts",
+        "src/output.ts",
+        "src/plugin.ts",
+        "src/renderer.ts",
+        "src/semvercache.ts",
+    ],
+    generated_deps = {
+        "//python/jupyterlab_widgets:generated_version": "jupyterlab_widgets/_version.py",
+    },
+    extra_srcs = LAB_PY_SRCS + [
+        "install.json",
+        "pyproject.toml",
+        "schema/plugin.json",
+    ],
+    deps = [
+        "//packages/base:meta",
+        "//packages/base-manager:meta",
+        "//packages/controls:meta",
+        "//packages/output:meta",
+    ],
+)
+
+python_syntax_test(
+    name = "syntax_test",
+    srcs = LAB_PY_SRCS,
+    generated_deps = {
+        "//python/jupyterlab_widgets:generated_version": "jupyterlab_widgets/_version.py",
+    },
+)
+
+command_test(
+    name = "extension_schema_test",
+    srcs = [
+        "install.json",
+        "pyproject.toml",
+        "schema/plugin.json",
+    ],
+    toolchains = ["python"],
+    cmd = """python3 -c '
+import json, tomllib
+tomllib.load(open("pyproject.toml", "rb"))
+install = json.load(open("install.json", encoding="utf-8"))
+assert install["packageName"] == "jupyterlab_widgets"
+schema = json.load(open("schema/plugin.json", encoding="utf-8"))
+assert "properties" in schema
+print("OK: jupyterlab_widgets extension schema & metadata verified")
+'""",
+    deterministic = True,
+)

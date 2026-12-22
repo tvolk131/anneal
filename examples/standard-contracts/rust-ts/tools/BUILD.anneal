@@ -1,0 +1,5 @@
+# Locked TypeScript shared by both consumers through `//tools:npm[env]`.
+npm_workspace(
+    name = "npm",
+    scripts = {"check": {"kind": "build", "deterministic": True}},
+)

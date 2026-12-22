@@ -46,6 +46,7 @@ pub(super) struct CrateInfo {
     /// Workspace-relative source path of the library target (forward-slash
     /// normalized), e.g. `crates/foo/src/lib.rs`.
     pub(super) lib_src_rel: Option<String>,
+    pub(super) is_proc_macro: bool,
     pub(super) has_lib_unit_tests: bool,
     pub(super) has_lib_doctests: bool,
     pub(super) bins: Vec<BinTarget>,
@@ -227,6 +228,7 @@ fn parse_cargo_metadata(stdout: &[u8], target_triple: &str) -> Result<Vec<CrateI
         let mut extra_libs = BTreeSet::new();
         let mut lib_target_name = None;
         let mut lib_src_rel = None;
+        let mut proc_macro_lib = false;
         let mut has_lib_unit_tests = false;
         let mut has_lib_doctests = false;
         let mut bins = Vec::new();
@@ -257,6 +259,7 @@ fn parse_cargo_metadata(stdout: &[u8], target_triple: &str) -> Result<Vec<CrateI
                     &metadata.workspace_root,
                     &target.src_path,
                 ));
+                proc_macro_lib = is_proc_macro;
                 has_lib_unit_tests = target.test;
                 has_lib_doctests = target.doctest && !is_proc_macro && is_rlib;
             }
@@ -284,6 +287,7 @@ fn parse_cargo_metadata(stdout: &[u8], target_triple: &str) -> Result<Vec<CrateI
             extra_lib_files: extra_libs.into_iter().collect(),
             lib_target_name,
             lib_src_rel,
+            is_proc_macro: proc_macro_lib,
             has_lib_unit_tests,
             has_lib_doctests,
             bins,
@@ -375,6 +379,7 @@ fn workspace_crates_from_manifests(
                 .map(|arr| arr.iter().filter_map(toml::Value::as_str).collect())
                 .unwrap_or_default();
 
+            let is_proc_macro = is_proc_macro || crate_types.contains(&"proc-macro");
             let is_rlib = has_lib_file
                 && !is_proc_macro
                 && (crate_types.is_empty()
@@ -548,6 +553,7 @@ fn workspace_crates_from_manifests(
                 extra_lib_files: extra_libs.into_iter().collect(),
                 lib_target_name,
                 lib_src_rel,
+                is_proc_macro,
                 has_lib_unit_tests,
                 has_lib_doctests,
                 bins,

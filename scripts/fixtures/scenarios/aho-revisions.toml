@@ -1,0 +1,72 @@
+version = 1
+name = "aho-corasick-revision-swap"
+initial_source = "previous"
+
+[sources.previous]
+workspace = "scripts/fixtures/scenarios/aho-revisions"
+target = "//:v112"
+
+[sources.next]
+workspace = "scripts/fixtures/scenarios/aho-revisions"
+target = "//:v113"
+
+[setup]
+patches = ["scripts/fixtures/fresh-adoption/aho.patch"]
+
+# The adoption patch pins dependencies shared by both releases.
+[[setup.edits]]
+path = "Cargo.lock"
+replace = 'version = "1.1.3"'
+with = 'version = "1.1.2"'
+expected_matches = 1
+
+[[steps]]
+kind = "verify"
+name = "previous-version"
+mode = "full"
+[steps.expect]
+ok = true
+complete = true
+total_cases = 514
+failed_cases_count = 0
+
+[[steps]]
+kind = "swap_source"
+source = "next"
+patches = ["scripts/fixtures/fresh-adoption/aho.patch"]
+
+[[steps]]
+kind = "verify"
+name = "affected-on-upgrade"
+mode = "affected"
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:aho-corasick", "//:aho-corasick-all-features"]
+total_cases = 514
+failed_cases_count = 0
+
+[[steps]]
+kind = "compare_clean_vs_warm"
+name = "upgraded-workspace-parity"
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+[steps.expect]
+ok = true
+complete = true
+total_cases = 514
+failed_cases_count = 0
+
+[[steps]]
+kind = "revert"
+
+[[steps]]
+kind = "verify"
+name = "previous-version-restored"
+mode = "full"
+[steps.expect]
+ok = true
+complete = true
+total_cases = 514
+failed_cases_count = 0

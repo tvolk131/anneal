@@ -1,0 +1,23 @@
+# Use the toolchains supplied by the repository's Nix development shell.
+[toolchains]
+
+[[materialize]]
+target = "//ios:ios"
+
+[[materialize]]
+target = "//android:android"
+
+[[verify.required]]
+target = "//abi:abi"
+kind = "test"
+when = ["//core:core"]
+
+[[verify.required]]
+target = "//ios:ios"
+kind = "test"
+when = ["//core:core"]
+
+[[verify.required]]
+target = "//android:android"
+kind = "test"
+when = ["//core:core"]

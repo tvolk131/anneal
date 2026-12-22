@@ -1,0 +1,6 @@
+.anneal/
+/src-tauri/target/
+/src-tauri/upstream/
+/web/node_modules/
+/web/src/generated/
+/web/dist/

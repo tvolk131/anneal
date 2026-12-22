@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Farm stand</title>
+<main>
+  <h1>Farm stand</h1>
+  <button type="button">Add a pear</button>
+  <p role="status">Your basket is empty.</p>
+</main>
+<script>
+  let count = 0;
+  document.querySelector("button").onclick = () => {
+    count++;
+    document.querySelector("[role=status]").textContent =
+      count === 1 ? "1 pear" : count + " pears";
+  };
+</script>
+</html>

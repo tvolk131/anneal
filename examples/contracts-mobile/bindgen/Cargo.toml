@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "wallet-bindgen"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/main.rs"
+
+[dependencies]
+uniffi = { version = "=0.32.1", default-features = false, features = ["cli"] }

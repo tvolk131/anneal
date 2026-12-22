@@ -1,0 +1,156 @@
+# Offline stock-rule certification workspace for Anneal.
+#
+# Exercises first-party stock rules with zero network access:
+#   - filegroup
+#   - nickel_eval (json + toml)
+#   - alias
+#   - genrule (deterministic tree producer)
+#   - patch_tree
+#   - overlay_tree
+#   - subtree
+#   - tar_pkg
+#   - oci_image
+#
+# Every target is validated via the exact same public CLI command:
+#   anneal reproducibility check //:target --replicates 2 --json
+
+filegroup(
+    name = "config_sources",
+    srcs = [
+        "inputs/base/app.conf",
+        "inputs/base/routes.json",
+    ],
+)
+
+nickel_eval(
+    name = "service_config_json",
+    src = "spec/service.ncl",
+    srcs = ["spec/schema.ncl"],
+    out = "service_config.json",
+    format = "json",
+)
+
+nickel_eval(
+    name = "service_config_toml",
+    src = "spec/service.ncl",
+    srcs = ["spec/schema.ncl"],
+    out = "service_config.toml",
+    format = "toml",
+)
+
+alias(
+    name = "service_config",
+    actual = "//:service_config_json",
+)
+
+# Produce a clean immutable tree from local inputs so patch_tree, overlay_tree,
+# and subtree can be exercised completely offline.
+genrule(
+    name = "base_tree",
+    srcs = [
+        "inputs/base/app.conf",
+        "inputs/base/routes.json",
+        "inputs/base/sub/banner.txt",
+    ],
+    out_dirs = ["base_tree"],
+    toolchains = ["posix-runtime"],
+    cmd = """set -eu
+mkdir -p base_tree/sub
+cp inputs/base/app.conf base_tree/app.conf
+cp inputs/base/routes.json base_tree/routes.json
+cp inputs/base/sub/banner.txt base_tree/sub/banner.txt
+""",
+    deterministic = True,
+)
+
+patch_tree(
+    name = "patched_tree",
+    src = "//:base_tree",
+    patches = ["patches/update_banner.patch"],
+    out_dir = "patched_tree",
+)
+
+overlay_tree(
+    name = "overlaid_tree",
+    src = "//:patched_tree",
+    files = {
+        "meta/overlay.txt": "inputs/overlay.txt",
+    },
+    out_dir = "overlaid_tree",
+)
+
+subtree(
+    name = "banner_subtree",
+    src = "//:overlaid_tree",
+    subdir = "sub",
+    out_dir = "banner_subtree",
+)
+
+tar_pkg(
+    name = "stock_composed_tar",
+    deps = {
+        "//:config_sources": "config_sources",
+        "//:service_config": "config/service_config.json",
+        "//:service_config_toml": "config/service_config.toml",
+        "//:overlaid_tree": "tree",
+        "//:banner_subtree": "banner",
+    },
+    prefix = "stock-rules-v1",
+    compression = "gzip",
+)
+
+oci_image(
+    name = "stock_composed_oci",
+    deps = {
+        "//:service_config": "etc/service/service_config.json",
+        "//:banner_subtree": "usr/share/service/banner",
+    },
+    workdir = "/etc/service",
+    labels = {
+        "org.opencontainers.image.title": "anneal-stock-rules-assurance",
+        "io.anneal.assurance.scope": "offline-stock",
+    },
+    tag = "anneal-stock-rules:v1",
+)
+
+command_test(
+    name = "verify_stock_rules",
+    deps = {
+        "//:service_config": "service_config.json",
+        "//:service_config_toml": "service_config.toml",
+        "//:overlaid_tree": "overlaid_tree",
+        "//:banner_subtree": "banner_subtree",
+        "//:stock_composed_tar": "stock_composed_tar.tar.gz",
+        "//:stock_composed_oci": "stock_composed_oci.oci.tar",
+    },
+    toolchains = ["python"],
+    cmd = """python3 -I - << 'PYEOF'
+import json, tarfile, tomllib
+from pathlib import Path
+
+cfg_json = json.loads(Path("service_config.json").read_text(encoding="utf-8"))
+cfg_toml = tomllib.loads(Path("service_config.toml").read_text(encoding="utf-8"))
+assert cfg_json == cfg_toml, (cfg_json, cfg_toml)
+assert cfg_json["service"]["name"] == "anneal-stock-demo"
+assert cfg_json["service"]["port"] == 8080
+
+banner = Path("banner_subtree/banner.txt").read_text(encoding="utf-8")
+assert "patched-banner-v2" in banner, banner
+
+overlay = Path("overlaid_tree/meta/overlay.txt").read_text(encoding="utf-8")
+assert "overlay-marker=true" in overlay, overlay
+
+with tarfile.open("stock_composed_tar.tar.gz", "r:gz") as tf:
+    names = {m.name for m in tf.getmembers() if m.isfile()}
+    assert "stock-rules-v1/config/service_config.json" in names, names
+    assert "stock-rules-v1/banner/banner.txt" in names, names
+    assert "stock-rules-v1/tree/meta/overlay.txt" in names, names
+
+with tarfile.open("stock_composed_oci.oci.tar", "r:") as tf:
+    names = set(tf.getnames())
+    assert {"oci-layout", "index.json", "manifest.json"} <= names, names
+
+print("ok: offline stock rules (nickel_eval, alias, patch_tree, overlay_tree, subtree, tar_pkg, oci_image) verified")
+PYEOF
+""",
+)

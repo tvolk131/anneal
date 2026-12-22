@@ -1,0 +1,10 @@
+# Use the toolchains supplied by the repository's Nix development shell.
+[toolchains]
+
+[[materialize]]
+target = "//web:app"
+
+[[verify.required]]
+target = "//web:app"
+kind = "test"
+when = ["//api:contract"]

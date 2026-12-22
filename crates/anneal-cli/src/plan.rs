@@ -10,10 +10,11 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use crate::query::ChangeSet;
 use anneal_core::Label;
-use anneal_loader::{load_workspace, TargetDecl, TargetGraph};
-use anneal_query::{affected_explained, AffectedExplanation};
-use anneal_rules::{builtin_rules, AttrValue};
+use anneal_loader::TargetGraph;
+use anneal_query::interpret::{self, Capabilities};
+use anneal_query::AffectedExplanation;
 use serde::Serialize;
 
 const MAX_HUMAN_CHANGED_FILES: usize = 20;
@@ -25,6 +26,8 @@ struct PlanReport {
     unconfigured: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     native_checks: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    required: BTreeSet<crate::verify::Step>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     native: Vec<crate::native::Project>,
     version: u32,
@@ -33,6 +36,8 @@ struct PlanReport {
     base: String,
     changed_files: Vec<String>,
     unowned: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fallback_reason: Option<String>,
     workspace_wide: bool,
     targets: Vec<String>,
     affected: Vec<AffectedTarget>,
@@ -42,6 +47,7 @@ struct PlanReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ChangeMode {
+    Inferred,
     Dirty,
     Base,
     Since,
@@ -95,27 +101,18 @@ struct Suggestion {
     reason: String,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct Capabilities {
-    check: bool,
-    test: bool,
-    build: bool,
-}
-
-impl Capabilities {
-    fn as_vec(self) -> Vec<CommandKind> {
-        let mut out = Vec::with_capacity(3);
-        if self.check {
-            out.push(CommandKind::Check);
-        }
-        if self.test {
-            out.push(CommandKind::Test);
-        }
-        if self.build {
-            out.push(CommandKind::Build);
-        }
-        out
+fn command_kinds(caps: Capabilities) -> Vec<CommandKind> {
+    let mut out = Vec::with_capacity(3);
+    if caps.check {
+        out.push(CommandKind::Check);
     }
+    if caps.test {
+        out.push(CommandKind::Test);
+    }
+    if caps.build {
+        out.push(CommandKind::Build);
+    }
+    out
 }
 
 struct SuggestionCandidate {
@@ -134,36 +131,70 @@ pub fn show(
     base: Option<&str>,
     since: Option<&str>,
     json: bool,
+    inference: Option<&crate::infer::InferReport>,
 ) -> Result<i32, String> {
     if !root.is_dir() {
         return Err(format!("missing workspace directory {}", root.display()));
     }
-    let report = build_plan(root, base, since)?;
+    let mut report = build_plan_with_inference(root, base, since, inference.is_some())?;
+    if let Some(inferred) = inference {
+        let flag = match inferred.mode {
+            crate::infer::InferMode::Strict => "--infer",
+            crate::infer::InferMode::Partial => "--infer=partial",
+        };
+        for suggestion in &mut report.suggestions {
+            suggestion.argv.insert(1, flag.into());
+            suggestion.command =
+                suggestion
+                    .command
+                    .replacen("anneal ", &format!("anneal {flag} "), 1);
+        }
+    }
     if json {
-        println!(
-            "{}",
-            serde_json::to_string(&report).map_err(|e| e.to_string())?
-        );
+        let mut value = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+        if let Some(inferred) = inference {
+            value["inference"] = inferred.to_json();
+        }
+        println!("{value}");
     } else {
         print_human(&report);
     }
     Ok(0)
 }
 
+#[cfg(test)]
 fn build_plan(root: &Path, base: Option<&str>, since: Option<&str>) -> Result<PlanReport, String> {
-    let (mode, base_desc, changed) = collect_changes(root, base, since)?;
-    let changed_files: Vec<String> = changed.iter().map(|p| normalize_path(p)).collect();
+    build_plan_with_inference(root, base, since, false)
+}
 
-    let graph = load_workspace(root, &builtin_rules()).map_err(|e| e.to_string())?;
+fn build_plan_with_inference(
+    root: &Path,
+    base: Option<&str>,
+    since: Option<&str>,
+    inference: bool,
+) -> Result<PlanReport, String> {
+    if base.is_some() && since.is_some() {
+        return Err("specify either --base <git-ref> or --since <git-ref>, not both".to_owned());
+    }
+    let ChangeImpact {
+        graph,
+        mode,
+        changes,
+        result,
+        explanations,
+    } = change_impact(root, base, since, None, inference)?;
+    let changed = &changes.files;
+    let base_desc = changes.description.clone();
+    let changed_files: Vec<String> = changed.iter().map(|p| normalize_path(p)).collect();
     let unconfigured = graph.is_empty();
-    let native_checks = crate::native_checks::configured(root)?
-        .into_iter()
-        .map(|c| c.name)
-        .collect();
-    if changed.is_empty() {
+    let policy = crate::verify::configured(root)?;
+    let native_checks = policy.native.into_iter().map(|c| c.name).collect();
+
+    if changed.is_empty() && result.targets.is_empty() && mode != ChangeMode::Inferred {
         return Ok(PlanReport {
             unconfigured,
             native_checks,
+            required: crate::verify::requirements(&graph, &policy.required, &[])?,
             native: if unconfigured {
                 crate::native::discover(root, &[])
             } else {
@@ -175,14 +206,13 @@ fn build_plan(root: &Path, base: Option<&str>, since: Option<&str>) -> Result<Pl
             base: base_desc,
             changed_files,
             unowned: Vec::new(),
+            fallback_reason: None,
             workspace_wide: false,
             targets: Vec::new(),
             affected: Vec::new(),
             suggestions: Vec::new(),
         });
     }
-
-    let (result, explanations) = affected_explained(root, &graph, &changed);
 
     let mut unowned: Vec<String> = result.unowned.iter().map(|p| normalize_path(p)).collect();
     unowned.sort();
@@ -199,7 +229,7 @@ fn build_plan(root: &Path, base: Option<&str>, since: Option<&str>) -> Result<Pl
         let decl = graph.get(&base_label);
         let kind = decl.map_or_else(|| "unknown".to_owned(), |d| d.kind.clone());
         let (caps, alias_target) = match decl {
-            Some(d) => resolve_capabilities(&graph, d),
+            Some(d) => interpret::capabilities(&graph, d),
             None => (Capabilities::default(), None),
         };
         let reason = explanation_reason(result.workspace_wide, exp);
@@ -212,7 +242,7 @@ fn build_plan(root: &Path, base: Option<&str>, since: Option<&str>) -> Result<Pl
             reason,
             path,
             files,
-            supports: caps.as_vec(),
+            supports: command_kinds(caps),
         });
 
         let redundant_alias = alias_target
@@ -225,7 +255,10 @@ fn build_plan(root: &Path, base: Option<&str>, since: Option<&str>) -> Result<Pl
                 exp.path.len()
             };
             candidates.push(SuggestionCandidate {
-                focused: if kind == "cargo_workspace" && reason == AffectedReason::Direct {
+                focused: if kind == "cargo_workspace"
+                    && decl.is_some_and(|d| d.attrs.get("src").is_none())
+                    && reason == AffectedReason::Direct
+                {
                     crate::member_tests::suggest(root, &base_label, &exp.files)
                 } else {
                     Vec::new()
@@ -241,7 +274,7 @@ fn build_plan(root: &Path, base: Option<&str>, since: Option<&str>) -> Result<Pl
 
     let suggestions = build_suggestions(&candidates, base, result.workspace_wide);
     let native = if unconfigured {
-        crate::native::discover(root, &changed)
+        crate::native::discover(root, changed)
     } else {
         let packages: BTreeSet<PathBuf> = affected_set
             .iter()
@@ -251,7 +284,7 @@ fn build_plan(root: &Path, base: Option<&str>, since: Option<&str>) -> Result<Pl
             root,
             &graph,
             crate::native::PartialScope::Affected {
-                changed: &changed,
+                changed,
                 packages: &packages,
                 quick: false,
             },
@@ -261,6 +294,7 @@ fn build_plan(root: &Path, base: Option<&str>, since: Option<&str>) -> Result<Pl
     Ok(PlanReport {
         unconfigured,
         native_checks,
+        required: crate::verify::requirements(&graph, &policy.required, &result.targets)?,
         native,
         version: 1,
         ok: true,
@@ -269,44 +303,135 @@ fn build_plan(root: &Path, base: Option<&str>, since: Option<&str>) -> Result<Pl
         changed_files,
         unowned,
         workspace_wide: result.workspace_wide,
+        fallback_reason: result.fallback_reason,
         targets,
         affected,
         suggestions,
     })
 }
 
-pub(crate) fn collect_changes(
+pub(crate) struct ChangeImpact {
+    pub graph: TargetGraph,
+    pub mode: ChangeMode,
+    pub changes: ChangeSet,
+    pub result: anneal_query::Affected,
+    pub explanations: Vec<AffectedExplanation>,
+}
+
+/// The graph and ignore probe are independent of the diff. Overlap the two
+/// Git operations and keep plan, affected and verify on the same selection.
+pub(crate) fn change_impact(
     root: &Path,
     base: Option<&str>,
     since: Option<&str>,
-) -> Result<(ChangeMode, String, Vec<PathBuf>), String> {
+    cache: Option<&Path>,
+    inference: bool,
+) -> Result<ChangeImpact, String> {
+    if inference && base.is_none() && since.is_none() {
+        let graph = crate::query::load_selection(root, None, cache)?;
+        let (result, explanations) = anneal_query::workspace_wide_result(
+            &graph,
+            Vec::new(),
+            Some("inferred workspace".into()),
+        );
+        return Ok(ChangeImpact {
+            mode: ChangeMode::Inferred,
+            changes: ChangeSet {
+                description: "inferred workspace".into(),
+                revision: String::new(),
+                files: Vec::new(),
+            },
+            graph,
+            result,
+            explanations,
+        });
+    }
+    std::thread::scope(|s| {
+        let diff = s.spawn(|| collect_changes(root, base, since));
+        let graph = crate::query::load_selection(root, None, cache)?;
+        let readers = anneal_query::opaque_source_readers(root, &graph);
+        let (mode, changes) = diff
+            .join()
+            .map_err(|_| "change collection worker panicked")??;
+        let (result, explanations) = changes.impact_with_readers(root, &graph, readers);
+        Ok(ChangeImpact {
+            graph,
+            mode,
+            changes,
+            result,
+            explanations,
+        })
+    })
+}
+
+fn collect_changes(
+    root: &Path,
+    base: Option<&str>,
+    since: Option<&str>,
+) -> Result<(ChangeMode, ChangeSet), String> {
     match (base, since) {
         (Some(_), Some(_)) => {
             Err("specify either --base <git-ref> or --since <git-ref>, not both".to_owned())
         }
         (Some(git_ref), None) => {
-            let (desc, changed) = crate::query::change_set(Some(git_ref), None, root)?;
-            Ok((ChangeMode::Base, desc, changed))
+            let (base_res, untracked_res) = std::thread::scope(|s| {
+                let untracked_handle = s.spawn(|| anneal_query::changes::untracked(root));
+                let base_res = anneal_query::changes::changed_base(root, git_ref);
+                let untracked_res = untracked_handle.join().unwrap_or_else(|_| {
+                    Err(anneal_query::changes::ChangesError(
+                        "untracked file query panicked".to_owned(),
+                    ))
+                });
+                (base_res, untracked_res)
+            });
+            let cb = base_res.map_err(|e| e.to_string())?;
+            let mut files = cb.files;
+            files.extend(untracked_res.map_err(|e| e.to_string())?);
+            files.sort();
+            files.dedup();
+            Ok((
+                ChangeMode::Base,
+                ChangeSet {
+                    description: format!("{git_ref} (merge-base {})", cb.base),
+                    revision: cb.base,
+                    files,
+                },
+            ))
         }
         (None, Some(git_ref)) => {
-            let (desc, changed) = crate::query::change_set(None, Some(git_ref), root)?;
-            Ok((ChangeMode::Since, desc, changed))
+            let (since_res, untracked_res) = std::thread::scope(|s| {
+                let untracked_handle = s.spawn(|| anneal_query::changes::untracked(root));
+                let since_res = anneal_query::changes::changed_since(root, git_ref);
+                let untracked_res = untracked_handle.join().unwrap_or_else(|_| {
+                    Err(anneal_query::changes::ChangesError(
+                        "untracked file query panicked".to_owned(),
+                    ))
+                });
+                (since_res, untracked_res)
+            });
+            let mut files = since_res.map_err(|e| e.to_string())?;
+            files.extend(untracked_res.map_err(|e| e.to_string())?);
+            files.sort();
+            files.dedup();
+            Ok((
+                ChangeMode::Since,
+                ChangeSet {
+                    description: git_ref.to_owned(),
+                    revision: git_ref.to_owned(),
+                    files,
+                },
+            ))
         }
         (None, None) => {
-            // `git status --porcelain` collapses new untracked directories into a single
-            // trailing-slash entry (`?? dir/`). Replace collapsed directory markers with
-            // individual untracked files so package ownership resolves accurately.
-            let mut changed: Vec<PathBuf> = anneal_query::changes::dirty(root)
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .filter(|p| !p.to_string_lossy().ends_with('/'))
-                .collect();
-            for path in anneal_query::changes::untracked(root).map_err(|e| e.to_string())? {
-                changed.push(path);
-            }
-            changed.sort();
-            changed.dedup();
-            Ok((ChangeMode::Dirty, "working tree".to_owned(), changed))
+            let changed = anneal_query::changes::dirty_files(root).map_err(|e| e.to_string())?;
+            Ok((
+                ChangeMode::Dirty,
+                ChangeSet {
+                    description: "working tree".to_owned(),
+                    revision: "HEAD".into(),
+                    files: changed,
+                },
+            ))
         }
     }
 }
@@ -319,179 +444,6 @@ fn explanation_reason(workspace_wide: bool, exp: &AffectedExplanation) -> Affect
     } else {
         AffectedReason::Dependency
     }
-}
-
-/// Derive runnable command capabilities from a target's rule kind and attributes.
-///
-/// For an `alias`, follows the `actual` chain (with cycle protection) and also returns
-/// the resolved concrete target's base label so duplicate suggestions can be avoided
-/// when the concrete target is itself affected.
-fn resolve_capabilities(graph: &TargetGraph, decl: &TargetDecl) -> (Capabilities, Option<Label>) {
-    if decl.kind != "alias" {
-        return (rule_capabilities(decl), None);
-    }
-
-    let mut current = decl;
-    let mut visited: BTreeSet<Label> = BTreeSet::new();
-    visited.insert(current.label.base());
-    let mut pinned_subtarget: Option<String> = None;
-
-    while current.kind == "alias" {
-        let actual = current
-            .attrs
-            .label("actual")
-            .ok()
-            .or_else(|| current.deps.first());
-        let Some(actual) = actual else {
-            return (Capabilities::default(), None);
-        };
-        if let Some(sub) = actual.subtarget() {
-            if pinned_subtarget.is_some() {
-                return (Capabilities::default(), None);
-            }
-            pinned_subtarget = Some(sub.to_owned());
-        }
-        let next_base = actual.base();
-        if !visited.insert(next_base.clone()) {
-            return (Capabilities::default(), None);
-        }
-        let Some(next_decl) = graph.get(&next_base) else {
-            return (Capabilities::default(), None);
-        };
-        current = next_decl;
-    }
-
-    let concrete_label = current.label.base();
-    let base_caps = rule_capabilities(current);
-    let caps = match pinned_subtarget.as_deref() {
-        None => base_caps,
-        Some(sub) if sub.starts_with("test:") => Capabilities {
-            check: false,
-            test: base_caps.test,
-            build: false,
-        },
-        Some("check") => Capabilities {
-            check: false,
-            test: false,
-            build: base_caps.check,
-        },
-        Some(sub) => Capabilities {
-            check: false,
-            test: false,
-            build: base_caps.build || pnpm_has_build_script(current, sub),
-        },
-    };
-    (caps, Some(concrete_label))
-}
-
-pub(crate) fn supports(graph: &TargetGraph, decl: &TargetDecl) -> Vec<&'static str> {
-    resolve_capabilities(graph, decl)
-        .0
-        .as_vec()
-        .into_iter()
-        .map(CommandKind::as_str)
-        .collect()
-}
-
-fn rule_capabilities(decl: &TargetDecl) -> Capabilities {
-    match decl.kind.as_str() {
-        "cargo_workspace" => Capabilities {
-            check: true,
-            test: true,
-            build: true,
-        },
-        "python_workspace" => {
-            let has_test = decl
-                .attrs
-                .string_list_opt("test")
-                .ok()
-                .is_some_and(|args| !args.is_empty());
-            let has_wheel = decl.attrs.string_opt("wheel").ok().flatten().is_some();
-            Capabilities {
-                check: true,
-                test: has_test,
-                build: has_wheel,
-            }
-        }
-        "pnpm_workspace" => {
-            let mut caps = Capabilities::default();
-            if let Ok(Some(scripts)) = decl.attrs.dict_opt("scripts") {
-                for (name, spec) in scripts {
-                    let Some(table) = spec.as_dict() else {
-                        continue;
-                    };
-                    let Some(kind) = table.get("kind").and_then(AttrValue::as_str) else {
-                        continue;
-                    };
-                    match kind {
-                        "test" => caps.test = true,
-                        "build" => {
-                            if matches!(name.as_str(), "check" | "typecheck") {
-                                caps.check = true;
-                            }
-                            let has_outputs = table
-                                .get("outputs")
-                                .and_then(AttrValue::as_string_list)
-                                .is_some_and(|v| !v.is_empty());
-                            let has_output_dirs = table
-                                .get("output_dirs")
-                                .and_then(AttrValue::as_string_list)
-                                .is_some_and(|v| !v.is_empty());
-                            if has_outputs || has_output_dirs {
-                                caps.build = true;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            caps
-        }
-        "command_test" => Capabilities {
-            check: false,
-            test: true,
-            build: false,
-        },
-        "genrule" => {
-            let has_outs = decl
-                .attrs
-                .string_list_opt("outs")
-                .ok()
-                .is_some_and(|v| !v.is_empty());
-            let has_out_dirs = decl
-                .attrs
-                .string_list_opt("out_dirs")
-                .ok()
-                .is_some_and(|v| !v.is_empty());
-            Capabilities {
-                check: false,
-                test: false,
-                build: has_outs || has_out_dirs,
-            }
-        }
-        "nickel_eval" | "tar_pkg" | "oci_image" | "http_file" | "http_archive" => Capabilities {
-            check: false,
-            test: false,
-            build: true,
-        },
-        "filegroup" => Capabilities::default(),
-        _ => Capabilities::default(),
-    }
-}
-
-fn pnpm_has_build_script(decl: &TargetDecl, script_name: &str) -> bool {
-    if decl.kind != "pnpm_workspace" {
-        return false;
-    }
-    let Ok(Some(scripts)) = decl.attrs.dict_opt("scripts") else {
-        return false;
-    };
-    scripts
-        .get(script_name)
-        .and_then(AttrValue::as_dict)
-        .and_then(|table| table.get("kind"))
-        .and_then(AttrValue::as_str)
-        == Some("build")
 }
 
 fn build_suggestions(
@@ -669,16 +621,22 @@ fn scope_prefix(reason: AffectedReason) -> &'static str {
 }
 
 fn print_human(report: &PlanReport) {
+    for step in &report.required {
+        println!("  required by verify  {}", step.argv().join(" "));
+    }
     if !report.native_checks.is_empty() {
         println!("Configured host checks: {}. Review anneal.toml before running anneal verify --with-native.", report.native_checks.join(", "));
     }
     let scope = match report.mode {
-        ChangeMode::Dirty => report.base.clone(),
+        ChangeMode::Inferred | ChangeMode::Dirty => report.base.clone(),
         ChangeMode::Base => format!("base {}", report.base),
         ChangeMode::Since => format!("since {}", report.base),
     };
 
-    if report.changed_files.is_empty() {
+    if report.changed_files.is_empty()
+        && report.targets.is_empty()
+        && report.mode != ChangeMode::Inferred
+    {
         println!("plan ({scope}) — no changes");
         if report.unconfigured {
             crate::native::print(&report.native);
@@ -689,7 +647,9 @@ fn print_human(report: &PlanReport) {
     }
 
     println!("plan ({scope})");
-    println!("changes ({}):", report.changed_files.len());
+    if report.mode != ChangeMode::Inferred {
+        println!("changes ({}):", report.changed_files.len());
+    }
     for file in report.changed_files.iter().take(MAX_HUMAN_CHANGED_FILES) {
         println!("  {file}");
     }
@@ -704,7 +664,11 @@ fn print_human(report: &PlanReport) {
         crate::native::print(&report.native);
         return;
     }
-    if report.workspace_wide {
+    if report.mode == ChangeMode::Inferred {
+        println!("All workspace targets included");
+    } else if let Some(reason) = &report.fallback_reason {
+        println!("workspace-wide fallback: {reason}");
+    } else if report.workspace_wide {
         let sample = report
             .unowned
             .first()
@@ -724,6 +688,9 @@ fn print_human(report: &PlanReport) {
         for item in &report.affected {
             let files = format_files_summary(&item.files);
             match item.reason {
+                AffectedReason::WorkspaceWide if report.fallback_reason.is_some() => {
+                    println!("  {} [{}] — workspace-wide", item.target, item.kind);
+                }
                 AffectedReason::WorkspaceWide => {
                     println!(
                         "  {} [{}] — workspace-wide (unowned: {files})",
@@ -1008,5 +975,33 @@ http_archive(name = "arc", url = "https://example.com/a.tar.gz", sha256 = "00000
         assert_eq!(shell_arg("HEAD~1"), "HEAD~1");
         assert_eq!(shell_arg("branch with space"), "'branch with space'");
         assert_eq!(shell_arg("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn base_and_since_include_untracked_and_stay_read_only() {
+        let tmp = init_repo();
+        let root = tmp.path();
+        write_file(
+            root,
+            "pkg/BUILD",
+            "command_test(name = \"ok\", cmd = \"true\")\n",
+        );
+        write_file(root, "pkg/a.txt", "v1\n");
+        git_ok(root, &["add", "."]);
+        git_ok(root, &["commit", "-q", "-m", "init"]);
+
+        write_file(root, "pkg/a.txt", "v2\n");
+        write_file(root, "pkg/sub/new.txt", "new\n");
+
+        for (base, since, expected_mode) in [
+            (Some("HEAD"), None, ChangeMode::Base),
+            (None, Some("HEAD"), ChangeMode::Since),
+        ] {
+            let report = build_plan(root, base, since).unwrap();
+            assert_eq!(report.mode, expected_mode);
+            assert_eq!(report.changed_files, vec!["pkg/a.txt", "pkg/sub/new.txt"]);
+            assert_eq!(report.targets, vec!["//pkg:ok"]);
+            assert!(!root.join(".anneal").exists());
+        }
     }
 }

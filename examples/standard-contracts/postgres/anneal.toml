@@ -1,0 +1,10 @@
+# PostgreSQL contract example built from the vendored anneal contract library
+# (third_party/anneal_contracts). Needs the `postgres` toolchain: run inside
+# `nix develop .#services` in this repository.
+[toolchains]
+
+[[materialize]]
+target = "//billing:unit"
+
+[[materialize]]
+target = "//dashboard:typecheck"

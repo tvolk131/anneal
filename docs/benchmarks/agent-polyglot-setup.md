@@ -201,10 +201,10 @@ We also server-rendered the actual FastAPI items route in all three feature
 patches using the previous control's test. No live PostgreSQL, browser,
 Docker deployment or hosted CI was exercised.
 
-The [560 recorded tool calls](agent-polyglot-setup.jsonl) include
+The [560 recorded tool calls](history.zip "ZIP member agent-polyglot-setup.jsonl") include
 relative directories, filtered arguments and exit status. PATH wrappers
 miss direct executable paths and nested commands. The
-[15 independent replays](agent-polyglot-setup-replay.jsonl) record patch
+[15 independent replays](history.zip "ZIP member agent-polyglot-setup-replay.jsonl") record patch
 hashes, native checks, cold and warm actions, and injected faults.
 Pre-setup probes cover CMake configuration, backend import or the Python
 peer and base TypeScript file. Additional c2 and w2 compiler probes

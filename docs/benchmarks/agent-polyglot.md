@@ -279,7 +279,7 @@ installation objected to a TypeScript patch checksum. Preparation used
 `yarn install --mode=skip-build` there with scripts disabled. The trial
 copies retained their upstream locks.
 
-The [command trace](agent-polyglot.jsonl) records 579 completed calls
+The [command trace](history.zip "ZIP member agent-polyglot.jsonl") records 579 completed calls
 grouped by session. PATH wrappers captured arguments, exit status and
 relative working directory. They covered Anneal, CMake, CTest, Make,
 Python, pytest, uv, Node, npm, npx, pnpm, Yarn and tsc. They removed
@@ -287,7 +287,7 @@ themselves from the child PATH. Git, direct executable paths and nested
 commands may be absent. Inline code is omitted and temporary paths
 are normalized. Sessions overlapped, so we omit timings.
 
-The [independent replay data](agent-polyglot-replay.jsonl) records patch
+The [independent replay data](history.zip "ZIP member agent-polyglot-replay.jsonl") records patch
 sizes and SHA-256 hashes, first and second full verification results,
 and both verification modes for the six paired fault probes. Session 3
 in each group has no configured graph. The supplemental probes record

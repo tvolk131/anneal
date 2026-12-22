@@ -620,6 +620,7 @@ struct MockGhaState {
     expected_token: String,
     blobs: Mutex<HashMap<String, Vec<u8>>>,
     committed: Mutex<HashMap<String, Vec<u8>>>,
+    blocks: Mutex<Vec<(String, usize, Digest)>>,
     corrupt_downloads: AtomicBool,
 }
 
@@ -641,6 +642,7 @@ impl MockGhaServer {
             expected_token: token.to_owned(),
             blobs: Mutex::new(HashMap::new()),
             committed: Mutex::new(HashMap::new()),
+            blocks: Mutex::new(Vec::new()),
             corrupt_downloads: AtomicBool::new(false),
         });
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -726,8 +728,27 @@ fn handle_gha_http(stream: &mut std::net::TcpStream, base_url: &str, state: &Moc
         let key = key.split('?').next().unwrap_or(key).to_owned();
         match method {
             "PUT" => {
-                assert_eq!(blob_type_header.as_deref(), Some("BlockBlob"));
-                state.blobs.lock().unwrap().insert(key, body);
+                if let Some((_, id)) = path.split_once("&comp=block&blockid=") {
+                    state.blocks.lock().unwrap().push((
+                        id.to_owned(),
+                        body.len(),
+                        Digest::of(&body),
+                    ));
+                } else if path.ends_with("&comp=blocklist") {
+                    let blocks = state.blocks.lock().unwrap();
+                    let expected: String = blocks
+                        .iter()
+                        .map(|(id, _, _)| format!("<Latest>{id}</Latest>"))
+                        .collect();
+                    assert!(String::from_utf8(body)
+                        .unwrap()
+                        .ends_with(&format!("<BlockList>{expected}</BlockList>")));
+                    // Keep only the block checksums for the large fixture.
+                    state.blobs.lock().unwrap().insert(key, Vec::new());
+                } else {
+                    assert_eq!(blob_type_header.as_deref(), Some("BlockBlob"));
+                    state.blobs.lock().unwrap().insert(key, body);
+                }
                 let _ = stream.write_all(
                     b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 );
@@ -828,6 +849,52 @@ fn handle_gha_http(stream: &mut std::net::TcpStream, base_url: &str, state: &Moc
 }
 
 #[test]
+fn github_actions_streams_two_full_blocks_and_one_tail_in_order() {
+    use anneal_core::DigestHasher;
+    let server = MockGhaServer::start("test-token");
+    let tmp = tempfile::tempdir().unwrap();
+    let cas = Cas::open(tmp.path()).unwrap();
+    let remote = RemoteCache::new(RemoteCacheConfig::github_actions(
+        &server.base_url,
+        "test-token",
+    ));
+    const BLOCK: usize = 32 * 1024 * 1024;
+    let mut whole = DigestHasher::new();
+    let mut expected = Vec::new();
+    for (byte, size) in [(1, BLOCK), (2, BLOCK), (3, 1)] {
+        let part = vec![byte; size];
+        whole.update(&part);
+        expected.push((size, Digest::of(&part)));
+    }
+    let digest = whole.finalize();
+    let len = 2 * BLOCK as u64 + 1;
+    let data = std::io::repeat(1)
+        .take(BLOCK as u64)
+        .chain(std::io::repeat(2).take(BLOCK as u64))
+        .chain(&b"\x03"[..]);
+    cas.put_verified_reader(&digest, data, len).unwrap();
+    assert!(remote.upload_blob(&cas, &digest).unwrap());
+    assert!(!remote.upload_blob(&cas, &digest).unwrap());
+    let blocks = server.state.blocks.lock().unwrap();
+    assert_eq!(
+        blocks
+            .iter()
+            .map(|(_, n, hash)| (*n, *hash))
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(
+        blocks
+            .iter()
+            .map(|(id, _, _)| id)
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        3
+    );
+    assert_eq!(remote.stats().bytes_uploaded, len);
+}
+
+#[test]
 fn github_actions_cache_v2_roundtrip_telemetry_and_tamper_rejection() {
     let server = MockGhaServer::start("gha-secret-token");
     let tmp = tempfile::tempdir().unwrap();
@@ -906,4 +973,473 @@ fn github_actions_cache_v2_roundtrip_telemetry_and_tamper_rejection() {
     assert_eq!(r3.outputs, r1.outputs);
     assert!(exec3.remote_cache_stats().unwrap().errors >= 1);
     let _ = tmp;
+}
+
+fn cas_blob_path(cas_root: &std::path::Path, digest: &Digest) -> std::path::PathBuf {
+    let hex = digest.to_hex();
+    cas_root.join("objects").join(&hex[..2]).join(&hex[2..])
+}
+
+#[test]
+fn fetch_blob_and_tree_never_skip_corrupt_local_copies_and_repair_from_remote() {
+    let server = MockServer::start(None);
+    let producer_dir = tempfile::tempdir().unwrap();
+    let producer_cas = Cas::open(producer_dir.path().join("cas")).unwrap();
+
+    let file_bytes = b"verified-top-level-file";
+    let file_digest = producer_cas.put(file_bytes).unwrap();
+
+    let tree_src = producer_dir.path().join("dist");
+    std::fs::create_dir_all(tree_src.join("nested")).unwrap();
+    let child_a_bytes = b"export const a = 1;";
+    let child_b_bytes = b"export const b = 2;";
+    std::fs::write(tree_src.join("nested/a.js"), child_a_bytes).unwrap();
+    std::fs::write(tree_src.join("nested/b.js"), child_b_bytes).unwrap();
+    let tree_digest = anneal_snapshot::tree::capture(&producer_cas, &tree_src).unwrap();
+    let child_a_digest = Digest::of(child_a_bytes);
+    let child_b_digest = Digest::of(child_b_bytes);
+
+    let action = support::shell_action("tree-repair", "exit 99")
+        .output("bin", "out.bin")
+        .output_tree("dist", "dist")
+        .output("alias", "also-a.js")
+        .build();
+    let key = action_digest(&action);
+    let stored = StoredResult {
+        exit_code: 0,
+        test_exit_code: None,
+        outputs: BTreeMap::from([
+            ("bin".to_owned(), file_digest),
+            ("dist".to_owned(), tree_digest),
+            ("alias".to_owned(), child_a_digest),
+        ]),
+        provenance: Some(Provenance {
+            platform: "linux-x86_64".to_owned(),
+            grade: EnforcementGrade::Enforced,
+            tier: CacheTier::Promotable,
+            warm_state: false,
+        }),
+    };
+
+    let producer = RemoteCache::new(RemoteCacheConfig::new(&server.base_url));
+    assert!(producer
+        .upload_action(&key, &action, &stored, &producer_cas)
+        .unwrap());
+
+    assert_eq!(
+        producer.stats().local_blobs_verified,
+        4,
+        "the direct alias and its tree member share a verified upload"
+    );
+
+    // Seed consumer CAS with CORRUPT local copies of:
+    //   1) top-level file blob
+    //   2) tree manifest blob
+    //   3) one tree child blob (while leaving the other tree child blob intact)
+    let consumer_dir = tempfile::tempdir().unwrap();
+    let consumer_cas_root = consumer_dir.path().join("cas");
+    let consumer_cas = Cas::open(&consumer_cas_root).unwrap();
+    consumer_cas.put(file_bytes).unwrap();
+    consumer_cas.put(child_a_bytes).unwrap();
+    consumer_cas.put(child_b_bytes).unwrap();
+    let manifest_bytes = producer_cas.get(&tree_digest).unwrap().unwrap();
+    consumer_cas.put(&manifest_bytes).unwrap();
+
+    std::fs::write(
+        cas_blob_path(&consumer_cas_root, &file_digest),
+        b"LOCAL-TAMPER-FILE",
+    )
+    .unwrap();
+    std::fs::write(
+        cas_blob_path(&consumer_cas_root, &tree_digest),
+        b"LOCAL-TAMPER-TREE",
+    )
+    .unwrap();
+    std::fs::write(
+        cas_blob_path(&consumer_cas_root, &child_a_digest),
+        b"LOCAL-TAMPER-CHILD",
+    )
+    .unwrap();
+
+    let consumer = RemoteCache::new(RemoteCacheConfig::new(&server.base_url));
+    let fetched = consumer
+        .fetch_action(&key, &action, &consumer_cas, true)
+        .unwrap()
+        .expect("healthy remote must repair corrupt local file, tree manifest, and tree child");
+    assert_eq!(fetched.outputs, stored.outputs);
+
+    // Every blob in consumer CAS must now verify and contain the honest bytes!
+    assert_eq!(
+        consumer_cas.get(&file_digest).unwrap().as_deref(),
+        Some(&file_bytes[..])
+    );
+    assert_eq!(
+        consumer_cas.get(&tree_digest).unwrap().as_deref(),
+        Some(&manifest_bytes[..])
+    );
+    assert_eq!(
+        consumer_cas.get(&child_a_digest).unwrap().as_deref(),
+        Some(&child_a_bytes[..])
+    );
+    assert_eq!(
+        consumer_cas.get(&child_b_digest).unwrap().as_deref(),
+        Some(&child_b_bytes[..])
+    );
+    consumer_cas.verify_blob(&file_digest).unwrap();
+    consumer_cas.verify_blob(&tree_digest).unwrap();
+    consumer_cas.verify_blob(&child_a_digest).unwrap();
+    consumer_cas.verify_blob(&child_b_digest).unwrap();
+
+    let stats = consumer.stats();
+    assert_eq!(
+        stats.corrupt_local_blobs, 3,
+        "must detect all 3 corrupt local copies"
+    );
+    assert_eq!(
+        stats.local_blobs_repaired, 3,
+        "must repair all 3 corrupt local copies"
+    );
+    assert_eq!(
+        stats.local_blobs_verified, 1,
+        "intact child_b must still be SHA-256 verified"
+    );
+    assert_eq!(stats.blob_downloads, 3);
+}
+
+#[test]
+fn upload_refuses_corrupt_local_blobs_and_repairs_unverified_corrupt_remote_copies() {
+    let server = MockServer::start(None);
+    let tmp = tempfile::tempdir().unwrap();
+    let cas_root = tmp.path().join("cas");
+    let cas = Cas::open(&cas_root).unwrap();
+
+    let good_bytes = b"verified-payload";
+    let digest = cas.put(good_bytes).unwrap();
+    let blob_path = format!("/blobs/{}", digest.to_hex());
+
+    // 1. Seed the dumb mock server with CORRUPT bytes at `/blobs/<digest>`.
+    //    MockServer returns `200 OK` on `HEAD` WITHOUT `X-Anneal-Blob-Verified: sha256`.
+    //    Client MUST NOT do an unverified skip — it must PUT and overwrite the corrupt server copy!
+    server.put_raw(&blob_path, b"CORRUPT-REMOTE-BYTES".to_vec());
+    let client = RemoteCache::new(RemoteCacheConfig::new(&server.base_url));
+    assert!(
+        client.upload_blob(&cas, &digest).unwrap(),
+        "must not skip upload when server HEAD does not prove SHA-256 verification"
+    );
+    assert_eq!(
+        server
+            .state
+            .objects
+            .lock()
+            .unwrap()
+            .get(&blob_path)
+            .map(Vec::as_slice),
+        Some(&good_bytes[..]),
+        "corrupt remote copy on unverified server must be repaired by verified PUT"
+    );
+
+    // 2. Corrupt the local blob on disk -> upload_blob and upload_action MUST refuse!
+    std::fs::write(cas_blob_path(&cas_root, &digest), b"LOCAL-BITROT").unwrap();
+    let err = client.upload_blob(&cas, &digest).unwrap_err();
+    assert!(
+        err.contains("corrupt"),
+        "expected corruption error, got: {err}"
+    );
+    assert!(client.stats().corrupt_local_blobs >= 1);
+
+    // Server copy must remain the honest bytes (never overwritten with corrupt local bytes!).
+    assert_eq!(
+        server
+            .state
+            .objects
+            .lock()
+            .unwrap()
+            .get(&blob_path)
+            .map(Vec::as_slice),
+        Some(&good_bytes[..])
+    );
+
+    // 3. Also test corrupt local tree child prevents upload_action before publishing action entry.
+    let tree_src = tmp.path().join("tree");
+    std::fs::create_dir_all(&tree_src).unwrap();
+    std::fs::write(tree_src.join("leaf.txt"), b"leaf-data").unwrap();
+    let tree_digest = anneal_snapshot::tree::capture(&cas, &tree_src).unwrap();
+    let leaf_digest = Digest::of(b"leaf-data");
+    std::fs::write(cas_blob_path(&cas_root, &leaf_digest), b"TAMPERED-LEAF").unwrap();
+
+    let tree_action = support::shell_action("tree-up", "true")
+        .output_tree("dist", "dist")
+        .build();
+    let tree_key = action_digest(&tree_action);
+    let tree_stored = StoredResult {
+        exit_code: 0,
+        test_exit_code: None,
+        outputs: BTreeMap::from([("dist".to_owned(), tree_digest)]),
+        provenance: Some(Provenance {
+            platform: "linux-x86_64".to_owned(),
+            grade: EnforcementGrade::Enforced,
+            tier: CacheTier::Promotable,
+            warm_state: false,
+        }),
+    };
+    let tree_err = client
+        .upload_action(&tree_key, &tree_action, &tree_stored, &cas)
+        .unwrap_err();
+    assert!(tree_err.contains("corrupt"), "got: {tree_err}");
+    assert!(
+        !server
+            .state
+            .objects
+            .lock()
+            .unwrap()
+            .contains_key(&format!("/actions/{}", tree_key.to_hex())),
+        "action entry must never be published when a tree child blob is corrupt"
+    );
+}
+
+#[test]
+fn cross_machine_evidence_enforces_explicit_trust_boundaries_with_local_executor() {
+    use anneal_exec::Admission;
+    use anneal_store::assurance::Minimum;
+
+    let server = MockServer::start(None);
+    let tmp = tempfile::tempdir().unwrap();
+    let producer_cas = Cas::open(tmp.path().join("producer-cas")).unwrap();
+    let producer_actions =
+        anneal_store::ActionCache::open(tmp.path().join("producer-actions")).unwrap();
+
+    let action = support::shell_action("validated-build", "printf 'rebuilt-locally' > out.txt")
+        .output("out", "out.txt")
+        .build();
+    let key = action_digest(&action);
+    let remote_digest = producer_cas.put(b"ci-validated-output").unwrap();
+    let stored = StoredResult {
+        exit_code: 0,
+        test_exit_code: None,
+        outputs: BTreeMap::from([("out".to_owned(), remote_digest)]),
+        provenance: Some(Provenance {
+            platform: "linux-x86_64".to_owned(),
+            grade: EnforcementGrade::Enforced,
+            tier: CacheTier::Promotable,
+            warm_state: false,
+        }),
+    };
+
+    // Producer validates locally (3 replicates) and signs outbound evidence with key "ci-prod-1".
+    producer_actions
+        .record_validation(&key, &stored, 3)
+        .unwrap();
+    let producer_cfg = RemoteCacheConfig::new(&server.base_url)
+        .with_producer_id("ci-linux-01")
+        .with_execution_policy("standard")
+        .with_signing_key("ci-prod-1", "attestation-secret-key-material");
+    let producer = RemoteCache::new(producer_cfg).with_local_actions(producer_actions);
+    assert!(producer
+        .upload_action(&key, &action, &stored, &producer_cas)
+        .unwrap());
+    assert_eq!(producer.stats().evidence_uploads, 1);
+
+    // Verify the signing secret never appeared in the wire evidence stored on the server.
+    let ev_path = format!("/evidence/{}", key.to_hex());
+    let ev_wire = String::from_utf8(
+        server
+            .state
+            .objects
+            .lock()
+            .unwrap()
+            .get(&ev_path)
+            .cloned()
+            .expect("evidence uploaded"),
+    )
+    .unwrap();
+    assert!(!ev_wire.contains("attestation-secret-key-material"));
+    assert!(ev_wire.contains("sig_key_id ci-prod-1"));
+
+    let strict_admission = Admission {
+        local: Minimum::Validated,
+        remote: Minimum::Validated,
+        sample_percent: 0,
+        quarantine_family: false,
+    };
+
+    // A valid tag from our signer still needs to match the requested policy.
+    let other_policy = RemoteCache::new(
+        RemoteCacheConfig::new(&server.base_url)
+            .with_trusted_key("ci-prod-1", "attestation-secret-key-material")
+            .with_require_signed_evidence(true)
+            .with_execution_policy("normalized"),
+    );
+    assert!(other_policy
+        .fetch_action(&key, &action, &producer_cas, false)
+        .unwrap()
+        .is_none());
+    assert_eq!(other_policy.stats().evidence_rejected, 1);
+
+    // 1. Default consumer (trust_remote_validation=false, even WITH trusted key) MUST NOT
+    //    upgrade local validation and MUST reject the remote hit under Minimum::Validated!
+    let c1_dir = tempfile::tempdir().unwrap();
+    let c1_cfg = RemoteCacheConfig::new(&server.base_url)
+        .with_trusted_key("ci-prod-1", "attestation-secret-key-material");
+    let exec1 = LocalExecutor::new(c1_dir.path().join(".anneal"))
+        .unwrap()
+        .admission(strict_admission)
+        .with_remote_cache(c1_cfg);
+    let r1 = exec1.execute(&action).unwrap();
+    assert!(r1.success());
+    assert!(
+        !r1.cache_hit && !r1.remote_cache_hit,
+        "default trust_remote_validation=false must never import remote validation"
+    );
+    assert!(!exec1.store().actions().is_validated(&key, &stored).unwrap());
+
+    // 2. Consumer with trust_remote_validation=true but WRONG key MUST NOT upgrade local validation!
+    let c2_dir = tempfile::tempdir().unwrap();
+    let c2_cfg = RemoteCacheConfig::new(&server.base_url)
+        .with_trusted_key("ci-prod-1", "wrong-secret")
+        .with_trust_remote_validation(true);
+    let exec2 = LocalExecutor::new(c2_dir.path().join(".anneal"))
+        .unwrap()
+        .admission(strict_admission)
+        .with_remote_cache(c2_cfg);
+    let r2 = exec2.execute(&action).unwrap();
+    assert!(r2.success());
+    assert!(!r2.cache_hit && !r2.remote_cache_hit);
+    assert!(!exec2.store().actions().is_validated(&key, &stored).unwrap());
+
+    // 3. Consumer with EXPLICIT trust_remote_validation=true AND matching trusted key
+    //    authenticates the HMAC-SHA256 evidence, verifies the output blobs, imports local
+    //    validation, and serves a validated remote hit!
+    let c3_dir = tempfile::tempdir().unwrap();
+    let c3_cfg = RemoteCacheConfig::new(&server.base_url)
+        .with_trusted_key("ci-prod-1", "attestation-secret-key-material")
+        .with_trust_remote_validation(true)
+        .with_require_signed_evidence(true)
+        .with_allowed_platforms(vec!["linux-x86_64".to_owned()]);
+    let exec3 = LocalExecutor::new(c3_dir.path().join(".anneal"))
+        .unwrap()
+        .admission(strict_admission)
+        .with_remote_cache(c3_cfg);
+    let r3 = exec3.execute(&action).unwrap();
+    assert!(r3.success());
+    assert!(r3.cache_hit && r3.remote_cache_hit);
+    assert_eq!(r3.outputs.get("out"), Some(&remote_digest));
+    assert!(exec3.store().actions().is_validated(&key, &stored).unwrap());
+    let s3 = exec3.remote_cache_stats().unwrap();
+    assert_eq!(s3.evidence_verified, 1);
+    assert_eq!(s3.validations_imported, 1);
+
+    // 4. Platform allowlist policy rejects disallowed platform even with valid signature!
+    let c4_dir = tempfile::tempdir().unwrap();
+    let c4_cfg = RemoteCacheConfig::new(&server.base_url)
+        .with_trusted_key("ci-prod-1", "attestation-secret-key-material")
+        .with_trust_remote_validation(true)
+        .with_allowed_platforms(vec!["linux-aarch64".to_owned()]);
+    let exec4 = LocalExecutor::new(c4_dir.path().join(".anneal"))
+        .unwrap()
+        .admission(strict_admission)
+        .with_remote_cache(c4_cfg);
+    let r4 = exec4.execute(&action).unwrap();
+    assert!(!r4.cache_hit && !r4.remote_cache_hit);
+    assert!(!exec4.store().actions().is_validated(&key, &stored).unwrap());
+
+    // 5. If the remote blob is tampered, consumer MUST NOT import validation even though
+    //    the evidence signature itself is valid!
+    server.state.corrupt_blobs.store(true, Ordering::SeqCst);
+    let c5_dir = tempfile::tempdir().unwrap();
+    let c5_cfg = RemoteCacheConfig::new(&server.base_url)
+        .with_trusted_key("ci-prod-1", "attestation-secret-key-material")
+        .with_trust_remote_validation(true);
+    let exec5 = LocalExecutor::new(c5_dir.path().join(".anneal"))
+        .unwrap()
+        .admission(strict_admission)
+        .with_remote_cache(c5_cfg);
+    let r5 = exec5.execute(&action).unwrap();
+    assert!(r5.success());
+    assert!(!r5.cache_hit && !r5.remote_cache_hit);
+    assert!(
+        !exec5.store().actions().is_validated(&key, &stored).unwrap(),
+        "validation must never be imported when remote output blob fails SHA-256 verification"
+    );
+}
+
+#[test]
+fn remote_download_enforces_hermetic_and_tier_policies() {
+    let server = MockServer::start(None);
+    let tmp = tempfile::tempdir().unwrap();
+    let cas = Cas::open(tmp.path().join("cas")).unwrap();
+    let digest = cas.put(b"warm-bytes").unwrap();
+    server.put_raw(
+        &format!("/blobs/{}", digest.to_hex()),
+        b"warm-bytes".to_vec(),
+    );
+
+    let hermetic_cfg = anneal_core::Configuration::new(
+        anneal_core::Platform::new("host", "host"),
+        anneal_core::AxisValues {
+            exec_mode: anneal_core::ExecMode::Hermetic,
+            ..Default::default()
+        },
+    );
+    let action = support::shell_action("herm", "true")
+        .output("out", "out.txt")
+        .configured(hermetic_cfg, Vec::new())
+        .build();
+    let key = action_digest(&action);
+
+    // Seed remote with a warm_state=true entry claiming Enforced + Promotable.
+    let warm_entry = anneal_store::serialize_entry(&StoredResult {
+        exit_code: 0,
+        test_exit_code: None,
+        outputs: BTreeMap::from([("out".to_owned(), digest)]),
+        provenance: Some(Provenance {
+            platform: "linux-x86_64".to_owned(),
+            grade: EnforcementGrade::Enforced,
+            tier: CacheTier::Promotable,
+            warm_state: true,
+        }),
+    });
+    server.put_raw(
+        &format!("/actions/{}", key.to_hex()),
+        warm_entry.into_bytes(),
+    );
+
+    let client = RemoteCache::new(RemoteCacheConfig::new(&server.base_url));
+    assert!(
+        client
+            .fetch_action(&key, &action, &cas, false)
+            .unwrap()
+            .is_none(),
+        "hermetic action must reject warm_state remote entry"
+    );
+    assert!(
+        client
+            .fetch_action(&key, &action, &cas, true)
+            .unwrap()
+            .is_none(),
+        "require_enforced must reject warm_state remote entry"
+    );
+
+    // Seed remote with tier=None -> must always be rejected on download.
+    let none_entry = anneal_store::serialize_entry(&StoredResult {
+        exit_code: 0,
+        test_exit_code: None,
+        outputs: BTreeMap::from([("out".to_owned(), digest)]),
+        provenance: Some(Provenance {
+            platform: "linux-x86_64".to_owned(),
+            grade: EnforcementGrade::Enforced,
+            tier: CacheTier::None,
+            warm_state: false,
+        }),
+    });
+    server.put_raw(
+        &format!("/actions/{}", key.to_hex()),
+        none_entry.into_bytes(),
+    );
+    assert!(
+        client
+            .fetch_action(&key, &action, &cas, false)
+            .unwrap()
+            .is_none(),
+        "CacheTier::None remote entry must always be rejected"
+    );
 }

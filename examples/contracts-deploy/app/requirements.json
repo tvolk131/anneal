@@ -1,0 +1,14 @@
+{
+  "service": "orders",
+  "container": "podinfo",
+  "listen_port": 9898,
+  "required_env": [
+    "ORDERS_DATABASE_URL",
+    "ORDERS_REGION",
+    "PODINFO_UI_MESSAGE"
+  ],
+  "release_assets": [
+    "ui/index.html",
+    "config/features.yaml"
+  ]
+}

@@ -68,9 +68,27 @@ pub struct ResolvedDep {
 }
 
 /// Source paths a rule asked the system to read while analysis was running.
+///
+/// Besides the files read ([`paths`](Self::paths)), the recorder keeps three
+/// side sets that an input→target ownership index needs but that must not feed
+/// generated-output shadow validation or snapshot keys:
+///
+/// * [`listed_dirs`](Self::listed_dirs): directories whose *membership* the rule
+///   enumerated (`list_dir`, every directory a `source_tree` walk visited) — an
+///   added or deleted entry there can change the rule's analysis.
+/// * [`excluded_paths`](Self::excluded_paths): entries an enumeration saw and
+///   deliberately skipped (ignored directories, nested standalone workspaces,
+///   materialized copies) — changes beneath them are not membership changes.
+/// * [`absent_paths`](Self::absent_paths): paths the rule probed and found
+///   missing — creating one can change the rule's analysis.
+///
+/// All paths are workspace-relative; the workspace root itself is the empty path.
 #[derive(Debug, Default)]
 pub struct SourcePathRecorder {
     paths: RefCell<BTreeSet<PathBuf>>,
+    dirs: RefCell<BTreeSet<PathBuf>>,
+    excluded: RefCell<BTreeSet<PathBuf>>,
+    absent: RefCell<BTreeSet<PathBuf>>,
 }
 
 impl SourcePathRecorder {
@@ -78,8 +96,35 @@ impl SourcePathRecorder {
         self.paths.borrow()
     }
 
+    /// Directories whose entries were enumerated (workspace-relative).
+    pub fn listed_dirs(&self) -> Ref<'_, BTreeSet<PathBuf>> {
+        self.dirs.borrow()
+    }
+
+    /// Entries an enumeration saw but deliberately skipped (workspace-relative).
+    pub fn excluded_paths(&self) -> Ref<'_, BTreeSet<PathBuf>> {
+        self.excluded.borrow()
+    }
+
+    /// Paths probed and found missing (workspace-relative).
+    pub fn absent_paths(&self) -> Ref<'_, BTreeSet<PathBuf>> {
+        self.absent.borrow()
+    }
+
     pub fn record_workspace_path(&self, path: impl Into<PathBuf>) {
         self.record(path.into());
+    }
+
+    pub fn record_workspace_dir(&self, path: impl Into<PathBuf>) {
+        self.dirs.borrow_mut().insert(path.into());
+    }
+
+    pub fn record_workspace_excluded(&self, path: impl Into<PathBuf>) {
+        self.excluded.borrow_mut().insert(path.into());
+    }
+
+    pub fn record_workspace_absent(&self, path: impl Into<PathBuf>) {
+        self.absent.borrow_mut().insert(path.into());
     }
 
     fn record(&self, path: PathBuf) {
@@ -107,6 +152,8 @@ pub struct CargoTestOptions {
 /// no `.anneal`), so the executor is the *only* optional capability, and asking for a
 /// query without one is an honest "this run has no executor" — not a wiring bug.
 pub struct RuleContext<'a> {
+    // When set, package reads are exclusively served by immutable CAS entries.
+    external: Option<&'a BTreeMap<PathBuf, Artifact>>,
     label: Label,
     requested_subtarget: Option<&'a str>,
     attrs: &'a Attrs,
@@ -170,10 +217,26 @@ impl<'a> RuleContext<'a> {
             rule_kind,
             state_registry,
             executor: None,
+            external: None,
             materialized,
             cargo_tests: Default::default(),
             host_toolchains: false,
         }
+    }
+
+    pub fn with_external_sources(mut self, files: Option<&'a BTreeMap<PathBuf, Artifact>>) -> Self {
+        self.external = files;
+        self
+    }
+
+    fn external_file(&self, path: &Path) -> Result<&Artifact, RuleError> {
+        self.external.and_then(|f| f.get(path)).ok_or_else(|| {
+            RuleError::Message(format!(
+                "external workspace {} has no file `{}`",
+                self.label,
+                path.display()
+            ))
+        })
     }
 
     pub fn with_cargo_tests(mut self, options: CargoTestOptions) -> Self {
@@ -298,14 +361,19 @@ impl<'a> RuleContext<'a> {
     /// on the rule's behalf — the rule never touches the filesystem directly.
     pub fn source_artifact(&self, rel: &Path) -> Result<Artifact, RuleError> {
         let rel = package_relative_path(rel, "source path", false)?;
+        if self.external.is_some() {
+            return self.external_file(&rel).cloned();
+        }
         let abs = self.package_dir.join(&rel);
-        let digest = self
-            .cas
-            .ingest_file(&abs)
-            .map_err(|error| RuleError::Source {
+        let digest = self.cas.ingest_file(&abs).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                self.record_absent_path(&rel);
+            }
+            RuleError::Source {
                 path: rel.clone(),
                 error,
-            })?;
+            }
+        })?;
         self.record_source_path(&rel);
         Ok(Artifact {
             path: rel,
@@ -322,7 +390,27 @@ impl<'a> RuleContext<'a> {
     /// [`source_artifact`]: RuleContext::source_artifact
     pub fn read_package_file(&self, rel: &Path) -> Result<String, RuleError> {
         let rel = package_relative_path(rel, "package file path", false)?;
+        if self.external.is_some() {
+            let ArtifactSource::Source(digest) = self.external_file(&rel)?.source else {
+                return Err(RuleError::Message("unresolved external source".into()));
+            };
+            let bytes = self
+                .cas
+                .get(&digest)
+                .map_err(|error| RuleError::Source {
+                    path: rel.clone(),
+                    error,
+                })?
+                .ok_or_else(|| {
+                    RuleError::Message(format!("missing CAS blob for {}", rel.display()))
+                })?;
+            return String::from_utf8(bytes)
+                .map_err(|_| RuleError::Message(format!("{} is not UTF-8", rel.display())));
+        }
         let contents = std::fs::read_to_string(self.package_dir.join(&rel)).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                self.record_absent_path(&rel);
+            }
             RuleError::Source {
                 path: rel.clone(),
                 error,
@@ -337,9 +425,18 @@ impl<'a> RuleContext<'a> {
         let Ok(rel) = package_relative_path(rel, "package file path", true) else {
             return false;
         };
+        if let Some(files) = self.external {
+            return rel == Path::new(".")
+                || files
+                    .range(rel.clone()..)
+                    .next()
+                    .is_some_and(|(p, _)| p.starts_with(&rel));
+        }
         let exists = self.package_dir.join(&rel).exists();
         if exists {
             self.record_source_path(&rel);
+        } else {
+            self.record_absent_path(&rel);
         }
         exists
     }
@@ -349,13 +446,32 @@ impl<'a> RuleContext<'a> {
     /// is absent. Used to expand glob workspace members (e.g. `crates/*`).
     pub fn list_dir(&self, rel: &Path) -> Result<Vec<PathBuf>, RuleError> {
         let rel = package_relative_path(rel, "directory path", true)?;
+        if let Some(files) = self.external {
+            let base = if rel == Path::new(".") {
+                Path::new("")
+            } else {
+                &rel
+            };
+            let entries = files
+                .keys()
+                .filter_map(|path| {
+                    let first = path.strip_prefix(base).ok()?.components().next()?;
+                    Some(base.join(first))
+                })
+                .collect::<BTreeSet<_>>();
+            return Ok(entries.into_iter().collect());
+        }
         let base = self.package_dir.join(&rel);
         let entries = match std::fs::read_dir(&base) {
             Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.record_absent_path(&rel);
+                return Ok(Vec::new());
+            }
             Err(error) => return Err(RuleError::Source { path: rel, error }),
         };
         self.record_source_path(&rel);
+        self.record_listed_dir(&rel);
         let mut out = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|error| RuleError::Source {
@@ -394,12 +510,52 @@ impl<'a> RuleContext<'a> {
         predicate: impl Fn(&Path) -> bool,
     ) -> Result<Vec<Artifact>, RuleError> {
         let rel = package_relative_path(rel, "source tree path", true)?;
+        if let Some(files) = self.external {
+            let base = if rel == Path::new(".") {
+                Path::new("")
+            } else {
+                &rel
+            };
+            return Ok(files
+                .values()
+                .filter(|file| {
+                    let Ok(tail) = file.path.strip_prefix(base) else {
+                        return false;
+                    };
+                    let ignored = tail.ancestors().skip(1).any(|dir| {
+                        dir.file_name()
+                            .is_some_and(|name| ignore_dirs.iter().any(|s| name == *s))
+                    });
+                    !ignored && predicate(&file.path)
+                })
+                .cloned()
+                .collect());
+        }
         let base = self.package_dir.join(&rel);
         let mut artifacts = Vec::new();
         self.walk_tree(&base, ignore_dirs, &predicate, &mut artifacts)?;
         // Deterministic order so the resulting action is stable.
         artifacts.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(artifacts)
+    }
+
+    /// Script runners may execute repository files directly. Preserve the
+    /// executable bit without changing the treatment of ordinary data inputs.
+    pub(crate) fn script_sources(&self, ignore_dirs: &[&str]) -> Result<Vec<Artifact>, RuleError> {
+        use std::os::unix::fs::PermissionsExt;
+        let mut files = self.source_tree(Path::new("."), ignore_dirs)?;
+        // External trees already carry their own mode in each artifact.
+        if self.external.is_none() {
+            for file in &mut files {
+                let path = self.package_dir.join(&file.path);
+                let meta = std::fs::symlink_metadata(&path)
+                    .map_err(|error| RuleError::Source { path, error })?;
+                if meta.is_file() && meta.permissions().mode() & 0o111 != 0 {
+                    file.kind = anneal_action::ArtifactKind::Executable;
+                }
+            }
+        }
+        Ok(files)
     }
 
     fn walk_tree(
@@ -413,7 +569,17 @@ impl<'a> RuleContext<'a> {
             path: path.to_path_buf(),
             error,
         };
+        let package_rel = |path: &Path| -> PathBuf {
+            let rel = path.strip_prefix(self.package_dir).unwrap_or(path);
+            if rel.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                rel.to_path_buf()
+            }
+        };
         let entries = std::fs::read_dir(dir).map_err(|e| source_err(dir, e))?;
+        // Membership of this directory is now an analysis input (ownership index).
+        self.record_listed_dir(&package_rel(dir));
         for entry in entries {
             let entry = entry.map_err(|e| source_err(dir, e))?;
             let path = entry.path();
@@ -424,20 +590,24 @@ impl<'a> RuleContext<'a> {
                     .iter()
                     .any(|ig| std::ffi::OsStr::new(ig) == name)
                 {
+                    self.record_excluded_path(&package_rel(&path));
                     continue;
                 }
                 // Skip nested standalone Anneal workspaces (matching `load_workspace`).
                 if path.join("anneal.toml").is_file() {
+                    self.record_excluded_path(&package_rel(&path));
                     continue;
                 }
                 self.walk_tree(&path, ignore_dirs, predicate, out)?;
             } else if file_type.is_file() {
-                let rel = path
-                    .strip_prefix(self.package_dir)
-                    .unwrap_or(&path)
-                    .to_path_buf();
-                if self.is_materialized(&rel) || !predicate(&rel) {
-                    continue; // a tree copy of a generated output, or filtered out
+                let rel = package_rel(&path);
+                if self.is_materialized(&rel) {
+                    // A tree copy of a generated output: never a source.
+                    self.record_excluded_path(&rel);
+                    continue;
+                }
+                if !predicate(&rel) {
+                    continue; // filtered out; still a (conservative) member of `dir`
                 }
                 let digest = self
                     .cas
@@ -458,6 +628,21 @@ impl<'a> RuleContext<'a> {
     fn record_source_path(&self, rel: &Path) {
         self.source_paths
             .record(workspace_relative_path(self.label.package(), rel));
+    }
+
+    fn record_listed_dir(&self, rel: &Path) {
+        self.source_paths
+            .record_workspace_dir(workspace_relative_path(self.label.package(), rel));
+    }
+
+    fn record_excluded_path(&self, rel: &Path) {
+        self.source_paths
+            .record_workspace_excluded(workspace_relative_path(self.label.package(), rel));
+    }
+
+    pub(crate) fn record_absent_path(&self, rel: &Path) {
+        self.source_paths
+            .record_workspace_absent(workspace_relative_path(self.label.package(), rel));
     }
 
     /// Whether a package-relative path is an `anneal materialize`-written tree
@@ -645,6 +830,59 @@ mod tests {
         let ctx = tc.context(label, &attrs, &config, &pkg, &cas, &deps);
         let artifacts = ctx.source_tree(Path::new("."), &[]).unwrap();
         assert_eq!(artifacts.len(), 2);
+    }
+
+    /// Ownership side sets: enumerated directories, skipped entries and
+    /// absence probes are recorded apart from the read paths.
+    #[test]
+    fn recorder_tracks_listed_dirs_skipped_entries_and_absent_probes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = tmp.path().join("pkg");
+        std::fs::create_dir_all(pkg.join("src/inner")).unwrap();
+        std::fs::create_dir_all(pkg.join("target")).unwrap();
+        std::fs::write(pkg.join("src/lib.rs"), b"x").unwrap();
+        std::fs::write(pkg.join("src/inner/a.rs"), b"x").unwrap();
+        std::fs::write(pkg.join("target/out"), b"x").unwrap();
+        std::fs::write(pkg.join("gen.json"), b"x").unwrap();
+        let cas = Cas::open(tmp.path().join("cas")).unwrap();
+        let attrs = Attrs::builder().build();
+        let config = Configuration::new(Platform::new("host", "host"), AxisValues::default());
+        let deps: Vec<ResolvedDep> = Vec::new();
+        let tc = TestContext::new().materialized([PathBuf::from("pkg/gen.json")].into());
+        let ctx = tc.context(
+            Label::parse("//pkg:t").unwrap(),
+            &attrs,
+            &config,
+            &pkg,
+            &cas,
+            &deps,
+        );
+
+        ctx.source_tree(Path::new("."), &["target"]).unwrap();
+        assert!(!ctx.package_file_exists(Path::new("Cargo.lock")));
+        assert!(ctx.read_package_file(Path::new("missing.toml")).is_err());
+        assert!(ctx.list_dir(Path::new("nope")).unwrap().is_empty());
+        assert!(ctx.source_artifact(Path::new("gone.rs")).is_err());
+
+        let rec = tc.source_paths();
+        let set =
+            |items: &[&str]| -> BTreeSet<PathBuf> { items.iter().map(PathBuf::from).collect() };
+        assert_eq!(
+            *rec.listed_dirs(),
+            set(&["pkg", "pkg/src", "pkg/src/inner"])
+        );
+        assert_eq!(*rec.excluded_paths(), set(&["pkg/gen.json", "pkg/target"]));
+        assert_eq!(
+            *rec.absent_paths(),
+            set(&[
+                "pkg/Cargo.lock",
+                "pkg/gone.rs",
+                "pkg/missing.toml",
+                "pkg/nope"
+            ])
+        );
+        // Absent probes never become read paths (shadow validation input).
+        assert_eq!(*rec.paths(), set(&["pkg/src/inner/a.rs", "pkg/src/lib.rs"]));
     }
 
     #[test]

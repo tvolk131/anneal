@@ -6,6 +6,9 @@
 //! Copies `examples/polyglot/` into a temporary git repo so the checked-in showcase
 //! directory stays completely clean.
 
+mod common;
+
+use common::anneal;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -57,19 +60,6 @@ fn init_git_repo(root: &Path) {
     run(&["config", "user.email", "test@anneal.invalid"]);
     run(&["add", "."]);
     run(&["commit", "-q", "-m", "initial showcase"]);
-}
-
-fn anneal(root: &Path, args: &[&str]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_anneal"));
-    cmd.env("ANNEAL_STORE_DIR", "local");
-    if std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none() {
-        cmd.env("ANNEAL_HOST_TOOLCHAINS", "1");
-    }
-    cmd.arg("--workspace-root")
-        .arg(root)
-        .args(args)
-        .output()
-        .expect("run anneal")
 }
 
 fn assert_ok(out: &Output, label: &str) -> String {
@@ -212,9 +202,16 @@ fn polyglot_showcase_builds_tests_runs_materializes_and_early_cutoffs() {
     //    `//web:web` (install, build, AND test) must ALL hit cache!
     let ts_export = root.join("api/crates/server/src/bin/ts_export.rs");
     let orig_ts_export = fs::read_to_string(&ts_export).unwrap();
+    // A formatting-only refactor can compile to the same binary. Add a
+    // runtime check that changes its bytes without changing the exported TS.
     fs::write(
         &ts_export,
-        "fn main() {\n    let rendered = polyglot_core::export_typescript_types();\n    print!(\"{rendered}\");\n}\n",
+        r#"fn main() {
+    let rendered = polyglot_core::export_typescript_types();
+    assert!(!rendered.is_empty(), "missing generated TypeScript");
+    print!("{rendered}");
+}
+"#,
     )
     .unwrap();
 

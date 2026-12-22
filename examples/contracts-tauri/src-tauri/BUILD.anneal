@@ -1,0 +1,13 @@
+load("//:macros.bzl", "tauri_ts_bindings")
+
+cargo_workspace(
+    name = "backend",
+    data = {"//upstream:tauri_api_cmd": "upstream/cmd.rs"},
+)
+
+tauri_ts_bindings(
+    name = "ts_bindings",
+    workspace = "//src-tauri:backend",
+    bin = "export-ts",
+    out = "tauri-contract.ts",
+)

@@ -1,0 +1,13 @@
+github_repository(
+    name = "v112",
+    repo = "BurntSushi/aho-corasick",
+    rev = "d84a5073d5108fce1774b375105dfdb13fe4e81c",
+    sha256 = "f56a393e5c851d924000f81ff7856c76a132330c4aab11893c4f62be55a85061",
+)
+
+github_repository(
+    name = "v113",
+    repo = "BurntSushi/aho-corasick",
+    rev = "56256dca1bcd2365fd1dc987c1c06195429a2e2c",
+    sha256 = "b63614acd239e11a4524b3ac5520ef0a3778c382540470b74a5e8364a969f9fe",
+)

@@ -8,7 +8,7 @@ description = "Analyzes a target graph into an action graph: dep-ordered rule an
 anneal-core = { path = "../anneal-core" }
 anneal-cas = { path = "../anneal-cas" }
 anneal-action = { path = "../anneal-action" }
-anneal-exec = { path = "../anneal-exec" }
+anneal-exec.workspace = true
 anneal-rules = { path = "../anneal-rules" }
 anneal-loader = { path = "../anneal-loader" }
 

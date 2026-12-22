@@ -12,7 +12,7 @@ anyhow = "1"
 
 [dev-dependencies]
 anneal-cas = { path = "../anneal-cas" }
-anneal-exec = { path = "../anneal-exec" }
+anneal-exec.workspace = true
 tempfile = "3"
 
 [lints]

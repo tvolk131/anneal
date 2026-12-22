@@ -1,0 +1,76 @@
+# Wave Corpus: rust-lang/rustc-hash v2.1.5 (rust)
+# Rust compiler FxHash crate with unit+doc suite and rotate_left(26 -> 13) finalize fault.
+
+version = 1
+name = "wave-rustc-hash"
+description = "Rust compiler FxHash crate with unit+doc suite and rotate_left(26 -> 13) finalize fault."
+initial_source = "pinned"
+
+[sources.pinned]
+workspace = "scripts/fixtures/corpus/wave/sources"
+target = "//:wave_rustc_hash"
+
+[setup]
+patches = ["scripts/fixtures/corpus/wave/patches/rustc-hash-lock.patch"]
+
+[[setup.edits]]
+path = "anneal.toml"
+content = "# Anneal workspace configuration for rust-lang/rustc-hash v2.1.5.\n"
+
+[[setup.edits]]
+path = "BUILD.anneal"
+content = '''
+cargo_workspace(name = "rustc-hash")
+'''
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:rustc-hash"]
+min_total_cases = 1
+failed_cases_count = 0
+allow_zero_case_actions = true
+
+[[steps]]
+name = "inject-fxhash-rotate-fault"
+kind = "edit"
+path = "src/lib.rs"
+replace = "        let hash = self.hash.rotate_left(26);"
+with = "        let hash = self.hash.rotate_left(13);"
+expected_matches = 1
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+targets_contain = ["//:rustc-hash"]
+min_failed_cases = 1
+allow_zero_case_actions = true
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:rustc-hash"]
+min_total_cases = 1
+failed_cases_count = 0
+allow_zero_case_actions = true

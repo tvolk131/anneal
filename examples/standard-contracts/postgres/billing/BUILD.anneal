@@ -1,0 +1,34 @@
+load("//third_party/anneal_contracts:core.bzl", "py_unittest")
+load("//third_party/anneal_contracts:postgres.bzl", "pg_env")
+
+# The consumer owns its inputs: it decides where the generated bindings land.
+BINDINGS = {"//db:py": "db_types.py"}
+
+# Cached: reruns only when billing code or the bindings' bytes change.
+py_unittest(
+    name = "unit",
+    srcs = ["invoices.py", "test_invoices.py"],
+    inputs = BINDINGS,
+    deterministic = True,
+)
+
+# Service-backed (never cached): the same queries against real databases.
+py_unittest(
+    name = "live_fresh",
+    srcs = ["test_live.py"],
+    inputs = BINDINGS,
+    services = ["//db:fresh"],
+    toolchains = ["postgres"],
+    env = {"DB_MODE": "fresh"},
+    prelude = pg_env("//db:fresh"),
+)
+
+py_unittest(
+    name = "live_upgrade",
+    srcs = ["test_live.py"],
+    inputs = BINDINGS,
+    services = ["//db:upgrade"],
+    toolchains = ["postgres"],
+    env = {"DB_MODE": "upgrade"},
+    prelude = pg_env("//db:upgrade"),
+)

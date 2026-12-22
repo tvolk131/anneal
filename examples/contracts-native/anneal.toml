@@ -1,0 +1,9 @@
+# Standalone Anneal workspace for Rust -> PyO3/maturin -> Python extension contract testing.
+#
+# Toolchains resolve from `ANNEAL_TOOLCHAIN_MANIFEST` inside `nix develop`.
+[toolchains]
+
+[[verify.required]]
+target = "//py:contract_test"
+kind = "test"
+min_cases = 5

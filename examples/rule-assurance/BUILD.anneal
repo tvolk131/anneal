@@ -1,0 +1,138 @@
+# Offline developer onboarding workspace for Anneal Rule Assurance.
+#
+# Demonstrates that stock first-party rules (`tar_pkg`, `oci_image`) and
+# third-party `.bzl` custom generators use the EXACT SAME public validation
+# framework:
+#   anneal reproducibility check //:target --replicates 2 --json
+
+load(
+    "//rules:release_manifest.bzl",
+    "release_bundle",
+    "release_manifest",
+    "release_manifest_cooperative",
+    "release_manifest_flawed",
+)
+
+RELEASE_INPUTS = [
+    "inputs/CHANGELOG.txt",
+    "inputs/app.conf",
+    "inputs/routes.json",
+]
+
+# ---------------------------------------------------------------------------
+# 1. Stock first-party packaging rules (expected: match)
+# ---------------------------------------------------------------------------
+
+tar_pkg(
+    name = "stock_tar",
+    srcs = RELEASE_INPUTS,
+    prefix = "widget-v1",
+    compression = "gzip",
+)
+
+oci_image(
+    name = "stock_oci",
+    srcs = RELEASE_INPUTS,
+    workdir = "/app",
+    env = {"APP_CONFIG": "/app/inputs/app.conf"},
+    labels = {
+        "org.opencontainers.image.title": "widget-v1",
+        "io.anneal.assurance.origin": "stock",
+    },
+    exposed_ports = ["8080/tcp"],
+    tag = "widget-stock:v1",
+)
+
+# ---------------------------------------------------------------------------
+# 2. Third-party `.bzl` custom generator — fixed/deterministic (expected: match)
+# ---------------------------------------------------------------------------
+
+release_manifest(
+    name = "custom_manifest",
+    srcs = RELEASE_INPUTS,
+    release_name = "widget-v1",
+    out = "custom_manifest.json",
+)
+
+# Composes the third-party `.bzl` output with stock `tar_pkg` and `oci_image`.
+release_bundle(
+    name = "custom_release",
+    manifest = "//:custom_manifest",
+    srcs = RELEASE_INPUTS,
+    prefix = "widget-v1",
+    compression = "gzip",
+    oci_tag = "widget-custom:v1",
+)
+
+# ---------------------------------------------------------------------------
+# 3. Deliberately flawed `.bzl` variant (expected: divergent under all policies)
+# ---------------------------------------------------------------------------
+
+release_manifest_flawed(
+    name = "flawed_manifest",
+    srcs = RELEASE_INPUTS,
+    release_name = "widget-v1",
+    out = "flawed_manifest.json",
+)
+
+# Even stock `tar_pkg` diverges when fed a nondeterministic custom generator!
+release_bundle(
+    name = "flawed_release",
+    manifest = "//:flawed_manifest",
+    srcs = RELEASE_INPUTS,
+    prefix = "widget-v1",
+    compression = "gzip",
+)
+
+# ---------------------------------------------------------------------------
+# 4. Cooperative `SOURCE_DATE_EPOCH` variant (policy contrast)
+#    standard -> divergent (exit 1); normalized -> match (exit 0)
+# ---------------------------------------------------------------------------
+
+release_manifest_cooperative(
+    name = "cooperative_manifest",
+    srcs = RELEASE_INPUTS,
+    release_name = "widget-v1",
+    out = "cooperative_manifest.json",
+)
+
+# ---------------------------------------------------------------------------
+# 5. Offline content verification smoke test (`anneal test //:verify_bundle_contents`)
+# ---------------------------------------------------------------------------
+
+command_test(
+    name = "verify_bundle_contents",
+    deps = {
+        "//:custom_manifest": "custom_manifest.json",
+        "//:custom_release_tar": "custom_release_tar.tar.gz",
+        "//:custom_release_oci": "custom_release_oci.oci.tar",
+    },
+    toolchains = ["python"],
+    cmd = """python3 -I - << 'PYEOF'
+import json, tarfile
+from pathlib import Path
+
+manifest = json.loads(Path("custom_manifest.json").read_text(encoding="utf-8"))
+assert manifest["schema_version"] == 1
+assert manifest["release_name"] == "widget-v1"
+assert manifest["built_at"] == "2000-01-01T00:00:00Z"
+assert manifest["file_count"] == 3
+assert [f["path"] for f in manifest["files"]] == [
+    "inputs/CHANGELOG.txt",
+    "inputs/app.conf",
+    "inputs/routes.json",
+]
+
+with tarfile.open("custom_release_tar.tar.gz", "r:gz") as tf:
+    names = sorted(m.name for m in tf.getmembers() if m.isfile())
+    assert "widget-v1/manifest.json" in names, names
+    assert "widget-v1/inputs/app.conf" in names, names
+
+with tarfile.open("custom_release_oci.oci.tar", "r:") as tf:
+    names = set(tf.getnames())
+    assert "oci-layout" in names and "index.json" in names and "manifest.json" in names, names
+
+print("ok: custom manifest, tar_pkg, and oci_image outputs verified")
+PYEOF
+""",
+)

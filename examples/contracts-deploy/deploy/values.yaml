@@ -1,0 +1,22 @@
+# Reviewed overlay for the upstream podinfo chart. Rendered offline only.
+replicaCount: 2
+image:
+  repository: ghcr.io/stefanprodan/podinfo
+  tag: 6.7.1
+ui:
+  message: "orders"
+service:
+  httpPort: 9898
+config:
+  path: /release/config
+  name: features.yaml
+extraArgs:
+  - --ui-path=/release/ui
+extraEnvs:
+  - name: ORDERS_DATABASE_URL
+    valueFrom:
+      secretKeyRef:
+        name: orders-db
+        key: url
+  - name: ORDERS_REGION
+    value: local

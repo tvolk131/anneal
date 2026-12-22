@@ -26,7 +26,7 @@ The supplied environment, BUILD files, and the release project's README made
 Anneal visible even in the choice trials. The handoff was simulated by preparing
 a workspace with a recorded success and subsequent edits.
 
-The [command trace](agent-artifacts.jsonl) records each wrapped CLI invocation
+The [command trace](history.zip "ZIP member agent-artifacts.jsonl") records each wrapped CLI invocation
 in completion order within each session, including help, retries and expected
 failures. The wrapper logged argv and exit status. Reports about other tools
 come from the agents. One temporary export path is normalized. Setup and

@@ -1,0 +1,2 @@
+{"cases": [{"name": "roundtrip", "argv": ["roundtrip"], "stdout": "json_superset", "expect_exit": 0},
+           {"name": "codes", "argv": ["codes"], "stdout": "exact", "expect_exit": 0}]}

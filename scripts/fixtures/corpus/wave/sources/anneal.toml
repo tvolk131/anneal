@@ -1,0 +1,2 @@
+# Standalone pinned upstream source targets for the expanded wave acceptance corpus.
+# All targets use github_repository with full 40-hex commit SHAs and archive SHA-256 digests.

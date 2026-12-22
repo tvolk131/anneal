@@ -1,0 +1,106 @@
+# Graduate #4: pytest-dev/pluggy (Python python_workspace, unmodified upstream uv.lock).
+# Reuses pinned survey target //:survey_pluggy without duplicating pins.
+# Ignores testing/test_details.py (17 tests, including 5 importlib.metadata tests requiring editable .dist-info).
+
+version = 1
+name = "graduate-pluggy"
+description = "pytest-dev/pluggy Python plugin engine with locked uv.lock, 212 pytest cases, TagTracer tag-separator fault, recovery, and clean-vs-warm parity."
+initial_source = "pinned"
+
+[sources.pinned]
+workspace = "scripts/fixtures/corpus/survey/sources"
+target = "//:survey_pluggy"
+
+[setup]
+
+[[setup.edits]]
+path = "anneal.toml"
+content = "# Anneal workspace configuration for pytest-dev/pluggy (graduated from survey).\n"
+
+[[setup.edits]]
+path = "BUILD.anneal"
+content = '''
+python_workspace(
+    name = "pluggy",
+    srcs = [
+        "README.rst",
+        "src/pluggy/__init__.py",
+        "src/pluggy/_caller.py",
+        "src/pluggy/_callers.py",
+        "src/pluggy/_compat.py",
+        "src/pluggy/_config.py",
+        "src/pluggy/_decorators.py",
+        "src/pluggy/_execution.py",
+        "src/pluggy/_hooks.py",
+        "src/pluggy/_impl.py",
+        "src/pluggy/_manager.py",
+        "src/pluggy/_result.py",
+        "src/pluggy/_tracing.py",
+        "src/pluggy/_warnings.py",
+        "src/pluggy/py.typed",
+        "testing/benchmark.py",
+        "testing/conftest.py",
+        "testing/test_details.py",
+        "testing/test_helpers.py",
+        "testing/test_hookcaller.py",
+        "testing/test_invocations.py",
+        "testing/test_multicall.py",
+        "testing/test_pluginmanager.py",
+        "testing/test_result.py",
+        "testing/test_tracer.py",
+        "testing/test_warnings.py",
+        "tox.ini",
+    ],
+    test = ["-m", "pytest", "-q", "--ignore=testing/test_details.py"],
+)
+'''
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:pluggy"]
+min_total_cases = 212
+failed_cases_count = 0
+
+[[steps]]
+name = "inject-tracer-tag-separator-fault"
+kind = "edit"
+path = "src/pluggy/_tracing.py"
+replace = "        lines = [f\"{indent}{content} [{':'.join(tags)}]\\n\"]"
+with = "        lines = [f\"{indent}{content} [{','.join(tags)}]\\n\"]"
+expected_matches = 1
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+targets = ["//:pluggy"]
+min_failed_cases = 1
+failed_actions = ["python_workspace test //:pluggy"]
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:pluggy"]
+min_total_cases = 212
+failed_cases_count = 0

@@ -1,0 +1,86 @@
+# Corpus #2: Pallets Click 8.1.8 (Python CLI library, locked uv env + 650 pytest cases + strict mypy).
+# Exercises: fresh adoption, python_workspace shared venv, semantic fault (pytest fails while mypy passes),
+# recovery, and clean-vs-warm parity.
+
+version = 1
+name = "corpus-click"
+description = "Pallets Click 8.1.8 fresh adoption, 650 pytest cases + strict mypy, semantic fault, recovery, and clean-vs-warm parity."
+initial_source = "v8_1_8"
+
+[sources.v8_1_8]
+workspace = "scripts/fixtures/corpus/sources"
+target = "//:click_8_1_8"
+
+[setup]
+patches = ["scripts/fixtures/fresh-adoption/click.patch"]
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:click", "//:pytest", "//:typing", "//tools/python:env"]
+total_cases = 650
+failed_cases_count = 0
+
+[[steps.expect.actions]]
+action = "command_test //:pytest"
+code = "ok"
+cases_total = 650
+cases_failed = 0
+
+[[steps.expect.actions]]
+action = "python_workspace test //:typing"
+code = "ok"
+
+[[steps]]
+name = "inject-short-help-fault"
+kind = "edit"
+path = "src/click/utils.py"
+replace = "help = help[:paragraph_end]"
+with = "help = help[paragraph_end:]"
+expected_matches = 1
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+targets = ["//:click", "//:pytest", "//:typing"]
+total_cases = 650
+failed_cases_count = 3
+failed_actions = ["command_test //:pytest"]
+
+[[steps.expect.actions]]
+action = "command_test //:pytest"
+code = "test_failed"
+cases_total = 650
+cases_failed = 3
+
+[[steps.expect.actions]]
+action = "python_workspace test //:typing"
+code = "ok"
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:click", "//:pytest", "//:typing", "//tools/python:env"]
+total_cases = 650
+failed_cases_count = 0

@@ -1,0 +1,105 @@
+name: Setup Anneal
+description: Install a SHA-256-verified Anneal binary, matching anneal-rustc-wrapper, and portable agent skill without Nix.
+
+inputs:
+  version:
+    description: Anneal release version (required with `from-dir` or `base-url`; inferred when `archive` is given).
+    required: false
+    default: ""
+  platform:
+    description: Target platform override (`macos-aarch64`, `macos-x86_64`, `linux-x86_64`, `linux-aarch64`). Defaults to the runner host.
+    required: false
+    default: ""
+  archive:
+    description: Local path to a pre-staged `anneal-<version>-<platform>.tar.gz` archive.
+    required: false
+    default: ""
+  from-dir:
+    description: Local directory containing `anneal-<version>-<platform>.tar.gz` and `SHA256SUMS` (or `.sha256` sidecar).
+    required: false
+    default: ""
+  base-url:
+    description: Explicit HTTPS base URL for a mirror or release host. Requires `sha256`, `checksums-file`, or `checksums-url`.
+    required: false
+    default: ""
+  sha256:
+    description: Expected 64-hex SHA-256 digest for the archive (strongest verification posture).
+    required: false
+    default: ""
+  checksums-file:
+    description: Local path to `SHA256SUMS` or `<archive>.sha256`.
+    required: false
+    default: ""
+  checksums-url:
+    description: Explicit HTTPS URL to `SHA256SUMS` (used only with `base-url` when `sha256` and `checksums-file` are omitted).
+    required: false
+    default: ""
+  install-prefix:
+    description: Installation prefix directory (defaults to `${{ runner.temp }}/anneal-dist`).
+    required: false
+    default: ""
+  skill-dir:
+    description: Optional agent skills directory into which the portable `anneal` skill is also copied.
+    required: false
+    default: ""
+  force-skill:
+    description: Allow overwriting differing files in `skill-dir` (`true` or `false`).
+    required: false
+    default: "false"
+  add-to-path:
+    description: Prepend `<install-prefix>/bin` to `GITHUB_PATH` (`true` or `false`).
+    required: false
+    default: "true"
+  verify:
+    description: Run post-install `anneal --version` and wrapper checks (`true` or `false`).
+    required: false
+    default: "true"
+
+outputs:
+  anneal-path:
+    description: Installed path to the `anneal` executable.
+    value: ${{ steps.install.outputs.anneal-path }}
+  wrapper-path:
+    description: Installed path to the matching `anneal-rustc-wrapper` executable.
+    value: ${{ steps.install.outputs.wrapper-path }}
+  bin-dir:
+    description: Installed `bin` directory containing `anneal` and `anneal-rustc-wrapper`.
+    value: ${{ steps.install.outputs.bin-dir }}
+  skill-dir:
+    description: Path to the installed portable `anneal` agent skill directory.
+    value: ${{ steps.install.outputs.skill-dir }}
+  version:
+    description: Installed Anneal version string.
+    value: ${{ steps.install.outputs.version }}
+  platform:
+    description: Resolved platform key.
+    value: ${{ steps.install.outputs.platform }}
+  sha256:
+    description: Verified SHA-256 digest of the installed archive.
+    value: ${{ steps.install.outputs.sha256 }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install Anneal
+      id: install
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        RUNNER_TEMP_DIR: ${{ runner.temp }}
+        RUNNER_OS_NAME: ${{ runner.os }}
+        RUNNER_ARCH_NAME: ${{ runner.arch }}
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_PLATFORM: ${{ inputs.platform }}
+        INPUT_ARCHIVE: ${{ inputs.archive }}
+        INPUT_FROM_DIR: ${{ inputs.from-dir }}
+        INPUT_BASE_URL: ${{ inputs.base-url }}
+        INPUT_SHA256: ${{ inputs.sha256 }}
+        INPUT_CHECKSUMS_FILE: ${{ inputs.checksums-file }}
+        INPUT_CHECKSUMS_URL: ${{ inputs.checksums-url }}
+        INPUT_INSTALL_PREFIX: ${{ inputs.install-prefix }}
+        INPUT_SKILL_DIR: ${{ inputs.skill-dir }}
+        INPUT_FORCE_SKILL: ${{ inputs.force-skill }}
+        INPUT_ADD_TO_PATH: ${{ inputs.add-to-path }}
+        INPUT_VERIFY: ${{ inputs.verify }}
+      run: sh "$ACTION_PATH/setup.sh"

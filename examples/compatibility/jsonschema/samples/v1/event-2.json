@@ -1,0 +1,21 @@
+{
+  "event_id": "0d3f5e1b-2a8b-4f87-a3c2-9b1e4c2f7a90",
+  "occurred_at": "2026-03-02T08:30:00Z",
+  "order": {
+    "id": "ord-1002",
+    "amount_cents": 1250,
+    "currency": "USD",
+    "lines": [
+      {
+        "sku": "lamp",
+        "quantity": 2
+      },
+      {
+        "sku": "bulb",
+        "quantity": 4
+      }
+    ],
+    "coupon": "SPRING",
+    "gift_wrap": true
+  }
+}

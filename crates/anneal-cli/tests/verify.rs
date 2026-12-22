@@ -1,52 +1,11 @@
 //! Regression scenarios derived from the onboarding, pricing and contract trials.
+mod common;
+use common::{commit_seed as commit, local_json as run, write_file as put};
+
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-
-fn run(root: &Path, args: &[&str], exit: i32) -> Value {
-    let out = Command::new(env!("CARGO_BIN_EXE_anneal"))
-        .current_dir(root)
-        .env("ANNEAL_STORE_DIR", "local")
-        .env("XDG_CONFIG_HOME", root.join(".anneal/user"))
-        .env_remove("ANNEAL_REMOTE_CACHE")
-        .env_remove("ANNEAL_MACHINE_JOBS")
-        .args(args)
-        .arg("--json")
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(exit), "{args:?}: {out:?}");
-    serde_json::from_slice(&out.stdout).unwrap()
-}
-
-fn put(root: &Path, path: &str, text: &str) {
-    let p = root.join(path);
-    fs::create_dir_all(p.parent().unwrap()).unwrap();
-    fs::write(p, text).unwrap();
-}
-
-fn commit(root: &Path) {
-    for args in [
-        vec!["init", "-q"],
-        vec!["add", "."],
-        vec!["commit", "-qm", "seed"],
-    ] {
-        assert!(Command::new("git")
-            .current_dir(root)
-            .args([
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.invalid",
-                "-c",
-                "commit.gpgsign=false"
-            ])
-            .args(args)
-            .status()
-            .unwrap()
-            .success());
-    }
-}
 
 #[test]
 fn dirty_graph_unions_dependencies_and_retries_blocked_consumers() {
@@ -103,16 +62,150 @@ fn dirty_graph_unions_dependencies_and_retries_blocked_consumers() {
     assert_eq!(all["actions"].as_array().unwrap().len(), 4);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
-fn quick_feedback_includes_downstream_invoice_test_and_marks_deferred_work() {
-    let tmp = tempfile::tempdir().unwrap();
+fn committing_a_warm_edit_cannot_quarantine_debug_libraries() {
+    let tmp = common::workspace(&[
+        (".gitignore", ".anneal/\ntarget/\n"),
+        ("BUILD", "cargo_workspace(name='suite')"),
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers=['a','b']\nresolver='2'\n",
+        ),
+    ]);
     let root = tmp.path();
-    put(root, "BUILD", "cargo_workspace(name='suite')");
+    let mut lock = "version=4\n".to_owned();
+    for name in ["a", "b"] {
+        let package = format!("name='{name}'\nversion='0.1.0'\n");
+        put(
+            root,
+            &format!("{name}/Cargo.toml"),
+            &format!("[package]\n{package}edition='2021'\n"),
+        );
+        lock.push_str(&format!("[[package]]\n{package}"));
+        put(
+            root,
+            &format!("{name}/src/lib.rs"),
+            "pub fn value() -> i32 { 1 }",
+        );
+    }
+    put(root, "Cargo.lock", &lock);
+    commit(root);
+    run(root, &["--debug-info", "full", "verify", "--full"], 0);
+    put(root, "a/src/lib.rs", "pub fn value() -> i32 { 2 }");
+    run(root, &["--debug-info", "full", "verify"], 0);
+    commit(root);
+    for _ in 0..2 {
+        let report = run(root, &["--debug-info", "full", "verify", "--full"], 0);
+        assert_eq!(report["ok"], true, "{report}");
+    }
+}
+
+#[test]
+fn warm_workspace_build_script_tracks_reads_missing_from_rerun_directives() {
+    let tmp = common::workspace(&[
+        ("BUILD", "cargo_workspace(name='ws')"),
+        (
+            "Cargo.toml",
+            "[package]\nname='gen'\nversion='0.1.0'\nedition='2021'\n",
+        ),
+        (
+            "Cargo.lock",
+            "version=4\n[[package]]\nname='gen'\nversion='0.1.0'\n",
+        ),
+        (
+            "build.rs",
+            r#"fn main() {
+        println!("cargo:rerun-if-changed=build.rs");
+        let value = std::fs::read_to_string("schema.txt").unwrap();
+        println!("cargo:rustc-env=VALUE={value}");
+    }"#,
+        ),
+        (
+            "src/lib.rs",
+            r#"#[test] fn current() {
+        assert_eq!(env!("VALUE"), include_str!("../schema.txt"));
+    }"#,
+        ),
+    ]);
+    let root = tmp.path();
+    for value in ["old", "new", "end"] {
+        put(root, "schema.txt", value);
+        let report = run(root, &["--exec-mode", "incremental", "test", "//:ws"], 0);
+        assert_eq!(report["ok"], true, "{report}");
+    }
+}
+
+#[test]
+fn cargo_member_suggestions_cannot_skip_a_cross_member_include() {
+    let tmp = common::workspace(&[
+        ("BUILD", "cargo_workspace(name='suite')"),
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers=['prices','consumer']\nresolver='2'\n",
+        ),
+    ]);
+    let root = tmp.path();
+    let mut lock = "version=4\n".to_owned();
+    for name in ["consumer", "prices"] {
+        let package = format!("name='{name}'\nversion='0.1.0'\n");
+        put(
+            root,
+            &format!("{name}/Cargo.toml"),
+            &format!("[package]\n{package}edition='2021'\n"),
+        );
+        lock.push_str(&format!("[[package]]\n{package}"));
+    }
+    put(root, "Cargo.lock", &lock);
+    // There is no edge in Cargo.toml. Only the compiler sees this dependency.
     put(
         root,
-        "Cargo.toml",
-        "[workspace]\nmembers=['prices','report','clock']\nresolver='2'\n",
+        "consumer/src/lib.rs",
+        r#"
+        #[test] fn embedded_price() {
+            assert!(include_str!("../../prices/src/lib.rs").contains("= 1;"));
+        }
+    "#,
     );
+    let price = |value| {
+        put(
+            root,
+            "prices/src/lib.rs",
+            &format!(
+                "pub const PRICE: u32 = {value};\n#[test] fn valid() {{ assert!(PRICE > 0); }}"
+            ),
+        )
+    };
+    price(1);
+    commit(root);
+    run(root, &["verify", "--full"], 0);
+    price(2);
+    let quick = run(root, &["verify", "--quick"], 0);
+    assert_eq!(quick["complete"], false);
+    assert!(!quick["scope"]["deferred"].as_array().unwrap().is_empty());
+    for args in [&["verify"][..], &["verify", "--full"]] {
+        let report = run(root, args, 1);
+        assert!(
+            report["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|action| action["code"] == "test_failed" && action["cases"]["failed"] == 1),
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn quick_feedback_includes_downstream_invoice_test_and_marks_deferred_work() {
+    let tmp = common::workspace(&[
+        ("BUILD", "cargo_workspace(name='suite')"),
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers=['prices','report','clock']\nresolver='2'\n",
+        ),
+    ]);
+    let root = tmp.path();
     let mut lock = "version=4\n".to_string();
     for name in ["clock", "prices", "report"] {
         let pkg = format!("name='{name}'\nversion='0.1.0'\n");
@@ -326,15 +419,15 @@ fn dirty_affected_and_compact_subcommand_help_are_read_only() {
 
 #[test]
 fn status_compares_content_even_for_dirty_and_newly_committed_edits() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = common::workspace(&[
+        (
+            "BUILD",
+            r#"command_test(name="t",srcs=["input.sh"],cmd="sh input.sh")"#,
+        ),
+        ("input.sh", "exit 1"),
+        (".gitignore", "ignored\n"),
+    ]);
     let root = temp.path();
-    put(
-        root,
-        "BUILD",
-        r#"command_test(name="t",srcs=["input.sh"],cmd="sh input.sh")"#,
-    );
-    put(root, "input.sh", "exit 1");
-    put(root, ".gitignore", "ignored\n");
     commit(root);
     put(root, "input.sh", "exit 0");
     let report = run(root, &["verify"], 0);
@@ -402,12 +495,7 @@ fn lost_test_discovery_and_unconsumed_source_are_advisory() {
 }
 
 fn run_human(root: &Path, args: &[&str], exit: i32) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_anneal"))
-        .current_dir(root)
-        .env("ANNEAL_STORE_DIR", "local")
-        .env("XDG_CONFIG_HOME", root.join(".anneal/user"))
-        .env_remove("ANNEAL_REMOTE_CACHE")
-        .env_remove("ANNEAL_MACHINE_JOBS")
+    let out = common::workspace_command(root, "local")
         .args(args)
         .output()
         .unwrap();
@@ -417,41 +505,33 @@ fn run_human(root: &Path, args: &[&str], exit: i32) -> String {
 
 #[test]
 fn partial_adoption_fastapi_python_npm_surfaces_native_commands_by_scope() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = common::workspace(&[
+        (
+            "backend/pyproject.toml",
+            "[project]\nname = \"app\"\n[dependency-groups]\ndev = [\"pytest>=8.0\"]\n",
+        ),
+        (
+            "backend/uv.lock",
+            "[[package]]\nname = \"fastapi\"\nsource = { registry = \"https://pypi.org/simple\" }\n",
+        ),
+        ("backend/app/models.py", "class Item: pass\n"),
+        ("backend/app/tests/test_models.py", "def test_item(): pass\n"),
+        (
+            "backend/BUILD",
+            r#"command_test(name="schema_check", srcs=["app/models.py"], cmd="true")"#,
+        ),
+        (
+            "frontend/package.json",
+            r#"{"name":"frontend","scripts":{"dev":"vite","build":"tsc -b && vite build","prebuild":"touch RAN"}}"#,
+        ),
+        ("frontend/package-lock.json", "{}"),
+        ("frontend/src/App.tsx", "export const App = 1;\n"),
+        (
+            "frontend/BUILD",
+            r#"command_test(name="client_check", srcs=["src/App.tsx"], cmd="true")"#,
+        ),
+    ]);
     let root = tmp.path();
-    put(
-        root,
-        "backend/pyproject.toml",
-        "[project]\nname = \"app\"\n[dependency-groups]\ndev = [\"pytest>=8.0\"]\n",
-    );
-    put(
-        root,
-        "backend/uv.lock",
-        "[[package]]\nname = \"fastapi\"\nsource = { registry = \"https://pypi.org/simple\" }\n",
-    );
-    put(root, "backend/app/models.py", "class Item: pass\n");
-    put(
-        root,
-        "backend/app/tests/test_models.py",
-        "def test_item(): pass\n",
-    );
-    put(
-        root,
-        "backend/BUILD",
-        r#"command_test(name="schema_check", srcs=["app/models.py"], cmd="true")"#,
-    );
-    put(
-        root,
-        "frontend/package.json",
-        r#"{"name":"frontend","scripts":{"dev":"vite","build":"tsc -b && vite build","prebuild":"touch RAN"}}"#,
-    );
-    put(root, "frontend/package-lock.json", "{}");
-    put(root, "frontend/src/App.tsx", "export const App = 1;\n");
-    put(
-        root,
-        "frontend/BUILD",
-        r#"command_test(name="client_check", srcs=["src/App.tsx"], cmd="true")"#,
-    );
     commit(root);
 
     // Full verification surfaces both uncovered native projects without executing them.
@@ -525,12 +605,10 @@ fn partial_adoption_fastapi_python_npm_surfaces_native_commands_by_scope() {
 
 #[test]
 fn partial_adoption_ipywidgets_yarn_python_avoids_workspace_member_noise() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    put(
-        root,
-        "package.json",
-        r#"{
+    let tmp = common::workspace(&[
+        (
+            "package.json",
+            r#"{
             "private": true,
             "packageManager": "yarn@3.6.4",
             "workspaces": ["packages/*"],
@@ -540,28 +618,23 @@ fn partial_adoption_ipywidgets_yarn_python_avoids_workspace_member_noise() {
                 "pretest": "touch RAN"
             }
         }"#,
-    );
-    put(root, "yarn.lock", "");
-    put(
-        root,
-        "packages/base/package.json",
-        r#"{"name":"@jupyter-widgets/base","scripts":{"build":"tsc -b","test":"karma start"}}"#,
-    );
-    put(
-        root,
-        "packages/controls/package.json",
-        r#"{"name":"@jupyter-widgets/controls","scripts":{"build":"tsc -b"}}"#,
-    );
-    put(
-        root,
-        "python/ipywidgets/pyproject.toml",
-        "[project]\nname = \"ipywidgets\"\n[project.optional-dependencies]\ntest = [\"pytest>=7\"]\n",
-    );
-    put(
-        root,
-        "python/ipywidgets/ipywidgets/widgets/tests/test_widget.py",
-        "def test_w(): pass\n",
-    );
+        ),
+        ("yarn.lock", ""),
+        (
+            "packages/base/package.json",
+            r#"{"name":"@jupyter-widgets/base","scripts":{"build":"tsc -b","test":"karma start"}}"#,
+        ),
+        (
+            "packages/controls/package.json",
+            r#"{"name":"@jupyter-widgets/controls","scripts":{"build":"tsc -b"}}"#,
+        ),
+        (
+            "python/ipywidgets/pyproject.toml",
+            "[project]\nname = \"ipywidgets\"\n[project.optional-dependencies]\ntest = [\"pytest>=7\"]\n",
+        ),
+        ("python/ipywidgets/ipywidgets/widgets/tests/test_widget.py", "def test_w(): pass\n"),
+    ]);
+    let root = tmp.path();
     // Unsupported or scriptless manifests should be ignored without errors or noise.
     put(root, "misc/pyproject.toml", "[project]\nname = \"misc\"\n");
     put(root, "native_c/CMakeLists.txt", "project(demo)\n");
@@ -605,21 +678,53 @@ fn partial_adoption_ipywidgets_yarn_python_avoids_workspace_member_noise() {
 }
 
 #[test]
-fn managed_repos_without_gaps_stay_quiet_in_verify() {
-    let tmp = tempfile::tempdir().unwrap();
+fn feature_variants_can_share_private_cargo_paths_and_fail_independently() {
+    let tmp = common::workspace(&[
+        (
+            "BUILD",
+            "cargo_workspace(name='base')\ncargo_workspace(name='extra', features=['extra'])\n",
+        ),
+        (
+            "Cargo.toml",
+            "[package]\nname='demo'\nversion='0.1.0'\nedition='2021'\n[features]\nextra=[]\n",
+        ),
+        (
+            "Cargo.lock",
+            "version = 4\n[[package]]\nname='demo'\nversion='0.1.0'\n",
+        ),
+        ("src/lib.rs", "#[test] fn ok() {}\n"),
+    ]);
     let root = tmp.path();
-    put(root, "BUILD", "cargo_workspace(name='app')\n");
+    commit(root);
+    let clean = run(root, &["verify", "--full"], 0);
+    for target in ["//:base", "//:extra"] {
+        assert_eq!(clean["test_suites"][target]["non_skipped_cases"], 1);
+    }
     put(
         root,
-        "Cargo.toml",
-        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+        "src/lib.rs",
+        "#[test] fn ok() { assert!(!cfg!(feature = \"extra\")); }\n",
     );
-    put(
-        root,
-        "Cargo.lock",
-        "version = 4\n[[package]]\nname = 'app'\nversion = '0.1.0'\n",
-    );
-    put(root, "src/lib.rs", "#[test] fn ok() {}\n");
+    let broken = run(root, &["verify"], 1);
+    assert_eq!(broken["test_suites"]["//:base"]["unsuccessful_actions"], 0);
+    assert_eq!(broken["test_suites"]["//:extra"]["unsuccessful_actions"], 1);
+}
+
+#[test]
+fn managed_repos_without_gaps_stay_quiet_in_verify() {
+    let tmp = common::workspace(&[
+        ("BUILD", "cargo_workspace(name='app')\n"),
+        (
+            "Cargo.toml",
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+        ),
+        (
+            "Cargo.lock",
+            "version = 4\n[[package]]\nname = 'app'\nversion = '0.1.0'\n",
+        ),
+        ("src/lib.rs", "#[test] fn ok() {}\n"),
+    ]);
+    let root = tmp.path();
     commit(root);
 
     let report = run(root, &["verify", "--full"], 0);
@@ -630,19 +735,16 @@ fn managed_repos_without_gaps_stay_quiet_in_verify() {
 
 #[test]
 fn declared_host_checks_are_opt_in_uncached_and_recorded_without_output() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    put(root, ".gitignore", ".anneal/\nbackend/runs\n");
-    put(
-        root,
-        "BUILD",
-        "command_test(name='syntax', cmd='true', deterministic=True)",
-    );
-    put(root, "backend/version", "2.1");
-    put(
-        root,
-        "anneal.toml",
-        r#"
+    let tmp = common::workspace(&[
+        (".gitignore", ".anneal/\nbackend/runs\n"),
+        (
+            "BUILD",
+            "command_test(name='syntax', cmd='true', deterministic=True)",
+        ),
+        ("backend/version", "2.1"),
+        (
+            "anneal.toml",
+            r#"
 [[verify.native]]
 name="protocol"
 cwd="backend"
@@ -652,12 +754,16 @@ name="client"
 cwd="."
 argv=["sh","-c","test -s backend/runs"]
 "#,
-    );
+        ),
+    ]);
+    let root = tmp.path();
     commit(root);
     let plan = run(root, &["plan"], 0);
     assert_eq!(plan["native_checks"], json!(["protocol", "client"]));
     assert!(!root.join(".anneal").exists());
-    let managed = run(root, &["verify", "--full"], 0);
+    let managed = run(root, &["verify", "--full"], 1);
+    assert_eq!(managed["ok"], false);
+    assert_eq!(managed["managed_ok"], true);
     assert_eq!(managed["complete"], false);
     assert_eq!(managed["native_checks"][0]["status"], "pending");
     assert!(!root.join("backend/runs").exists());
@@ -703,14 +809,14 @@ argv=["sh","-c","test -s backend/runs"]
 
 #[test]
 fn host_checks_do_not_run_when_managed_verification_fails_or_during_retry() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = common::workspace(&[
+        ("BUILD", "command_test(name='syntax', cmd='exit 3')"),
+        (
+            "anneal.toml",
+            "[[verify.native]]\nname='blocked'\ncwd='.'\nargv=['touch','ran']",
+        ),
+    ]);
     let root = tmp.path();
-    put(root, "BUILD", "command_test(name='syntax', cmd='exit 3')");
-    put(
-        root,
-        "anneal.toml",
-        "[[verify.native]]\nname='blocked'\ncwd='.'\nargv=['touch','ran']",
-    );
     let fail = run(root, &["verify", "--with-native"], 1);
     assert_eq!(fail["native_checks"][0]["status"], "blocked");
     assert_eq!(fail["complete"], false);
@@ -754,10 +860,11 @@ timeout_seconds=5
 
 #[test]
 fn host_checks_validate_all_commands_and_respect_execution_policy() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = common::workspace(&[
+        ("BUILD", "command_test(name='syntax', cmd='true')"),
+        ("anneal.toml", ""),
+    ]);
     let root = tmp.path();
-    put(root, "BUILD", "command_test(name='syntax', cmd='true')");
-    put(root, "anneal.toml", "");
     run(root, &["verify", "--with-native"], 2);
     let good = "[[verify.native]]\nname='check'\ncwd='.'\nargv=['touch','ran']\n";
     put(root, "anneal.toml", good);
@@ -784,13 +891,11 @@ fn host_checks_validate_all_commands_and_respect_execution_policy() {
 
 #[test]
 fn native_timeout_and_missing_executable_fail_even_with_a_green_graph() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
-    put(root, "BUILD", "command_test(name='syntax', cmd='true')");
-    put(
-        root,
-        "anneal.toml",
-        r#"
+    let tmp = common::workspace(&[
+        ("BUILD", "command_test(name='syntax', cmd='true')"),
+        (
+            "anneal.toml",
+            r#"
 [[verify.native]]
 name='missing'
 cwd='.'
@@ -801,7 +906,9 @@ cwd='.'
 argv=['sh','-c','sleep 20']
 timeout_seconds=1
 "#,
-    );
+        ),
+    ]);
+    let root = tmp.path();
     let fail = run(root, &["verify", "--with-native"], 1);
     assert_eq!(fail["managed_ok"], true);
     assert_eq!(fail["run"]["native_failed"], 2);
@@ -873,25 +980,616 @@ fn filegroups_are_inputs_only_when_all_their_sources_are_staged() {
     let root = tmp.path();
     let build = r#"
 filegroup(name='direct', srcs=['input'])
+filegroup(name='manual', srcs=['manual.1'])
+tar_pkg(name='docs', deps={'//pkg:manual':'share/man/manual.1'}, out='manual.tar.gz')
 filegroup(name='routed', srcs=['data'])
 command_test(name='check', srcs=['input'], deps={'//pkg:routed':'renamed'}, cmd='test -f renamed')
 "#;
     put(root, "pkg/BUILD", build);
-    for name in ["input", "data", "unused"] {
+    for name in ["input", "data", "unused", "manual.1"] {
         put(root, &format!("pkg/{name}"), "identical contents");
     }
     let full = run(root, &["verify", "--full"], 0);
     assert_eq!(full["complete"], true, "{full}");
     assert_eq!(
         full["scope"]["input_groups"],
-        json!(["//pkg:direct", "//pkg:routed"])
+        json!(["//pkg:direct", "//pkg:manual", "//pkg:routed"])
     );
     put(
         root,
         "pkg/BUILD",
         &format!("{build}\nfilegroup(name='partial',srcs=['input','unused'])"),
     );
-    let partial = run(root, &["verify", "--full"], 0);
+    let partial = run(root, &["verify", "--full"], 1);
+    assert_eq!(partial["ok"], false);
     assert_eq!(partial["complete"], false);
     assert_eq!(partial["scope"]["unsupported"], json!(["//pkg:partial"]));
+}
+
+#[test]
+fn requirements_select_real_graph_steps_and_fail_closed_on_missing_targets() {
+    let tmp = common::workspace(&[
+        (".gitignore", ".anneal/"),
+        (
+            "api/BUILD",
+            "genrule(name='schema',srcs=['input'],outs=['out'],cmd='cp input out')",
+        ),
+        ("api/input", "v1"),
+        ("other/BUILD", "command_test(name='unrelated',cmd='true')"),
+        ("other/input", "v1"),
+        ("tests/BUILD", "command_test(name='compat',cmd='exit 42')"),
+    ]);
+    let root = tmp.path();
+    let policy =
+        "[[verify.required]]\ntarget='//tests:compat'\nkind='test'\nwhen=['//api:schema']\n";
+    put(root, "anneal.toml", policy);
+    commit(root);
+    put(root, "other/input", "v2");
+    assert_eq!(
+        run(root, &["verify"], 0)["scope"]["targets"],
+        json!(["//other:unrelated"])
+    );
+    put(root, "api/input", "v2");
+    let plan = run(root, &["plan"], 0);
+    assert_eq!(
+        plan["required"],
+        json!([{"target":"//tests:compat","kind":"test"}])
+    );
+    let quick = run(root, &["verify", "--quick"], 0);
+    assert_eq!(quick["scope"]["deferred"], plan["required"]);
+    assert_eq!(quick["complete"], false);
+    let fail = run(root, &["verify"], 1);
+    assert_eq!(fail["scope"]["required"], plan["required"]);
+    assert_eq!(fail["run"]["failed"], 1);
+    put(
+        root,
+        "tests/BUILD",
+        "command_test(name='compat',cmd='true')",
+    );
+    assert_eq!(run(root, &["retry"], 0)["ok"], true);
+    let pass = run(root, &["verify"], 0);
+    assert_eq!(pass["complete"], true);
+    assert_eq!(pass["actions"].as_array().unwrap().len(), 3);
+    for bad in [
+        policy.replace("compat", "missing"),
+        policy.replace("test'", "build'"),
+        policy.replace("schema", "unknown"),
+    ] {
+        put(root, "anneal.toml", &bad);
+        assert!(run(root, &["verify"], 2)["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("verify.required"));
+    }
+}
+
+#[test]
+fn verify_reuses_the_graph_to_protect_generated_trees_without_writing() {
+    let tmp = common::workspace(&[
+        (".gitignore", ".anneal/\nweb/client/\n"),
+        ("api/input", "v1"),
+        (
+            "api/BUILD",
+            r#"genrule(name='schema',srcs=['input'],out_dirs=['client'],cmd='mkdir -p client && cp input client/types.ts',deterministic=True)"#,
+        ),
+        (
+            "web/BUILD",
+            r#"command_test(name='types',deps={'//api:schema':'client'},cmd='test -s client/types.ts')"#,
+        ),
+    ]);
+    let root = tmp.path();
+    let policy = "[[materialize]]\ntarget='//web:types'\n";
+    put(root, "anneal.toml", policy);
+    commit(root);
+    put(root, "api/input", "v2");
+    let ok = run(root, &["verify"], 0);
+    assert_eq!(ok["complete"], true);
+    assert_eq!(ok["actions"].as_array().unwrap().len(), 2);
+    assert!(!root.join("web/client").exists());
+    assert!(Command::new(env!("CARGO_BIN_EXE_anneal"))
+        .current_dir(root)
+        .env("ANNEAL_STORE_DIR", "local")
+        .arg("setup")
+        .status()
+        .unwrap()
+        .success());
+    put(root, "api/input", "v3");
+    assert_eq!(run(root, &["verify"], 0)["ok"], true);
+    let path = "web/client/types.ts";
+    fs::remove_file(root.join(path)).unwrap();
+    put(root, path, "edited");
+    let edited = run(root, &["verify"], 1);
+    assert_eq!(edited["generated_issues"][0]["code"], "edited_generated");
+    assert_eq!(run(root, &["failures"], 0)["failures"][0]["path"], path);
+    assert_eq!(fs::read_to_string(root.join(path)).unwrap(), "edited");
+    assert!(Command::new("git")
+        .current_dir(root)
+        .args(["add", "-f", path])
+        .status()
+        .unwrap()
+        .success());
+    assert_eq!(
+        run(root, &["verify"], 1)["generated_issues"][0]["code"],
+        "tracked_generated"
+    );
+    fs::remove_dir_all(root.join(".anneal")).unwrap();
+    // Routing alone opts into the generated-output invariant.
+    fs::remove_file(root.join("anneal.toml")).unwrap();
+    assert_eq!(
+        run(root, &["verify"], 1)["generated_issues"][0]["code"],
+        "tracked_generated"
+    );
+    put(root, "anneal.toml", &format!("{policy}tracked=['{path}']"));
+    assert_eq!(
+        run(root, &["verify"], 1)["generated_issues"][0]["code"],
+        "stale_generated"
+    );
+    put(root, path, "v3");
+    assert_eq!(run(root, &["verify"], 0)["ok"], true);
+}
+
+#[test]
+fn required_test_cannot_pass_with_only_skipped_cases() {
+    let tmp = common::workspace(&[
+        (
+            "anneal.toml",
+            "[[verify.required]]\ntarget='//:suite'\nkind='test'",
+        ),
+        (
+            "BUILD",
+            r#"command_test(name="suite",cmd="echo '2 skipped in 0.02s'")"#,
+        ),
+    ]);
+    let root = tmp.path();
+    let report = run(root, &["verify", "--full"], 1);
+    assert_eq!(report["complete"], false);
+    assert_eq!(report["actions"][0]["code"], "empty_required_suite");
+    assert_eq!(run(root, &["retry"], 1)["ok"], false);
+    put(
+        root,
+        "BUILD",
+        r#"command_test(name="suite",cmd="echo '1 passed, 1 skipped in 0.02s'")"#,
+    );
+    assert_eq!(run(root, &["verify", "--full"], 0)["complete"], true);
+}
+
+#[test]
+fn api_client_example_verifies_the_generated_decoder_on_clean_and_edited_inputs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/api-client");
+    for path in [
+        ".gitignore",
+        "anneal.toml",
+        "api/BUILD.anneal",
+        "api/schema.py",
+        "api/pyproject.toml",
+        "api/uv.lock",
+        "codegen/BUILD.anneal",
+        "codegen/generate.mjs",
+        "codegen/package-lock.json",
+        "codegen/package.json",
+        "web/BUILD.anneal",
+        "web/item.test.mjs",
+        "web/package-lock.json",
+        "web/package.json",
+    ] {
+        put(root, path, &fs::read_to_string(example.join(path)).unwrap());
+    }
+    commit(root);
+    // Runner cwd changes must not invalidate TMPDIR or other sandbox paths.
+    let first = run(
+        root.parent().unwrap(),
+        &[
+            "--workspace-root",
+            root.file_name().unwrap().to_str().unwrap(),
+            "verify",
+            "--full",
+        ],
+        0,
+    );
+    assert_eq!(first["complete"], true);
+    let generated = root.join("web/client/item.mjs");
+    assert!(!generated.exists());
+    assert!(Command::new(env!("CARGO_BIN_EXE_anneal"))
+        .current_dir(root)
+        .env("ANNEAL_STORE_DIR", "local")
+        .arg("setup")
+        .status()
+        .unwrap()
+        .success());
+    let original = fs::read_to_string(&generated).unwrap();
+    let schema = fs::read_to_string(root.join("api/schema.py")).unwrap();
+    put(
+        root,
+        "api/schema.py",
+        &schema.replace("title: str", "title: int"),
+    );
+    let broken = run(root, &["verify"], 1);
+    assert_eq!(
+        broken["scope"]["targets"],
+        json!(["//api:schema", "//codegen:client", "//web:app"])
+    );
+    assert!(broken["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["code"] == "test_failed"
+            && row["message"].as_str().unwrap().contains("Invalid title")));
+    assert_eq!(fs::read_to_string(&generated).unwrap(), original);
+    put(root, "api/schema.py", &schema);
+    assert_eq!(run(root, &["verify", "--full"], 0)["complete"], true);
+}
+
+#[test]
+fn passing_check_does_not_hide_a_separately_declared_typecheck() {
+    let tmp = common::workspace(&[
+        (
+            "web/package.json",
+            r#"{"name":"web","scripts":{"check":"exit 0","typecheck":"echo 'tsc --noEmit' >&2; echo 'src/client.ts(12,5): error TS2339: Property id does not exist.'; exit 3"}}"#,
+        ),
+        (
+            "web/package-lock.json",
+            r#"{"lockfileVersion":3,"packages":{"":{"name":"web"}}}"#,
+        ),
+        (
+            "web/BUILD",
+            r#"npm_workspace(name="web",scripts={"check":{"kind":"build"},"typecheck":{"kind":"build"}})"#,
+        ),
+    ]);
+    let root = tmp.path();
+    let failed = run(root, &["verify", "--full"], 1);
+    let actions = failed["actions"].as_array().unwrap();
+    assert_eq!(actions.len(), 3, "shared installation and both checks");
+    let row = actions
+        .iter()
+        .find(|a| a["action"] == "npm_workspace build //web:web typecheck")
+        .unwrap();
+    assert_eq!(row["code"], "action_failed");
+    assert_eq!(row["diagnostics"][0]["code"], "TS2339", "{row}");
+    assert_eq!(
+        row["diagnostics"][0]["location"]["workspace_file"],
+        "web/src/client.ts"
+    );
+    assert_eq!(row["diagnostics"][0]["location"]["line"], 12);
+    assert!(row["message"].as_str().unwrap().contains("tsc --noEmit"));
+    assert!(actions
+        .iter()
+        .any(|a| a["action"] == "npm_workspace build //web:web check" && a["code"] == "ok"));
+}
+
+#[test]
+fn declared_coverage_and_explanations_distinguish_required_from_reachable() {
+    let temp = common::workspace(&[
+        (".gitignore", ".anneal/\nignored.py\n"),
+        (
+            "api/BUILD",
+            r#"genrule(name="schema",srcs=["src.py"],outs=["schema"],cmd="cp src.py schema")"#,
+        ),
+        ("api/src.py", "a"),
+        (
+            "web/BUILD",
+            r#"command_test(name="decoder",deps=["//api:schema"],cmd="test -s schema")"#,
+        ),
+        (
+            "compat/BUILD",
+            r#"command_test(name="suite",cmd="echo 'Ran 3 tests in 0s'; echo OK")"#,
+        ),
+        (
+            "other/BUILD",
+            r#"command_test(name="independent",cmd="exit 1")"#,
+        ),
+        (
+            "anneal.toml",
+            r#"[[verify.required]]
+target="//compat:suite"
+kind="test"
+when=["//api:schema"]
+min_cases=3
+"#,
+        ),
+    ]);
+    let root = temp.path();
+    commit(root);
+    assert_eq!(
+        run(root, &["why-not", "//web:decoder"], 0)["reason"],
+        "no_changes"
+    );
+    put(root, "api/src.py", "b");
+    put(root, "ignored.py", "ignored");
+    let coverage = run(root, &["coverage"], 0);
+    assert_eq!(coverage["summary"]["sources"], 1);
+    assert_eq!(coverage["files"][0]["tests"], json!(["//web:decoder"]));
+    let consumer = run(root, &["why-not", "//web:decoder"], 0);
+    assert_eq!(
+        consumer["explanation"]["path"],
+        json!(["//web:decoder", "//api:schema"])
+    );
+    let suite = run(root, &["why-not", "//compat:suite"], 0);
+    assert_eq!(suite["reason"], "required");
+    assert_eq!(suite["explanation"]["triggers"], json!(["//api:schema"]));
+    assert_eq!(
+        run(root, &["why-not", "//compat:suite", "--quick"], 0)["reason"],
+        "deferred"
+    );
+    assert_eq!(
+        run(root, &["why-not", "//other:independent"], 0)["reason"],
+        "outside_affected_graph"
+    );
+    assert!(!root.join(".anneal").exists());
+    let verified = run(root, &["verify", "--explain"], 0);
+    assert_eq!(
+        verified["scope"]["explanations"].as_array().unwrap().len(),
+        3
+    );
+    assert!(verified["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["requested_by"].is_array()));
+    assert_eq!(verified["complete"], true);
+}
+
+#[test]
+fn missing_sources_block_strict_verification_even_on_cache_hits() {
+    let temp = common::workspace(&[
+        (
+            "BUILD",
+            r#"command_test(name="suite",srcs=["ok.py"],cmd="test -s ok.py",deterministic=True)"#,
+        ),
+        ("ok.py", "same"),
+        ("anneal.toml", "[verify]\nstrict=true\n"),
+    ]);
+    let root = temp.path();
+    commit(root);
+    run(root, &["verify", "--full"], 0);
+    // Equal file content must not disguise a missing declaration.
+    put(root, "new.py", "same");
+    let audit = run(root, &["audit", "--strict"], 1);
+    assert_eq!(audit["coverage"]["uncovered"], 1);
+    assert_eq!(
+        run(root, &["coverage", "--gaps"], 0)["files"][0]["path"],
+        "new.py"
+    );
+    let report = run(root, &["verify"], 1);
+    assert_eq!(report["summary"]["local_hits"], 1);
+    assert_eq!(report["blockers"][0]["code"], "uncovered_sources");
+    assert_eq!(run(root, &["status"], 0)["run"]["ok"], false);
+    assert_eq!(
+        run(root, &["failures"], 0)["failures"][0]["code"],
+        "uncovered_sources"
+    );
+    put(
+        root,
+        "BUILD",
+        r#"command_test(name="suite",srcs=["ok.py","new.py"],cmd="test -s new.py")"#,
+    );
+    run(root, &["verify"], 0);
+}
+
+#[test]
+fn lost_discovery_is_sticky_in_strict_mode_and_minimum_counts_survive_retry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let suite = |summary: &str| {
+        put(
+            root,
+            "BUILD",
+            &format!(r#"command_test(name="suite",cmd="echo '{summary}'")"#),
+        )
+    };
+    suite("5 passed in 0.01s");
+    run(root, &["verify", "--full", "--strict"], 0);
+    suite("3 passed, 2 skipped in 0.01s");
+    // Cross the 20-run journal limit without losing the last passing count.
+    for _ in 0..21 {
+        let report = run(root, &["verify", "--full", "--strict"], 1);
+        assert_eq!(report["warnings"][0]["code"], "lost_test_cases");
+        assert_eq!(report["warnings"][0]["previous"], 5);
+        assert_eq!(report["warnings"][0]["current"], 3);
+    }
+    put(
+        root,
+        "anneal.toml",
+        "[[verify.required]]\ntarget='//:suite'\nkind='test'\nmin_cases=4\n",
+    );
+    assert_eq!(
+        run(root, &["verify", "--full"], 1)["actions"][0]["code"],
+        "insufficient_test_cases"
+    );
+    suite("unparsed runner output");
+    assert_eq!(
+        run(root, &["retry"], 1)["actions"][0]["code"],
+        "insufficient_test_cases"
+    );
+    suite("5 passed in 0.01s");
+    run(root, &["verify", "--full", "--strict"], 0);
+}
+
+#[test]
+fn ci_gaps_are_scoped_to_literal_commands_and_working_directories() {
+    let tmp = common::workspace(&[
+        (
+            "api/BUILD",
+            r#"command_test(name="suite",cmd="python3 -m pytest")"#,
+        ),
+        (
+            ".github/workflows/checks.yml",
+            r#"
+jobs:
+  tests:
+    steps:
+      - name: cargo clippy (comment only)
+        working-directory: api
+        run: python3 -m pytest
+      - run: |
+          # ctest
+          uv run pytest -q
+          npm run typecheck -- --token PRIVATE_VALUE
+        working-directory: other
+"#,
+        ),
+    ]);
+    let root = tmp.path();
+    let result = run(root, &["audit", "--strict"], 1);
+    let gap = result["heuristics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["code"] == "ci_workflow_gap")
+        .unwrap();
+    assert_eq!(gap["evidence"].as_array().unwrap().len(), 2);
+    assert!(gap.to_string().contains("other"));
+    assert!(!result.to_string().contains("PRIVATE_VALUE"));
+    assert!(!root.join(".anneal").exists());
+}
+
+#[test]
+fn missing_input_hint_uses_only_relative_paths_from_failed_opens() {
+    let tmp = common::workspace(&[
+        ("app/config.txt", "expected"),
+        (
+            "app/BUILD",
+            r#"command_test(name="test",cmd="cat config.txt")"#,
+        ),
+    ]);
+    let root = tmp.path();
+    let result = run(root, &["verify", "--full"], 1);
+    let hint = &result["actions"][0]["diagnostics"][0];
+    assert_eq!(hint["code"], "possible_undeclared_input", "{result}");
+    assert_eq!(hint["workspace_file"], "app/config.txt");
+    put(
+        root,
+        "app/BUILD",
+        r#"command_test(name="test",srcs=["config.txt"],cmd="cat config.txt")"#,
+    );
+    run(root, &["verify", "--full"], 0);
+    put(
+        root,
+        "app/BUILD",
+        r#"command_test(name="test",cmd="echo 'cat: ../unsafe: No such file or directory'; exit 1")"#,
+    );
+    let result = run(root, &["verify", "--full"], 1);
+    assert!(!result["actions"][0]["diagnostics"]
+        .to_string()
+        .contains("possible_undeclared_input"));
+}
+
+#[test]
+fn strict_full_detects_removed_suite_without_flagging_focused_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let one = r#"command_test(name="a",cmd="echo '1 passed in 0.01s'")"#;
+    let two = r#"command_test(name="b",cmd="echo '2 passed in 0.01s'")"#;
+    put(root, "BUILD", &format!("{one}\n{two}\n"));
+    run(root, &["verify", "--full", "--strict"], 0);
+    run(root, &["verify", "//:a", "--strict"], 0);
+    put(root, "BUILD", one);
+    let report = run(root, &["verify", "--full", "--strict"], 1);
+    assert_eq!(report["warnings"][0]["code"], "lost_test_cases");
+    assert_eq!(report["warnings"][0]["previous"], 2);
+    assert!(report["warnings"][0]["action"]
+        .as_str()
+        .unwrap()
+        .contains("//:b"));
+}
+
+#[test]
+fn strict_rejects_confirmed_empty_suites_on_first_run_even_alongside_passing_tests() {
+    for summary in [
+        "echo 'Ran 0 tests in 0s'; echo OK",
+        "echo '2 skipped in 0.01s'",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        put(
+            root,
+            "BUILD",
+            &format!(
+                r#"
+command_test(name="empty",cmd="{summary}")
+command_test(name="ok",cmd="echo '2 passed, 1 skipped in 0.01s'")
+command_test(name="opaque",cmd="echo success")
+"#
+            ),
+        );
+        let strict = run(root, &["verify", "--full", "--strict"], 1);
+        assert_eq!(strict["complete"], false);
+        assert_eq!(
+            strict["blockers"],
+            json!([{"code":"empty_test_suite","subject":"//:empty"}])
+        );
+        assert_eq!(strict["test_suites"]["//:ok"]["non_skipped_cases"], 2);
+        assert_eq!(strict["test_suites"]["//:ok"]["skipped_cases"], 1);
+        assert_eq!(strict["test_suites"]["//:opaque"]["unknown_counts"], 1);
+        assert_eq!(run(root, &["verify", "--full"], 0)["ok"], true);
+        put(root, "anneal.toml", "[verify]\nstrict=true\n");
+        assert!(run_human(root, &["verify", "--full"], 1).contains("empty_test_suite"));
+        run(root, &["verify", "//:ok"], 0);
+    }
+}
+
+#[test]
+fn scope_audit_widens_on_missing_evidence_and_changes_outside_the_diff() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    put(root, ".gitignore", ".anneal/\n");
+    for name in ["a", "b"] {
+        put(
+            root,
+            &format!("{name}/BUILD"),
+            r#"command_test(name="ok",srcs=["flag"],cmd="test -s flag")"#,
+        );
+        put(root, &format!("{name}/flag"), "ok");
+    }
+    commit(root);
+    let audit = ["verify", "--audit-scope", "--since", "HEAD"];
+    let first = run(root, &audit, 0);
+    assert_eq!(first["mode"], "full");
+    assert_eq!(first["scope"]["audit"]["reason"], "no local baseline");
+    run(root, &["baseline", "create"], 0);
+    put(root, "a/flag", "still ok");
+    let limited = run(root, &audit, 0);
+    assert_eq!(limited["scope"]["targets"], json!(["//a:ok"]), "{limited}");
+    assert!(limited["scope"]["audit"]["reason"].is_null());
+    put(root, "b/flag", "");
+    commit(root);
+    let missed = run(root, &audit, 1);
+    assert_eq!(missed["mode"], "full");
+    assert_eq!(
+        missed["scope"]["audit"]["changed_outside_scope"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        missed["scope"]["audit"]["reason"],
+        "action changed outside selection (//a:ok)"
+    );
+}
+
+#[test]
+fn ignored_and_symlink_declared_sources_stay_selected_on_clean_git() {
+    use std::os::unix::fs::symlink;
+    let tmp = common::workspace(&[
+        (".gitignore", "local.cfg\n.anneal/\n"),
+        (
+            "p/BUILD",
+            r#"command_test(name="link",srcs=["linked"],cmd="test -s linked")
+command_test(name="ignored",srcs=["local.cfg"],cmd="test -s local.cfg")
+command_test(name="unrelated",cmd="exit 1")"#,
+        ),
+        ("q/flag", "ok"),
+    ]);
+    let root = tmp.path();
+    symlink("../q/flag", root.join("p/linked")).unwrap();
+    put(root, "p/local.cfg", "ok");
+    commit(root);
+    let plan = run(root, &["plan"], 0);
+    assert_eq!(plan["changed_files"], json!([]));
+    assert_eq!(plan["targets"], json!(["//p:ignored", "//p:link"]));
+    put(root, "p/local.cfg", "");
+    let failure = run(root, &["verify", "--since", "HEAD"], 1);
+    assert_eq!(failure["scope"]["targets"], plan["targets"]);
 }

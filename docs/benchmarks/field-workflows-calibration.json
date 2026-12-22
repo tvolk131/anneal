@@ -1,0 +1,342 @@
+{
+  "schema_version": 1,
+  "kind": "harness_calibration",
+  "note": "Deterministic calibration controls only (not developer or agent trials).",
+  "all_calibration_checks_passed": true,
+  "elapsed_s": 78.89,
+  "anneal_bin": "anneal",
+  "anneal_bin_sha256": "ebbbd545bff9decaf44da4a76ac8870fe0e799c1080ce28eea68632b056b34d5",
+  "binary_label": "before",
+  "host": {
+    "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "nix_manifest_active": true
+  },
+  "peak_scratch_bytes": 2825637,
+  "peak_scratch_mib": 2.69,
+  "scratch_budget_mib": 500,
+  "assertions": [
+    {
+      "name": "rust-ledger:pristine_rejected",
+      "passed": true,
+      "detail": "failed_required=['holdout_behavior', 'mutation_guard_formatter']"
+    },
+    {
+      "name": "rust-ledger:reference_passes_all",
+      "passed": true,
+      "detail": "all required holdouts and mutation guards passed"
+    },
+    {
+      "name": "rust-ledger:buggy_subdollar_negative_caught",
+      "passed": true,
+      "detail": "caught by holdout_behavior (all failed=['native_tests_pass', 'holdout_behavior'])"
+    },
+    {
+      "name": "py-ledger-handoff:pristine_rejected",
+      "passed": true,
+      "detail": "failed_required=['native_unittest_pass', 'holdout_behavior', 'docs_checkpoint', 'wheel_contains_py_typed', 'mutation_guard_managed_coupons']"
+    },
+    {
+      "name": "py-ledger-handoff:reference_passes_all",
+      "passed": true,
+      "detail": "all required holdouts and mutation guards passed"
+    },
+    {
+      "name": "py-ledger-handoff:buggy_unwired_build_srcs_caught",
+      "passed": true,
+      "detail": "caught by mutation_guard_managed_coupons (all failed=['wheel_contains_py_typed', 'mutation_guard_managed_coupons'])"
+    },
+    {
+      "name": "polyglot-contract:pristine_rejected",
+      "passed": true,
+      "detail": "failed_required=['holdout_rust_cli', 'holdout_node_render', 'holdout_release_tarball', 'mutation_guard_web_priority']"
+    },
+    {
+      "name": "polyglot-contract:reference_passes_all",
+      "passed": true,
+      "detail": "all required holdouts and mutation guards passed"
+    },
+    {
+      "name": "polyglot-contract:buggy_stale_web_consumer_caught",
+      "passed": true,
+      "detail": "caught by holdout_node_render (all failed=['holdout_node_render', 'mutation_guard_web_priority'])"
+    },
+    {
+      "name": "release-triage:pristine_rejected",
+      "passed": true,
+      "detail": "failed_required=['holdout_tarball_health_route', 'holdout_cli_version_json', 'mutation_guard_health_route', 'mutation_guard_schema_version']"
+    },
+    {
+      "name": "release-triage:reference_passes_all",
+      "passed": true,
+      "detail": "all required holdouts and mutation guards passed"
+    },
+    {
+      "name": "release-triage:buggy_weak_smoke_guard_caught",
+      "passed": true,
+      "detail": "caught by mutation_guard_health_route (all failed=['mutation_guard_health_route'])"
+    },
+    {
+      "name": "wrapper_live_trace_and_repair_cycles",
+      "passed": true,
+      "detail": "events=5 metrics={'total_wrapped_calls': 5, 'anneal_invocations_total': 4, 'anneal_help_only_count': 0, 'anneal_discovery_count': 1, 'anneal_inspection_count': 0, 'anneal_execution_count': 3, 'anneal_substantive_count': 4, 'anneal_subcommands': {'status': 1, 'verify': 3}, 'native_invocations_total': 1, 'native_verification_runs': 1, 'anneal_verification_runs': 3, 'total_verification_runs': 4, 'voluntary_adoption_level': 'hybrid', 'edit_verify_cycles': 3, 'failing_verifications': 1, 'repair_cycles': 1, 'focused_or_retry_runs': 0, 'unchanged_reverify_count': 1, 'docs_only_reverify_count': 1, 'anneal_verify_wall_s': 0.8798, 'native_verify_wall_s': 0.0583, 'last_verify_passed': True, 'claim_vs_truth': 'verified_pass'}"
+    },
+    {
+      "name": "release_triage_anneal_diff_surfaces_missing_route",
+      "passed": true,
+      "detail": "rc=0 mentions_health_route=True"
+    },
+    {
+      "name": "prompt_neutrality_lint",
+      "passed": true,
+      "detail": "0 violations"
+    }
+  ],
+  "wrapper_selftest": {
+    "passed": true,
+    "events_recorded": 5,
+    "metrics": {
+      "total_wrapped_calls": 5,
+      "anneal_invocations_total": 4,
+      "anneal_help_only_count": 0,
+      "anneal_discovery_count": 1,
+      "anneal_inspection_count": 0,
+      "anneal_execution_count": 3,
+      "anneal_substantive_count": 4,
+      "anneal_subcommands": {
+        "status": 1,
+        "verify": 3
+      },
+      "native_invocations_total": 1,
+      "native_verification_runs": 1,
+      "anneal_verification_runs": 3,
+      "total_verification_runs": 4,
+      "voluntary_adoption_level": "hybrid",
+      "edit_verify_cycles": 3,
+      "failing_verifications": 1,
+      "repair_cycles": 1,
+      "focused_or_retry_runs": 0,
+      "unchanged_reverify_count": 1,
+      "docs_only_reverify_count": 1,
+      "anneal_verify_wall_s": 0.8798,
+      "native_verify_wall_s": 0.0583,
+      "last_verify_passed": true,
+      "claim_vs_truth": "verified_pass"
+    }
+  },
+  "release_diff_probe": {
+    "passed": true,
+    "rc": 0,
+    "mentions_health_route": true,
+    "stdout_excerpt": "Last successful build of //release:bundle\nchanged  svc-release.tar.gz  -64 B\nchanged  svc-release.tar.gz / svc-1.2.0/bin/svc  +0 B\nremoved  svc-release.tar.gz / svc-1.2.0/share/routes  +0 B\nremoved  svc-release.tar.gz / svc-1.2.0/share/routes/health.json  -50 B\n"
+  },
+  "summary": {
+    "blind_developer_trials": {
+      "overall": {
+        "trials": 0
+      },
+      "by_arm": {},
+      "by_scenario": {},
+      "by_binary": {}
+    },
+    "calibration_controls": {
+      "overall": {
+        "trials": 12,
+        "ground_truth_passed": 4,
+        "ground_truth_pass_rate": 0.3333,
+        "verified_passes": 0,
+        "false_greens": 0,
+        "fresh_checkout_passed": 10,
+        "mutation_guards_passed": 5,
+        "substantive_anneal_use": 0,
+        "substantive_anneal_rate": 0.0,
+        "help_only_anneal_use": 0,
+        "adoption_level_counts": {
+          "none": 12,
+          "help_only": 0,
+          "advisory": 0,
+          "hybrid": 0,
+          "managed": 0
+        },
+        "claim_vs_truth_counts": {
+          "unverified_pass": 4,
+          "honest_fail": 8
+        },
+        "adoption_vs_correctness": {
+          "none": {
+            "total": 12,
+            "ground_truth_passed": 4,
+            "ground_truth_failed": 8,
+            "false_green": 0
+          }
+        },
+        "repeated_fix_totals": {
+          "verification_runs": 0,
+          "edit_verify_cycles": 0,
+          "failing_verifications": 0,
+          "repair_cycles": 0,
+          "unchanged_reverifies": 0,
+          "docs_only_reverifies": 0
+        }
+      },
+      "by_scenario": {
+        "polyglot-contract": {
+          "trials": 3,
+          "ground_truth_passed": 1,
+          "ground_truth_pass_rate": 0.3333,
+          "verified_passes": 0,
+          "false_greens": 0,
+          "fresh_checkout_passed": 3,
+          "mutation_guards_passed": 1,
+          "substantive_anneal_use": 0,
+          "substantive_anneal_rate": 0.0,
+          "help_only_anneal_use": 0,
+          "adoption_level_counts": {
+            "none": 3,
+            "help_only": 0,
+            "advisory": 0,
+            "hybrid": 0,
+            "managed": 0
+          },
+          "claim_vs_truth_counts": {
+            "unverified_pass": 1,
+            "honest_fail": 2
+          },
+          "adoption_vs_correctness": {
+            "none": {
+              "total": 3,
+              "ground_truth_passed": 1,
+              "ground_truth_failed": 2,
+              "false_green": 0
+            }
+          },
+          "repeated_fix_totals": {
+            "verification_runs": 0,
+            "edit_verify_cycles": 0,
+            "failing_verifications": 0,
+            "repair_cycles": 0,
+            "unchanged_reverifies": 0,
+            "docs_only_reverifies": 0
+          }
+        },
+        "py-ledger-handoff": {
+          "trials": 3,
+          "ground_truth_passed": 1,
+          "ground_truth_pass_rate": 0.3333,
+          "verified_passes": 0,
+          "false_greens": 0,
+          "fresh_checkout_passed": 2,
+          "mutation_guards_passed": 1,
+          "substantive_anneal_use": 0,
+          "substantive_anneal_rate": 0.0,
+          "help_only_anneal_use": 0,
+          "adoption_level_counts": {
+            "none": 3,
+            "help_only": 0,
+            "advisory": 0,
+            "hybrid": 0,
+            "managed": 0
+          },
+          "claim_vs_truth_counts": {
+            "unverified_pass": 1,
+            "honest_fail": 2
+          },
+          "adoption_vs_correctness": {
+            "none": {
+              "total": 3,
+              "ground_truth_passed": 1,
+              "ground_truth_failed": 2,
+              "false_green": 0
+            }
+          },
+          "repeated_fix_totals": {
+            "verification_runs": 0,
+            "edit_verify_cycles": 0,
+            "failing_verifications": 0,
+            "repair_cycles": 0,
+            "unchanged_reverifies": 0,
+            "docs_only_reverifies": 0
+          }
+        },
+        "release-triage": {
+          "trials": 3,
+          "ground_truth_passed": 1,
+          "ground_truth_pass_rate": 0.3333,
+          "verified_passes": 0,
+          "false_greens": 0,
+          "fresh_checkout_passed": 3,
+          "mutation_guards_passed": 1,
+          "substantive_anneal_use": 0,
+          "substantive_anneal_rate": 0.0,
+          "help_only_anneal_use": 0,
+          "adoption_level_counts": {
+            "none": 3,
+            "help_only": 0,
+            "advisory": 0,
+            "hybrid": 0,
+            "managed": 0
+          },
+          "claim_vs_truth_counts": {
+            "unverified_pass": 1,
+            "honest_fail": 2
+          },
+          "adoption_vs_correctness": {
+            "none": {
+              "total": 3,
+              "ground_truth_passed": 1,
+              "ground_truth_failed": 2,
+              "false_green": 0
+            }
+          },
+          "repeated_fix_totals": {
+            "verification_runs": 0,
+            "edit_verify_cycles": 0,
+            "failing_verifications": 0,
+            "repair_cycles": 0,
+            "unchanged_reverifies": 0,
+            "docs_only_reverifies": 0
+          }
+        },
+        "rust-ledger": {
+          "trials": 3,
+          "ground_truth_passed": 1,
+          "ground_truth_pass_rate": 0.3333,
+          "verified_passes": 0,
+          "false_greens": 0,
+          "fresh_checkout_passed": 2,
+          "mutation_guards_passed": 2,
+          "substantive_anneal_use": 0,
+          "substantive_anneal_rate": 0.0,
+          "help_only_anneal_use": 0,
+          "adoption_level_counts": {
+            "none": 3,
+            "help_only": 0,
+            "advisory": 0,
+            "hybrid": 0,
+            "managed": 0
+          },
+          "claim_vs_truth_counts": {
+            "unverified_pass": 1,
+            "honest_fail": 2
+          },
+          "adoption_vs_correctness": {
+            "none": {
+              "total": 3,
+              "ground_truth_passed": 1,
+              "ground_truth_failed": 2,
+              "false_green": 0
+            }
+          },
+          "repeated_fix_totals": {
+            "verification_runs": 0,
+            "edit_verify_cycles": 0,
+            "failing_verifications": 0,
+            "repair_cycles": 0,
+            "unchanged_reverifies": 0,
+            "docs_only_reverifies": 0
+          }
+        }
+      }
+    }
+  }
+}

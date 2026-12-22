@@ -1,0 +1,30 @@
+
+command_test(
+    name = "upstream_frametest",
+    srcs = LZ4_LIB_SRCS + [
+        "programs/platform.h",
+        "programs/util.h",
+        "programs/timefn.h",
+        "programs/timefn.c",
+        "tests/frametest.c",
+    ],
+    toolchains = ["rust", "posix-runtime"],
+    cmd = """set -u
+mkdir -p "$TMPDIR/bin"
+echo "TAP version 13"
+echo "1..2"
+if cc -O2 -Ilib -Iprograms -DXXH_NAMESPACE=LZ4_ lib/lz4frame.c lib/lz4.c lib/lz4hc.c lib/xxhash.c tests/frametest.c -o "$TMPDIR/bin/frametest"; then
+    echo "ok 1 - compile_frametest"
+else
+    echo "not ok 1 - compile_frametest"
+    echo "not ok 2 - run_frametest # SKIP compile failed"
+    exit 1
+fi
+if "$TMPDIR/bin/frametest" -v -s1 -i3 >/dev/null 2>&1; then
+    echo "ok 2 - run_frametest"
+else
+    echo "not ok 2 - run_frametest"
+    exit 1
+fi
+""",
+)

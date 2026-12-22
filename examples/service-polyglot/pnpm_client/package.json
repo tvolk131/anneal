@@ -1,0 +1,8 @@
+{
+  "name": "web-pnpm",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "test": "node --test --test-reporter=tap kv.test.mjs"
+  }
+}

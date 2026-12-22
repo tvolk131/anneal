@@ -16,7 +16,10 @@ action cache. Compiler errors fail the action and retain Cargo's diagnostics.
 
 The check uses the build's toolchains, native libraries, generated data, vendored
 dependencies, environment and Rust flags. In incremental mode it shares the
-workspace's managed Cargo target directory. In hermetic mode it has no writable
+workspace's managed Cargo target directory. On macOS, builds with
+`--debug-info none` use a separate target directory. Their compiler paths are
+remapped for reuse across checkouts. Cargo cannot see that wrapper change
+when checking freshness, so checks and tests keep their own unremapped state. In hermetic mode it has no writable
 state carried over from an earlier run. Ordinary builds and tests skip the check.
 
 ## Run the workspace suite
@@ -28,6 +31,12 @@ sibling shares a selected name, Cargo resolves eligibility in one combined
 `--workspace --tests --no-fail-fast` action. This keeps native feature and
 target selection intact with coarser caching and retries for those suites.
 Doctests keep their own action.
+
+For separate unit binaries Anneal reads Cargo's JSON artifact stream. It
+requires a successful finish and one test executable per requested package,
+target kind, target name and source path. Missing or ambiguous records fail
+the compile step. Anneal copies only regular files under the sandbox target
+directory into declared outputs, without following symlinks.
 
 ## Run one test binary
 
@@ -152,6 +161,13 @@ when the runner used the recorded launch. Otherwise the test duration also
 includes Cargo startup and freshness checks. A linked case switch can show
 zero compile time.
 
+When Anneal falls back, `-v` explains why. The corresponding optional
+`actions[].cargo_test.fallback` field in `--json` distinguishes a missing
+checkpoint, changed inputs or checkpoint contents, unavailable filesystem
+cloning, an unsupported configuration and restore or publication failures.
+The separate `state` field describes the path taken. A missing checkpoint
+on the first request is expected.
+
 For a project that has [audited its vendor macros](sandboxing.md#checking-vendor-macro-inputs),
 selected incremental tests can also reuse compiled vendored libraries that
 consume procedural macros. See the [edit measurements](benchmarks/edit-agents.md).
@@ -162,7 +178,7 @@ A test result cache hit skips the entire execution and contributes no compiler h
 | --- | --- |
 | `cold` | No previous compilation. An edit to a manifest, lockfile, build script, non-Rust fixture, toolchain or configuration starts here. |
 | `incremental` | Rustc's query and code generation cache. Cargo starts with fresh fingerprints and relinks changed code. |
-| `dependencies` | A private copy of audited registry dependencies alongside rustc's incremental state. Cargo starts with fresh workspace fingerprints. |
+| `dependencies` | Private dependency state alongside rustc’s incremental state. With the opt-in audit, unchanged workspace libraries can also retain their fingerprints. |
 | `linked` | A private copy of the compiled target after an exact match on all compiler inputs. Cargo still checks freshness and runs the requested case. |
 | `checkpoint skipped` | Anneal could not store the compiler state. The test still runs. |
 
@@ -226,12 +242,37 @@ use `--exec-mode hermetic`.
 Anneal checks the private pre-test inventory, sandbox path, command,
 toolchains, environment, vendor tree, manifests, lockfile, non-Rust files,
 `build.rs` files and declared inputs. On an ordinary Rust edit it clones
-the target and discards workspace fingerprints, build outputs and the test
-executable before invoking Cargo. Cargo still checks dependency freshness.
-The edited workspace recompiles even if a file keeps its size and timestamp.
-The test runs in a writable sandbox after checkpoint publication.
+the private target into the sandbox. Unchanged inputs recover their recorded
+timestamps. Changed inputs get timestamps newer than the checkpoint, even
+when the edit preserves file size and timestamp. New paths invalidate the
+workspace sources because a new file can change Rust module resolution.
+Cargo decides which units to rebuild.
 
-The optimization supports crates.io packages supplied by Anneal or a
+Anneal marks each workspace build script’s staged source newer than the
+checkpoint. Cargo then reruns the script and rebuilds its dependents.
+This works even when a script omits a file from its rerun directives.
+It can cost extra work on unrelated edits. A script that rewrites a staged
+input can require a second Cargo pass. The checkpoint treats the private
+target directory as a whole and leaves Cargo’s fingerprint files alone.
+Tests run after checkpoint publication, so their writes stay disposable.
+
+The same option lets Anneal's compiler cache reuse unchanged workspace
+`lib` and `rlib` outputs and standalone build script executables. This part
+also works on filesystems without clones. Cargo still **runs** workspace
+build scripts on every edit. A script can read a changed file at runtime
+even when its compiled executable is unchanged.
+
+The cache checks paths, compiler arguments, environment, dependency contents,
+generated files in `OUT_DIR`, and rustc's file and environment dependencies.
+Adding or removing a source path also invalidates the key. Workspace units
+that may consume procedural macros, build scripts with external crates, and
+test binaries bypass this cache. Only compiler outputs enter the local store.
+The incremental query graph stays private to the checkout. The JSON field
+`rustc.workspace_test_hits` counts these hits within `rustc.hits`.
+Use `--verify-macro-inputs` to run a clean check without compiler reuse.
+See the [workspace edit measurements](benchmarks/workspace-cache.md).
+
+The registry checkpoint supports crates.io packages supplied by Anneal or a
 committed vendor directory. Git sources, ambiguous package names, registry
 dependencies on path packages, unsupported layouts and failed clones fall
 back to normal compilation. A saved target costs additional disk space per
@@ -319,21 +360,18 @@ Hermetic execution keeps its usual isolated inputs.
 
 ### Private package trees on macOS
 
-For workspaces with a lockfile and no checked-in `vendor/`, the first eligible
-test stages the fetched packages and keeps a single disposable vendor directory
-in the worktree's [warm storage](retention.md). A later test can move it into
-its fresh sandbox. Seatbelt denies writes to these packages. Every test gets
-fresh sources, scratch space and a fresh `target/`. No previous build is needed.
-If the directory is already in use, another test stages a private copy.
+For workspaces with a lockfile and no checked-in `vendor/`, the first
+eligible test publishes a directory view keyed by package names and tree
+digests. Each test gets a private copy-on-write clone of that set. Concurrent
+tests and worktrees using the same store can use the view at the same time.
+Seatbelt denies writes to the staged vendor directory.
 
-Anneal compares the exact package paths and tree digests and checks a sorted
-inventory of names, file identities, sizes, modes and nanosecond timestamps
-recorded before Cargo ran. Changes, missing records and unsupported trees
-such as symlinks cause fresh staging. This is a metadata check for a trusted
-local filesystem. Use a filesystem with reliable change timestamps such as
-APFS. Keep the option off if tests write to vendored sources or disk space
-for one expanded dependency set per checkout is a concern. See the
-[source edit benchmark](benchmarks/test-seed.md#source-edits-on-macos).
+Anneal verifies existing views against the tree manifests and file contents.
+If it detects drift it builds a private replacement from verified objects.
+It leaves the original view alone because another reader may be using it.
+When the volume cannot clone the directory, Anneal stages individual inputs.
+`anneal cache gc` can reclaim unreferenced views. Previously saved vendor
+directories follow the [warm storage retention policy](retention.md).
 
 ### Private target copies on Linux
 

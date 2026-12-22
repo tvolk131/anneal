@@ -1,0 +1,7 @@
+python_workspace(
+    name = "readings",
+    srcs = ["readings.py"],
+    generate = ["readings.py"],
+    outs = ["readings.json"],
+    deterministic = True,
+)

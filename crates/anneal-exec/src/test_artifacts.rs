@@ -1,5 +1,5 @@
-//! Avoid copying the same writable compiler hits into every fresh Linux
-//! sandbox on a filesystem without reflinks. Only the compile-only session
+//! Reuse verified compiler hits between compilation and tests. The mounted
+//! view has its own inodes, isolated from CAS. Only the compile-only session
 //! can register candidates. The test has no access to the checkpoint.
 //! After it exits we move unchanged private files out of the doomed sandbox.
 //! Nothing is restored until a new compiler lookup independently identifies
@@ -150,19 +150,15 @@ impl Artifacts {
         }
         let name = path.file_name()?;
         let source = view.path().join(name);
-        let meta = cas.open_blob(&digest).ok()??.metadata().ok()?;
-        let mode = if executable { 0o755 } else { 0o644 };
-        if !meta.is_file()
-            || meta.mode() & 0o7777 != mode
-            || meta.dev() != view.path().metadata().ok()?.dev()
-        {
+        // The compiler sees a read-only bind. Preserve the expected 0644/0755
+        // mode for the later test overlay, without aliasing a CAS inode.
+        if source.symlink_metadata().is_ok() {
             return None;
         }
-        let kind = cas.link_into(&digest, &source).ok()?;
-        if kind != anneal_cas::LinkKind::Hardlinked
-            || !source
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_file() && m.ino() == meta.ino() && m.dev() == meta.dev())
+        cas.clone_private_into(&digest, &source, true, executable)
+            .ok()?;
+        let meta = source.symlink_metadata().ok()?;
+        if !meta.is_file()
             || std::os::unix::fs::symlink(Path::new(GUEST_VIEW).join(name), path).is_err()
         {
             let _ = fs::remove_file(source);
@@ -269,7 +265,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn views_share_one_blob_and_only_publish_requested_hits() {
+    fn views_isolate_the_blob_and_only_publish_requested_hits() {
         let root = tempfile::tempdir().unwrap();
         let cas = anneal_cas::Cas::open(root.path()).unwrap();
         let blob = root.path().join("lib.rlib");
@@ -285,10 +281,11 @@ mod tests {
             let published = view.path().join("libfoo.rlib");
             let batch = batch.with_view(Some(view));
             assert!(matches!(batch.mount(), Some(Mount::Compile(_))));
-            assert_eq!(batch.share(&cas, &path, digest, true), None);
+
             assert_eq!(batch.share(&cas, &dir.join("file.d"), other, false), None);
             assert_eq!(batch.share(&cas, &path, digest, false), Some(meta.len()));
-            assert_eq!(published.metadata().unwrap().ino(), meta.ino());
+            assert_ne!(published.metadata().unwrap().ino(), meta.ino());
+            assert_eq!(anneal_cas::hash_file_streaming(&published).unwrap(), digest);
             assert_eq!(published.parent().unwrap().read_dir().unwrap().count(), 1);
             assert_eq!(
                 path.read_link().unwrap(),
@@ -303,6 +300,7 @@ mod tests {
                 late.share(&cas, &dir.join("late.rlib"), digest, false),
                 None
             );
+            assert!(!test.repeat(&path, digest, true, &digest.to_hex()));
             assert!(!test.repeat(&path, digest, false, &other.to_hex()));
             assert!(!test.repeat(&path, other, false, &other.to_hex()));
             fs::remove_file(&path).unwrap();
@@ -317,7 +315,7 @@ mod tests {
                 .unwrap()
                 .nlink()
         };
-        assert_eq!(links(), meta.nlink() + 2);
+        assert_eq!(links(), meta.nlink());
         drop(views);
         assert_eq!(links(), meta.nlink());
     }

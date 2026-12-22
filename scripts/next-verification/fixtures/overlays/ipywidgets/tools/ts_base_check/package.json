@@ -1,0 +1,23 @@
+{
+  "name": "ipywidgets-base-typecheck",
+  "version": "0.0.0",
+  "private": true,
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@jupyterlab/services": "^7.0.0",
+    "@lumino/coreutils": "^2.0.0",
+    "@lumino/messaging": "^2.0.0",
+    "@lumino/widgets": "^2.0.0",
+    "@types/backbone": "1.4.14",
+    "@types/jquery": "^3.5.16",
+    "@types/lodash": "^4.14.134",
+    "backbone": "1.4.0",
+    "jquery": "^3.1.1",
+    "lodash": "^4.17.4"
+  },
+  "devDependencies": {
+    "typescript": "~4.9.4"
+  }
+}

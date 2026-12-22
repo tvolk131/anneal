@@ -17,7 +17,7 @@ include deliberate delays and synchronization. Queued drain time measures
 how long the queued peers took to finish after the blockers were cancelled.
 
 The three macOS sizes ran concurrently with independent stores. A
-[Linux arm64 Docker run](concurrent-recovery-linux.jsonl) repeated all
+[Linux arm64 Docker run](history.zip "ZIP member concurrent-recovery-linux.jsonl") repeated all
 three signals at three workers and two slots with the same outcomes.
 The harness recorded sandbox descendants **before** sending each signal
 (two per producer on macOS and four on Linux). It checked those PIDs

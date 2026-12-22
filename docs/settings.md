@@ -129,8 +129,12 @@ max_size = "100GiB"
 max_age = "30d"
 warm_max_age = "7d"
 test_max_size = "8GiB"
+min_free = "10%"
 ```
 
 Each limit also accepts its [environment variable](retention.md) or CLI flag
 `--auto-gc-max-bytes`, `--auto-gc-max-age-days`, `--auto-gc-warm-max-age-days`
-or `--auto-gc-test-max-bytes`. Use positive whole days or binary byte units.
+`--auto-gc-test-max-bytes` or `--auto-gc-min-free`. Use positive whole days or
+binary byte units. The optional free-space floor also accepts 1–50% of the
+filesystem. Preview the example floor with `anneal cache gc --dry-run --min-free 10%`
+before enabling it. See [disk pressure and cooldown](retention.md#free-space-floor).

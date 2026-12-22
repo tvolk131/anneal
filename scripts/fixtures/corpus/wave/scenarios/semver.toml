@@ -1,0 +1,76 @@
+# Wave Corpus: dtolnay/semver 1.0.28 (rust)
+# Cargo Semantic Versioning parser and evaluator crate with multi-file integration tests and comparator inversion fault.
+
+version = 1
+name = "wave-semver"
+description = "Cargo Semantic Versioning parser and evaluator crate with multi-file integration tests and comparator inversion fault."
+initial_source = "pinned"
+
+[sources.pinned]
+workspace = "scripts/fixtures/corpus/wave/sources"
+target = "//:wave_semver"
+
+[setup]
+patches = ["scripts/fixtures/corpus/wave/patches/semver-lock.patch"]
+
+[[setup.edits]]
+path = "anneal.toml"
+content = "# Anneal workspace configuration for dtolnay/semver 1.0.28.\n"
+
+[[setup.edits]]
+path = "BUILD.anneal"
+content = '''
+cargo_workspace(name = "semver")
+'''
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:semver"]
+min_total_cases = 1
+failed_cases_count = 0
+allow_zero_case_actions = true
+
+[[steps]]
+name = "inject-semver-gt-inversion-fault"
+kind = "edit"
+path = "src/eval.rs"
+replace = "        return ver.major > cmp.major;"
+with = "        return ver.major < cmp.major;"
+expected_matches = 1
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+targets_contain = ["//:semver"]
+min_failed_cases = 1
+allow_zero_case_actions = true
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:semver"]
+min_total_cases = 1
+failed_cases_count = 0
+allow_zero_case_actions = true

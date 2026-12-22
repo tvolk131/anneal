@@ -1,0 +1,63 @@
+
+command_test(
+    name = "upstream_collisions_test",
+    srcs = [
+        "xxhash.h",
+        "xxh3.h",
+        "xxhash.c",
+        "tests/collisions/hashes.h",
+        "tests/collisions/main.c",
+        "tests/collisions/pool.c",
+        "tests/collisions/pool.h",
+        "tests/collisions/sort.cc",
+        "tests/collisions/sort.hh",
+        "tests/collisions/threading.c",
+        "tests/collisions/threading.h",
+        "tests/collisions/allcodecs/dummy.c",
+        "tests/collisions/allcodecs/dummy.h",
+    ],
+    toolchains = ["rust", "posix-runtime"],
+    cmd = """set -u
+mkdir -p "$TMPDIR/obj"
+echo "TAP version 13"
+echo "1..4"
+FAIL=0
+CXXLIB="-lstdc++"
+if [ "$(uname -s)" = Darwin ]; then CXXLIB="-lc++"; fi
+CFLAGS="-O2 -std=c11 -Itests/collisions -I. -Itests/collisions/allcodecs"
+CXXFLAGS="-O2 -std=c++11 -Itests/collisions -I. -Itests/collisions/allcodecs"
+if cc $CFLAGS -c tests/collisions/main.c -o "$TMPDIR/obj/main.o" \
+   && cc $CFLAGS -c tests/collisions/pool.c -o "$TMPDIR/obj/pool.o" \
+   && cc $CFLAGS -c tests/collisions/threading.c -o "$TMPDIR/obj/threading.o" \
+   && cc $CFLAGS -c tests/collisions/allcodecs/dummy.c -o "$TMPDIR/obj/dummy.o" \
+   && cc -x c++ $CXXFLAGS -c tests/collisions/sort.cc -o "$TMPDIR/obj/sort.o" \
+   && cc "$TMPDIR/obj/main.o" "$TMPDIR/obj/pool.o" "$TMPDIR/obj/threading.o" "$TMPDIR/obj/dummy.o" "$TMPDIR/obj/sort.o" "$CXXLIB" -pthread -o "$TMPDIR/collisionsTest"; then
+    echo "ok 1 - compile_collisions_test"
+else
+    echo "not ok 1 - compile_collisions_test"
+    echo "not ok 2 - collisions_nbh # SKIP compile failed"
+    echo "not ok 3 - collisions_filter # SKIP compile failed"
+    echo "not ok 4 - collisions_threaded # SKIP compile failed"
+    exit 1
+fi
+if "$TMPDIR/collisionsTest" --nbh=200000 >/dev/null 2>&1; then
+    echo "ok 2 - collisions_nbh"
+else
+    echo "not ok 2 - collisions_nbh"
+    FAIL=1
+fi
+if "$TMPDIR/collisionsTest" --nbh=200000 --filter >/dev/null 2>&1; then
+    echo "ok 3 - collisions_filter"
+else
+    echo "not ok 3 - collisions_filter"
+    FAIL=1
+fi
+if "$TMPDIR/collisionsTest" --nbh=200000 --threadlog=1 >/dev/null 2>&1; then
+    echo "ok 4 - collisions_threaded"
+else
+    echo "not ok 4 - collisions_threaded"
+    FAIL=1
+fi
+exit "$FAIL"
+""",
+)

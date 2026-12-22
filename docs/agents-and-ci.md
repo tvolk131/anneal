@@ -42,10 +42,30 @@ compilations. Separate pools let a Cargo action hold the sole action slot
 while its compiler runs. A cache hit needs no slot in the corresponding
 pool. Compiler slots also work with `ANNEAL_RUSTC_CACHE=0`. A budgeted
 Cargo action requires the wrapper and a working local Unix socket.
-File locks release on exit. This is cooperative scheduling. Cargo probes,
+File locks release on exit or crash (`SIGKILL`), and stale metadata files from
+terminated processes are swept automatically on the next budgeted admission.
+This is cooperative scheduling. Cargo probes,
 analysis, arbitrary child processes inside a command and other applications
 can still consume resources. There are no OS CPU, memory or disk quotas.
-Slots have no FIFO guarantee. The [ten-worktree measurements](benchmarks/agents.md)
+Budgeted waiters coordinate in cooperative FIFO order across worktrees sharing
+a store (with a brief stall fallback so a paused process cannot deadlock the
+pool). Under critical host memory pressure or very low free store disk space
+(< 512 MiB), multi-slot budgets automatically throttle to 1 active slot so
+builds keep making forward progress without thrashing. Set
+`ANNEAL_MIN_FREE_BYTES` (for example `2G`) to opt in to a hard free-disk floor
+that fails fast before admitting new budgeted misses. Unbudgeted runs skip
+slot registration and incur no extra lock overhead.
+
+Run `anneal resources` (or `anneal resources --json`, aliases `jobs` and
+`agents`) to inspect machine-wide active jobs, FIFO waiters, slot use across
+the `action` and `rustc` pools, host CPU/RAM/disk headroom, lock/recovery
+status, and hints (such as mismatched budgets or low disk space). The command
+is read-only and never creates a store or mutates workspace state. Cross-worktree
+records store only hashed workspace identifiers, PIDs, pool/slot state, limits,
+and timing — never command arguments, environment variables, or other worktrees'
+paths.
+
+The [ten-worktree measurements](benchmarks/agents.md)
 show how the limit affects peak memory and the first and last agents to finish.
 The [recovery tests](benchmarks/concurrent-recovery.md) cover waiter and
 producer cancellation, slot release, input isolation and concurrent GC.
@@ -76,7 +96,7 @@ across concurrent builds, edits and reverts.
 - [`anneal verify`](verify.md) runs affected checks, tests and builds together.
   Use `anneal verify --quick` for focused feedback, `anneal retry` after a
   failure and `anneal status` to inspect the last recorded verification.
-- `anneal describe`, `owners`, `deps`, `rdeps` and `tests-for` inspect targets,
+- `anneal describe`, `owners`, [`impact`](impact.md), `deps`, `rdeps` and `tests-for` inspect targets,
   generated routes and relevant tests without running builds.
 
 - [`anneal plan --json`](plan.md) lists affected targets, dependency paths and

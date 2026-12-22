@@ -1,0 +1,9 @@
+# One locked graphql-js installation shared by every GraphQL target. The
+# check script asserts that the installed version matches the lockfile pin.
+npm_workspace(
+    name = "env",
+    scripts = {"check": {"kind": "build"}},
+)
+
+# The generator is routed into each sandbox as a single file.
+filegroup(name = "codegen", srcs = ["codegen.mjs"])

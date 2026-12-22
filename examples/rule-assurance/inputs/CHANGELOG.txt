@@ -1,0 +1,5 @@
+Widget API 1.0.0
+================
+
+- Initial deterministic release bundle example.
+- Packaged with stock `tar_pkg` and `oci_image` plus a custom `.bzl` manifest generator.

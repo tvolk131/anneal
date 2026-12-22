@@ -1,0 +1,8 @@
+load("//third_party/anneal_contracts:core.bzl", "ts_typecheck")
+
+ts_typecheck(
+    name = "typecheck",
+    srcs = ["tsconfig.json", "src/balances.ts"],
+    node_modules = "//tools:npm[env]",
+    inputs = {"//db:ts": "src/db.ts"},
+)

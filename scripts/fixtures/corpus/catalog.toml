@@ -1,0 +1,246 @@
+# Anneal Permanent Deep Acceptance Corpus Catalog (v1).
+#
+# Ten real, digest-pinned upstream repositories spanning Rust, Python, TypeScript/JS,
+# C, and polyglot Nickel+Python+TS pipelines. Four promote earlier Anneal adoption
+# trials into self-contained `anneal scenario` specs; six are newly adopted
+# substantial upstreams.
+
+version = 1
+
+[[integrations]]
+id = "aho-corasick"
+origin = "prior_promoted"
+upstream = "BurntSushi/aho-corasick"
+ref = "1.1.2 -> 1.1.3"
+source_targets = ["//:aho_corasick_v112", "//:aho_corasick_v113"]
+scenario = "scripts/fixtures/corpus/scenarios/aho-corasick.toml"
+languages = ["rust"]
+rules = ["cargo_workspace"]
+capabilities = [
+    "fresh_adoption",
+    "real_tests",
+    "revision_swap",
+    "semantic_fault",
+    "recovery",
+    "clean_vs_warm_parity",
+]
+patches = [
+    "scripts/fixtures/fresh-adoption/aho.patch",
+    "scripts/fixtures/scenarios/aho-is-match-fault.patch",
+]
+description = "Single-crate Rust string-search library with default + all-features matrix, 1.1.2 -> 1.1.3 swap_source upgrade, and semantic is_match fault."
+scope_notes = "Exercises default and all-features configurations (514 total unit+doc cases); omits auxiliary benchmarks/fuzz/debug crates and MSRV matrices."
+
+[[integrations]]
+id = "click"
+origin = "prior_promoted"
+upstream = "pallets/click"
+ref = "8.1.8"
+source_targets = ["//:click_8_1_8"]
+scenario = "scripts/fixtures/corpus/scenarios/click.toml"
+languages = ["python"]
+rules = ["python_workspace", "command_test"]
+capabilities = [
+    "fresh_adoption",
+    "real_tests",
+    "semantic_fault",
+    "recovery",
+    "clean_vs_warm_parity",
+]
+patches = [
+    "scripts/fixtures/fresh-adoption/click.patch",
+]
+description = "Python CLI library with shared locked uv venv, 650 upstream pytest cases, strict mypy, and short-help semantic fault."
+scope_notes = "Runs full 650-case pytest suite and strict mypy on Python 3.13; omits docs builds, packaging, and pyright."
+
+[[integrations]]
+id = "ipywidgets"
+origin = "prior_promoted"
+upstream = "jupyter-widgets/ipywidgets"
+ref = "8.1.7"
+source_targets = ["//:ipywidgets_8_1_7"]
+scenario = "scripts/fixtures/corpus/scenarios/ipywidgets.toml"
+languages = ["python", "nickel", "typescript"]
+rules = ["nickel_eval", "python_workspace", "genrule", "command_test"]
+capabilities = [
+    "fresh_adoption",
+    "real_tests",
+    "code_generation",
+    "multi_package",
+    "semantic_fault",
+    "recovery",
+    "clean_vs_warm_parity",
+]
+patches = [
+    "scripts/fixtures/corpus/patches/ipywidgets-adopt.patch",
+]
+description = "Polyglot Jupyter widget monorepo with 5 Nickel-generated version files kept out of Git and locked Python 3.13 319-case protocol pytest suite."
+scope_notes = "Promoted from host venv to locked Python 3.13 python_workspace; runs all 319 Python protocol tests + JS manifest checks; omits yarn TS compile and browser UI tests."
+
+[[integrations]]
+id = "fastapi"
+origin = "prior_promoted"
+upstream = "fastapi/full-stack-fastapi-template"
+ref = "0.8.0"
+source_targets = ["//:fastapi_0_8_0"]
+scenario = "scripts/fixtures/corpus/scenarios/fastapi.toml"
+languages = ["python", "typescript", "nickel"]
+rules = ["nickel_eval", "python_workspace", "npm_workspace"]
+capabilities = [
+    "fresh_adoption",
+    "real_tests",
+    "code_generation",
+    "multi_package",
+    "semantic_fault",
+    "recovery",
+    "clean_vs_warm_parity",
+]
+patches = [
+    "scripts/fixtures/corpus/patches/fastapi-adopt.patch",
+]
+description = "Polyglot Nickel -> Python 3.13 OpenAPI export & pytest -> npm openapi-ts client codegen -> TypeScript typecheck & Node tests."
+scope_notes = "Promoted to locked Python 3.13 uv.lock (no host Python 3.12); runs offline SQLite TestClient tests, tsc, and node --test; omits PostgreSQL integration and Playwright browser e2e."
+
+[[integrations]]
+id = "ripgrep"
+origin = "new"
+upstream = "BurntSushi/ripgrep"
+ref = "14.1.1"
+source_targets = ["//:ripgrep_14_1_1"]
+scenario = "scripts/fixtures/corpus/scenarios/ripgrep.toml"
+languages = ["rust"]
+rules = ["cargo_workspace"]
+capabilities = [
+    "fresh_adoption",
+    "real_tests",
+    "multi_package",
+    "dependency_change",
+    "semantic_fault",
+    "recovery",
+    "clean_vs_warm_parity",
+]
+patches = [
+    "scripts/fixtures/corpus/patches/ripgrep-adopt.patch",
+    "scripts/fixtures/corpus/patches/ripgrep-dep-update.patch",
+]
+description = "9-crate Rust CLI workspace (1,106 unit/doc/CLI integration tests), memchr 2.7.4 -> 2.8.4 Cargo.lock upgrade, and cross-crate globset fault."
+scope_notes = "Excludes nightly-only crates/globset/benches (#![feature(test)]) via cargo_workspace exclude; runs default features (pcre2 feature off)."
+
+[[integrations]]
+id = "serde-json"
+origin = "new"
+upstream = "serde-rs/json"
+ref = "v1.0.149"
+source_targets = ["//:serde_json_1_0_149"]
+scenario = "scripts/fixtures/corpus/scenarios/serde-json.toml"
+languages = ["rust"]
+rules = ["cargo_workspace"]
+capabilities = [
+    "fresh_adoption",
+    "real_tests",
+    "dependency_change",
+    "semantic_fault",
+    "recovery",
+    "clean_vs_warm_parity",
+]
+patches = [
+    "scripts/fixtures/corpus/patches/serde-json-adopt.patch",
+    "scripts/fixtures/corpus/patches/serde-json-dep-update.patch",
+]
+description = "Rust JSON serializer/deserializer with vendored proc-macros (serde_derive), preserve_order feature target, itoa Cargo.lock upgrade, and write_bool fault."
+scope_notes = "Builds and tests default + preserve_order feature configurations under stable rustc 1.95.0; ignores 1 upstream test (tests/test.rs::test_deserialize_from_stream) that binds hardcoded TCP localhost:20000 (denied in sealed sandbox); upstream nightly-only trybuild ui test is ignored by rustversion."
+
+[[integrations]]
+id = "jinja"
+origin = "new"
+upstream = "pallets/jinja"
+ref = "3.1.6"
+source_targets = ["//:jinja_3_1_6"]
+scenario = "scripts/fixtures/corpus/scenarios/jinja.toml"
+languages = ["python"]
+rules = ["python_workspace"]
+capabilities = [
+    "fresh_adoption",
+    "real_tests",
+    "binary_wheel",
+    "dependency_change",
+    "semantic_fault",
+    "recovery",
+    "clean_vs_warm_parity",
+]
+patches = [
+    "scripts/fixtures/corpus/patches/jinja-adopt.patch",
+    "scripts/fixtures/corpus/patches/jinja-dep-update.patch",
+]
+description = "Python template engine (909 pytest cases + strict mypy) with PEP 425 C-extension binary wheel upgrade (MarkupSafe 3.0.1 -> 3.0.2) and filter fault."
+scope_notes = "Runs all 909 upstream pytest cases (including async/trio) and strict mypy on Python 3.13; omits optional Babel i18n extra and Sphinx docs."
+
+[[integrations]]
+id = "unified"
+origin = "new"
+upstream = "unifiedjs/unified"
+ref = "11.0.5"
+source_targets = ["//:unified_11_0_5"]
+scenario = "scripts/fixtures/corpus/scenarios/unified.toml"
+languages = ["typescript"]
+rules = ["npm_workspace"]
+capabilities = [
+    "fresh_adoption",
+    "real_tests",
+    "dependency_change",
+    "semantic_fault",
+    "recovery",
+    "clean_vs_warm_parity",
+]
+patches = [
+    "scripts/fixtures/corpus/patches/unified-adopt.patch",
+    "scripts/fixtures/corpus/patches/unified-dep-update.patch",
+]
+description = "TypeScript/ESM single-package npm_workspace (195 node --test TAP cases + tsc typecheck), vfile 6.0.1 -> 6.0.3 upgrade, and parse fault."
+scope_notes = "Removes .npmrc (package-lock=false) and trims unused lint/coverage devDependencies (xo/prettier/c8) while keeping runtime deps, @types/*, typescript, and all 195 upstream API tests."
+
+[[integrations]]
+id = "remark"
+origin = "new"
+upstream = "remarkjs/remark"
+ref = "main (1146b3a2)"
+source_targets = ["//:remark_main"]
+scenario = "scripts/fixtures/corpus/scenarios/remark.toml"
+languages = ["typescript"]
+rules = ["pnpm_workspace"]
+capabilities = [
+    "fresh_adoption",
+    "real_tests",
+    "multi_package",
+    "semantic_fault",
+    "recovery",
+    "clean_vs_warm_parity",
+]
+patches = [
+    "scripts/fixtures/corpus/patches/remark-adopt.patch",
+]
+description = "4-package TypeScript/ESM pnpm_workspace monorepo (remark-parse, remark-stringify, remark, remark-cli) with tsc, 15 TAP tests, and cross-package stringify fault."
+scope_notes = "Adds pnpm-workspace.yaml + pnpm-lock.yaml, trims lint/coverage devDeps, and invokes the upstream executable remark-cli/cli.js directly from the sandbox."
+
+[[integrations]]
+id = "lz4"
+origin = "new"
+upstream = "lz4/lz4"
+ref = "v1.10.0"
+source_targets = ["//:lz4_1_10_0"]
+scenario = "scripts/fixtures/corpus/scenarios/lz4.toml"
+languages = ["c"]
+rules = ["genrule", "command_test"]
+capabilities = [
+    "fresh_adoption",
+    "real_tests",
+    "code_generation",
+    "semantic_fault",
+    "recovery",
+    "clean_vs_warm_parity",
+]
+patches = [
+    "scripts/fixtures/corpus/patches/lz4-adopt.patch",
+]
+description = "C systems compression library + CLI compiled with Nix cc, TAP-reported upstream C test harnesses + CLI round-trip suite, and 1-byte decode truncation fault."
+scope_notes = "Compiles liblz4 + lz4 CLI and runs decompress-partial, decompress-partial-usingDict, roundTripTest, and CLI round-trip tests; omits long-running fuzzer and shared-lib ABI matrix."

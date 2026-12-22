@@ -1,0 +1,125 @@
+# Self-contained Rule Assurance manifest for the offline onboarding workspace.
+#
+# Copy this file into your own Anneal repository and run:
+#   python3 path/to/scripts/rule-assurance/validate.py --manifest assurance.toml
+#
+# Both stock Anneal rules (`tar_pkg`, `oci_image`) and third-party `.bzl`
+# custom generators are validated by the exact same public CLI command:
+#   anneal reproducibility check //:target --replicates 2 --json
+
+manifest_version = 1
+name = "rule-assurance-onboarding"
+description = "Offline onboarding suite verifying stock packaging rules, third-party .bzl generators, deliberate flaws, and policy-cooperative behavior."
+
+[defaults]
+replicates = 2
+execution_policy = "standard"
+timeout_seconds = 180
+
+[[checks]]
+id = "stock-tar-pkg"
+title = "Stock tar_pkg release archive"
+suite = "offline"
+rule_origin = "stock"
+rule_kind = "tar_pkg"
+workspace = "."
+target = "//:stock_tar"
+expected = "match"
+requires_network = false
+tags = ["stock", "packaging", "tar"]
+description = "Stock first-party tar_pkg produces byte-identical gzip tarballs across replicates."
+
+[[checks]]
+id = "stock-oci-image"
+title = "Stock oci_image container archive"
+suite = "offline"
+rule_origin = "stock"
+rule_kind = "oci_image"
+workspace = "."
+target = "//:stock_oci"
+expected = "match"
+requires_network = false
+tags = ["stock", "packaging", "oci"]
+description = "Stock first-party daemonless oci_image produces byte-identical OCI tarballs."
+
+[[checks]]
+id = "third-party-custom-manifest"
+title = "Fixed third-party .bzl manifest generator"
+suite = "offline"
+rule_origin = "third_party"
+rule_kind = "bzl_macro/genrule"
+workspace = "."
+target = "//:custom_manifest"
+expected = "match"
+requires_network = false
+tags = ["third-party", "bzl", "fixed"]
+description = "Deterministic custom .bzl generator (sorted inputs, content-addressed build_id, fixed epoch)."
+
+[[checks]]
+id = "mixed-custom-release-tar"
+title = "Stock tar_pkg consuming third-party .bzl manifest"
+suite = "offline"
+rule_origin = "mixed"
+rule_kind = "bzl_macro+tar_pkg"
+workspace = "."
+target = "//:custom_release_tar"
+declared_by = "custom_release"
+expected = "match"
+requires_network = false
+tags = ["mixed", "packaging", "tar", "fixed"]
+description = "End-to-end deterministic composition of a third-party .bzl generator and stock tar_pkg."
+
+[[checks]]
+id = "mixed-custom-release-oci"
+title = "Stock oci_image consuming third-party .bzl manifest"
+suite = "offline"
+rule_origin = "mixed"
+rule_kind = "bzl_macro+oci_image"
+workspace = "."
+target = "//:custom_release_oci"
+declared_by = "custom_release"
+expected = "match"
+requires_network = false
+tags = ["mixed", "packaging", "oci", "fixed"]
+description = "End-to-end deterministic composition of a third-party .bzl generator and stock oci_image."
+
+[[checks]]
+id = "third-party-flawed-manifest"
+title = "Deliberately flawed .bzl generator (negative control)"
+suite = "offline"
+rule_origin = "third_party"
+rule_kind = "bzl_macro/genrule"
+workspace = "."
+target = "//:flawed_manifest"
+expected = "divergent"
+requires_network = false
+tags = ["third-party", "bzl", "flawed", "negative-control"]
+description = "Embeds live wall-clock, UUID4, sandbox cwd/pid, and unsorted readdir; must return exit code 1."
+
+[[checks]]
+id = "mixed-flawed-release-tar"
+title = "Stock tar_pkg fed a flawed .bzl output (propagation control)"
+suite = "offline"
+rule_origin = "mixed"
+rule_kind = "bzl_macro+tar_pkg"
+workspace = "."
+target = "//:flawed_release_tar"
+declared_by = "flawed_release"
+expected = "divergent"
+requires_network = false
+tags = ["mixed", "packaging", "tar", "flawed", "negative-control"]
+description = "Proves upstream nondeterminism propagates through stock tar_pkg and is caught by the same check."
+
+[[checks]]
+id = "third-party-cooperative-manifest"
+title = "Cooperative SOURCE_DATE_EPOCH .bzl generator"
+suite = "offline"
+rule_origin = "third_party"
+rule_kind = "bzl_macro/genrule"
+workspace = "."
+target = "//:cooperative_manifest"
+expected = "divergent"
+expected_by_policy = { standard = "divergent", normalized = "match" }
+requires_network = false
+tags = ["third-party", "bzl", "cooperative", "source-date-epoch"]
+description = "Honors SOURCE_DATE_EPOCH when set; diverges under standard policy and matches under normalized policy."

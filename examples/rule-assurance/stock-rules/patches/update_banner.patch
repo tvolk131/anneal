@@ -1,0 +1,5 @@
+--- a/sub/banner.txt
++++ b/sub/banner.txt
+@@ -1 +1 @@
+-banner=initial-banner-v1
++banner=patched-banner-v2

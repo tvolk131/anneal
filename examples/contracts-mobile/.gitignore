@@ -1,0 +1,7 @@
+/.anneal/
+/ios/generated/
+/android/generated/
+/packaging/core_lib/
+/packaging/swift/
+/core/target/
+/bindgen/target/

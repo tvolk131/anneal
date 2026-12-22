@@ -56,7 +56,10 @@ pub fn python(
     warnings: &mut Vec<Value>,
 ) {
     let label = label.base();
-    let Some(decl) = graph.get(&label).filter(|d| d.kind == "python_workspace") else {
+    let Some(decl) = graph
+        .get(&label)
+        .filter(|d| d.kind == "python_workspace" && d.attrs.get("src").is_none())
+    else {
         return;
     };
     let Some(action) = actions.first() else {

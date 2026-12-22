@@ -1,0 +1,24 @@
+filegroup(
+    name = "sources",
+    srcs = [
+        "AndroidManifest.xml",
+        "build.gradle.kts",
+        "src/main/kotlin/com/example/wallet/WalletClient.kt",
+    ],
+)
+
+command_test(
+    name = "android",
+    srcs = [
+        "AndroidManifest.xml",
+        "build.gradle.kts",
+        "src/main/kotlin/com/example/wallet/WalletClient.kt",
+        "check_kotlin_consumer.py",
+    ],
+    deps = {
+        "//bindings:kotlin": "generated",
+    },
+    toolchains = ["python"],
+    cmd = "python3 -I check_kotlin_consumer.py -v",
+    deterministic = True,
+)

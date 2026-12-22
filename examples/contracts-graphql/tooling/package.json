@@ -1,0 +1,11 @@
+{
+  "name": "graphql-tooling",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "check": "node check-pin.mjs"
+  },
+  "dependencies": {
+    "graphql": "16.9.0"
+  }
+}

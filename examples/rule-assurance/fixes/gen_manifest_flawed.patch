@@ -1,0 +1,112 @@
+--- a/tools/gen_manifest_flawed.py
++++ b/tools/gen_manifest_flawed.py
+@@ -1,16 +1,14 @@
+ #!/usr/bin/env python3
+-"""Deliberately flawed release manifest generator (negative assurance control).
++"""Deterministic release manifest generator (fixed third-party rule example).
+ 
+-Demonstrates four common rule-author nondeterminism bugs that pass a single
+-build and falsely claim `deterministic = True`, but are immediately caught by
+-`anneal reproducibility check //:flawed_manifest --replicates 2 --json`:
+-
+-1. Live wall-clock timestamp (`datetime.now()` / `time.time_ns()`)
+-2. Random UUID build identifier (`uuid.uuid4()`)
+-3. Ambient sandbox path (`os.getcwd()`) and process ID (`os.getpid()`)
+-4. Raw unsorted directory iteration (`os.listdir()`) and non-canonical JSON
+-
+-See `fixes/gen_manifest_flawed.patch` for the minimal diff that repairs all four.
++Produces a byte-identical JSON manifest from declared input files:
++- Explicit sorted POSIX relative paths (never relies on raw directory order)
++- Content-addressed build_id derived from sorted input digests (no random UUIDs)
++- Deterministic timestamp from SOURCE_DATE_EPOCH with fixed epoch fallback
++  (946684800 = 2000-01-01T00:00:00Z) so it is reproducible under both
++  `standard` and `normalized` execution policies
++- No ambient workspace paths, hostnames, or process IDs
++- Canonical JSON serialization (sort_keys=True, trailing newline)
+ """
+ 
+ from __future__ import annotations
+@@ -20,11 +18,11 @@
+ import hashlib
+ import json
+ import os
+-import time
+-import uuid
+ from pathlib import Path
+ 
++DEFAULT_EPOCH = 946684800  # 2000-01-01T00:00:00Z (matches anneal-normalize-v1)
+ 
++
+ def sha256_file(path: Path) -> tuple[str, int]:
+     digest = hashlib.sha256()
+     size = 0
+@@ -38,22 +36,22 @@
+     return digest.hexdigest(), size
+ 
+ 
+-def build_manifest(release_name: str, input_paths: list[str]) -> dict[str, object]:
+-    # BUG 4: Walk parent directories via unsorted os.listdir() instead of sorting
+-    # declared inputs explicitly.
+-    discovered: list[str] = []
+-    seen_dirs: set[str] = set()
+-    for raw in input_paths:
+-        parent = Path(raw).parent.as_posix()
+-        if parent not in seen_dirs:
+-            seen_dirs.add(parent)
+-            for name in os.listdir(parent or "."):
+-                candidate = (Path(parent) / name).as_posix()
+-                if candidate in input_paths:
+-                    discovered.append(candidate)
++def resolve_timestamp() -> str:
++    raw = os.environ.get("SOURCE_DATE_EPOCH", "").strip()
++    epoch = int(raw) if raw.isdigit() else DEFAULT_EPOCH
++    return dt.datetime.fromtimestamp(epoch, tz=dt.timezone.utc).strftime(
++        "%Y-%m-%dT%H:%M:%SZ"
++    )
+ 
++
++def build_manifest(release_name: str, input_paths: list[str]) -> dict[str, object]:
++    normalized_paths = sorted(Path(p).as_posix() for p in input_paths)
+     entries: list[dict[str, object]] = []
+-    for rel_path in discovered:
++    content_hasher = hashlib.sha256()
++    content_hasher.update(release_name.encode("utf-8"))
++    content_hasher.update(b"\0")
++
++    for rel_path in normalized_paths:
+         digest, size = sha256_file(Path(rel_path))
+         entries.append(
+             {
+@@ -62,18 +60,13 @@
+                 "size_bytes": size,
+             }
+         )
++        content_hasher.update(f"{rel_path}:{digest}:{size}\n".encode("utf-8"))
+ 
+     return {
+         "schema_version": 1,
+         "release_name": release_name,
+-        # BUG 2: Random UUID changes on every replicate.
+-        "build_id": str(uuid.uuid4()),
+-        # BUG 1: Live wall clock changes between replicates.
+-        "built_at": dt.datetime.now(tz=dt.timezone.utc).isoformat(),
+-        "built_at_ns": time.time_ns(),
+-        # BUG 3: Ambient workspace directory and PID leak host/sandbox details.
+-        "workspace": os.getcwd(),
+-        "pid": os.getpid(),
++        "build_id": f"sha256:{content_hasher.hexdigest()[:16]}",
++        "built_at": resolve_timestamp(),
+         "file_count": len(entries),
+         "files": entries,
+     }
+@@ -88,9 +81,8 @@
+ 
+     manifest = build_manifest(args.release_name, args.inputs)
+     args.out.parent.mkdir(parents=True, exist_ok=True)
+-    # BUG 4 (cont.): Unsorted JSON keys.
+     args.out.write_text(
+-        json.dumps(manifest, indent=2, sort_keys=False) + "\n",
++        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+         encoding="utf-8",
+     )
+     return 0

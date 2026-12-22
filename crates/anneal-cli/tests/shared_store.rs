@@ -3,33 +3,18 @@
 //! locking, bidirectional CoW cloning in `anneal-rustc-wrapper`, and warm-tree
 //! expiry (`--warm-max-age-days`).
 
+mod common;
+
+use common::require_rustc_wrapper;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::thread;
 
-fn wrapper_bin_path() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let mut cur = exe.parent();
-    for _ in 0..5 {
-        if let Some(dir) = cur {
-            let candidate = dir.join("anneal-rustc-wrapper");
-            if candidate.is_file() {
-                return candidate;
-            }
-            cur = dir.parent();
-        }
-    }
-    panic!(
-        "anneal-rustc-wrapper binary missing above `{}` — run `cargo build -p anneal-rustc-wrapper` first",
-        exe.display()
-    );
-}
-
 fn anneal_with_shared_store(root: &Path, shared_store: &Path, args: &[&str]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_anneal"));
     cmd.env("ANNEAL_STORE_DIR", shared_store)
-        .env("ANNEAL_RUSTC_WRAPPER", wrapper_bin_path());
+        .env("ANNEAL_RUSTC_WRAPPER", require_rustc_wrapper());
     if std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none() {
         cmd.env("ANNEAL_HOST_TOOLCHAINS", "1");
     }
@@ -154,7 +139,7 @@ fn macro_dedup_compiles_before_sharing_and_respects_input_changes() {
             let mut command = Command::new(env!("CARGO_BIN_EXE_anneal"));
             command
                 .env("ANNEAL_STORE_DIR", &store)
-                .env("ANNEAL_RUSTC_WRAPPER", wrapper_bin_path())
+                .env("ANNEAL_RUSTC_WRAPPER", require_rustc_wrapper())
                 .env("ANNEAL_RUSTC_CACHE", "1")
                 .env(
                     "ANNEAL_DEDUP_MACRO_OUTPUTS",
@@ -245,7 +230,7 @@ fn verify_vendor_macro_inputs_detects_an_omitted_file_before_running_the_binary(
         let mut command = Command::new(env!("CARGO_BIN_EXE_anneal"));
         command
             .env("ANNEAL_STORE_DIR", "local")
-            .env("ANNEAL_RUSTC_WRAPPER", wrapper_bin_path())
+            .env("ANNEAL_RUSTC_WRAPPER", require_rustc_wrapper())
             .env_remove("ANNEAL_VERIFY_MACRO_INPUTS")
             .env(
                 "CI",
@@ -391,7 +376,7 @@ fn standalone_cli_without_wrapper_rebuilds_proc_macro_consumers() {
 
 #[test]
 fn separate_repos_share_rustc_crates_via_cow_and_prune_warm_without_evicting_shared_cas() {
-    let _ = wrapper_bin_path();
+    let _ = require_rustc_wrapper();
     let tmp = tempfile::tempdir().unwrap();
     let shared_store = tmp.path().join("shared-store");
     let repo_a = tmp.path().join("repo_a");
@@ -737,6 +722,10 @@ fn selected_test_reuses_only_audited_registry_dependencies() {
                 "{report}"
             );
         }
+        if value == "2" {
+            // Cargo reruns the script and the wrapper reuses its executable.
+            assert_eq!(report["rustc"]["workspace_test_hits"], 1, "{report}");
+        }
         test["cargo_test"]["state"].as_str().unwrap().to_owned()
     };
     let cloned =
@@ -751,4 +740,146 @@ fn selected_test_reuses_only_audited_registry_dependencies() {
     // Revert the bytes and switch the case filter to avoid a verdict hit.
     assert_eq!(invoke("1", "A", true, None), edited);
     assert_eq!(invoke("1", "B", true, Some("registry script")), "cold");
+}
+
+#[test]
+fn selected_test_workspace_cache_checks_modules_and_build_script_includes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    let store = tmp.path().join("store");
+    make_rust_repo(&root, "app", "app");
+    let app = root.join("app");
+    fs::write(
+        app.join("BUILD"),
+        r#"cargo_workspace(name="ws", incremental_tests=True,
+        vendor_proc_macro_inputs=[], reuse_test_dependencies=True)"#,
+    )
+    .unwrap();
+    fs::write(
+        app.join("build.rs"),
+        r#"fn main() {
+        println!("cargo:rustc-env=VALUE={}", include_str!("script.rs"));
+    }"#,
+    )
+    .unwrap();
+    fs::write(app.join("script.rs"), "1").unwrap();
+    fs::write(app.join("src/lib.rs"), "mod inner; pub use inner::VALUE;").unwrap();
+    let module = app.join("src/inner.rs");
+    fs::write(&module, "pub const VALUE: u8 = 1;").unwrap();
+    let invoke = |n, error: Option<&str>| {
+        fs::write(
+            app.join("src/main.rs"),
+            format!(
+                r#"fn main() {{}}
+            #[test] fn check() {{
+                assert_eq!(env!("VALUE"), "1", "included script {n}");
+                assert_eq!(app::VALUE, 1, "library module {n}");
+            }}"#
+            ),
+        )
+        .unwrap();
+        let output = anneal_with_shared_store(
+            &root,
+            &store,
+            &[
+                "test",
+                "//app:ws[test:bin:app:app]",
+                "--exec-mode",
+                "incremental",
+                "--json",
+                "-v",
+            ],
+        );
+        assert_eq!(output.status.success(), error.is_none(), "{output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        if let Some(needle) = error {
+            assert!(report.to_string().contains(needle), "{report}");
+        }
+        report
+    };
+    invoke(1, None);
+    let reused = invoke(2, None);
+    // Both the script executable and the library come from the wrapper.
+    assert_eq!(reused["rustc"]["workspace_test_hits"], 2, "{reused}");
+    let verified = anneal_with_shared_store(
+        &root,
+        &store,
+        &[
+            "test",
+            "//app:ws[test:bin:app:app]",
+            "--exec-mode",
+            "incremental",
+            "--verify-macro-inputs",
+            "--json",
+        ],
+    );
+    assert!(verified.status.success(), "{verified:?}");
+    let report: serde_json::Value = serde_json::from_slice(&verified.stdout).unwrap();
+    assert_eq!(report["rustc"]["hits"], 0, "{report}");
+    assert_eq!(report["actions"][0]["cache"], "none", "{report}");
+    fs::write(&module, "pub const VALUE: u8 = 2;").unwrap();
+    invoke(3, Some("library module 3"));
+    fs::write(&module, "pub const VALUE: u8 = 1;").unwrap();
+    invoke(4, None);
+    fs::write(app.join("script.rs"), "2").unwrap();
+    invoke(5, Some("included script 5"));
+    fs::create_dir(app.join("src/inner")).unwrap();
+    fs::copy(&module, app.join("src/inner/mod.rs")).unwrap();
+    invoke(6, Some("E0761"));
+}
+
+#[test]
+fn a_nested_workspace_wrapper_receives_rustc_and_tracks_its_own_edits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("project");
+    let store = tmp.path().join("store");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"#![allow(unexpected_cfgs)]
+        #[cfg(changed_wrapper)] compile_error!("changed wrapper was executed");"#,
+    )
+    .unwrap();
+    generate_lockfile(&root);
+    // A tree preserves executable mode and the script uses the sandbox's sh.
+    fs::write(root.join("BUILD"), r##"
+genrule(name="tools", srcs=["wrapper.in"], out_dirs=["tools"],
+        cmd="mkdir -p tools && echo \"#!$(command -v sh)\" > tools/compiler && cat wrapper.in >> tools/compiler && chmod +x tools/compiler",
+        deterministic=True)
+cargo_workspace(name="probe", data={"//:tools":"tools"},
+                env={"RUSTC_WORKSPACE_WRAPPER":"./tools/compiler"})
+"##).unwrap();
+    let build = |script: &str| {
+        fs::write(root.join("wrapper.in"), script).unwrap();
+        let out = anneal_with_shared_store(
+            &root,
+            &store,
+            &[
+                "--exec-mode",
+                "hermetic",
+                "--debug-info",
+                "none",
+                "build",
+                "//:probe",
+                "--json",
+            ],
+        );
+        let report: serde_json::Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+        assert_eq!(report["rustc"]["hits"], 0, "{report}");
+        assert_eq!(report["rustc"]["stores"], 0, "{report}");
+        (out.status.success(), report)
+    };
+    let (ok, before) = build(r#"exec "$@""#);
+    assert!(ok, "{before}");
+    let (ok, after) = build(r#"exec "$@" --cfg changed_wrapper"#);
+    assert!(
+        !ok && after.to_string().contains("changed wrapper was executed"),
+        "{after}"
+    );
 }

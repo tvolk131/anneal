@@ -593,7 +593,7 @@ mod tests {{
         assert!(Path::new("vendor/right-1.0.{patch}").is_dir());
         let expected_ino: Option<u64> = {expected_ino:?};
         if let Some(ino) = expected_ino {{
-            assert_eq!(
+            assert_ne!(
                 fs::metadata("vendor/left-1.0.0/src/lib.rs").unwrap().ino(),
                 ino
             );
@@ -658,34 +658,26 @@ mod tests {{
             );
         };
 
-    let cached_vendor = || {
-        let mut slots: Vec<_> = fs::read_dir(root.join(".anneal/local/warm"))
+    let views = || {
+        fs::read_dir(root.join(".anneal/store/trees"))
             .unwrap()
-            .map(|e| e.unwrap().path())
-            .filter(|p| p.join("vendor").is_dir())
-            .collect();
-        assert_eq!(slots.len(), 1, "expected one warm vendor slot: {slots:?}");
-        let slot = slots.pop().unwrap();
-        let entries: Vec<_> = fs::read_dir(&slot)
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(entries, ["vendor"]);
-        slot.join("vendor")
+            .map(|e| e.unwrap())
+            .filter(|e| e.file_name().as_encoded_bytes().starts_with(b"set-"))
+            .map(|e| e.path().join("root"))
+            .collect::<Vec<_>>()
     };
 
-    // 1. Cold run populates .anneal/local/warm/<key>/vendor.
     run(1, 0, first, 0, None);
-    let vendor = cached_vendor();
-    let cached_left = vendor.join("left-1.0.0/src/lib.rs");
+    let sets = views();
+    assert_eq!(sets.len(), 1);
+    let cached_left = sets[0].join("left-1.0.0/src/lib.rs");
     let ino1 = fs::metadata(&cached_left).unwrap().ino();
 
-    // 2. Changed source reuses the exact same vendor inode, stays read-only in
-    //    Seatbelt, and sees no target/scratch leaked from run 1.
+    // The template survives the run. Seatbelt protects a private inode.
     run(2, 0, first, 0, Some(ino1));
     assert_eq!(fs::metadata(&cached_left).unwrap().ino(), ino1);
 
-    // 3. A same-length edit with restored mode and mtime changes ctime.
+    // Same-length damage with restored mode and mtime must not reach a test.
     let modified = fs::metadata(&cached_left).unwrap().modified().unwrap();
     fs::set_permissions(&cached_left, fs::Permissions::from_mode(0o644)).unwrap();
     fs::write(&cached_left, "pub const VALUE: u8 = 9; // left\n").unwrap();
@@ -696,15 +688,16 @@ mod tests {{
         .set_modified(modified)
         .unwrap();
     fs::set_permissions(&cached_left, fs::Permissions::from_mode(0o444)).unwrap();
-    run(3, 0, first, 0, None);
+    run(3, 0, first, 0, Some(ino1));
+    // An active peer may still hold the view. Recovery never edits it.
     assert_eq!(
         fs::read_to_string(&cached_left).unwrap(),
-        "pub const VALUE: u8 = 0; // left\n"
+        "pub const VALUE: u8 = 9; // left\n"
     );
 
-    // 4. Repinning right replaces the cached vendor tree and tests against 1.0.1.
     run(4, 1, second, 1, None);
-    assert!(vendor.join("right-1.0.1").is_dir());
-    assert!(!vendor.join("right-1.0.0").exists());
+    let sets = views();
+    assert_eq!(sets.len(), 2);
+    assert!(sets.iter().any(|p| p.join("right-1.0.1").is_dir()));
     assert!(!ws.join("vendor").exists());
 }

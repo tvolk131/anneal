@@ -1,0 +1,48 @@
+# Reviewed, digest-pinned upstream PyO3/maturin mixed Rust + Python package:
+# PyO3/maturin v1.16.0 (test-crates/pyo3-mixed).
+github_repository(
+    name = "maturin_upstream",
+    repo = "PyO3/maturin",
+    rev = "3bec0a32ae2b67ad4fac0194f762f44141e51473",
+    sha256 = "da9b05ed82a0306692241c6851d631aa4cbe0bf6fa0b40adffebdbcc87629045",
+)
+
+subtree(
+    name = "pyo3_mixed_upstream",
+    src = "//:maturin_upstream",
+    subdir = "test-crates/pyo3-mixed",
+)
+
+# Overlay only the Darwin extension-module linker config so upstream Rust and
+# Python sources remain pristine in the baseline build.
+overlay_tree(
+    name = "pyo3_mixed_sources",
+    src = "//:pyo3_mixed_upstream",
+    files = {
+        ".cargo/config.toml": "cargo_ext.toml",
+    },
+)
+
+cargo_workspace(
+    name = "pyo3_mixed_ext",
+    src = "//:pyo3_mixed_sources",
+    features = ["pyo3/extension-module"],
+    native_libs = ["python"],
+)
+
+genrule(
+    name = "pyo3_mixed_package",
+    srcs = ["stage_extension.py"],
+    deps = {
+        "//:pyo3_mixed_upstream": "upstream",
+        "//:pyo3_mixed_ext[lib:pyo3-mixed]": "built_ext",
+    },
+    out_dirs = [
+        "pyo3_mixed",
+        "upstream_tests",
+    ],
+    outs = ["extension_receipt.json"],
+    toolchains = ["python"],
+    cmd = "python3 -I stage_extension.py upstream built_ext pyo3_mixed upstream_tests extension_receipt.json",
+    deterministic = True,
+)

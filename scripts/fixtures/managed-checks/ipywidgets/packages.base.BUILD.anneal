@@ -1,0 +1,34 @@
+load("//tools/anneal:macros.bzl", "generated_version_file", "ts_package_targets")
+
+generated_version_file(
+    name = "generated_version",
+    pkg = "packages/base",
+    kind = "base_ts",
+    out = "version.ts",
+)
+
+ts_package_targets(
+    name = "base",
+    pkg = "packages/base",
+    npm_key = "base",
+    srcs = [
+        "src/backbone-patch.ts",
+        "src/errorwidget.ts",
+        "src/index.ts",
+        "src/manager.ts",
+        "src/nativeview.ts",
+        "src/registry.ts",
+        "src/services-shim.ts",
+        "src/utils.ts",
+        "src/viewlist.ts",
+        "src/widget.ts",
+        "src/widget_layout.ts",
+        "src/widget_style.ts",
+    ],
+    generated_deps = {
+        "//packages/base:generated_version": "src/version.ts",
+    },
+    extra_srcs = [
+        "css/index.css",
+    ],
+)

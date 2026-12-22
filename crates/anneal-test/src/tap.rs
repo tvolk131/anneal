@@ -75,6 +75,7 @@ pub fn parse_tap(output: &str) -> TapReport {
 
         if let Some((indent, mut case)) = parse_tap_point(line) {
             let mut subtests_failed = false;
+            let mut suite = false;
             // Check for an immediately following indented YAML diagnostic block (`---` ... `...`).
             if i + 1 < lines.len() {
                 let next_indent = leading_spaces(lines[i + 1]);
@@ -88,6 +89,14 @@ pub fn parse_tap(output: &str) -> TapReport {
                             break;
                         }
                         let dedented = yl.get(yaml_indent..).unwrap_or(yl.trim_start());
+                        // Node emits a TAP point for each describe() as well
+                        // as each test. Only the direct YAML key is metadata.
+                        if matches!(
+                            dedented.trim_end(),
+                            "type: 'suite'" | "type: \"suite\"" | "type: suite"
+                        ) {
+                            suite = true;
+                        }
                         if let Some(dur) = dedented.strip_prefix("duration_ms:") {
                             if let Ok(ms) = dur.trim().parse::<f64>() {
                                 case.duration_ms = ms.round().max(0.0) as u64;
@@ -110,11 +119,13 @@ pub fn parse_tap(output: &str) -> TapReport {
                     }
                 }
             }
-            raw_cases.push(RawCase {
-                indent,
-                case,
-                subtests_failed,
-            });
+            if !suite {
+                raw_cases.push(RawCase {
+                    indent,
+                    case,
+                    subtests_failed,
+                });
+            }
         }
         i += 1;
     }
@@ -476,6 +487,41 @@ ANNEAL_TEST_EXIT=1
         assert!(msg.contains("1 !== 2"), "got: {msg:?}");
         assert_eq!(r.cases[2].name, "skips");
         assert_eq!(r.cases[2].outcome, TestOutcome::Skipped);
+    }
+
+    #[test]
+    fn node_suite_points_do_not_inflate_passes_or_failures() {
+        let report = parse_tap_or_node(
+            r#"TAP version 13
+        ok 1 - first
+          ---
+          type: 'test'
+          ...
+    ok 1 - passing group
+      ---
+      type: 'suite'
+      ...
+    not ok 2 - broken
+      ---
+      type: 'test'
+      error: |-
+        type: 'suite'
+      ...
+not ok 1 - outer group
+  ---
+  type: 'suite'
+  failureType: 'subtestsFailed'
+  ...
+1..1
+# tests 2
+# suites 2
+# pass 1
+# fail 1
+"#,
+        );
+        assert_eq!((report.passed, report.failed), (1, 1));
+        assert_eq!(report.cases[0].name, "first");
+        assert_eq!(report.cases[1].name, "broken");
     }
 
     #[test]

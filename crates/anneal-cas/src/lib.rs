@@ -1,40 +1,58 @@
 //! `anneal-cas` — the content-addressed store (§3.4).
 //!
 //! A deep module: the public surface is `open` / [`Cas::put`] / [`Cas::get`] /
-//! [`Cas::has`] / [`Cas::link_into`]. Everything about *how* blobs are stored —
-//! the on-disk directory layout, prefix sharding, atomic writes, and the
-//! hardlink-vs-copy fallback — is hidden.
+//! [`Cas::has`] / [`Cas::has_verified`] / [`Cas::link_into`]. Everything about
+//! *how* blobs are stored — the on-disk directory layout, prefix sharding,
+//! atomic writes, SHA-256 verification, and CoW-clone-vs-copy fallback — is
+//! hidden.
 //!
-//! ## Why `link_into` lives here, not in the materializer
+//! ## Integrity by default
 //!
-//! The materializer (`anneal-exec`) decides *which* inputs go *where* in a sandbox.
-//! But getting bytes from a CAS blob onto the filesystem cheaply depends on the
-//! blob's real on-disk path and on which volume the store lives — both private to
-//! this module. So the CAS owns the *mechanism* ([`Cas::link_into`], including the
-//! cross-filesystem copy fallback proven necessary in Spike B), and never learns
-//! about sandboxes. The materializer never sees a path. This keeps the storage
-//! layout fully hidden behind a narrow interface.
+//! Every read, stream-open, materialization, and existing-object put verifies
+//! SHA-256 against the addressed [`Digest`] in bounded memory (64 KiB
+//! streaming chunks) and guards against symlinks, non-regular entries, and
+//! TOCTOU races:
+//!
+//! * **Reads & materialization** ([`Cas::get`], [`Cas::open_blob`],
+//!   [`Cas::verify_blob`], [`Cas::link_into`], [`Cas::clone_writable_into`],
+//!   [`Cas::clone_private_into`]) fail with a typed [`CorruptionError`]
+//!   (detectable via [`is_corruption`], with `io::ErrorKind::InvalidData`) on
+//!   SHA-256 mismatch and **never** silently delete a corrupt blob without a
+//!   verified replacement.
+//! * **Writes & imports** ([`Cas::put`], [`Cas::put_verified_reader`],
+//!   [`Cas::put_file_cow`], [`Cas::ingest_file`], [`Cas::ingest_warm_output`],
+//!   [`Cas::dedup_artifact`]) verify any existing object at the target address
+//!   and atomically replace a corrupt **regular** file via temp-file +
+//!   `rename`, while refusing to follow or overwrite symlinks or non-regular
+//!   entries.
+//! * **Presence probes**: [`Cas::has`] remains a cheap metadata-only check
+//!   (no file reads or hashing); [`Cas::has_verified`] verifies SHA-256 and
+//!   returns `Ok(false)` on missing or corrupt blobs while propagating genuine
+//!   I/O or structural errors.
 //!
 //! ## Protecting the store from materialized inputs
 //!
 //! A materialized input must not be a route to corrupting the immutable store.
-//!
-//! * **macOS (APFS):** inputs are placed with `clonefile(2)` — a copy-on-write clone
-//!   on a *separate inode*. A write to the input COWs and never touches the CAS blob,
-//!   and because it is a distinct inode we can also mark it read-only (`0444`) without
-//!   affecting the blob. This also sidesteps the per-inode hardlink-limit concern of
-//!   Spike B (no shared inode at all).
-//! * **Linux/other:** inputs are hardlinked (shared inode) or copied across
-//!   filesystems. The CAS does not chmod hardlinks because that would mutate the blob's
-//!   own inode; sealed Linux execution protects the shared inode by overmounting each
-//!   declared input read-only in the sandbox.
-//!
-//! Both fall back to a copy across filesystems / on non-CoW volumes.
+//! [`Cas::link_into`], [`Cas::clone_writable_into`], and
+//! [`Cas::clone_private_into`] never hardlink to a CAS blob inode: they prefer
+//! an O(1) copy-on-write reflink (`clonefile(2)` on macOS APFS,
+//! `ioctl(FICLONE)` on Linux Btrfs/XFS) on a distinct inode and fall back to a
+//! single-pass verified streaming copy across filesystems or on non-CoW
+//! volumes. Every materialized file has its own inode, so writes or `chmod` on
+//! the destination can never mutate the CAS blob.
+
+mod batch;
+mod sys;
+
+pub use batch::verify_members;
+
+#[cfg(test)]
+mod integrity_tests;
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -42,21 +60,75 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anneal_core::{Digest, DigestHasher};
 
-/// `EXDEV` ("cross-device link") errno — 18 on Linux. A hardlink across filesystems
-/// fails with this; we fall back to a copy (Spike B finding §4).
-#[cfg(not(target_os = "macos"))]
-const EXDEV: i32 = 18;
+use crate::sys::{
+    create_unique_temp, ensure_missing_or_regular, ensure_real_dir, format_digest_hex,
+    is_clone_unsupported, is_link_unsupported, next_temp_path, open_regular_nofollow,
+    verify_real_dir_if_present, IoBufGuard, ObjectsDir, TempFileGuard, STREAM_BUF_BYTES,
+};
 
-/// Disambiguates temp file names within a process so concurrent `put`s don't collide.
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Files at or below this size are buffered during `put_file_streaming` so a
+/// hit against an existing valid CAS object avoids writing a temp file while
+/// keeping memory strictly bounded.
+const SMALL_FILE_THRESHOLD: usize = 256 * 1024;
 
-/// How a blob was placed into the destination by [`Cas::link_into`].
+/// Upper bound on initial `Vec::with_capacity` hint in [`Cas::get`] so corrupt
+/// or sparse file metadata cannot trigger an oversized upfront allocation.
+const GET_CAPACITY_HINT_CAP: u64 = 1024 * 1024;
+
+/// Typed error wrapped inside an [`io::Error`] (`ErrorKind::InvalidData`) when
+/// a CAS blob's bytes fail SHA-256 integrity verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CorruptionError {
+    pub expected: Digest,
+    pub actual: Digest,
+}
+
+impl std::fmt::Display for CorruptionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "corrupt CAS blob {}: SHA-256 mismatch (got {})",
+            self.expected, self.actual
+        )
+    }
+}
+
+impl std::error::Error for CorruptionError {}
+
+/// Returns `true` when `err` represents a typed CAS SHA-256 digest mismatch.
+///
+/// Genuine I/O errors (such as `NotFound`, `PermissionDenied`, or `EIO`),
+/// non-regular/symlink store tampering errors, and size-limit violations return
+/// `false`.
+pub fn is_corruption(err: &io::Error) -> bool {
+    corruption_error(err).is_some()
+}
+
+/// Downcasts `err` to [`CorruptionError`] when it was produced by a CAS
+/// SHA-256 digest mismatch.
+pub fn corruption_error(err: &io::Error) -> Option<&CorruptionError> {
+    err.get_ref()
+        .and_then(|inner| inner.downcast_ref::<CorruptionError>())
+}
+
+fn corruption_io_error(expected: Digest, actual: Digest) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        CorruptionError { expected, actual },
+    )
+}
+
+/// How a blob was placed into the destination by [`Cas::link_into`],
+/// [`Cas::clone_writable_into`], or [`Cas::clone_private_into`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkKind {
-    /// Hardlinked — O(1), shares the inode with the CAS blob (Linux common case).
+    /// Hardlinked — shares an inode with the source. Retained for API
+    /// compatibility; [`Cas::link_into`] avoids hardlinking CAS blobs so
+    /// materialized files cannot expose a writable CAS inode.
     Hardlinked,
-    /// Copy-on-write clone — O(1), a separate inode sharing storage (APFS). A write
-    /// to the input COWs and cannot corrupt the CAS blob.
+    /// Copy-on-write clone — O(1), a separate inode sharing storage
+    /// (APFS `clonefile` / Linux `FICLONE`). A write to the destination COWs
+    /// and cannot corrupt the CAS blob.
     Cloned,
     /// Copied — destination was on a different filesystem / non-CoW volume.
     Copied,
@@ -77,6 +149,28 @@ pub struct BlobMeta {
     pub digest: Digest,
     pub size: u64,
     pub modified: Option<SystemTime>,
+}
+
+// Writers name staging files with a positive decimal PID and a decimal
+// counter. Reject extensions, signs, leading zeroes and out-of-range fields.
+fn staging_suffix(suffix: &str) -> bool {
+    let Some((pid, nonce)) = suffix.split_once('.') else {
+        return false;
+    };
+    pid.parse::<u32>()
+        .is_ok_and(|n| n > 0 && n.to_string() == pid)
+        && nonce.parse::<u64>().is_ok_and(|n| n.to_string() == nonce)
+}
+
+/// Result of inspecting an existing on-disk entry at `blob_path(digest)`.
+enum ExistingBlob {
+    /// No object exists at the path.
+    Missing,
+    /// Regular file whose SHA-256 matches `digest`.
+    Valid,
+    /// Regular file whose SHA-256 does not match `digest`. Safe to atomically
+    /// replace via `rename` with verified bytes.
+    CorruptRegular,
 }
 
 /// One `(file-identity → digest)` record. The identity is
@@ -112,6 +206,9 @@ struct DigestCache {
 pub struct Cas {
     /// `<root>/objects` — all blobs live under here, prefix-sharded.
     objects: PathBuf,
+    /// Pinned handle to `<root>/objects` for zero-alloc, symlink-safe relative
+    /// opens (`openat`/`openat2`).
+    objects_dir: ObjectsDir,
     /// `<root>/digest-cache` — the persisted `(path,mtime,size) → digest` table.
     cache_path: PathBuf,
     /// The digest cache (see [`Cas::ingest_file`]). A local, rebuildable optimization.
@@ -140,51 +237,37 @@ impl Cas {
         memo_path: impl Into<PathBuf>,
     ) -> io::Result<Self> {
         let objects = objects_root.into();
-        fs::create_dir_all(&objects)?;
+        if !verify_real_dir_if_present(&objects)? {
+            fs::create_dir_all(&objects)?;
+            ensure_real_dir(&objects)?;
+        }
+        let objects_dir = ObjectsDir::open(&objects)?;
         let cache_path = memo_path.into();
-        if let Some(parent) = cache_path.parent() {
+        if let Some(parent) = cache_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
         let digest_cache = Mutex::new(load_digest_cache(&cache_path));
         Ok(Cas {
             objects,
+            objects_dir,
             cache_path,
             digest_cache,
             reads: AtomicU64::new(0),
         })
     }
 
-    /// Store `bytes`, returning their content address. Idempotent: storing the same
-    /// content twice writes once. Writes are atomic (temp file + rename) so a
-    /// concurrent reader never observes a partial blob.
+    /// Store `bytes`, returning their content address. Idempotent: if an
+    /// existing regular blob at `digest` already verifies to `digest`, no write
+    /// occurs. If an existing regular blob is corrupt, it is atomically
+    /// replaced with the verified bytes. Refuses to follow or replace symlinks
+    /// or non-regular entries.
     pub fn put(&self, bytes: &[u8]) -> io::Result<Digest> {
         let digest = Digest::of(bytes);
-        let path = self.blob_path(&digest);
-        if path.exists() {
+        if matches!(self.inspect_existing_blob(&digest)?, ExistingBlob::Valid) {
             return Ok(digest);
         }
-        let shard = path.parent().expect("blob path always has a shard parent");
-        fs::create_dir_all(shard)?;
-
-        let nonce = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = shard.join(format!(".tmp.{}.{}", std::process::id(), nonce));
-        fs::write(&tmp, bytes)?;
-        // Crash-injection point: die after the data is written but before the
-        // rename publishes it — the "orphaned tmp debris" crash state.
-        anneal_core::crash_point("blob-put");
-        match fs::rename(&tmp, &path) {
-            Ok(()) => Ok(digest),
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                // A racing `put` of identical content may have created it first;
-                // that is success, not failure (content-addressing makes them equal).
-                if path.exists() {
-                    Ok(digest)
-                } else {
-                    Err(e)
-                }
-            }
-        }
+        self.write_verified_bytes_and_commit(&digest, bytes)?;
+        Ok(digest)
     }
 
     /// Stream bytes from `reader` directly into a temporary blob file while
@@ -192,101 +275,86 @@ impl Cas {
     /// and verifying the result equals `expected` **before** committing the
     /// blob into the store.
     ///
-    /// Never buffers the entire payload in memory, and removes the staging
-    /// file on any I/O error, size overflow, or digest mismatch.
+    /// If a regular blob already exists at `expected`, its SHA-256 is verified
+    /// first: a valid blob returns `Ok(())` without consuming `reader`, while a
+    /// corrupt regular blob is atomically replaced once `reader` has been
+    /// verified. Never buffers the entire payload in memory, removes the
+    /// staging file on any I/O error, size overflow, or digest mismatch, and
+    /// never deletes an existing corrupt blob if replacement fails.
     pub fn put_verified_reader<R: io::Read>(
         &self,
         expected: &Digest,
         mut reader: R,
         max_bytes: u64,
     ) -> io::Result<()> {
-        let path = self.blob_path(expected);
-        if path.exists() {
+        if matches!(self.inspect_existing_blob(expected)?, ExistingBlob::Valid) {
             return Ok(());
         }
+        let path = self.blob_path(expected);
         let shard = path.parent().expect("blob path always has a shard parent");
-        fs::create_dir_all(shard)?;
+        ensure_real_dir(&self.objects)?;
+        ensure_real_dir(shard)?;
 
-        let nonce = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = shard.join(format!(".tmp.{}.{}", std::process::id(), nonce));
-
-        let write_result = (|| -> io::Result<Digest> {
-            let mut file = fs::File::create(&tmp)?;
-            let mut hasher = DigestHasher::new();
-            let mut buf = [0u8; 64 * 1024];
-            let mut total: u64 = 0;
-            loop {
-                let n = reader.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                total = total.saturating_add(n as u64);
-                if total > max_bytes {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("blob exceeds max size limit ({max_bytes} bytes)"),
-                    ));
-                }
-                hasher.update(&buf[..n]);
-                file.write_all(&buf[..n])?;
+        let (mut tmp_guard, mut tmp_file) = create_unique_temp(shard, ".tmp")?;
+        let mut hasher = DigestHasher::new();
+        let mut buf_guard = IoBufGuard::acquire();
+        let buf = buf_guard.as_mut_slice();
+        let mut total: u64 = 0;
+        loop {
+            let n = reader.read(buf)?;
+            if n == 0 {
+                break;
             }
-            file.flush()?;
-            Ok(hasher.finalize())
-        })();
-
-        let actual = match write_result {
-            Ok(d) => d,
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                return Err(e);
+            total = total.saturating_add(n as u64);
+            if total > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("blob exceeds max size limit ({max_bytes} bytes)"),
+                ));
             }
-        };
+            hasher.update(&buf[..n]);
+            tmp_file.write_all(&buf[..n])?;
+        }
+        drop(buf_guard);
+        tmp_file.flush()?;
+        drop(tmp_file);
 
+        let actual = hasher.finalize();
         if actual != *expected {
-            let _ = fs::remove_file(&tmp);
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("blob digest mismatch: expected {expected}, got {actual}"),
-            ));
+            return Err(corruption_io_error(*expected, actual));
         }
 
-        anneal_core::crash_point("blob-put");
-        match fs::rename(&tmp, &path) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                if path.exists() {
-                    Ok(())
-                } else {
-                    Err(e)
-                }
-            }
-        }
+        self.commit_verified_tmp(&mut tmp_guard, expected)?;
+        Ok(())
     }
 
-    /// Open a stored blob for streaming reads, or return `Ok(None)` if absent.
+    /// Open a stored blob for streaming reads after verifying its SHA-256 in
+    /// bounded memory on the opened regular file descriptor, or return
+    /// `Ok(None)` if absent.
+    ///
+    /// Returns a typed [`CorruptionError`] (`is_corruption(&err) == true`) on
+    /// SHA-256 mismatch without deleting the blob, and `InvalidData`
+    /// (`is_corruption(&err) == false`) if the CAS entry is a symlink or
+    /// non-regular file.
     pub fn open_blob(&self, digest: &Digest) -> io::Result<Option<fs::File>> {
-        match fs::File::open(self.blob_path(digest)) {
-            Ok(file) => Ok(Some(file)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
+        let Some((mut file, _size)) = self.open_existing_blob_with_size(digest)? else {
+            return Ok(None);
+        };
+        verify_file_digest(&mut file, digest)?;
+        file.seek(io::SeekFrom::Start(0))?;
+        Ok(Some(file))
     }
 
     /// Ingest a file *from disk* into the store, returning its content address — the
-    /// cached form of `cas.put(&fs::read(path)?)`.
+    /// cached form of streaming `path` into the CAS.
     ///
     /// Reading and SHA-256-ing a file scales with its size and, across a whole input
     /// tree, dominates analysis on a file-heavy repo (vendored deps = thousands of
     /// files). So we cache `(path, mtime, size, ctime, inode) → digest`: if the
-    /// file's identity matches a prior ingest *and* that blob is still in the store,
-    /// we return the cached digest after only a `stat` — never touching the file
-    /// body. On any mismatch (or a missing blob — the cache self-heals against
-    /// GC/corruption) we fall back to the full read+hash and refresh the entry.
-    ///
-    /// ctime is the memo's hardening (see [`CacheEntry`]): it moves on every
-    /// content write and cannot be restored by user code, so a same-size,
-    /// same-mtime replacement cannot reuse a stale digest.
+    /// file's identity matches a prior ingest *and* that blob verifies in the store,
+    /// we return the cached digest without reading `path`. On any identity mismatch,
+    /// missing blob, or corrupt regular blob, we stream-read `path` in bounded
+    /// memory, atomically heal/store the blob, and refresh the entry.
     pub fn ingest_file(&self, path: &Path) -> io::Result<Digest> {
         self.ingest_cached(path, false)
     }
@@ -302,34 +370,52 @@ impl Cas {
         let meta = fs::metadata(path)?;
         let identity = file_identity(&meta);
 
-        // Fast path: a matching identity whose blob is still present.
+        // Fast path: a matching file identity whose CAS blob still verifies.
         if let Some(id) = identity {
             let cached = self.digest_cache.lock().unwrap().entries.get(path).copied();
             if let Some(e) = cached {
-                if e.matches(id) && self.has(&e.digest) {
+                if e.matches(id)
+                    && matches!(self.inspect_existing_blob(&e.digest)?, ExistingBlob::Valid)
+                {
                     return Ok(e.digest);
                 }
             }
         }
 
-        // Slow path: read + hash + store, then record the identity for next time.
+        // Slow path: read + hash + store in bounded memory, then record the
+        // identity if the source file did not change while being read.
         self.reads.fetch_add(1, Ordering::Relaxed);
-        let digest = if output && meta.len() >= 256 * 1024 {
-            // Clone-only here. On a volume without CoW, hash before writing
-            // so an existing blob incurs no redundant file copy.
+        let digest = if output
+            && meta.len() >= SMALL_FILE_THRESHOLD as u64
+            && fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+        {
+            // Clone-only here. On a volume without CoW, stream-ingest in
+            // bounded memory without duplicating the whole file in RAM.
             match self.ingest_cow(path, false) {
                 Ok((digest, _, _)) => digest,
-                Err(_) => self.put(&fs::read(path)?)?,
+                Err(e) if is_clone_unsupported(&e) => self.put_file_streaming(path)?,
+                Err(e) => return Err(e),
             }
         } else {
-            self.put(&fs::read(path)?)?
+            self.put_file_streaming(path)?
         };
         if let Some(id) = identity {
-            let mut cache = self.digest_cache.lock().unwrap();
-            cache
-                .entries
-                .insert(path.to_path_buf(), CacheEntry::from_identity(id, digest));
-            cache.dirty = true;
+            let still_matches = fs::metadata(path)
+                .ok()
+                .and_then(|m| file_identity(&m))
+                .is_some_and(|after| {
+                    after.mtime_nanos == id.mtime_nanos
+                        && after.size == id.size
+                        && after.ctime == id.ctime
+                        && after.inode == id.inode
+                });
+            if still_matches {
+                let mut cache = self.digest_cache.lock().unwrap();
+                cache
+                    .entries
+                    .insert(path.to_path_buf(), CacheEntry::from_identity(id, digest));
+                cache.dirty = true;
+            }
         }
         Ok(digest)
     }
@@ -368,58 +454,117 @@ impl Cas {
                 path.display()
             );
         }
-        let nonce = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = self.cache_path.with_file_name(format!(
-            ".digest-cache.tmp.{}.{}",
-            std::process::id(),
-            nonce
-        ));
-        fs::write(&tmp, &buf)?;
-        fs::rename(&tmp, &self.cache_path)?;
+        let parent = self
+            .cache_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let (mut tmp_guard, mut tmp_file) = create_unique_temp(parent, ".digest-cache.tmp")?;
+        tmp_file.write_all(buf.as_bytes())?;
+        tmp_file.flush()?;
+        drop(tmp_file);
+        fs::rename(tmp_guard.path(), &self.cache_path)?;
+        tmp_guard.disarm();
         cache.dirty = false;
         Ok(())
     }
 
-    /// Fetch the bytes for `digest`, or `None` if absent.
+    /// Fetch the verified bytes for `digest`, or `None` if absent.
+    ///
+    /// Reads and hashes the opened regular file descriptor in a single pass.
+    /// Returns a typed [`CorruptionError`] (`is_corruption(&err) == true`) on
+    /// SHA-256 mismatch without deleting the corrupt blob.
     pub fn get(&self, digest: &Digest) -> io::Result<Option<Vec<u8>>> {
-        match fs::read(self.blob_path(digest)) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+        let Some((file, size_hint)) = self.open_existing_blob_with_size(digest)? else {
+            return Ok(None);
+        };
+        let (bytes, actual) = read_file_and_hash(&file, size_hint)?;
+        if actual != *digest {
+            return Err(corruption_io_error(*digest, actual));
         }
+        Ok(Some(bytes))
     }
 
-    /// Whether `digest` is present in the store.
-    pub fn has(&self, digest: &Digest) -> bool {
-        self.blob_path(digest).exists()
-    }
-
-    /// Place the blob for `digest` at `dest`, creating parent directories. O(1) via a
-    /// CoW clone (macOS/APFS) or a hardlink (elsewhere), falling back to a copy across
-    /// filesystems. Errors if the blob is absent. See the module docs for how this
-    /// keeps a materialized input from corrupting the store.
-    pub fn link_into(&self, digest: &Digest, dest: &Path) -> io::Result<LinkKind> {
-        let src = self.blob_path(digest);
-        if !src.exists() {
+    /// Re-read a blob in bounded memory and verify its SHA-256 matches
+    /// `digest`. Returns `Err(NotFound)` if absent, a typed [`CorruptionError`]
+    /// (`is_corruption(&err) == true`) on mismatch without deleting the blob,
+    /// and propagates symlink/non-regular or genuine I/O errors.
+    pub fn verify_blob(&self, digest: &Digest) -> io::Result<()> {
+        let Some((mut file, _size)) = self.open_existing_blob_with_size(digest)? else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("CAS blob {digest} not present"),
             ));
-        }
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        place_blob(&src, dest)
+        };
+        verify_file_digest(&mut file, digest)
     }
 
-    /// Place a **writable** copy-on-write clone of `digest` at `dest`, creating parent
-    /// directories and replacing any existing file at `dest`.
+    /// Size for output reporting only. No bytes are read or returned, and
+    /// this must never be used to decide whether a cached result is reusable.
+    pub fn blob_size(&self, digest: &Digest) -> io::Result<Option<u64>> {
+        Ok(self
+            .open_existing_blob_with_size(digest)?
+            .map(|(_file, size)| size))
+    }
+
+    /// Cheap metadata-only presence check (no file reads or hashing). Refuses
+    /// to follow symlinks and returns `false` for non-regular entries.
+    pub fn has(&self, digest: &Digest) -> bool {
+        let path = self.blob_path(digest);
+        let Some(shard) = path.parent() else {
+            return false;
+        };
+        fs::symlink_metadata(&self.objects).is_ok_and(|m| m.is_dir())
+            && fs::symlink_metadata(shard).is_ok_and(|m| m.is_dir())
+            && fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+    }
+
+    /// Check whether `digest` is present in the store **and** its on-disk bytes
+    /// verify to `digest` (streamed in bounded memory).
     ///
-    /// Uses `clonefile(2)` on macOS/APFS and `ioctl(FICLONE)` on Linux Btrfs/XFS so
-    /// multiple warm `target/deps/*.rlib` trees share physical disk blocks with the
-    /// CAS blob (~0 extra bytes), falling back to a copy on non-CoW/cross-device
-    /// filesystems. **Never hardlinks**, so mutations by Cargo/rustc can never corrupt
-    /// the immutable CAS blob.
+    /// Returns `Ok(true)` when present and valid, `Ok(false)` when missing or
+    /// when a regular blob fails SHA-256 verification (without deleting the
+    /// corrupt blob), and propagates genuine I/O or structural errors (e.g.
+    /// `PermissionDenied`, `EIO`, or symlink/non-regular tampering).
+    pub fn has_verified(&self, digest: &Digest) -> io::Result<bool> {
+        match self.inspect_existing_blob(digest)? {
+            ExistingBlob::Valid => Ok(true),
+            ExistingBlob::Missing | ExistingBlob::CorruptRegular => Ok(false),
+        }
+    }
+
+    /// Place a verified, read-only (`0444`), private copy of the blob for
+    /// `digest` at `dest`, creating parent directories. Uses an O(1) CoW clone
+    /// when supported and falls back to a single-pass verified streaming copy
+    /// otherwise — never hardlinking to a CAS blob inode so writes or `chmod`
+    /// on `dest` cannot corrupt the store.
+    ///
+    /// Fails with `NotFound` if the blob is absent, `AlreadyExists` if `dest`
+    /// already exists (without overwriting or following a symlink at `dest`),
+    /// or a typed [`CorruptionError`] (`is_corruption(&err) == true`) on
+    /// SHA-256 mismatch without leaving partial/corrupt files at `dest`.
+    pub fn link_into(&self, digest: &Digest, dest: &Path) -> io::Result<LinkKind> {
+        self.materialize_verified(digest, dest, 0o444, false, false)
+    }
+
+    /// Export to a new user-owned path. Verify the private staged bytes
+    /// before publishing and refuse to overwrite a destination, even in a race.
+    pub fn export_into(&self, digest: &Digest, dest: &Path, executable: bool) -> io::Result<()> {
+        let mode = if executable { 0o700 } else { 0o600 };
+        self.materialize_verified(digest, dest, mode, false, true)?;
+        Ok(())
+    }
+
+    /// Place a **writable**, verified copy-on-write clone of `digest` at
+    /// `dest`, creating parent directories and atomically replacing any
+    /// existing file at `dest`.
+    ///
+    /// Uses `clonefile(2)` on macOS/APFS and `ioctl(FICLONE)` on Linux
+    /// Btrfs/XFS so multiple warm `target/deps/*.rlib` trees share physical
+    /// disk blocks with the CAS blob (~0 extra bytes), falling back to a
+    /// single-pass verified streaming copy on non-CoW/cross-device filesystems.
+    /// **Never hardlinks**, so mutations by Cargo/rustc can never corrupt the
+    /// immutable CAS blob.
     pub fn clone_writable_into(
         &self,
         digest: &Digest,
@@ -429,6 +574,10 @@ impl Cas {
         self.clone_private_into(digest, dest, true, executable)
     }
 
+    /// Place a verified private copy of `digest` at `dest` with the requested
+    /// writability and executable bits, refreshing mtime and atomically
+    /// replacing any existing file at `dest`. Never hardlinks to the CAS blob
+    /// and never leaves a corrupt file at `dest` if verification fails.
     pub fn clone_private_into(
         &self,
         digest: &Digest,
@@ -436,36 +585,21 @@ impl Cas {
         writable: bool,
         executable: bool,
     ) -> io::Result<LinkKind> {
-        let src = self.blob_path(digest);
-        if !src.exists() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("CAS blob {digest} not present"),
-            ));
-        }
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        // `clonefile(2)` fails with `EEXIST` if `dest` already exists (common in
-        // warm `target/debug/deps/` directories). Remove any stale file first.
-        match fs::remove_file(dest) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
         let mode = match (writable, executable) {
             (true, true) => 0o755,
             (true, false) => 0o644,
             (false, true) => 0o555,
             (false, false) => 0o444,
         };
-        cow_core::clone_writable(&src, dest, mode, true).map(Into::into)
+        self.materialize_verified(digest, dest, mode, true, true)
     }
 
     /// Ingest a freshly produced file `src` into the CAS using a copy-on-write
     /// clone when the filesystem supports it (1× physical disk blocks even on
-    /// first build), hashing the **private cloned temp file** before atomically
-    /// committing it so CAS immutability holds even if `src` is later mutated.
+    /// first build), hashing the **private cloned temp file** (or hashing
+    /// during the single-pass copy fallback) before atomically committing it so
+    /// CAS immutability holds even if `src` is later mutated. Existing corrupt
+    /// regular blobs at the computed digest are atomically replaced.
     pub fn put_file_cow(&self, src: &Path) -> io::Result<(Digest, LinkKind)> {
         self.ingest_cow(src, true)
             .map(|(digest, kind, _)| (digest, kind))
@@ -480,8 +614,9 @@ impl Cas {
     }
 
     /// Intern an idle, private build output without creating a cache record.
-    /// A first occurrence seeds the CAS. Only a verified duplicate is replaced.
-    /// The caller must own the directory and exclude writers throughout.
+    /// A first occurrence (or repair of a corrupt regular blob) seeds the CAS.
+    /// Only a verified duplicate is replaced. The caller must own the
+    /// directory and exclude writers throughout.
     pub fn dedup_artifact(&self, src: &Path) -> io::Result<bool> {
         use std::os::unix::fs::MetadataExt;
         let original = fs::symlink_metadata(src)?;
@@ -499,50 +634,24 @@ impl Cas {
         cow_core::share_identical(&self.blob_path(&digest), src, &original)
     }
 
-    fn ingest_cow(&self, src: &Path, allow_copy: bool) -> io::Result<(Digest, LinkKind, bool)> {
-        fs::create_dir_all(&self.objects)?;
-        let nonce = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = self
-            .objects
-            .join(format!(".tmp.cow.{}.{}", std::process::id(), nonce));
-
-        let kind = cow_core::transfer(src, &tmp, allow_copy)?.into();
-
-        // Stream-hash the private clone (immune to TOCTOU races on `src` and
-        // bounded RAM even for 100+ MiB `.rlib`s).
-        let digest = match hash_file_streaming(&tmp) {
-            Ok(d) => d,
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                return Err(e);
-            }
-        };
-
-        let path = self.blob_path(&digest);
-        let commit = || -> io::Result<bool> {
-            if path.exists() {
-                return Ok(true);
-            }
-            fs::create_dir_all(path.parent().expect("blob has a shard parent"))?;
-            anneal_core::crash_point("blob-put");
-            // Publish exclusively so concurrent identical compiles converge
-            // on the same donor. Both names are private to the CAS.
-            match fs::hard_link(&tmp, &path) {
-                Ok(()) => Ok(false),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(true),
-                Err(_) if allow_copy => fs::rename(&tmp, &path).map(|_| false),
-                Err(e) => Err(e),
-            }
-        };
-        let result = commit();
-        let _ = fs::remove_file(&tmp);
-        result.map(|existed| (digest, kind, existed))
+    /// Enumerate all committed blobs currently in the CAS. Ignores temp files
+    /// (`.tmp.*`), symlinks, and non-hex entries. Used by store stats and
+    /// mark-and-sweep GC.
+    pub fn list_blobs(&self) -> io::Result<Vec<BlobMeta>> {
+        self.list_blobs_with_staging(|_| {})
     }
 
-    /// Enumerate all committed blobs currently in the CAS. Ignores temp files
-    /// (`.tmp.*`) and non-hex entries. Used by store stats and mark-and-sweep GC.
-    pub fn list_blobs(&self) -> io::Result<Vec<BlobMeta>> {
+    /// Also visit private staging names during the same shard walk. A name
+    /// alone does not imply a regular file or an abandoned write. The GC
+    /// caller checks both under its exclusive store lock before removal.
+    pub fn list_blobs_with_staging(
+        &self,
+        mut visit: impl FnMut(PathBuf),
+    ) -> io::Result<Vec<BlobMeta>> {
         let mut out = Vec::new();
+        if !verify_real_dir_if_present(&self.objects)? {
+            return Ok(out);
+        }
         let shards = match fs::read_dir(&self.objects) {
             Ok(rd) => rd,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
@@ -554,6 +663,14 @@ impl Cas {
             let Some(prefix) = shard_name.to_str() else {
                 continue;
             };
+            if prefix
+                .strip_prefix(".tmp.cow.")
+                .or_else(|| prefix.strip_prefix(".tmp.stream."))
+                .is_some_and(staging_suffix)
+            {
+                visit(shard_entry.path());
+                continue;
+            }
             if prefix.len() != 2 || !shard_entry.file_type()?.is_dir() {
                 continue;
             }
@@ -564,6 +681,13 @@ impl Cas {
                     continue;
                 };
                 if rest.starts_with('.') || rest.len() != 62 {
+                    if rest.strip_prefix(".tmp.").is_some_and(staging_suffix)
+                        && prefix
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                    {
+                        visit(blob_entry.path());
+                    }
                     continue;
                 }
                 let mut hex = String::with_capacity(64);
@@ -572,6 +696,9 @@ impl Cas {
                 let Ok(digest) = Digest::from_hex(&hex) else {
                     continue;
                 };
+                if !blob_entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                    continue;
+                }
                 let meta = match blob_entry.metadata() {
                     Ok(m) if m.is_file() => m,
                     _ => continue,
@@ -591,11 +718,24 @@ impl Cas {
     /// ownership (e.g. `WorkspaceGuard::gc`) after verifying the blob is unreferenced.
     pub fn remove_blob(&self, digest: &Digest) -> io::Result<bool> {
         let path = self.blob_path(digest);
+        let shard = path.parent().expect("blob path always has a shard parent");
+        if !verify_real_dir_if_present(&self.objects)? || !verify_real_dir_if_present(shard)? {
+            return Ok(false);
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("CAS object path {} is not a regular file", path.display()),
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        }
         match fs::remove_file(&path) {
             Ok(()) => {
-                if let Some(shard) = path.parent() {
-                    let _ = fs::remove_dir(shard);
-                }
+                let _ = fs::remove_dir(shard);
                 Ok(true)
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -603,12 +743,316 @@ impl Cas {
         }
     }
 
+    /// Open an existing regular CAS blob for reading without following symlinks
+    /// at `objects`, the shard directory, or the blob leaf, and without
+    /// blocking on FIFOs. Returns the opened file and its `fstat` byte size.
+    fn open_existing_blob_with_size(&self, digest: &Digest) -> io::Result<Option<(fs::File, u64)>> {
+        self.objects_dir.open_blob(&self.objects, digest)
+    }
+
+    /// Inspect and verify any existing entry at `blob_path(digest)`.
+    fn inspect_existing_blob(&self, digest: &Digest) -> io::Result<ExistingBlob> {
+        let Some((mut file, _size)) = self.open_existing_blob_with_size(digest)? else {
+            return Ok(ExistingBlob::Missing);
+        };
+        match verify_file_digest(&mut file, digest) {
+            Ok(()) => Ok(ExistingBlob::Valid),
+            Err(e) if is_corruption(&e) => Ok(ExistingBlob::CorruptRegular),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Write already-hashed `bytes` to a private temp file in the shard and
+    /// commit it via [`Self::commit_verified_tmp`].
+    fn write_verified_bytes_and_commit(&self, digest: &Digest, bytes: &[u8]) -> io::Result<bool> {
+        let path = self.blob_path(digest);
+        let shard = path.parent().expect("blob path always has a shard parent");
+        ensure_real_dir(&self.objects)?;
+        ensure_real_dir(shard)?;
+
+        let (mut tmp_guard, mut tmp_file) = create_unique_temp(shard, ".tmp")?;
+        tmp_file.write_all(bytes)?;
+        tmp_file.flush()?;
+        drop(tmp_file);
+        self.commit_verified_tmp(&mut tmp_guard, digest)
+    }
+
+    /// Publish a private, already-verified temporary file into `blob_path(digest)`.
+    ///
+    /// Returns `Ok(true)` if an existing valid regular blob was already present
+    /// and kept; returns `Ok(false)` if `tmp_guard` was published (into a
+    /// missing slot or atomically replacing a corrupt regular blob). Never
+    /// overwrites symlinks or non-regular entries.
+    fn commit_verified_tmp(
+        &self,
+        tmp_guard: &mut TempFileGuard,
+        digest: &Digest,
+    ) -> io::Result<bool> {
+        let path = self.blob_path(digest);
+        let shard = path.parent().expect("blob path always has a shard parent");
+        ensure_real_dir(&self.objects)?;
+        ensure_real_dir(shard)?;
+
+        // Crash-injection point: die after verified data is staged but before
+        // publishing it — the "orphaned tmp debris" crash state.
+        anneal_core::crash_point("blob-put");
+
+        for _ in 0..4 {
+            // Attempt exclusive publish via hard_link first: never overwrites
+            // an existing entry, never replaces a symlink, and lets concurrent
+            // identical puts converge on one donor inode. Both names are
+            // internal to the CAS and `tmp_guard` unlinks the temp name on drop.
+            match fs::hard_link(tmp_guard.path(), &path) {
+                Ok(()) => return Ok(false),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) if is_link_unsupported(&e) => {
+                    return match self.inspect_existing_blob(digest)? {
+                        ExistingBlob::Valid => Ok(true),
+                        ExistingBlob::Missing | ExistingBlob::CorruptRegular => {
+                            ensure_real_dir(&self.objects)?;
+                            ensure_real_dir(shard)?;
+                            ensure_missing_or_regular(&path)?;
+                            fs::rename(tmp_guard.path(), &path)?;
+                            tmp_guard.disarm();
+                            Ok(false)
+                        }
+                    };
+                }
+                Err(e) => return Err(e),
+            }
+
+            // Something already existed at `path`; verify it before deciding.
+            match self.inspect_existing_blob(digest)? {
+                ExistingBlob::Valid => return Ok(true),
+                ExistingBlob::Missing => {
+                    // Disappeared concurrently (e.g. GC); retry publish.
+                    continue;
+                }
+                ExistingBlob::CorruptRegular => {
+                    // Atomically replace the corrupt regular file with our
+                    // verified staging file. Re-verify directory and target
+                    // entry types right before rename.
+                    ensure_real_dir(&self.objects)?;
+                    ensure_real_dir(shard)?;
+                    ensure_missing_or_regular(&path)?;
+                    fs::rename(tmp_guard.path(), &path)?;
+                    tmp_guard.disarm();
+                    return Ok(false);
+                }
+            }
+        }
+
+        // Final fallback after repeated concurrent disappearance/recreation.
+        match self.inspect_existing_blob(digest)? {
+            ExistingBlob::Valid => Ok(true),
+            ExistingBlob::Missing | ExistingBlob::CorruptRegular => {
+                ensure_real_dir(&self.objects)?;
+                ensure_real_dir(shard)?;
+                ensure_missing_or_regular(&path)?;
+                fs::rename(tmp_guard.path(), &path)?;
+                tmp_guard.disarm();
+                Ok(false)
+            }
+        }
+    }
+
+    /// Stream-ingest `path` into the CAS in bounded memory (<= 256 KiB RAM),
+    /// hashing in a single pass and immune to mid-ingest mutations of `path`.
+    fn put_file_streaming(&self, path: &Path) -> io::Result<Digest> {
+        let mut src_file = fs::File::open(path)?;
+        let mut hasher = DigestHasher::new();
+        let mut small = Vec::new();
+        let mut buf_guard = IoBufGuard::acquire();
+        let buf = buf_guard.as_mut_slice();
+
+        loop {
+            let n = src_file.read(buf)?;
+            if n == 0 {
+                // Entire file fit in SMALL_FILE_THRESHOLD: avoid creating a
+                // temp file when an existing valid blob already exists.
+                drop(buf_guard);
+                let digest = hasher.finalize();
+                if matches!(self.inspect_existing_blob(&digest)?, ExistingBlob::Valid) {
+                    return Ok(digest);
+                }
+                self.write_verified_bytes_and_commit(&digest, &small)?;
+                return Ok(digest);
+            }
+            hasher.update(&buf[..n]);
+            if small.len().saturating_add(n) <= SMALL_FILE_THRESHOLD {
+                small.extend_from_slice(&buf[..n]);
+                continue;
+            }
+
+            // File exceeds SMALL_FILE_THRESHOLD: spill to a private CAS temp
+            // file and continue streaming in 64 KiB chunks.
+            ensure_real_dir(&self.objects)?;
+            let (mut tmp_guard, mut tmp_file) = create_unique_temp(&self.objects, ".tmp.stream")?;
+            tmp_file.write_all(&small)?;
+            small.clear();
+            small.shrink_to_fit();
+            tmp_file.write_all(&buf[..n])?;
+            loop {
+                let m = src_file.read(buf)?;
+                if m == 0 {
+                    break;
+                }
+                hasher.update(&buf[..m]);
+                tmp_file.write_all(&buf[..m])?;
+            }
+            drop(buf_guard);
+            tmp_file.flush()?;
+            drop(tmp_file);
+            let digest = hasher.finalize();
+            self.commit_verified_tmp(&mut tmp_guard, &digest)?;
+            return Ok(digest);
+        }
+    }
+
+    fn ingest_cow(&self, src: &Path, allow_copy: bool) -> io::Result<(Digest, LinkKind, bool)> {
+        ensure_real_dir(&self.objects)?;
+        if !fs::symlink_metadata(src)?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("source path {} is not a regular file", src.display()),
+            ));
+        }
+
+        // First attempt O(1) CoW reflink into a private CAS temp file.
+        let mut clone_attempt = None;
+        for _ in 0..64 {
+            let tmp_path = next_temp_path(&self.objects, ".tmp.cow");
+            match cow_core::transfer(src, &tmp_path, false) {
+                Ok(kind) => {
+                    clone_attempt = Some(Ok((TempFileGuard::new(tmp_path), LinkKind::from(kind))));
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    clone_attempt = Some(Err(e));
+                    break;
+                }
+            }
+        }
+
+        let (mut tmp_guard, digest, kind) = match clone_attempt {
+            Some(Ok((tmp_guard, kind))) => {
+                // Stream-hash the private clone (immune to TOCTOU races on
+                // `src` and bounded RAM even for 100+ MiB artifacts).
+                let (mut cloned, _meta) =
+                    open_regular_nofollow(tmp_guard.path())?.ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "staged CoW temp file disappeared before hashing",
+                        )
+                    })?;
+                let digest = hash_reader_streaming(&mut cloned)?;
+                drop(cloned);
+                (tmp_guard, digest, kind)
+            }
+            Some(Err(e)) if allow_copy && is_clone_unsupported(&e) => {
+                // Non-CoW fallback: stream-copy and SHA-256 hash in a single
+                // pass (no second read over the temp file).
+                let (mut src_file, src_meta) = match open_regular_nofollow(src) {
+                    Ok(Some(pair)) => pair,
+                    Ok(None) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!("source path {} not found", src.display()),
+                        ));
+                    }
+                    Err(open_err) if open_err.kind() == io::ErrorKind::InvalidData => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("source path {} is not a regular file", src.display()),
+                        ));
+                    }
+                    Err(open_err) => return Err(open_err),
+                };
+                let src_perms = src_meta.permissions();
+                let (tmp_guard, mut tmp_file) = create_unique_temp(&self.objects, ".tmp.cow")?;
+                let digest = copy_and_hash_streaming(&mut src_file, &mut tmp_file)?;
+                tmp_file.set_permissions(src_perms)?;
+                tmp_file.flush()?;
+                drop(tmp_file);
+                (tmp_guard, digest, LinkKind::Copied)
+            }
+            Some(Err(e)) => return Err(e),
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "unable to allocate unique CoW temp file in {}",
+                        self.objects.display()
+                    ),
+                ));
+            }
+        };
+
+        let existed = self.commit_verified_tmp(&mut tmp_guard, &digest)?;
+        Ok((digest, kind, existed))
+    }
+
+    /// Stage a verified private copy of `digest` in `dest`'s parent directory
+    /// and atomically publish it at `dest`.
+    ///
+    /// * On CoW filesystems: O(1) reflink to a private staging file, then
+    ///   one bounded-memory streaming SHA-256 verification pass on the private
+    ///   staged inode (zero TOCTOU).
+    /// * On non-CoW / cross-device filesystems: single-pass streaming copy +
+    ///   SHA-256 hash directly from the `O_NOFOLLOW | O_NONBLOCK` blob fd into
+    ///   the private staging file (no double read).
+    /// * Never hardlinks to the CAS blob inode.
+    /// * Never leaves corrupt or partial bytes at `dest`.
+    fn materialize_verified(
+        &self,
+        digest: &Digest,
+        dest: &Path,
+        mode: u32,
+        replace_existing: bool,
+        refresh_mtime: bool,
+    ) -> io::Result<LinkKind> {
+        let Some((src_file, _size)) = self.open_existing_blob_with_size(digest)? else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("CAS blob {digest} not present"),
+            ));
+        };
+
+        let dest_parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+
+        let (mut staged_guard, kind) =
+            stage_verified_from_fd(src_file, digest, dest_parent, mode, refresh_mtime)?;
+
+        if replace_existing {
+            fs::rename(staged_guard.path(), dest)?;
+            staged_guard.disarm();
+        } else {
+            // Prefer an atomic no-replace rename, with an exclusive link
+            // fallback. A check followed by ordinary rename could clobber
+            // a concurrent writer on a filesystem without hard links.
+            let staged = tempfile::TempPath::try_from_path(staged_guard.path())?;
+            staged_guard.disarm();
+            staged.persist_noclobber(dest).map_err(|err| err.error)?;
+        }
+
+        Ok(kind)
+    }
+
     /// The on-disk path of a blob: `objects/<first 2 hex>/<remaining 62 hex>`.
     /// Prefix sharding keeps any one directory from growing without bound. Private:
     /// the layout is an implementation detail callers must not depend on.
     fn blob_path(&self, digest: &Digest) -> PathBuf {
-        let hex = digest.to_hex();
-        self.objects.join(&hex[..2]).join(&hex[2..])
+        let hex = format_digest_hex(digest);
+        let hex_str = std::str::from_utf8(&hex).expect("hex digits are ASCII");
+        let mut path = PathBuf::with_capacity(self.objects.as_os_str().len() + 66);
+        path.push(&self.objects);
+        path.push(&hex_str[..2]);
+        path.push(&hex_str[2..]);
+        path
     }
 }
 
@@ -742,46 +1186,225 @@ fn load_digest_cache(path: &Path) -> DigestCache {
     }
 }
 
-/// Place a blob at `dest` using the cheapest store-safe mechanism for the platform.
+/// Stage a private verified copy of already-opened `src_file` in `dest_parent`.
 ///
-/// macOS/APFS: `clonefile` (copy-on-write, distinct inode) then mark read-only. A
-/// write to the input COWs, so the store blob is never mutated.
-#[cfg(target_os = "macos")]
-fn place_blob(src: &Path, dest: &Path) -> io::Result<LinkKind> {
+/// On macOS APFS: uses `fclonefileat(2)` directly from the verified source fd
+/// (immune to path rename/symlink races and without extra `lstat`s), then
+/// hashes the private staged inode.
+/// On Linux: creates the staging file once (`O_RDWR | O_CREAT | O_EXCL`),
+/// attempts `ioctl(FICLONE)` directly from `src_file`, and either verifies the
+/// same open fd (`Cloned`) or streams into it in one pass (`Copied`) without
+/// unlinking/recreating temp files or reopening `src`.
+fn stage_verified_from_fd(
+    mut src_file: fs::File,
+    digest: &Digest,
+    dest_parent: &Path,
+    mode: u32,
+    refresh_mtime: bool,
+) -> io::Result<(TempFileGuard, LinkKind)> {
     use std::os::unix::fs::PermissionsExt;
-    let kind = cow_core::transfer(src, dest, true)?;
-    fs::set_permissions(dest, fs::Permissions::from_mode(0o444))?;
-    Ok(kind.into())
-}
 
-/// Linux/other: hardlink (shared inode), copy across filesystems. The shared inode is
-/// left as-is; sealed Linux execution overmounts declared inputs read-only.
-#[cfg(not(target_os = "macos"))]
-fn place_blob(src: &Path, dest: &Path) -> io::Result<LinkKind> {
-    match fs::hard_link(src, dest) {
-        Ok(()) => Ok(LinkKind::Hardlinked),
-        Err(e) if e.raw_os_error() == Some(EXDEV) => {
-            fs::copy(src, dest)?;
-            Ok(LinkKind::Copied)
+    #[cfg(target_os = "macos")]
+    {
+        let mut created_parent = false;
+        let mut clone_attempt = None;
+        for _ in 0..64 {
+            let staged_path = next_temp_path(dest_parent, ".anneal-cas-stage");
+            match crate::sys::fclonefile_from_fd(&src_file, &staged_path) {
+                Ok(()) => {
+                    clone_attempt = Some(Ok(TempFileGuard::new(staged_path)));
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound && !created_parent => {
+                    fs::create_dir_all(dest_parent)?;
+                    created_parent = true;
+                    continue;
+                }
+                Err(e) => {
+                    clone_attempt = Some(Err(e));
+                    break;
+                }
+            }
         }
-        Err(e) => Err(e),
+        match clone_attempt {
+            Some(Ok(staged_guard)) => {
+                drop(src_file);
+                let (mut staged_file, staged_meta) = open_regular_nofollow(staged_guard.path())?
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "staged materialized file disappeared before verification",
+                        )
+                    })?;
+                verify_file_digest(&mut staged_file, digest)?;
+                if refresh_mtime {
+                    staged_file.set_modified(SystemTime::now())?;
+                }
+                let target_mode = mode & 0o777;
+                if (staged_meta.permissions().mode() & 0o7777) != target_mode {
+                    staged_file.set_permissions(fs::Permissions::from_mode(target_mode))?;
+                }
+                drop(staged_file);
+                return Ok((staged_guard, LinkKind::Cloned));
+            }
+            Some(Err(e)) if is_clone_unsupported(&e) => {
+                if !created_parent {
+                    fs::create_dir_all(dest_parent)?;
+                }
+            }
+            Some(Err(e)) => return Err(e),
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "unable to allocate unique staging file in {}",
+                        dest_parent.display()
+                    ),
+                ));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let (staged_guard, mut staged_file) =
+            match crate::sys::create_unique_temp_rw(dest_parent, ".anneal-cas-stage") {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir_all(dest_parent)?;
+                    crate::sys::create_unique_temp_rw(dest_parent, ".anneal-cas-stage")?
+                }
+                Err(e) => return Err(e),
+            };
+        match crate::sys::ficlone_from_fd(&src_file, &staged_file) {
+            Ok(()) => {
+                drop(src_file);
+                verify_file_digest(&mut staged_file, digest)?;
+                if refresh_mtime {
+                    staged_file.set_modified(SystemTime::now())?;
+                }
+                staged_file.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+                drop(staged_file);
+                Ok((staged_guard, LinkKind::Cloned))
+            }
+            Err(e) if is_clone_unsupported(&e) => {
+                let actual = copy_and_hash_streaming(&mut src_file, &mut staged_file)?;
+                staged_file.flush()?;
+                if actual != *digest {
+                    return Err(corruption_io_error(*digest, actual));
+                }
+                if refresh_mtime {
+                    staged_file.set_modified(SystemTime::now())?;
+                }
+                staged_file.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+                drop(staged_file);
+                Ok((staged_guard, LinkKind::Copied))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (staged_guard, mut staged_file) =
+            match create_unique_temp(dest_parent, ".anneal-cas-stage") {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir_all(dest_parent)?;
+                    create_unique_temp(dest_parent, ".anneal-cas-stage")?
+                }
+                Err(e) => return Err(e),
+            };
+        let actual = copy_and_hash_streaming(&mut src_file, &mut staged_file)?;
+        staged_file.flush()?;
+        if actual != *digest {
+            return Err(corruption_io_error(*digest, actual));
+        }
+        if refresh_mtime {
+            staged_file.set_modified(SystemTime::now())?;
+        }
+        staged_file.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+        drop(staged_file);
+        Ok((staged_guard, LinkKind::Copied))
     }
 }
 
-/// Hash a file directly, bypassing metadata caches and without ingesting it.
-pub fn hash_file_streaming(path: &Path) -> io::Result<Digest> {
-    use std::io::Read as _;
-    let mut file = fs::File::open(path)?;
+/// Read directly into the result vector and hash only newly read bytes.
+/// A concurrent truncate or append must not turn a size hint into EOF.
+fn read_file_and_hash(file: &fs::File, size_hint: u64) -> io::Result<(Vec<u8>, Digest)> {
+    let cap = size_hint.saturating_add(1).min(GET_CAPACITY_HINT_CAP) as usize;
+    let mut bytes = Vec::with_capacity(cap);
     let mut hasher = DigestHasher::new();
-    let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = file.read(&mut buf)?;
+        if bytes.len() == bytes.capacity() {
+            bytes.reserve(STREAM_BUF_BYTES);
+        }
+        let start = bytes.len();
+        let n = rustix::io::retry_on_intr(|| {
+            rustix::io::read(file, rustix::buffer::spare_capacity(&mut bytes))
+        })?;
+        if n == 0 {
+            return Ok((bytes, hasher.finalize()));
+        }
+        hasher.update(&bytes[start..]);
+    }
+}
+
+/// Hash a reader to EOF without consulting the digest cache.
+pub fn hash_reader_streaming<R: io::Read>(reader: &mut R) -> io::Result<Digest> {
+    let mut buf_guard = IoBufGuard::acquire();
+    let buf = buf_guard.as_mut_slice();
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let n = reader.read(&mut buf[filled..])?;
+        if n == 0 {
+            return Ok(Digest::of(&buf[..filled]));
+        }
+        filled += n;
+    }
+    let mut hasher = DigestHasher::new();
+    hasher.update(&buf[..filled]);
+    loop {
+        let n = reader.read(buf)?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
     }
     Ok(hasher.finalize())
+}
+
+fn copy_and_hash_streaming<R: io::Read, W: io::Write>(
+    reader: &mut R,
+    writer: &mut W,
+) -> io::Result<Digest> {
+    let mut buf_guard = IoBufGuard::acquire();
+    let buf = buf_guard.as_mut_slice();
+    let mut hasher = DigestHasher::new();
+    loop {
+        let n = reader.read(buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        writer.write_all(&buf[..n])?;
+    }
+    Ok(hasher.finalize())
+}
+
+fn verify_file_digest(file: &mut fs::File, expected: &Digest) -> io::Result<()> {
+    let actual = hash_reader_streaming(file)?;
+    if actual != *expected {
+        return Err(corruption_io_error(*expected, actual));
+    }
+    Ok(())
+}
+
+/// Hash a file directly, bypassing metadata caches and without ingesting it.
+pub fn hash_file_streaming(path: &Path) -> io::Result<Digest> {
+    let mut file = fs::File::open(path)?;
+    hash_reader_streaming(&mut file)
 }
 
 #[cfg(test)]
@@ -855,10 +1478,12 @@ mod tests {
         fs::write(&second, b"edit").unwrap();
         assert_eq!(fs::read(&first).unwrap(), data);
         assert_eq!(cas.get(&digest).unwrap().unwrap(), data);
-        // An existing blob with a matching name but different bytes must never win.
+        // An existing blob with a matching name but different bytes must never win,
+        // and dedup heals the corrupt regular blob instead of sharing corrupt bytes.
         fs::write(cas.blob_path(&digest), vec![2; data.len()]).unwrap();
         assert!(!cas.dedup_artifact(&first).unwrap());
         assert_eq!(fs::read(first).unwrap(), data);
+        assert_eq!(cas.get(&digest).unwrap().unwrap(), data);
     }
 
     #[test]
@@ -869,6 +1494,7 @@ mod tests {
         let digest = cas.put(b"hello world").unwrap();
         assert_eq!(digest, Digest::of(b"hello world"));
         assert!(cas.has(&digest));
+        assert!(cas.has_verified(&digest).unwrap());
         assert_eq!(
             cas.get(&digest).unwrap().as_deref(),
             Some(&b"hello world"[..])
@@ -931,6 +1557,7 @@ mod tests {
         let cas = Cas::open(dir.path()).unwrap();
         let absent = Digest::of(b"never stored");
         assert!(!cas.has(&absent));
+        assert!(!cas.has_verified(&absent).unwrap());
         assert_eq!(cas.get(&absent).unwrap(), None);
     }
 
@@ -944,7 +1571,8 @@ mod tests {
     }
 
     #[test]
-    fn link_into_places_content() {
+    fn link_into_places_content_on_private_readonly_inode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let dir = tempfile::tempdir().unwrap();
         let cas = Cas::open(dir.path()).unwrap();
         let digest = cas.put(b"materialize me").unwrap();
@@ -953,28 +1581,31 @@ mod tests {
         let kind = cas.link_into(&digest, &dest).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"materialize me");
 
-        use std::os::unix::fs::MetadataExt;
-        let src_ino = fs::metadata(cas.blob_path(&digest)).unwrap().ino();
-        let dest_ino = fs::metadata(&dest).unwrap().ino();
+        let src_meta = fs::metadata(cas.blob_path(&digest)).unwrap();
+        let dest_meta = fs::metadata(&dest).unwrap();
+        assert_ne!(
+            kind,
+            LinkKind::Hardlinked,
+            "link_into must not hardlink writable CAS blobs"
+        );
+        assert_ne!(
+            src_meta.ino(),
+            dest_meta.ino(),
+            "materialized input must use a distinct inode"
+        );
+        assert_eq!(dest_meta.nlink(), 1);
+        assert_eq!(
+            dest_meta.permissions().mode() & 0o222,
+            0,
+            "materialized input is read-only"
+        );
 
         #[cfg(target_os = "macos")]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(kind, LinkKind::Cloned);
-            assert_ne!(src_ino, dest_ino, "a CoW clone is a distinct inode");
-            let mode = fs::metadata(&dest).unwrap().permissions().mode();
-            assert_eq!(mode & 0o222, 0, "materialized input is read-only");
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            assert_eq!(kind, LinkKind::Hardlinked);
-            assert_eq!(src_ino, dest_ino, "hardlink shares the inode");
-        }
+        assert_eq!(kind, LinkKind::Cloned);
     }
 
-    /// The store must survive a misbehaving action that writes to its inputs. On
-    /// APFS, copy-on-write guarantees this even if the read-only bit is cleared.
-    #[cfg(target_os = "macos")]
+    /// The store must survive a misbehaving action that writes to its inputs
+    /// on every platform, even if the read-only bit is cleared.
     #[test]
     fn writing_through_a_materialized_input_cannot_corrupt_the_store() {
         use std::os::unix::fs::PermissionsExt;
@@ -989,7 +1620,7 @@ mod tests {
         fs::set_permissions(&dest, fs::Permissions::from_mode(0o644)).unwrap();
         fs::write(&dest, b"corrupted!!!").unwrap();
 
-        // The clone diverged; the store blob is intact.
+        // The materialized file diverged; the store blob is intact.
         assert_eq!(fs::read(&dest).unwrap(), b"corrupted!!!");
         assert_eq!(cas.get(&digest).unwrap().as_deref(), Some(&b"original"[..]));
 
@@ -1012,6 +1643,7 @@ mod tests {
         let absent = Digest::of(b"absent");
         let err = cas.link_into(&absent, &dir.path().join("x")).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(!is_corruption(&err));
     }
 
     #[test]
@@ -1029,7 +1661,7 @@ mod tests {
         );
         assert_eq!(cas.reads(), 1, "first ingest reads the file");
 
-        // Unchanged file (same mtime + size): a cache hit, no second read.
+        // Unchanged file (same mtime + size): a cache hit, no second read of `f`.
         let d2 = cas.ingest_file(&f).unwrap();
         assert_eq!(d2, d1);
         assert_eq!(cas.reads(), 1, "an unchanged file is not re-read/re-hashed");
@@ -1136,6 +1768,7 @@ mod tests {
         cas.put_verified_reader(&expected, io::Cursor::new(&payload), 1024 * 1024)
             .unwrap();
         assert!(cas.has(&expected));
+        assert!(cas.has_verified(&expected).unwrap());
         let mut streamed_back = Vec::new();
         io::Read::read_to_end(
             &mut cas.open_blob(&expected).unwrap().unwrap(),
@@ -1144,20 +1777,22 @@ mod tests {
         .unwrap();
         assert_eq!(streamed_back, payload);
 
-        // Digest mismatch is rejected and not admitted to the CAS.
+        // Digest mismatch is rejected with a typed corruption error and not admitted.
         let other = Digest::of(b"expected-something-else");
         let err = cas
             .put_verified_reader(&other, io::Cursor::new(b"poisoned"), 1024)
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(is_corruption(&err));
         assert!(!cas.has(&other));
 
-        // Payload exceeding max_bytes is rejected and not admitted.
+        // Payload exceeding max_bytes is rejected (not a digest mismatch) and not admitted.
         let too_big = Digest::of(b"0123456789");
         let err = cas
             .put_verified_reader(&too_big, io::Cursor::new(b"0123456789"), 5)
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(!is_corruption(&err));
         assert!(!cas.has(&too_big));
     }
 }

@@ -1,5 +1,8 @@
 # Warm selected-test edits on macOS
 
+A [follow-up study](workspace-cache.md) measures workspace compiler reuse
+and corrects the native Cargo probe cache settings used here.
+
 At ten concurrent edits the median Anneal batch fell from **4.75 s to
 3.18 s** with the existing settings. The optional registry checkpoint
 brought it to **2.56 s** and cut CPU time from 21.83 to 12.09 seconds.

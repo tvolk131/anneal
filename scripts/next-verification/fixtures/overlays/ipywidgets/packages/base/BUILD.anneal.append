@@ -1,0 +1,18 @@
+
+filegroup(
+    name = "ts_srcs",
+    srcs = [
+        "src/backbone-patch.ts",
+        "src/errorwidget.ts",
+        "src/index.ts",
+        "src/manager.ts",
+        "src/nativeview.ts",
+        "src/registry.ts",
+        "src/services-shim.ts",
+        "src/utils.ts",
+        "src/viewlist.ts",
+        "src/widget.ts",
+        "src/widget_layout.ts",
+        "src/widget_style.ts",
+    ],
+)

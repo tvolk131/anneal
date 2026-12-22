@@ -7,6 +7,9 @@
 
 use std::collections::HashSet;
 
+mod sandbox;
+pub(crate) use sandbox::{sandbox_findings, to_json as sandbox_finding_json};
+
 const MAX_DIAGNOSTICS: usize = 32;
 const MAX_CODE_LEN: usize = 64;
 const MAX_MESSAGE_LEN: usize = 512;
@@ -197,7 +200,7 @@ fn is_pseudo_file(file: &str) -> bool {
     file.starts_with('<') && file.ends_with('>')
 }
 
-fn clean_relative_path(path: &str) -> Option<String> {
+pub(crate) fn clean_relative_path(path: &str) -> Option<String> {
     if path.is_empty()
         || path.starts_with('/')
         || path.contains('\0')
@@ -291,6 +294,11 @@ fn parse_tsc_line<'a>(
     trimmed: &'a str,
     out: &Collector<'_>,
 ) -> Option<(String, &'a str, Option<Location>)> {
+    // npm and pnpm echo script bodies. A quoted example diagnostic in a
+    // command is not a file location, even if it contains valid coordinates.
+    if trimmed.starts_with("> ") || trimmed.starts_with("$ ") {
+        return None;
+    }
     if let Some((left, right)) = trimmed.split_once("): error TS") {
         let (file, coords) = left.rsplit_once('(')?;
         let (l_str, c_str) = coords.split_once(',')?;
@@ -504,6 +512,21 @@ fn parse_python(lines: &[&str], out: &mut Collector<'_>) {
     for &line in lines {
         if out.is_full() {
             return;
+        }
+        if let Some((prefix, message)) = line.split_once(": error: ") {
+            let location = parse_file_line_col(prefix)
+                .map(|(file, line, col)| (file, line, Some(col)))
+                .or_else(|| parse_file_line(prefix).map(|(file, line)| (file, line, None)));
+            if let Some((file, line, col)) = location {
+                if file.ends_with(".py") || file.ends_with(".pyi") {
+                    out.push(
+                        "python_type_error",
+                        message,
+                        out.make_location(&file, line, col),
+                    );
+                    continue;
+                }
+            }
         }
         if let Some(frame) = parse_python_file_line(line) {
             frames.push(frame);
@@ -1533,5 +1556,17 @@ error[E0308]: mismatched types
 ";
         assert!(parse(unknown, "app").is_empty());
         assert!(parse("", "app").is_empty());
+    }
+
+    #[test]
+    fn python_type_error_handles_optional_column() {
+        let rows = parse("tests/typing/group.py:9: error: missing attribute  [attr-defined]\nsrc/cli.pyi:18:3: error: incompatible argument", "pkg");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["code"], "python_type_error");
+        assert_eq!(
+            rows[0]["location"]["workspace_file"],
+            "pkg/tests/typing/group.py"
+        );
+        assert_eq!(rows[1]["location"]["column"], 3);
     }
 }

@@ -1,0 +1,19 @@
+load("//third_party/anneal_contracts:core.bzl", "py_unittest")
+load("//third_party/anneal_contracts:openapi.bzl", "openapi_compat_test", "openapi_spec", "openapi_typescript")
+
+SRCS = ["orders_api/__init__.py", "orders_api/app.py", "orders_api/schema.py"]
+
+# Producers declare outputs only. Neither names a consumer or a consumer path.
+openapi_spec(
+    name = "openapi",
+    srcs = SRCS,
+    app = "orders_api.app:spec",
+    drop = ["/info/version"],  # version bumps alone do not churn clients
+)
+
+openapi_typescript(name = "ts", spec = "//api:openapi", node_modules = "//tools:npm[env]")
+
+# Gate: the spec stays compatible with the released v1 contract.
+openapi_compat_test(name = "compat", spec = "//api:openapi", baseline = "released/openapi.json")
+
+py_unittest(name = "unit", srcs = SRCS + ["test_app.py"])

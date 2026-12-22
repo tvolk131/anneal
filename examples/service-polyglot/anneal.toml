@@ -1,0 +1,14 @@
+# End-to-end polyglot service test example: Rust binary service with an
+# init_cmd fixture tested directly from Cargo, npm, and pnpm workspaces
+# inside sealed per-test sandboxes over private Unix domain sockets.
+[[verify.required]]
+target = "//rust_client:client"
+kind = "test"
+
+[[verify.required]]
+target = "//npm_client:web_npm"
+kind = "test"
+
+[[verify.required]]
+target = "//pnpm_client:web_pnpm"
+kind = "test"

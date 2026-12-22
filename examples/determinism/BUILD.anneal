@@ -1,0 +1,260 @@
+# Nondeterminism regression corpus targets.
+#
+# Each probe and control is a real sealed Anneal `genrule` marked
+# `deterministic = True` (simulating cacheable build rules). The harness in
+# `scripts/determinism/runner.py` executes each target in independent fresh
+# workspaces and fresh stores with controlled host perturbations so cache hits
+# never mask nondeterminism.
+
+filegroup(
+    name = "probe_inputs",
+    srcs = [
+        "inputs/alpha.txt",
+        "inputs/beta.txt",
+        "inputs/gamma.txt",
+        "inputs/delta.txt",
+    ],
+)
+
+# ---------------------------------------------------------------------------
+# 1. Wall & monotonic time
+# ---------------------------------------------------------------------------
+
+genrule(
+    name = "time_wall_clock",
+    srcs = ["probes/py_probes.py"],
+    outs = ["time_wall_clock.json"],
+    toolchains = ["python"],
+    cmd = "python3 -I probes/py_probes.py time_wall_clock $(OUTS)",
+    deterministic = True,
+)
+
+genrule(
+    name = "time_monotonic",
+    srcs = ["probes/py_probes.py"],
+    outs = ["time_monotonic.json"],
+    toolchains = ["python"],
+    cmd = "python3 -I probes/py_probes.py time_monotonic $(OUTS)",
+    deterministic = True,
+)
+
+genrule(
+    name = "time_source_date_epoch",
+    srcs = ["probes/py_probes.py"],
+    outs = ["time_source_date_epoch.json"],
+    toolchains = ["python"],
+    cmd = "python3 -I probes/py_probes.py time_source_date_epoch $(OUTS)",
+    deterministic = True,
+)
+
+# ---------------------------------------------------------------------------
+# 2. RNG via APIs and device
+# ---------------------------------------------------------------------------
+
+genrule(
+    name = "rng_os_api",
+    srcs = ["probes/py_probes.py"],
+    outs = ["rng_os_api.json"],
+    toolchains = ["python"],
+    cmd = "python3 -I probes/py_probes.py rng_os_api $(OUTS)",
+    deterministic = True,
+)
+
+genrule(
+    name = "rng_dev_urandom",
+    srcs = ["probes/py_probes.py"],
+    outs = ["rng_dev_urandom.json"],
+    toolchains = ["python"],
+    cmd = "python3 -I probes/py_probes.py rng_dev_urandom $(OUTS)",
+    deterministic = True,
+)
+
+genrule(
+    name = "rng_unseeded_prng",
+    srcs = ["probes/py_probes.py"],
+    outs = ["rng_unseeded_prng.json"],
+    toolchains = ["python"],
+    cmd = "python3 -I probes/py_probes.py rng_unseeded_prng $(OUTS)",
+    deterministic = True,
+)
+
+# ---------------------------------------------------------------------------
+# 3. Filesystem metadata & directory order
+# ---------------------------------------------------------------------------
+
+genrule(
+    name = "fs_inode_mtime",
+    srcs = ["probes/py_probes.py"],
+    deps = ["//:probe_inputs"],
+    outs = ["fs_inode_mtime.json"],
+    toolchains = ["python"],
+    cmd = "python3 -I probes/py_probes.py fs_inode_mtime $(OUTS)",
+    deterministic = True,
+)
+
+genrule(
+    name = "fs_readdir_order",
+    srcs = ["probes/py_probes.py"],
+    deps = ["//:probe_inputs"],
+    outs = ["fs_readdir_order.json"],
+    toolchains = ["python"],
+    cmd = "python3 -I probes/py_probes.py fs_readdir_order $(OUTS)",
+    deterministic = True,
+)
+
+genrule(
+    name = "fs_sandbox_paths",
+    srcs = ["probes/py_probes.py"],
+    outs = ["fs_sandbox_paths.json"],
+    toolchains = ["python"],
+    cmd = "python3 -I probes/py_probes.py fs_sandbox_paths $(OUTS)",
+    deterministic = True,
+)
+
+# ---------------------------------------------------------------------------
+# 4. PID / Host / Environment
+# ---------------------------------------------------------------------------
+
+genrule(
+    name = "proc_pid",
+    srcs = ["probes/py_probes.py"],
+    outs = ["proc_pid.json"],
+    toolchains = ["python"],
+    cmd = "python3 -I probes/py_probes.py proc_pid $(OUTS)",
+    deterministic = True,
+)
+
+genrule(
+    name = "proc_host_identity",
+    srcs = ["probes/py_probes.py"],
+    outs = ["proc_host_identity.json"],
+    toolchains = ["python"],
+    cmd = "python3 -I probes/py_probes.py proc_host_identity $(OUTS)",
+    deterministic = True,
+)
+
+genrule(
+    name = "env_host_perturbation",
+    srcs = ["probes/py_probes.py"],
+    outs = ["env_host_perturbation.json"],
+    toolchains = ["python"],
+    cmd = "python3 -I probes/py_probes.py env_host_perturbation $(OUTS)",
+    deterministic = True,
+)
+
+# ---------------------------------------------------------------------------
+# 5. Subprocesses
+# ---------------------------------------------------------------------------
+
+genrule(
+    name = "subproc_fanout",
+    srcs = ["probes/py_probes.py"],
+    outs = ["subproc_fanout.json"],
+    toolchains = ["python"],
+    cmd = "python3 -I probes/py_probes.py subproc_fanout $(OUTS)",
+    deterministic = True,
+)
+
+genrule(
+    name = "subproc_pipe_interleave",
+    srcs = ["probes/py_probes.py"],
+    outs = ["subproc_pipe_interleave.json"],
+    toolchains = ["python"],
+    cmd = "python3 -I probes/py_probes.py subproc_pipe_interleave $(OUTS)",
+    deterministic = True,
+)
+
+# ---------------------------------------------------------------------------
+# 6. Threads & Scheduling
+# ---------------------------------------------------------------------------
+
+genrule(
+    name = "threads_race_order",
+    srcs = ["probes/py_probes.py"],
+    outs = ["threads_race_order.json"],
+    toolchains = ["python"],
+    cmd = "python3 -I probes/py_probes.py threads_race_order $(OUTS)",
+    deterministic = True,
+)
+
+genrule(
+    name = "threads_native_id",
+    srcs = ["probes/py_probes.py"],
+    outs = ["threads_native_id.json"],
+    toolchains = ["python"],
+    cmd = "python3 -I probes/py_probes.py threads_native_id $(OUTS)",
+    deterministic = True,
+)
+
+# ---------------------------------------------------------------------------
+# 7. Hardware signals (architecture & feature gated)
+# ---------------------------------------------------------------------------
+
+genrule(
+    name = "hw_x86_rdtsc",
+    srcs = ["probes/hw_probe.c"],
+    outs = ["hw_x86_rdtsc.json"],
+    toolchains = ["rust"],
+    cmd = "cc -Wall -Wextra -Werror -O2 probes/hw_probe.c -o $TMPDIR/hw_probe && $TMPDIR/hw_probe hw_x86_rdtsc > $(OUTS)",
+    deterministic = True,
+)
+
+genrule(
+    name = "hw_x86_rdrand",
+    srcs = ["probes/hw_probe.c"],
+    outs = ["hw_x86_rdrand.json"],
+    toolchains = ["rust"],
+    cmd = "cc -Wall -Wextra -Werror -O2 probes/hw_probe.c -o $TMPDIR/hw_probe && $TMPDIR/hw_probe hw_x86_rdrand > $(OUTS)",
+    deterministic = True,
+)
+
+genrule(
+    name = "hw_arm64_cntvct",
+    srcs = ["probes/hw_probe.c"],
+    outs = ["hw_arm64_cntvct.json"],
+    toolchains = ["rust"],
+    cmd = "cc -Wall -Wextra -Werror -O2 probes/hw_probe.c -o $TMPDIR/hw_probe && $TMPDIR/hw_probe hw_arm64_cntvct > $(OUTS)",
+    deterministic = True,
+)
+
+genrule(
+    name = "hw_arm64_rndr",
+    srcs = ["probes/hw_probe.c"],
+    outs = ["hw_arm64_rndr.json"],
+    toolchains = ["rust"],
+    cmd = "cc -Wall -Wextra -Werror -O2 probes/hw_probe.c -o $TMPDIR/hw_probe && $TMPDIR/hw_probe hw_arm64_rndr > $(OUTS)",
+    deterministic = True,
+)
+
+# ---------------------------------------------------------------------------
+# 8. Stable controls
+# ---------------------------------------------------------------------------
+
+genrule(
+    name = "control_pure_hash",
+    srcs = ["probes/py_probes.py"],
+    deps = ["//:probe_inputs"],
+    outs = ["control_pure_hash.json"],
+    toolchains = ["python"],
+    cmd = "python3 -I probes/py_probes.py control_pure_hash $(OUTS)",
+    deterministic = True,
+)
+
+genrule(
+    name = "control_seeded_prng",
+    srcs = ["probes/py_probes.py"],
+    outs = ["control_seeded_prng.json"],
+    toolchains = ["python"],
+    cmd = "python3 -I probes/py_probes.py control_seeded_prng $(OUTS)",
+    deterministic = True,
+)
+
+genrule(
+    name = "control_canonical_tar",
+    srcs = ["probes/py_probes.py"],
+    deps = ["//:probe_inputs"],
+    outs = ["control_canonical_tar.json"],
+    toolchains = ["python"],
+    cmd = "python3 -I probes/py_probes.py control_canonical_tar $(OUTS)",
+    deterministic = True,
+)

@@ -1,0 +1,45 @@
+# TypeScript contract check + shared offline `npm ci` installation for Vite 6.3.5
+# and TypeScript 5.8.3. Depends ONLY on `//bindings:dts` (`invoice_wasm.d.ts`) so
+# internal Rust changes that alter `.wasm` bytecode without changing exported
+# `#[wasm_bindgen]` signatures hit Anneal's content-addressed cache on `tsc --noEmit`.
+npm_workspace(
+    name = "typecheck",
+    data = {
+        "//bindings:dts": "src/generated/invoice_wasm.d.ts",
+    },
+    scripts = {
+        "typecheck": {
+            "kind": "build",
+            "deterministic": True,
+        },
+    },
+)
+
+# Real Vite production bundle: reuses `//web:typecheck[env]` (`node_modules`),
+# consumes full `wasm-bindgen` output (`//bindings:pkg`), and emits `dist/index.html`,
+# `dist/app.js`, and `dist/assets/invoice_wasm_bg-*.wasm`.
+npm_workspace(
+    name = "bundle",
+    node_modules = "//web:typecheck[env]",
+    data = {
+        "//bindings:pkg": "src/generated",
+    },
+    scripts = {
+        "build": {
+            "kind": "build",
+            "output_dirs": ["dist"],
+            "deterministic": True,
+        },
+    },
+)
+
+# Executes the real Vite-bundled JS + real Rust-compiled Wasm binary in Node 22.
+command_test(
+    name = "runtime_test",
+    srcs = ["test/app.test.mjs"],
+    deps = {
+        "//web:bundle[build]": "dist",
+    },
+    toolchains = ["node"],
+    cmd = "node --test test/app.test.mjs",
+)

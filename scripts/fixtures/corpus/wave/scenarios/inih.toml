@@ -1,0 +1,134 @@
+# Wave Corpus: benhoyt/inih master (c)
+# benhoyt/inih C INI parser compared byte-for-byte against 3 upstream golden baselines (multiline, single-line, string).
+
+version = 1
+name = "wave-inih"
+description = "benhoyt/inih C INI parser compared byte-for-byte against 3 upstream golden baselines (multiline, single-line, string)."
+initial_source = "pinned"
+
+[sources.pinned]
+workspace = "scripts/fixtures/corpus/wave/sources"
+target = "//:wave_inih"
+
+[setup]
+
+[[setup.edits]]
+path = "anneal.toml"
+content = "# Anneal workspace configuration for benhoyt/inih master.\n"
+
+[[setup.edits]]
+path = "BUILD.anneal"
+content = '''
+INIH_TEST_FILES = [
+    "ini.c",
+    "ini.h",
+    "tests/unittest.c",
+    "tests/unittest_string.c",
+    "tests/baseline_multi.txt",
+    "tests/baseline_single.txt",
+    "tests/baseline_string.txt",
+    "tests/bad_comment.ini",
+    "tests/bad_multi.ini",
+    "tests/bad_section.ini",
+    "tests/bom.ini",
+    "tests/duplicate_sections.ini",
+    "tests/long_line.ini",
+    "tests/long_section.ini",
+    "tests/multi_line.ini",
+    "tests/name_only_after_error.ini",
+    "tests/no_value.ini",
+    "tests/normal.ini",
+    "tests/user_error.ini",
+]
+
+genrule(
+    name = "inih_obj",
+    srcs = ["ini.c", "ini.h"],
+    outs = ["ini.o"],
+    toolchains = ["rust", "posix-runtime"],
+    cmd = "cc -O2 -I. -c ini.c -o ini.o",
+    deterministic = True,
+)
+
+command_test(
+    name = "inih_unit_tests",
+    srcs = INIH_TEST_FILES,
+    toolchains = ["rust", "posix-runtime", "python"],
+    cmd = """set -u
+mkdir -p "$TMPDIR/bin"
+cc -O2 -I. ini.c tests/unittest.c -o "$TMPDIR/bin/unittest_multi" || exit 2
+cc -O2 -I. -DINI_ALLOW_MULTILINE=0 ini.c tests/unittest.c -o "$TMPDIR/bin/unittest_single" || exit 2
+cc -O2 -I. -DINI_MAX_LINE=20 ini.c tests/unittest_string.c -o "$TMPDIR/bin/unittest_string" || exit 2
+python3 - << 'PYEOF'
+import os, subprocess, sys
+from pathlib import Path
+td = Path(os.environ["TMPDIR"]) / "bin"
+cases = [
+    ("unittest_multi", "baseline_multi.txt"),
+    ("unittest_single", "baseline_single.txt"),
+    ("unittest_string", "baseline_string.txt"),
+]
+print("TAP version 13")
+print(f"1..{len(cases)}")
+failed = 0
+for idx, (exe, baseline) in enumerate(cases, 1):
+    p = subprocess.run([str(td / exe)], cwd="tests", capture_output=True, text=True)
+    expected = (Path("tests") / baseline).read_text()
+    ok = (p.returncode == 0 and p.stdout == expected)
+    print(f"{'ok' if ok else 'not ok'} {idx} - {exe}")
+    if not ok:
+        failed += 1
+sys.exit(1 if failed else 0)
+PYEOF
+""",
+)
+'''
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:inih_obj", "//:inih_unit_tests"]
+min_total_cases = 1
+failed_cases_count = 0
+
+[[steps]]
+name = "inject-inih-error-return-fault"
+kind = "edit"
+path = "ini.c"
+replace = "#if !INI_USE_STACK\n    ini_free(line);\n#endif\n\n    return error;"
+with = "#if !INI_USE_STACK\n    ini_free(line);\n#endif\n\n    return error ? 0 : 1;"
+expected_matches = 1
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+targets_contain = ["//:inih_unit_tests"]
+min_failed_cases = 1
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:inih_obj", "//:inih_unit_tests"]
+min_total_cases = 1
+failed_cases_count = 0

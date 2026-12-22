@@ -1,0 +1,815 @@
+# Survey tier of the Anneal repository corpus (generated).
+# Regenerate with `python3 -B scripts/corpus/survey.py generate`.
+#
+# Discovery-only: repositories are materialized from their Anneal pins in
+# scratch and inspected with static commands. Their code is never run.
+
+version = 1
+tier = "survey"
+execution = "discovery_only"
+source_manifest = "scripts/field-adoption/corpus.json"
+source_manifest_sha256 = "9a33bd900378ab5cf7fd186fe732b551308fa3324bd512cac8b1108b89ca06e2"
+sources_build = "scripts/fixtures/corpus/survey/sources/BUILD.anneal"
+count = 79
+
+[[repositories]]
+id = "antfu-ni"
+upstream = "antfu-collective/ni"
+category = "node-pnpm"
+target = "//:survey_antfu_ni"
+archive_bytes = 102446
+unpacked_bytes = 384776
+member_count = 227
+symlink_count = 0
+
+[[repositories]]
+id = "anyhow"
+upstream = "dtolnay/anyhow"
+category = "rust"
+target = "//:survey_anyhow"
+archive_bytes = 46553
+unpacked_bytes = 224247
+member_count = 63
+symlink_count = 0
+
+[[repositories]]
+id = "attrs"
+upstream = "python-attrs/attrs"
+category = "python-other"
+target = "//:survey_attrs"
+archive_bytes = 1023147
+unpacked_bytes = 2249346
+member_count = 166
+symlink_count = 0
+
+[[repositories]]
+id = "axios"
+upstream = "axios/axios"
+category = "node-npm-other"
+target = "//:survey_axios"
+archive_bytes = 1760044
+unpacked_bytes = 5081719
+member_count = 626
+symlink_count = 0
+
+[[repositories]]
+id = "bat"
+upstream = "sharkdp/bat"
+category = "rust"
+target = "//:survey_bat"
+archive_bytes = 2230553
+unpacked_bytes = 7899518
+member_count = 1405
+symlink_count = 0
+
+[[repositories]]
+id = "bytes"
+upstream = "tokio-rs/bytes"
+category = "rust"
+target = "//:survey_bytes"
+archive_bytes = 80648
+unpacked_bytes = 422646
+member_count = 56
+symlink_count = 0
+
+[[repositories]]
+id = "cattrs"
+upstream = "python-attrs/cattrs"
+category = "python-uv"
+target = "//:survey_cattrs"
+archive_bytes = 312609
+unpacked_bytes = 1280634
+member_count = 187
+symlink_count = 0
+
+[[repositories]]
+id = "chalk"
+upstream = "chalk/chalk"
+category = "node-npm-other"
+target = "//:survey_chalk"
+archive_bytes = 315765
+unpacked_bytes = 426139
+member_count = 45
+symlink_count = 0
+
+[[repositories]]
+id = "clap"
+upstream = "clap-rs/clap"
+category = "rust"
+target = "//:survey_clap"
+archive_bytes = 646550
+unpacked_bytes = 3581533
+member_count = 740
+symlink_count = 12
+
+[[repositories]]
+id = "cleo"
+upstream = "python-poetry/cleo"
+category = "python-other"
+target = "//:survey_cleo"
+archive_bytes = 172644
+unpacked_bytes = 622628
+member_count = 236
+symlink_count = 0
+
+[[repositories]]
+id = "cobra"
+upstream = "spf13/cobra"
+category = "unmodeled"
+target = "//:survey_cobra"
+archive_bytes = 205054
+unpacked_bytes = 711777
+member_count = 77
+symlink_count = 0
+
+[[repositories]]
+id = "commander"
+upstream = "tj/commander.js"
+category = "node-npm-other"
+target = "//:survey_commander"
+archive_bytes = 207413
+unpacked_bytes = 1003726
+member_count = 234
+symlink_count = 3
+
+[[repositories]]
+id = "consola"
+upstream = "unjs/consola"
+category = "node-pnpm"
+target = "//:survey_consola"
+archive_bytes = 632555
+unpacked_bytes = 860355
+member_count = 78
+symlink_count = 0
+
+[[repositories]]
+id = "dialoguer"
+upstream = "console-rs/dialoguer"
+category = "rust"
+target = "//:survey_dialoguer"
+archive_bytes = 32253
+unpacked_bytes = 170754
+member_count = 53
+symlink_count = 0
+
+[[repositories]]
+id = "eslint"
+upstream = "eslint/eslint"
+category = "node-npm-other"
+target = "//:survey_eslint"
+archive_bytes = 6396055
+unpacked_bytes = 24129710
+member_count = 2768
+symlink_count = 0
+
+[[repositories]]
+id = "execa"
+upstream = "sindresorhus/execa"
+category = "node-npm-other"
+target = "//:survey_execa"
+archive_bytes = 424490
+unpacked_bytes = 2438829
+member_count = 738
+symlink_count = 0
+
+[[repositories]]
+id = "express"
+upstream = "expressjs/express"
+category = "node-npm-other"
+target = "//:survey_express"
+archive_bytes = 136171
+unpacked_bytes = 726782
+member_count = 285
+symlink_count = 0
+
+[[repositories]]
+id = "eza"
+upstream = "eza-community/eza"
+category = "rust"
+target = "//:survey_eza"
+archive_bytes = 1434991
+unpacked_bytes = 3017814
+member_count = 780
+symlink_count = 4
+
+[[repositories]]
+id = "fastify"
+upstream = "fastify/fastify"
+category = "node-npm-other"
+target = "//:survey_fastify"
+archive_bytes = 580756
+unpacked_bytes = 3194890
+member_count = 434
+symlink_count = 0
+
+[[repositories]]
+id = "fd"
+upstream = "sharkdp/fd"
+category = "rust"
+target = "//:survey_fd"
+archive_bytes = 147066
+unpacked_bytes = 614438
+member_count = 76
+symlink_count = 0
+
+[[repositories]]
+id = "flask"
+upstream = "pallets/flask"
+category = "python-other"
+target = "//:survey_flask"
+archive_bytes = 740214
+unpacked_bytes = 1787493
+member_count = 288
+symlink_count = 0
+
+[[repositories]]
+id = "fmt"
+upstream = "fmtlib/fmt"
+category = "unmodeled"
+target = "//:survey_fmt"
+archive_bytes = 776779
+unpacked_bytes = 3266716
+member_count = 174
+symlink_count = 0
+
+[[repositories]]
+id = "fzf"
+upstream = "junegunn/fzf"
+category = "unmodeled"
+target = "//:survey_fzf"
+archive_bytes = 518933
+unpacked_bytes = 1968695
+member_count = 183
+symlink_count = 0
+
+[[repositories]]
+id = "gh-cli"
+upstream = "cli/cli"
+category = "unmodeled"
+target = "//:survey_gh_cli"
+archive_bytes = 15912100
+unpacked_bytes = 27088865
+member_count = 2248
+symlink_count = 0
+
+[[repositories]]
+id = "got"
+upstream = "sindresorhus/got"
+category = "node-npm-other"
+target = "//:survey_got"
+archive_bytes = 892203
+unpacked_bytes = 3197855
+member_count = 246
+symlink_count = 0
+
+[[repositories]]
+id = "gum"
+upstream = "charmbracelet/gum"
+category = "unmodeled"
+target = "//:survey_gum"
+archive_bytes = 71903
+unpacked_bytes = 228707
+member_count = 143
+symlink_count = 0
+
+[[repositories]]
+id = "h3"
+upstream = "unjs/h3"
+category = "node-pnpm"
+target = "//:survey_h3"
+archive_bytes = 702375
+unpacked_bytes = 2635157
+member_count = 319
+symlink_count = 1
+
+[[repositories]]
+id = "hono"
+upstream = "honojs/hono"
+category = "node-npm-other"
+target = "//:survey_hono"
+archive_bytes = 1810446
+unpacked_bytes = 5235488
+member_count = 705
+symlink_count = 0
+
+[[repositories]]
+id = "http"
+upstream = "hyperium/http"
+category = "rust"
+target = "//:survey_http"
+archive_bytes = 133859
+unpacked_bytes = 606571
+member_count = 62
+symlink_count = 0
+
+[[repositories]]
+id = "httpx"
+upstream = "encode/httpx"
+category = "python-other"
+target = "//:survey_httpx"
+archive_bytes = 2299307
+unpacked_bytes = 3321118
+member_count = 142
+symlink_count = 0
+
+[[repositories]]
+id = "immer"
+upstream = "immerjs/immer"
+category = "node-npm-other"
+target = "//:survey_immer"
+archive_bytes = 1001648
+unpacked_bytes = 2814057
+member_count = 209
+symlink_count = 0
+
+[[repositories]]
+id = "insta"
+upstream = "mitsuhiko/insta"
+category = "rust"
+target = "//:survey_insta"
+archive_bytes = 1539941
+unpacked_bytes = 2690329
+member_count = 243
+symlink_count = 3
+
+[[repositories]]
+id = "jiff"
+upstream = "BurntSushi/jiff"
+category = "rust"
+target = "//:survey_jiff"
+archive_bytes = 1216788
+unpacked_bytes = 6220839
+member_count = 419
+symlink_count = 5
+
+[[repositories]]
+id = "jinja"
+upstream = "pallets/jinja"
+category = "python-other"
+target = "//:survey_jinja"
+archive_bytes = 296635
+unpacked_bytes = 1146887
+member_count = 126
+symlink_count = 0
+
+[[repositories.overlaps]]
+tier = "core"
+target = "//:jinja_3_1_6"
+rev = "15206881c006c79667fe5154fe80c01c65410679"
+relation = "distinct_revision"
+
+[[repositories]]
+id = "jotai"
+upstream = "pmndrs/jotai"
+category = "node-pnpm"
+target = "//:survey_jotai"
+archive_bytes = 1787237
+unpacked_bytes = 3103353
+member_count = 400
+symlink_count = 0
+
+[[repositories]]
+id = "just"
+upstream = "casey/just"
+category = "rust"
+target = "//:survey_just"
+archive_bytes = 837056
+unpacked_bytes = 2420208
+member_count = 358
+symlink_count = 2
+
+[[repositories]]
+id = "kleur"
+upstream = "lukeed/kleur"
+category = "node-npm-other"
+target = "//:survey_kleur"
+archive_bytes = 39684
+unpacked_bytes = 65058
+member_count = 32
+symlink_count = 0
+
+[[repositories]]
+id = "ky"
+upstream = "sindresorhus/ky"
+category = "node-npm-other"
+target = "//:survey_ky"
+archive_bytes = 421055
+unpacked_bytes = 1397990
+member_count = 128
+symlink_count = 0
+
+[[repositories]]
+id = "litestar"
+upstream = "litestar-org/litestar"
+category = "python-uv"
+target = "//:survey_litestar"
+archive_bytes = 3481519
+unpacked_bytes = 9409054
+member_count = 1875
+symlink_count = 0
+
+[[repositories]]
+id = "marked"
+upstream = "markedjs/marked"
+category = "node-npm-other"
+target = "//:survey_marked"
+archive_bytes = 378490
+unpacked_bytes = 1715196
+member_count = 905
+symlink_count = 0
+
+[[repositories]]
+id = "maturin"
+upstream = "PyO3/maturin"
+category = "polyglot"
+target = "//:survey_maturin"
+archive_bytes = 962408
+unpacked_bytes = 4318619
+member_count = 1003
+symlink_count = 0
+
+[[repositories]]
+id = "mcp-python-sdk"
+upstream = "modelcontextprotocol/python-sdk"
+category = "python-uv"
+target = "//:survey_mcp_python_sdk"
+archive_bytes = 4372719
+unpacked_bytes = 16040243
+member_count = 2064
+symlink_count = 0
+
+[[repositories]]
+id = "napi-rs"
+upstream = "napi-rs/napi-rs"
+category = "polyglot"
+target = "//:survey_napi_rs"
+archive_bytes = 3846372
+unpacked_bytes = 14141591
+member_count = 859
+symlink_count = 1
+
+[[repositories]]
+id = "nickel"
+upstream = "tweag/nickel"
+category = "polyglot"
+target = "//:survey_nickel"
+archive_bytes = 1359375
+unpacked_bytes = 6285263
+member_count = 1506
+symlink_count = 0
+
+[[repositories]]
+id = "nitro"
+upstream = "nitrojs/nitro"
+category = "node-pnpm"
+target = "//:survey_nitro"
+archive_bytes = 2071236
+unpacked_bytes = 5180752
+member_count = 2086
+symlink_count = 1
+
+[[repositories]]
+id = "ofetch"
+upstream = "unjs/ofetch"
+category = "node-pnpm"
+target = "//:survey_ofetch"
+archive_bytes = 154392
+unpacked_bytes = 485199
+member_count = 39
+symlink_count = 0
+
+[[repositories]]
+id = "openai-agents-python"
+upstream = "openai/openai-agents-python"
+category = "python-uv"
+target = "//:survey_openai_agents_python"
+archive_bytes = 7818212
+unpacked_bytes = 28910219
+member_count = 2038
+symlink_count = 1
+
+[[repositories]]
+id = "orjson"
+upstream = "ijl/orjson"
+category = "polyglot"
+target = "//:survey_orjson"
+archive_bytes = 897252
+unpacked_bytes = 2141939
+member_count = 616
+symlink_count = 0
+
+[[repositories]]
+id = "packaging"
+upstream = "pypa/packaging"
+category = "python-other"
+target = "//:survey_packaging"
+archive_bytes = 406336
+unpacked_bytes = 1846611
+member_count = 166
+symlink_count = 0
+
+[[repositories]]
+id = "picocolors"
+upstream = "alexeyraspopov/picocolors"
+category = "node-npm-other"
+target = "//:survey_picocolors"
+archive_bytes = 9544
+unpacked_bytes = 33717
+member_count = 24
+symlink_count = 0
+
+[[repositories]]
+id = "pinia"
+upstream = "vuejs/pinia"
+category = "node-pnpm"
+target = "//:survey_pinia"
+archive_bytes = 1101222
+unpacked_bytes = 2253439
+member_count = 421
+symlink_count = 0
+
+[[repositories]]
+id = "pluggy"
+upstream = "pytest-dev/pluggy"
+category = "python-other"
+target = "//:survey_pluggy"
+archive_bytes = 118829
+unpacked_bytes = 415274
+member_count = 104
+symlink_count = 0
+
+[[repositories]]
+id = "prettier"
+upstream = "prettier/prettier"
+category = "node-npm-other"
+target = "//:survey_prettier"
+archive_bytes = 5999995
+unpacked_bytes = 25564344
+member_count = 13416
+symlink_count = 0
+
+[[repositories]]
+id = "pydantic-core"
+upstream = "pydantic/pydantic-core"
+category = "polyglot"
+target = "//:survey_pydantic_core"
+archive_bytes = 523688
+unpacked_bytes = 3213752
+member_count = 292
+symlink_count = 0
+
+[[repositories]]
+id = "pydantic-extra-types"
+upstream = "pydantic/pydantic-extra-types"
+category = "python-uv"
+target = "//:survey_pydantic_extra_types"
+archive_bytes = 267209
+unpacked_bytes = 1055190
+member_count = 88
+symlink_count = 0
+
+[[repositories]]
+id = "pydantic-settings"
+upstream = "pydantic/pydantic-settings"
+category = "python-uv"
+target = "//:survey_pydantic_settings"
+archive_bytes = 338506
+unpacked_bytes = 1495383
+member_count = 68
+symlink_count = 0
+
+[[repositories]]
+id = "rayon"
+upstream = "rayon-rs/rayon"
+category = "rust"
+target = "//:survey_rayon"
+archive_bytes = 293895
+unpacked_bytes = 1350642
+member_count = 263
+symlink_count = 0
+
+[[repositories]]
+id = "regex"
+upstream = "rust-lang/regex"
+category = "rust"
+target = "//:survey_regex"
+archive_bytes = 1734245
+unpacked_bytes = 8483753
+member_count = 545
+symlink_count = 0
+
+[[repositories]]
+id = "requests"
+upstream = "psf/requests"
+category = "python-other"
+target = "//:survey_requests"
+archive_bytes = 3334664
+unpacked_bytes = 4451532
+member_count = 154
+symlink_count = 2
+
+[[repositories]]
+id = "ripgrep"
+upstream = "BurntSushi/ripgrep"
+category = "rust"
+target = "//:survey_ripgrep"
+archive_bytes = 655080
+unpacked_bytes = 3360166
+member_count = 291
+symlink_count = 1
+
+[[repositories.overlaps]]
+tier = "core"
+target = "//:ripgrep_14_1_1"
+rev = "4649aa9700619f94cf9c66876e9549d83420e16c"
+relation = "distinct_revision"
+
+[[repositories]]
+id = "serde"
+upstream = "serde-rs/serde"
+category = "rust"
+target = "//:survey_serde"
+archive_bytes = 201876
+unpacked_bytes = 1327099
+member_count = 408
+symlink_count = 14
+
+[[repositories]]
+id = "spdlog"
+upstream = "gabime/spdlog"
+category = "unmodeled"
+target = "//:survey_spdlog"
+archive_bytes = 303060
+unpacked_bytes = 1324922
+member_count = 208
+symlink_count = 0
+
+[[repositories]]
+id = "sqlite-utils"
+upstream = "simonw/sqlite-utils"
+category = "python-other"
+target = "//:survey_sqlite_utils"
+archive_bytes = 375571
+unpacked_bytes = 1685354
+member_count = 124
+symlink_count = 0
+
+[[repositories]]
+id = "sqlmodel"
+upstream = "fastapi/sqlmodel"
+category = "python-uv"
+target = "//:survey_sqlmodel"
+archive_bytes = 10951385
+unpacked_bytes = 15612428
+member_count = 693
+symlink_count = 0
+
+[[repositories]]
+id = "starlette"
+upstream = "encode/starlette"
+category = "python-other"
+target = "//:survey_starlette"
+archive_bytes = 2749886
+unpacked_bytes = 4094923
+member_count = 168
+symlink_count = 0
+
+[[repositories]]
+id = "structlog"
+upstream = "hynek/structlog"
+category = "python-other"
+target = "//:survey_structlog"
+archive_bytes = 1630917
+unpacked_bytes = 2747182
+member_count = 142
+symlink_count = 0
+
+[[repositories]]
+id = "thiserror"
+upstream = "dtolnay/thiserror"
+category = "rust"
+target = "//:survey_thiserror"
+archive_bytes = 45037
+unpacked_bytes = 193392
+member_count = 128
+symlink_count = 2
+
+[[repositories]]
+id = "tinybench"
+upstream = "tinylibs/tinybench"
+category = "node-pnpm"
+target = "//:survey_tinybench"
+archive_bytes = 463432
+unpacked_bytes = 1912814
+member_count = 210
+symlink_count = 0
+
+[[repositories]]
+id = "toml-rs"
+upstream = "toml-rs/toml"
+category = "rust"
+target = "//:survey_toml_rs"
+archive_bytes = 351714
+unpacked_bytes = 2035260
+member_count = 1791
+symlink_count = 14
+
+[[repositories]]
+id = "topiary"
+upstream = "tweag/topiary"
+category = "polyglot"
+target = "//:survey_topiary"
+archive_bytes = 471639
+unpacked_bytes = 2047954
+member_count = 280
+symlink_count = 3
+
+[[repositories]]
+id = "trpc"
+upstream = "trpc/trpc"
+category = "node-pnpm"
+target = "//:survey_trpc"
+archive_bytes = 2098578
+unpacked_bytes = 8881604
+member_count = 2327
+symlink_count = 7
+
+[[repositories]]
+id = "typer"
+upstream = "fastapi/typer"
+category = "python-uv"
+target = "//:survey_typer"
+archive_bytes = 532882
+unpacked_bytes = 2101451
+member_count = 932
+symlink_count = 0
+
+[[repositories]]
+id = "uvicorn"
+upstream = "encode/uvicorn"
+category = "python-other"
+target = "//:survey_uvicorn"
+archive_bytes = 918934
+unpacked_bytes = 1872645
+member_count = 159
+symlink_count = 0
+
+[[repositories]]
+id = "vite"
+upstream = "vitejs/vite"
+category = "node-pnpm"
+target = "//:survey_vite"
+archive_bytes = 13317706
+unpacked_bytes = 18409003
+member_count = 4026
+symlink_count = 6
+
+[[repositories]]
+id = "vue-router"
+upstream = "vuejs/router"
+category = "node-pnpm"
+target = "//:survey_vue_router"
+archive_bytes = 1889698
+unpacked_bytes = 5680589
+member_count = 1298
+symlink_count = 0
+
+[[repositories]]
+id = "vueuse"
+upstream = "vueuse/vueuse"
+category = "node-pnpm"
+target = "//:survey_vueuse"
+archive_bytes = 1213280
+unpacked_bytes = 4463858
+member_count = 1916
+symlink_count = 0
+
+[[repositories]]
+id = "zod"
+upstream = "colinhacks/zod"
+category = "node-pnpm"
+target = "//:survey_zod"
+archive_bytes = 10472464
+unpacked_bytes = 15623154
+member_count = 835
+symlink_count = 4
+
+[[repositories]]
+id = "zoxide"
+upstream = "ajeetdsouza/zoxide"
+category = "rust"
+target = "//:survey_zoxide"
+archive_bytes = 651158
+unpacked_bytes = 932019
+member_count = 88
+symlink_count = 0
+
+[[repositories]]
+id = "zustand"
+upstream = "pmndrs/zustand"
+category = "node-pnpm"
+target = "//:survey_zustand"
+archive_bytes = 1018993
+unpacked_bytes = 1470728
+member_count = 124
+symlink_count = 0

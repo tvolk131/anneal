@@ -1,0 +1,8 @@
+python_workspace(
+    name = "client",
+    srcs = ["generate.py"],
+    deps = {"//contract:ledger": "contract.json"},
+    generate = ["generate.py"],
+    out_dirs = ["ledger_client"],
+    deterministic = True,
+)

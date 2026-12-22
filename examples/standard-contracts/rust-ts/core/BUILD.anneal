@@ -1,0 +1,7 @@
+load("//third_party/anneal_contracts:rust.bzl", "rust_ts_bindings")
+
+cargo_workspace(name = "core")
+
+# Producer: runs only the compiled `export-ts` binary and declares one output.
+# It does not know who reads `tasks.ts` or where they put it.
+rust_ts_bindings(name = "ts", crate = "//core:core", bin = "export-ts", out = "tasks.ts")

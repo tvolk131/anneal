@@ -51,7 +51,7 @@ each of the final r2 and p2 checkouts. Both runners started warm. Execution
 was serial, with the native runner first in pairs one and three. I timed
 each subprocess through exit with a monotonic clock, captured output and
 checked the case count and Anneal hit counts. The Git diff was unchanged
-after each series. See [individual timings](agent-repeat-control.jsonl).
+after each series. See [individual timings](history.zip "ZIP member agent-repeat-control.jsonl").
 
 | Same checkout, unchanged inputs | Native median | Anneal median | What Anneal did |
 | --- | ---: | ---: | --- |
@@ -67,7 +67,7 @@ information about other projects, machines or CI.
 
 ## Method and replay
 
-The [command trace](agent-repeat.jsonl) contains 42 completed calls in
+The [command trace](history.zip "ZIP member agent-repeat.jsonl") contains 42 completed calls in
 session order. PATH wrappers recorded argv, elapsed seconds, exit status
 and Git-visible paths at invocation. Inline Python bodies are omitted.
 Case counts include skips. Test-action counts come from the individual

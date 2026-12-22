@@ -1,6 +1,7 @@
 //! One checkout-local, private source directory for selected Cargo tests.
 //! Large workspaces otherwise pay for thousands of clone/unlink pairs per
 //! edit. Never expose a live sandbox to a peer or retain a guest's changes.
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -8,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use anneal_action::{Action, ArtifactKind, InputSource};
 use anneal_core::{Digest, DigestHasher};
-use anneal_store::{Recovered, WarmManifest, WorkspaceGuard};
+use anneal_store::{Recovered, WarmEntry, WarmManifest, WorkspaceGuard};
 
 const OWNER: &str = "cargo test sources";
 const MIN_FILES: usize = 64;
@@ -20,6 +21,9 @@ fn key() -> Digest {
 pub(crate) struct Sources {
     dir: PathBuf,
     files: BTreeMap<PathBuf, Digest>,
+    /// Verified `(inventory_digest, logical_bytes)` when `refresh` left the
+    /// restored tree untouched, avoiding a redundant full tree walk in `staged`.
+    verified_inventory: Cell<Option<(Digest, u64)>>,
 }
 
 pub(crate) struct Staged {
@@ -75,6 +79,7 @@ impl Sources {
         Some(Self {
             dir: name.into(),
             files,
+            verified_inventory: Cell::new(None),
         })
     }
 
@@ -113,25 +118,78 @@ impl Sources {
     fn refresh(&self, guard: &WorkspaceGuard, cwd: &Path, old: &WarmManifest) -> io::Result<()> {
         let invalid = || io::Error::from(io::ErrorKind::InvalidData);
         let stamp = old.entry(&self.dir).ok_or_else(invalid)?;
-        if old.owner() != OWNER || old.iter().count() != self.files.len() + 1 {
+        if old.owner() != OWNER {
             return Err(invalid());
         }
         let mut previous = BTreeMap::new();
-        for path in self.files.keys() {
-            previous.insert(path.clone(), old.entry(path).ok_or_else(invalid)?.digest);
+        for (path, entry) in old.iter() {
+            if path == &self.dir {
+                continue;
+            }
+            if !path.starts_with(&self.dir)
+                || !path
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+            {
+                return Err(invalid());
+            }
+            previous.insert(path.clone(), entry.digest);
         }
-        let (inventory, _) = WarmManifest::private_inventory(&cwd.join(&self.dir))?;
+        let root = cwd.join(&self.dir);
+        let (inventory, bytes) = WarmManifest::private_inventory(&root)?;
         if signature(&previous, inventory) != stamp.digest {
             return Err(invalid());
         }
-        for (path, digest) in &self.files {
-            if previous[path] != *digest {
-                guard
-                    .store()
-                    .cas()
-                    .clone_private_into(digest, &cwd.join(path), false, false)?;
+        let to_update: Vec<(&PathBuf, Digest)> = self
+            .files
+            .iter()
+            .filter_map(|(path, digest)| {
+                (previous.get(path) != Some(digest)).then_some((path, *digest))
+            })
+            .collect();
+        let mut mutated = !to_update.is_empty();
+        if !to_update.is_empty() {
+            if to_update.len() >= 16 {
+                let mut parents = std::collections::HashSet::new();
+                for &(path, _) in &to_update {
+                    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                        if parents.insert(parent) {
+                            fs::create_dir_all(cwd.join(parent))?;
+                        }
+                    }
+                }
+            }
+            let cas = guard.store().cas();
+            crate::warm::parallel_for_each(&to_update, 8, |&(path, digest)| {
+                cas.clone_private_into(&digest, &cwd.join(path), false, false)?;
+                Ok(())
+            })?;
+        }
+        for path in previous.keys() {
+            if !self.files.contains_key(path) {
+                let target = cwd.join(path);
+                match fs::remove_file(&target) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+                // Prune any now-empty parent directories strictly inside `root`
+                // so deleted subdirectories do not leave phantom empty dirs.
+                let mut parent = target.parent();
+                while let Some(dir) = parent {
+                    if dir == root || !dir.starts_with(&root) {
+                        break;
+                    }
+                    if fs::remove_dir(dir).is_err() {
+                        break;
+                    }
+                    parent = dir.parent();
+                }
+                mutated = true;
             }
         }
+        self.verified_inventory
+            .set((!mutated).then_some((inventory, bytes)));
         Ok(())
     }
 
@@ -140,16 +198,36 @@ impl Sources {
     }
 
     pub fn staged(mut self, cwd: &Path) -> Option<Staged> {
-        let (stamp, bytes) = WarmManifest::private_inventory(&cwd.join(&self.dir)).ok()?;
+        let (stamp, bytes) = match self.verified_inventory.get() {
+            Some(cached) => cached,
+            None => WarmManifest::private_inventory(&cwd.join(&self.dir)).ok()?,
+        };
         if bytes > 128 * 1024 * 1024 {
             return None;
         }
         self.files
             .insert(self.dir.clone(), signature(&self.files, stamp));
+        // refresh verifies the entire private inventory. Per-file stat
+        // hints would duplicate that walk and are never consulted here.
+        let entries = self
+            .files
+            .into_iter()
+            .map(|(path, digest)| {
+                (
+                    path,
+                    WarmEntry {
+                        digest,
+                        mtime_nanos: 0,
+                        ctime_nanos: 0,
+                        size: 0,
+                    },
+                )
+            })
+            .collect();
         Some(Staged {
             dir: self.dir,
             stamp,
-            manifest: WarmManifest::record(OWNER, cwd, &self.files).ok()?,
+            manifest: WarmManifest::new(OWNER, entries),
         })
     }
 }
@@ -254,10 +332,36 @@ mod tests {
         fs::remove_file(store.warm_manifest_path(&key())).unwrap();
         rejected();
         save();
-        assert!(!sources(original, MIN_FILES + 1)
+        // Adding a file reconciles incrementally while keeping unchanged inodes.
+        let added_plan = sources(original, MIN_FILES + 1).unwrap();
+        assert!(added_plan.restore(&guard, &cwd).unwrap());
+        assert_eq!(
+            fs::read(dir.join(format!("{MIN_FILES}.rs"))).unwrap(),
+            b"original"
+        );
+        added_plan
+            .staged(&cwd)
             .unwrap()
-            .restore(&guard, &cwd)
-            .unwrap());
-        assert!(!dir.exists());
+            .put_back(&guard, &cwd)
+            .unwrap();
+
+        // Deleting a file unlinks it while preserving the rest of the tree.
+        let removed_plan = sources(original, MIN_FILES).unwrap();
+        assert!(removed_plan.restore(&guard, &cwd).unwrap());
+        assert!(!dir.join(format!("{MIN_FILES}.rs")).exists());
+        assert_eq!(fs::read(dir.join("0.rs")).unwrap(), b"original");
+        fs::remove_dir_all(&dir).unwrap();
+
+        // A truncated manifest (missing an entry) still fails signature verification.
+        save();
+        let manifest_path = store.warm_manifest_path(&key());
+        let text = fs::read_to_string(&manifest_path).unwrap();
+        let truncated: String = text
+            .lines()
+            .filter(|line| !line.ends_with("\tsrc/1.rs"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        fs::write(&manifest_path, truncated).unwrap();
+        rejected();
     }
 }

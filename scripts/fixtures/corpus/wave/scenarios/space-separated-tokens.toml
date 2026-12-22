@@ -1,0 +1,84 @@
+# Wave Corpus: wooorm/space-separated-tokens 2.0.2 (javascript)
+# wooorm/space-separated-tokens HTML token parser/serializer packaged via tar_pkg and running upstream node:test TAP suite.
+
+version = 1
+name = "wave-space-separated-tokens"
+description = "wooorm/space-separated-tokens HTML token parser/serializer packaged via tar_pkg and running upstream node:test TAP suite."
+initial_source = "pinned"
+
+[sources.pinned]
+workspace = "scripts/fixtures/corpus/wave/sources"
+target = "//:wave_space_separated_tokens"
+
+[setup]
+
+[[setup.edits]]
+path = "anneal.toml"
+content = "# Anneal workspace configuration for wooorm/space-separated-tokens 2.0.2.\n"
+
+[[setup.edits]]
+path = "BUILD.anneal"
+content = '''
+tar_pkg(
+    name = "sst_pkg",
+    srcs = ["package.json", "index.js"],
+    out = "space-separated-tokens.tar",
+)
+
+command_test(
+    name = "sst_node_tests",
+    srcs = ["package.json", "index.js", "test.js"],
+    toolchains = ["node", "posix-runtime"],
+    cmd = "node --test --test-reporter=tap test.js",
+)
+'''
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:sst_pkg", "//:sst_node_tests"]
+min_total_cases = 1
+failed_cases_count = 0
+
+[[steps]]
+name = "inject-sst-join-delimiter-fault"
+kind = "edit"
+path = "index.js"
+replace = "  return values.join(' ').trim()"
+with = "  return values.join(',').trim()"
+expected_matches = 1
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+targets_contain = ["//:sst_node_tests"]
+min_failed_cases = 1
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+compare_outputs = ["tar_pkg //:sst_pkg"]
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:sst_pkg", "//:sst_node_tests"]
+min_total_cases = 1
+failed_cases_count = 0

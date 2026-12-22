@@ -2,61 +2,21 @@
 //! rejection, case-insensitive `build/` coexistence, CMake / `.gitignore` setup
 //! guidance, and read-only discovery reporting.
 
+mod common;
+use common::{offline_host_anneal as anneal, strings};
+
+use common::write_file;
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Output};
 
 use serde_json::Value;
 
-fn anneal(root: &Path, args: &[&str]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_anneal"));
-    cmd.env("ANNEAL_STORE_DIR", "local")
-        .env_remove("ANNEAL_REMOTE_CACHE");
-    if std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none() {
-        cmd.env("ANNEAL_HOST_TOOLCHAINS", "1");
-    }
-    cmd.arg("--workspace-root")
-        .arg(root)
-        .args(args)
-        .output()
-        .expect("run anneal")
-}
-
 fn ok(root: &Path, args: &[&str]) -> String {
-    let out = anneal(root, args);
-    assert!(
-        out.status.success(),
-        "{args:?} failed (code {:?}):\nstdout:\n{}\nstderr:\n{}",
-        out.status.code(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
-    String::from_utf8(out.stdout).unwrap()
+    common::success(anneal(root, args), args)
 }
 
 fn ok_json(root: &Path, args: &[&str]) -> Value {
-    let raw = ok(root, args);
-    let val: Value =
-        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("invalid JSON ({e}):\n{raw}"));
-    assert_eq!(val["version"], 1, "{val}");
-    assert_eq!(val["ok"], true, "{val}");
-    val
-}
-
-fn write_file(root: &Path, rel: &str, contents: &str) {
-    let path = root.join(rel);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, contents).unwrap();
-}
-
-fn strings(val: &Value) -> Vec<String> {
-    val.as_array()
-        .expect("expected JSON array")
-        .iter()
-        .map(|v| v.as_str().expect("expected JSON string").to_owned())
-        .collect()
+    common::success_report(&ok(root, args))
 }
 
 #[test]
@@ -64,19 +24,15 @@ fn init_guides_cmake_and_gitignore_repos_toward_build_anneal_without_writing_on_
     // Reproduces the cmark layout from docs/benchmarks/agent-polyglot.md:
     // top-level CMakeLists.txt, child src/CMakeLists.txt (add_subdirectory),
     // and `.gitignore` containing `build` (which ignores `BUILD` on macOS).
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = common::workspace(&[
+        (
+            "CMakeLists.txt",
+            "cmake_minimum_required(VERSION 3.10)\nproject(cmark VERSION 0.31.1)\nadd_subdirectory(src)\n",
+        ),
+        ("src/CMakeLists.txt", "add_library(cmark STATIC a.c)\n"),
+        (".gitignore", "build\n"),
+    ]);
     let root = tmp.path();
-    write_file(
-        root,
-        "CMakeLists.txt",
-        "cmake_minimum_required(VERSION 3.10)\nproject(cmark VERSION 0.31.1)\nadd_subdirectory(src)\n",
-    );
-    write_file(
-        root,
-        "src/CMakeLists.txt",
-        "add_library(cmark STATIC a.c)\n",
-    );
-    write_file(root, ".gitignore", "build\n");
 
     let dry = ok(root, &["init", "--dry-run"]);
     assert!(dry.contains("CMakeLists.txt"), "{dry}");
@@ -298,14 +254,11 @@ command_test(name = "root_test", deps = ["//:root_gen"], cmd = "true")
 
 #[test]
 fn cli_rejects_ambiguous_dual_build_and_build_anneal_with_helpful_diagnostics() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = common::workspace(&[
+        ("pkg/BUILD", "filegroup(name = \"a\", srcs = [])\n"),
+        ("pkg/BUILD.anneal", "filegroup(name = \"b\", srcs = [])\n"),
+    ]);
     let root = tmp.path();
-    write_file(root, "pkg/BUILD", "filegroup(name = \"a\", srcs = [])\n");
-    write_file(
-        root,
-        "pkg/BUILD.anneal",
-        "filegroup(name = \"b\", srcs = [])\n",
-    );
 
     for args in [
         &["describe"][..],

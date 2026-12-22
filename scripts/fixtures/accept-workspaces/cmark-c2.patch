@@ -1,0 +1,1370 @@
+diff --git a/.gitignore b/.gitignore
+index eac81fb..7ff5916 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -33,3 +33,6 @@ bstrlib.txt
+ build
+ cmark.dSYM/*
+ cmark
++.anneal/
++/src/generated/
++/test/generated/
+diff --git a/BUILD.anneal b/BUILD.anneal
+new file mode 100644
+index 0000000..233298e
+--- /dev/null
++++ b/BUILD.anneal
+@@ -0,0 +1,51 @@
++# Root package for cmark: top-level aliases, root source filegroups,
++# and tracked-materialization consumer for checked-in generated files.
++
++alias(
++    name = "cmark",
++    actual = "//src:cmark",
++)
++
++alias(
++    name = "libcmark_static",
++    actual = "//src:libcmark_static",
++)
++
++alias(
++    name = "libcmark_shared",
++    actual = "//src:libcmark_shared",
++)
++
++alias(
++    name = "bundle",
++    actual = "//release:bundle",
++)
++
++alias(
++    name = "metadata",
++    actual = "//config:metadata",
++)
++
++filegroup(
++    name = "cmake_manifest",
++    srcs = ["CMakeLists.txt"],
++)
++
++filegroup(
++    name = "wrapper_rkt",
++    srcs = ["wrappers/wrapper.rkt"],
++)
++
++# Dedicated consumer routing generated outputs to their tracked upstream paths
++# for `anneal materialize //:tracked_generated --refresh` and `--check`.
++genrule(
++    name = "tracked_generated",
++    deps = {
++        "//tools:case_fold_inc": "src/case_fold.inc",
++        "//tools:entities_inc": "src/entities.inc",
++        "//man:cmark_3": "man/man3/cmark.3",
++    },
++    outs = ["tracked_generated.stamp"],
++    cmd = "printf 'ok\\n' > $(OUTS)",
++    deterministic = True,
++)
+diff --git a/anneal.toml b/anneal.toml
+new file mode 100644
+index 0000000..c644ecf
+--- /dev/null
++++ b/anneal.toml
+@@ -0,0 +1,22 @@
++# Anneal workspace configuration for cmark.
++# Toolchains resolve from ANNEAL_TOOLCHAIN_MANIFEST by default.
++[toolchains]
++
++# Untracked generated inputs materialized by `anneal setup` for native CMake
++# and direct Python test invocations (kept out of Git via .gitignore).
++[[materialize]]
++target = "//src:native_headers"
++
++[[materialize]]
++target = "//test:native_constants"
++
++# Tracked generated copies kept in Git for upstream compatibility; refresh via
++# `anneal materialize //:tracked_generated --refresh` and verify with
++# `anneal materialize --check`.
++[[materialize]]
++target = "//:tracked_generated"
++tracked = [
++    "src/case_fold.inc",
++    "src/entities.inc",
++    "man/man3/cmark.3",
++]
+diff --git a/api_test/BUILD.anneal b/api_test/BUILD.anneal
+new file mode 100644
+index 0000000..5cf9f9c
+--- /dev/null
++++ b/api_test/BUILD.anneal
+@@ -0,0 +1,40 @@
++genrule(
++    name = "api_test_bin",
++    srcs = [
++        "cplusplus.cpp",
++        "cplusplus.h",
++        "harness.c",
++        "harness.h",
++        "main.c",
++    ],
++    deps = {
++        "//src:all_headers": "cmark_inc",
++        "//src:libcmark_static": "libcmark.a",
++        "//config:cmark_version_h": "generated/cmark_version.h",
++        "//config:cmark_options_h": "generated/cmark_options.h",
++        "//config:cmark_export_h": "generated/cmark_export.h",
++    },
++    outs = ["api_test"],
++    toolchains = ["rust"],
++    cmd = """set -eu
++CC_BIN="$(command -v cc)"
++CXX_BIN="$(dirname "$CC_BIN")/c++"
++mkdir -p obj
++cc -std=c99 -O2 -Wall -Wextra -pedantic -Wstrict-prototypes -DCMARK_STATIC_DEFINE \
++  -Igenerated -Icmark_inc -I. -c main.c -o obj/main.o
++cc -std=c99 -O2 -Wall -Wextra -pedantic -Wstrict-prototypes -DCMARK_STATIC_DEFINE \
++  -Igenerated -Icmark_inc -I. -c harness.c -o obj/harness.o
++"$CXX_BIN" -O2 -Wall -Wextra -pedantic -DCMARK_STATIC_DEFINE \
++  -Igenerated -Icmark_inc -I. -c cplusplus.cpp -o obj/cplusplus.o
++"$CXX_BIN" -O2 obj/main.o obj/harness.o obj/cplusplus.o libcmark.a -o $(OUTS)
++chmod +x $(OUTS)
++""",
++    deterministic = True,
++)
++
++command_test(
++    name = "api_test",
++    deps = {"//api_test:api_test_bin": "api_test.bin"},
++    cmd = "set -eu\ncp api_test.bin api_test\nchmod +x api_test\n./api_test\n",
++    deterministic = True,
++)
+diff --git a/config/BUILD.anneal b/config/BUILD.anneal
+new file mode 100644
+index 0000000..410cfd8
+--- /dev/null
++++ b/config/BUILD.anneal
+@@ -0,0 +1,85 @@
++# Authoritative cross-language metadata (version, options, man date)
++# evaluated via Nickel and fanned out to C headers, pkg-config, and Python.
++
++nickel_eval(
++    name = "metadata",
++    src = "cmark.ncl",
++    srcs = ["schema.ncl"],
++    out = "cmark-meta.json",
++    format = "json",
++)
++
++genrule(
++    name = "cmark_version_h",
++    deps = {
++        "//config:metadata": "cmark-meta.json",
++        "//tools:gen_from_meta": "gen_from_meta.py",
++        "//src:version_template": "cmark_version.h.in",
++    },
++    outs = ["cmark_version.h"],
++    toolchains = ["python"],
++    cmd = "python3 gen_from_meta.py --meta cmark-meta.json --kind version-h --template cmark_version.h.in --out $(OUTS)",
++    deterministic = True,
++)
++
++genrule(
++    name = "cmark_options_h",
++    deps = {
++        "//config:metadata": "cmark-meta.json",
++        "//tools:gen_from_meta": "gen_from_meta.py",
++    },
++    outs = ["cmark_options.h"],
++    toolchains = ["python"],
++    cmd = "python3 gen_from_meta.py --meta cmark-meta.json --kind options-h --out $(OUTS)",
++    deterministic = True,
++)
++
++genrule(
++    name = "cmark_export_h",
++    deps = {
++        "//config:metadata": "cmark-meta.json",
++        "//tools:gen_from_meta": "gen_from_meta.py",
++    },
++    outs = ["cmark_export.h"],
++    toolchains = ["python"],
++    cmd = "python3 gen_from_meta.py --meta cmark-meta.json --kind export-h --out $(OUTS)",
++    deterministic = True,
++)
++
++genrule(
++    name = "libcmark_pc",
++    deps = {
++        "//config:metadata": "cmark-meta.json",
++        "//tools:gen_from_meta": "gen_from_meta.py",
++        "//src:pc_template": "libcmark.pc.in",
++    },
++    outs = ["libcmark.pc"],
++    toolchains = ["python"],
++    cmd = "python3 gen_from_meta.py --meta cmark-meta.json --kind pkgconfig --template libcmark.pc.in --out $(OUTS)",
++    deterministic = True,
++)
++
++genrule(
++    name = "py_constants",
++    deps = {
++        "//config:metadata": "cmark-meta.json",
++        "//tools:gen_from_meta": "gen_from_meta.py",
++    },
++    outs = ["cmark_constants.py"],
++    toolchains = ["python"],
++    cmd = "python3 gen_from_meta.py --meta cmark-meta.json --kind py-constants --out $(OUTS)",
++    deterministic = True,
++)
++
++command_test(
++    name = "drift_test",
++    deps = {
++        "//config:metadata": "cmark-meta.json",
++        "//tools:check_drift": "check_drift.py",
++        "//:cmake_manifest": "CMakeLists.txt",
++        "//:wrapper_rkt": "wrapper.rkt",
++    },
++    toolchains = ["python"],
++    cmd = "python3 check_drift.py --meta cmark-meta.json --cmake CMakeLists.txt --racket wrapper.rkt",
++    deterministic = True,
++)
+diff --git a/config/cmark.ncl b/config/cmark.ncl
+new file mode 100644
+index 0000000..84f5331
+--- /dev/null
++++ b/config/cmark.ncl
+@@ -0,0 +1,73 @@
++# Authoritative single source of truth for cmark version, option bitflags,
++# and release metadata consumed across C headers, Python tests, pkg-config,
++# and man pages.
++
++let Schema = import "schema.ncl" in
++
++{
++  name = "cmark",
++  description = "CommonMark parsing, rendering, and manipulation",
++  install_prefix = "/usr/local",
++  man_date = "August 03, 2024",
++  version = {
++    major = 0,
++    minor = 31,
++    patch = 1,
++  },
++  options = [
++    {
++      name = "CMARK_OPT_DEFAULT",
++      category = 'general,
++      value = 0,
++      doc = "Default options.",
++    },
++    {
++      name = "CMARK_OPT_SOURCEPOS",
++      category = 'rendering,
++      bit = 1,
++      doc = "Include a `data-sourcepos` attribute on all block elements.",
++    },
++    {
++      name = "CMARK_OPT_HARDBREAKS",
++      category = 'rendering,
++      bit = 2,
++      doc = "Render `softbreak` elements as hard line breaks.",
++    },
++    {
++      name = "CMARK_OPT_SAFE",
++      category = 'rendering,
++      bit = 3,
++      doc = "`CMARK_OPT_SAFE` is defined here for API compatibility,\n    but it no longer has any effect. \"Safe\" mode is now the default:\n    set `CMARK_OPT_UNSAFE` to disable it.",
++    },
++    {
++      name = "CMARK_OPT_UNSAFE",
++      category = 'rendering,
++      bit = 17,
++      doc = "Render raw HTML and unsafe links (`javascript:`, `vbscript:`,\n * `file:`, and `data:`, except for `image/png`, `image/gif`,\n * `image/jpeg`, or `image/webp` mime types).  By default,\n * raw HTML is replaced by a placeholder HTML comment. Unsafe\n * links are replaced by empty strings.",
++    },
++    {
++      name = "CMARK_OPT_NOBREAKS",
++      category = 'rendering,
++      bit = 4,
++      doc = "Render `softbreak` elements as spaces.",
++    },
++    {
++      name = "CMARK_OPT_NORMALIZE",
++      category = 'parsing,
++      bit = 8,
++      doc = "Legacy option (no effect).",
++    },
++    {
++      name = "CMARK_OPT_VALIDATE_UTF8",
++      category = 'parsing,
++      bit = 9,
++      doc = "Validate UTF-8 in the input before parsing, replacing illegal\n * sequences with the replacement character U+FFFD.",
++    },
++    {
++      name = "CMARK_OPT_SMART",
++      category = 'parsing,
++      bit = 10,
++      doc = "Convert straight quotes to curly, `---` to em dashes, `--` to en dashes.",
++    },
++  ],
++} | Schema
+diff --git a/config/schema.ncl b/config/schema.ncl
+new file mode 100644
+index 0000000..f52df70
+--- /dev/null
++++ b/config/schema.ncl
+@@ -0,0 +1,26 @@
++# Schema contract for cmark's authoritative cross-language metadata.
++
++let Version = {
++  major | std.number.Nat,
++  minor | std.number.Nat,
++  patch | std.number.Nat,
++}
++in
++
++let OptionSpec = {
++  name | String,
++  category | [| 'general, 'rendering, 'parsing |],
++  value | std.number.Nat | optional,
++  bit | std.number.Nat | optional,
++  doc | String,
++}
++in
++
++{
++  name | String,
++  description | String,
++  install_prefix | String,
++  man_date | String,
++  version | Version,
++  options | Array OptionSpec,
++}
+diff --git a/data/BUILD.anneal b/data/BUILD.anneal
+new file mode 100644
+index 0000000..448f143
+--- /dev/null
++++ b/data/BUILD.anneal
+@@ -0,0 +1,4 @@
++filegroup(
++    name = "case_folding",
++    srcs = ["CaseFolding.txt"],
++)
+diff --git a/macros.bzl b/macros.bzl
+new file mode 100644
+index 0000000..b764115
+--- /dev/null
++++ b/macros.bzl
+@@ -0,0 +1,57 @@
++"""Reusable Starlark build and test macros for cmark."""
++
++def cmark_python_test(name, script, srcs = [], deps = {}, args = "", extra_cmd = ""):
++    """Define a sealed, deterministic Python test action consuming routed cmark outputs."""
++    merged_deps = {
++        "//config:py_constants": "generated/cmark_constants.py",
++    }
++    for k, v in deps.items():
++        merged_deps[k] = v
++
++    all_srcs = ["cmark.py", "normalize.py"]
++    if script not in all_srcs:
++        all_srcs.append(script)
++    for s in srcs:
++        if s not in all_srcs:
++            all_srcs.append(s)
++
++    cmd_body = "set -eu\n"
++    if extra_cmd:
++        cmd_body += extra_cmd + "\n"
++    cmd_body += "python3 {script} {args}\n".format(script = script, args = args)
++
++    command_test(
++        name = name,
++        srcs = all_srcs,
++        deps = merged_deps,
++        toolchains = ["python"],
++        cmd = cmd_body,
++        deterministic = True,
++    )
++
++def file_drift_test(name, generated, checked_in, label):
++    """Compare a generated artifact against a checked-in repository file."""
++    command_test(
++        name = name,
++        srcs = [checked_in],
++        deps = {generated: "generated_check_artifact"},
++        cmd = """set -eu
++python3 -c '
++import difflib, sys
++a = open(sys.argv[1], "rb").read()
++b = open(sys.argv[2], "rb").read()
++if a != b:
++    diff = "".join(difflib.unified_diff(
++        a.decode("utf-8", "replace").splitlines(True),
++        b.decode("utf-8", "replace").splitlines(True),
++        fromfile="checked-in:" + sys.argv[1],
++        tofile="generated:" + sys.argv[3],
++    ))
++    sys.stderr.write(diff[:4000] + "\\n")
++    sys.exit(1)
++print("drift check passed: " + sys.argv[3])
++' "{checked_in}" generated_check_artifact "{label}"
++""".format(checked_in = checked_in, label = label),
++        toolchains = ["python"],
++        deterministic = True,
++    )
+diff --git a/man/BUILD.anneal b/man/BUILD.anneal
+new file mode 100644
+index 0000000..3f868ae
+--- /dev/null
++++ b/man/BUILD.anneal
+@@ -0,0 +1,29 @@
++load("//:macros.bzl", "file_drift_test")
++
++filegroup(
++    name = "cmark_1",
++    srcs = ["man1/cmark.1"],
++)
++
++genrule(
++    name = "cmark_3",
++    srcs = ["make_man_page.py"],
++    deps = {
++        "//src:libcmark_shared": "lib",
++        "//src:public_headers": "src/cmark.h",
++        "//config:cmark_options_h": "src/generated/cmark_options.h",
++        "//config:py_constants": "generated/cmark_constants.py",
++        "//config:metadata": "cmark-meta.json",
++    },
++    outs = ["cmark.3"],
++    toolchains = ["python"],
++    cmd = "python3 make_man_page.py --library-dir lib --include-dir src/generated --constants-dir generated --meta cmark-meta.json src/cmark.h > $(OUTS)",
++    deterministic = True,
++)
++
++file_drift_test(
++    name = "cmark_3_drift_test",
++    generated = "//man:cmark_3",
++    checked_in = "man3/cmark.3",
++    label = "man/man3/cmark.3",
++)
+diff --git a/man/make_man_page.py b/man/make_man_page.py
+index 2115411..4f35123 100644
+--- a/man/make_man_page.py
++++ b/man/make_man_page.py
+@@ -12,26 +12,40 @@
+ 
+ # That's about it!
+ 
+-import sys, re, os, platform
++import argparse, json, sys, re, os, platform
+ from datetime import date
+-from ctypes import CDLL, c_char_p, c_long, c_void_p
++from ctypes import CDLL, c_char_p, c_int, c_size_t, c_void_p
++
++parser = argparse.ArgumentParser(description='Create a man page from a C header.')
++parser.add_argument('--library-dir', default=None, help='Directory containing libcmark shared library')
++parser.add_argument('--include-dir', default=None, help='Directory containing generated headers such as cmark_options.h')
++parser.add_argument('--constants-dir', default=None, help='Directory containing generated cmark_constants.py')
++parser.add_argument('--meta', default=None, help='Path to cmark-meta.json for deterministic man page date')
++parser.add_argument('--date', default=None, help='Explicit man page date string')
++parser.add_argument('sourcefile', help='Path to C header file (e.g. src/cmark.h)')
++cli_args = parser.parse_args()
++
++CMARK_OPT_DEFAULT = 0
++if cli_args.constants_dir:
++    sys.path.insert(0, cli_args.constants_dir)
++    from cmark_constants import CMARK_OPT_DEFAULT
+ 
+ sysname = platform.system()
+-
+ curdir = os.getcwd()
++libdir = cli_args.library_dir if cli_args.library_dir else os.path.join(curdir, "build", "src")
+ 
+ if sysname == 'Darwin':
+-    cmark = CDLL(curdir + "/build/src/libcmark.dylib")
++    cmark = CDLL(os.path.join(libdir, "libcmark.dylib"))
+ else:
+-    cmark = CDLL(curdir + "/build/src/libcmark.so")
++    cmark = CDLL(os.path.join(libdir, "libcmark.so"))
+ 
+ parse_document = cmark.cmark_parse_document
+ parse_document.restype = c_void_p
+-parse_document.argtypes = [c_char_p, c_long]
++parse_document.argtypes = [c_char_p, c_size_t, c_int]
+ 
+ render_man = cmark.cmark_render_man
+ render_man.restype = c_char_p
+-render_man.argtypes = [c_void_p, c_long, c_long]
++render_man.argtypes = [c_void_p, c_int, c_int]
+ 
+ cmark_version_string = cmark.cmark_version_string
+ cmark_version_string.restype = c_char_p
+@@ -41,11 +55,11 @@ def md2man(text):
+     if sys.version_info >= (3,0):
+         textbytes = text.encode('utf-8')
+         textlen = len(textbytes)
+-        return render_man(parse_document(textbytes, textlen), 0, 72).decode('utf-8')
++        return render_man(parse_document(textbytes, textlen, CMARK_OPT_DEFAULT), CMARK_OPT_DEFAULT, 72).decode('utf-8')
+     else:
+         textbytes = text
+         textlen = len(text)
+-        return render_man(parse_document(textbytes, textlen), 0, 72)
++        return render_man(parse_document(textbytes, textlen, CMARK_OPT_DEFAULT), CMARK_OPT_DEFAULT, 72)
+ 
+ comment_start_re = re.compile(r'^\/\*\* ?')
+ comment_delim_re = re.compile(r'^[/ ]\** ?')
+@@ -66,15 +80,33 @@ mdlines = []
+ chunk = []
+ sig = []
+ 
+-if len(sys.argv) > 1:
+-    sourcefile = sys.argv[1]
+-else:
+-    print("Usage:  make_man_page.py sourcefile")
+-    exit(1)
++sourcefile = cli_args.sourcefile
++
++def iter_source_lines(path, include_dir):
++    include_re = re.compile(r'^\s*#include\s*<cmark_options\.h>\s*$')
++    with open(path, 'r', encoding='utf-8') as f:
++        for line in f:
++            if include_re.match(line):
++                candidates = []
++                if include_dir:
++                    candidates.append(os.path.join(include_dir, 'cmark_options.h'))
++                candidates.append(os.path.join(os.path.dirname(path), 'generated', 'cmark_options.h'))
++                candidates.append(os.path.join(os.path.dirname(path), 'cmark_options.h'))
++                for cand in candidates:
++                    if os.path.isfile(cand):
++                        with open(cand, 'r', encoding='utf-8') as inc:
++                            for inc_line in inc:
++                                if inc_line.startswith('/* Autogenerated') or inc_line.startswith('#ifndef CMARK_OPTIONS_H') or inc_line.startswith('#define CMARK_OPTIONS_H') or inc_line.startswith('#endif /* CMARK_OPTIONS_H'):
++                                    continue
++                                yield inc_line
++                        break
++                else:
++                    raise FileNotFoundError('Could not locate cmark_options.h for man page generation')
++            else:
++                yield line
+ 
+-with open(sourcefile, 'r') as cmarkh:
+-    state = 'default'
+-    for line in cmarkh:
++state = 'default'
++for line in iter_source_lines(sourcefile, cli_args.include_dir):
+         # state transition
+         oldstate = state
+         if comment_start_re.match(line):
+@@ -133,5 +165,13 @@ with open(sourcefile, 'r') as cmarkh:
+             chunk = []
+             mdlines.append('\n')
+ 
+-sys.stdout.write('.TH ' + os.path.basename(sourcefile).replace('.h','') + ' 3 "' + date.today().strftime('%B %d, %Y') + '" "cmark ' + cmark_version_string().decode('utf-8') + '" "Library Functions Manual"\n')
++if cli_args.date:
++    man_date = cli_args.date
++elif cli_args.meta:
++    with open(cli_args.meta, 'r', encoding='utf-8') as mf:
++        man_date = json.load(mf)['man_date']
++else:
++    man_date = date.today().strftime('%B %d, %Y')
++
++sys.stdout.write('.TH ' + os.path.basename(sourcefile).replace('.h','') + ' 3 "' + man_date + '" "cmark ' + cmark_version_string().decode('utf-8') + '" "Library Functions Manual"\n')
+ sys.stdout.write(''.join(mdlines))
+diff --git a/release/BUILD.anneal b/release/BUILD.anneal
+new file mode 100644
+index 0000000..9f3afcb
+--- /dev/null
++++ b/release/BUILD.anneal
+@@ -0,0 +1,84 @@
++genrule(
++    name = "bin_dir",
++    deps = {
++        "//src:cmark": "cmark.bin",
++    },
++    out_dirs = ["bin"],
++    cmd = """set -eu
++mkdir -p bin
++cp cmark.bin bin/cmark
++chmod 0755 bin/cmark
++""",
++    deterministic = True,
++)
++
++genrule(
++    name = "lib_dir",
++    deps = {
++        "//src:libcmark_shared": "shared_lib",
++        "//src:libcmark_static": "libcmark.a",
++        "//config:libcmark_pc": "libcmark.pc",
++    },
++    out_dirs = ["lib"],
++    cmd = """set -eu
++mkdir -p lib/pkgconfig
++cp shared_lib/* lib/
++cp libcmark.a lib/libcmark.a
++cp libcmark.pc lib/pkgconfig/libcmark.pc
++""",
++    deterministic = True,
++)
++
++tar_pkg(
++    name = "bundle",
++    deps = {
++        "//release:bin_dir": "bin",
++        "//release:lib_dir": "lib",
++        "//src:public_headers": "include/cmark.h",
++        "//config:cmark_version_h": "include/cmark_version.h",
++        "//config:cmark_options_h": "include/cmark_options.h",
++        "//config:cmark_export_h": "include/cmark_export.h",
++        "//man:cmark_1": "share/man/man1/cmark.1",
++        "//man:cmark_3": "share/man/man3/cmark.3",
++    },
++    out = "cmark-release.tar.gz",
++    prefix = "cmark",
++)
++
++command_test(
++    name = "smoke",
++    deps = {
++        "//release:bundle": "cmark-release.tar.gz",
++        "//config:metadata": "cmark-meta.json",
++    },
++    toolchains = ["python"],
++    cmd = """set -eu
++tar tzf cmark-release.tar.gz > contents.txt
++grep -F 'cmark/bin/cmark' contents.txt > /dev/null
++grep -F 'cmark/lib/libcmark.a' contents.txt > /dev/null
++grep -F 'cmark/lib/pkgconfig/libcmark.pc' contents.txt > /dev/null
++grep -F 'cmark/include/cmark.h' contents.txt > /dev/null
++grep -F 'cmark/include/cmark_version.h' contents.txt > /dev/null
++grep -F 'cmark/include/cmark_options.h' contents.txt > /dev/null
++grep -F 'cmark/include/cmark_export.h' contents.txt > /dev/null
++grep -F 'cmark/share/man/man1/cmark.1' contents.txt > /dev/null
++grep -F 'cmark/share/man/man3/cmark.3' contents.txt > /dev/null
++mkdir -p unpacked
++tar xzf cmark-release.tar.gz -C unpacked
++test -x unpacked/cmark/bin/cmark
++out="$(printf '# Hello *Anneal*\\n' | unpacked/cmark/bin/cmark)"
++test "$out" = '<h1>Hello <em>Anneal</em></h1>'
++python3 -c '
++import json, subprocess, sys
++meta = json.load(open("cmark-meta.json"))
++v = meta["version"]
++ver = f"{v[\"major\"]}.{v[\"minor\"]}.{v[\"patch\"]}"
++cli = subprocess.check_output(["unpacked/cmark/bin/cmark", "--version"], text=True).strip()
++pc = open("unpacked/cmark/lib/pkgconfig/libcmark.pc").read()
++assert cli.startswith("cmark " + ver), cli
++assert f"Version: {ver}" in pc, pc
++print("release smoke passed:", cli)
++'
++""",
++    deterministic = True,
++)
+diff --git a/src/BUILD.anneal b/src/BUILD.anneal
+new file mode 100644
+index 0000000..39335a2
+--- /dev/null
++++ b/src/BUILD.anneal
+@@ -0,0 +1,184 @@
++load("//:macros.bzl", "file_drift_test")
++
++LIB_SRCS = [
++    "blocks.c",
++    "buffer.c",
++    "cmark.c",
++    "cmark_ctype.c",
++    "commonmark.c",
++    "houdini_href_e.c",
++    "houdini_html_e.c",
++    "houdini_html_u.c",
++    "html.c",
++    "inlines.c",
++    "iterator.c",
++    "latex.c",
++    "man.c",
++    "node.c",
++    "references.c",
++    "render.c",
++    "scanners.c",
++    "utf8.c",
++    "xml.c",
++]
++
++HEADERS = [
++    "buffer.h",
++    "chunk.h",
++    "cmark.h",
++    "cmark_ctype.h",
++    "houdini.h",
++    "inlines.h",
++    "iterator.h",
++    "node.h",
++    "parser.h",
++    "references.h",
++    "render.h",
++    "scanners.h",
++    "utf8.h",
++]
++
++GENERATED_HDR_DEPS = {
++    "//config:cmark_version_h": "generated/cmark_version.h",
++    "//config:cmark_options_h": "generated/cmark_options.h",
++    "//config:cmark_export_h": "generated/cmark_export.h",
++}
++
++LIB_GENERATED_DEPS = {
++    "//config:cmark_version_h": "generated/cmark_version.h",
++    "//config:cmark_options_h": "generated/cmark_options.h",
++    "//config:cmark_export_h": "generated/cmark_export.h",
++    "//tools:case_fold_inc": "generated/case_fold.inc",
++    "//tools:entities_inc": "generated/entities.inc",
++}
++
++filegroup(
++    name = "public_headers",
++    srcs = ["cmark.h"],
++)
++
++filegroup(
++    name = "all_headers",
++    srcs = HEADERS,
++)
++
++filegroup(
++    name = "version_template",
++    srcs = ["cmark_version.h.in"],
++)
++
++filegroup(
++    name = "pc_template",
++    srcs = ["libcmark.pc.in"],
++)
++
++# Materialization target for `anneal setup` so native CMake / IDEs see generated/cmark_options.h.
++genrule(
++    name = "native_headers",
++    deps = {
++        "//config:cmark_options_h": "generated/cmark_options.h",
++    },
++    outs = ["native_headers.stamp"],
++    cmd = "printf 'ok\\n' > $(OUTS)",
++    deterministic = True,
++)
++
++genrule(
++    name = "libcmark_static",
++    srcs = LIB_SRCS + HEADERS,
++    deps = LIB_GENERATED_DEPS,
++    outs = ["libcmark.a"],
++    toolchains = ["rust"],
++    cmd = """set -eu
++CC_BIN="$(command -v cc)"
++AR_BIN="$(dirname "$CC_BIN")/ar"
++mkdir -p obj
++for src in """ + " ".join(LIB_SRCS) + """; do
++  cc -std=c99 -O2 -fPIC -fvisibility=hidden -Wall -Wextra -pedantic -Wstrict-prototypes \
++    -DCMARK_STATIC_DEFINE -Igenerated -I. -c "$src" -o "obj/${src%.c}.o"
++done
++ZERO_AR_DATE=1 "$AR_BIN" rcs $(OUTS) obj/*.o
++""",
++    deterministic = True,
++)
++
++genrule(
++    name = "libcmark_shared",
++    srcs = LIB_SRCS + HEADERS,
++    deps = LIB_GENERATED_DEPS,
++    out_dirs = ["lib"],
++    toolchains = ["rust"],
++    cmd = """set -eu
++mkdir -p obj lib
++for src in """ + " ".join(LIB_SRCS) + """; do
++  cc -std=c99 -O2 -fPIC -fvisibility=hidden -Wall -Wextra -pedantic -Wstrict-prototypes \
++    -Dcmark_EXPORTS -Igenerated -I. -c "$src" -o "obj/${src%.c}.o"
++done
++case "$(uname -s)" in
++  Darwin)
++    cc -dynamiclib -Wl,-install_name,@rpath/libcmark.dylib -o lib/libcmark.dylib obj/*.o
++    ;;
++  *)
++    cc -shared -Wl,-soname,libcmark.so -o lib/libcmark.so obj/*.o
++    ;;
++esac
++""",
++    deterministic = True,
++)
++
++genrule(
++    name = "cmark",
++    srcs = ["main.c"] + HEADERS,
++    deps = {
++        "//src:libcmark_static": "libcmark.a",
++        "//config:cmark_version_h": "generated/cmark_version.h",
++        "//config:cmark_options_h": "generated/cmark_options.h",
++        "//config:cmark_export_h": "generated/cmark_export.h",
++    },
++    outs = ["cmark"],
++    toolchains = ["rust"],
++    cmd = """set -eu
++cc -std=c99 -O2 -fvisibility=hidden -Wall -Wextra -pedantic -Wstrict-prototypes \
++  -DCMARK_STATIC_DEFINE -Igenerated -I. main.c libcmark.a -o $(OUTS)
++chmod +x $(OUTS)
++""",
++    deterministic = True,
++)
++
++command_test(
++    name = "cli_version_test",
++    deps = {
++        "//src:cmark": "cmark.bin",
++        "//config:metadata": "cmark-meta.json",
++    },
++    toolchains = ["python"],
++    cmd = """set -eu
++cp cmark.bin cmark
++chmod +x cmark
++python3 -c '
++import json, subprocess, sys
++meta = json.load(open("cmark-meta.json"))
++v = meta["version"]
++expected = f"cmark {v[\"major\"]}.{v[\"minor\"]}.{v[\"patch\"]}"
++out = subprocess.check_output(["./cmark", "--version"], text=True).strip()
++if not out.startswith(expected):
++    sys.exit(f"version mismatch: got {out!r}, expected prefix {expected!r}")
++print("cli_version_test passed:", out)
++'
++""",
++    deterministic = True,
++)
++
++file_drift_test(
++    name = "case_fold_drift_test",
++    generated = "//tools:case_fold_inc",
++    checked_in = "case_fold.inc",
++    label = "src/case_fold.inc",
++)
++
++file_drift_test(
++    name = "entities_drift_test",
++    generated = "//tools:entities_inc",
++    checked_in = "entities.inc",
++    label = "src/entities.inc",
++)
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 523b2cb..e7633f9 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -39,9 +39,10 @@ if(NOT BUILD_SHARED_LIBS)
+   target_compile_definitions(cmark PUBLIC
+     CMARK_STATIC_DEFINE)
+ endif()
+-target_include_directories(cmark INTERFACE
++target_include_directories(cmark PUBLIC
+   $<INSTALL_INTERFACE:include>
+   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
++  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/generated>
+   $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>)
+ 
+ generate_export_header(cmark
+@@ -72,6 +73,7 @@ install(FILES ${CMAKE_CURRENT_BINARY_DIR}/libcmark.pc
+ 
+ install(FILES
+   cmark.h
++  ${CMAKE_CURRENT_SOURCE_DIR}/generated/cmark_options.h
+   ${CMAKE_CURRENT_BINARY_DIR}/cmark_export.h
+   ${CMAKE_CURRENT_BINARY_DIR}/cmark_version.h
+   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+diff --git a/src/cmark.h b/src/cmark.h
+index 27e21dc..e6ba1a8 100644
+--- a/src/cmark.h
++++ b/src/cmark.h
+@@ -568,60 +568,7 @@ char *cmark_render_commonmark(cmark_node *root, int options, int width);
+ CMARK_EXPORT
+ char *cmark_render_latex(cmark_node *root, int options, int width);
+ 
+-/**
+- * ## Options
+- */
+-
+-/** Default options.
+- */
+-#define CMARK_OPT_DEFAULT 0
+-
+-/**
+- * ### Options affecting rendering
+- */
+-
+-/** Include a `data-sourcepos` attribute on all block elements.
+- */
+-#define CMARK_OPT_SOURCEPOS (1 << 1)
+-
+-/** Render `softbreak` elements as hard line breaks.
+- */
+-#define CMARK_OPT_HARDBREAKS (1 << 2)
+-
+-/** `CMARK_OPT_SAFE` is defined here for API compatibility,
+-    but it no longer has any effect. "Safe" mode is now the default:
+-    set `CMARK_OPT_UNSAFE` to disable it.
+- */
+-#define CMARK_OPT_SAFE (1 << 3)
+-
+-/** Render raw HTML and unsafe links (`javascript:`, `vbscript:`,
+- * `file:`, and `data:`, except for `image/png`, `image/gif`,
+- * `image/jpeg`, or `image/webp` mime types).  By default,
+- * raw HTML is replaced by a placeholder HTML comment. Unsafe
+- * links are replaced by empty strings.
+- */
+-#define CMARK_OPT_UNSAFE (1 << 17)
+-
+-/** Render `softbreak` elements as spaces.
+- */
+-#define CMARK_OPT_NOBREAKS (1 << 4)
+-
+-/**
+- * ### Options affecting parsing
+- */
+-
+-/** Legacy option (no effect).
+- */
+-#define CMARK_OPT_NORMALIZE (1 << 8)
+-
+-/** Validate UTF-8 in the input before parsing, replacing illegal
+- * sequences with the replacement character U+FFFD.
+- */
+-#define CMARK_OPT_VALIDATE_UTF8 (1 << 9)
+-
+-/** Convert straight quotes to curly, `---` to em dashes, `--` to en dashes.
+- */
+-#define CMARK_OPT_SMART (1 << 10)
++#include <cmark_options.h>
+ 
+ /**
+  * ## Version information
+diff --git a/test/BUILD.anneal b/test/BUILD.anneal
+new file mode 100644
+index 0000000..4b12322
+--- /dev/null
++++ b/test/BUILD.anneal
+@@ -0,0 +1,89 @@
++load("//:macros.bzl", "cmark_python_test")
++
++# Materialization target for `anneal setup` so direct Python / CTest runs see
++# test/generated/cmark_constants.py.
++genrule(
++    name = "native_constants",
++    deps = {
++        "//config:py_constants": "generated/cmark_constants.py",
++    },
++    outs = ["native_constants.stamp"],
++    cmd = "printf 'ok\\n' > $(OUTS)",
++    deterministic = True,
++)
++
++command_test(
++    name = "html_normalization",
++    srcs = ["normalize.py"],
++    toolchains = ["python"],
++    cmd = "python3 -m doctest normalize.py",
++    deterministic = True,
++)
++
++cmark_python_test(
++    name = "spectest_executable",
++    script = "spec_tests.py",
++    srcs = ["spec.txt"],
++    deps = {"//src:cmark": "cmark.bin"},
++    extra_cmd = "cp cmark.bin cmark && chmod +x cmark",
++    args = "--no-normalize --spec spec.txt --program ./cmark",
++)
++
++cmark_python_test(
++    name = "smartpuncttest_executable",
++    script = "spec_tests.py",
++    srcs = ["smart_punct.txt"],
++    deps = {"//src:cmark": "cmark.bin"},
++    extra_cmd = "cp cmark.bin cmark && chmod +x cmark",
++    args = "--no-normalize --spec smart_punct.txt --program './cmark --smart'",
++)
++
++cmark_python_test(
++    name = "regressiontest_executable",
++    script = "spec_tests.py",
++    srcs = ["regression.txt"],
++    deps = {"//src:cmark": "cmark.bin"},
++    extra_cmd = "cp cmark.bin cmark && chmod +x cmark",
++    args = "--no-normalize --spec regression.txt --program ./cmark",
++)
++
++cmark_python_test(
++    name = "spectest_library",
++    script = "spec_tests.py",
++    srcs = ["spec.txt"],
++    deps = {"//src:libcmark_shared": "lib"},
++    args = "--no-normalize --spec spec.txt --library-dir lib",
++)
++
++cmark_python_test(
++    name = "roundtriptest_library",
++    script = "roundtrip_tests.py",
++    srcs = ["spec.txt", "spec_tests.py"],
++    deps = {"//src:libcmark_shared": "lib"},
++    args = "--spec spec.txt --library-dir lib",
++)
++
++cmark_python_test(
++    name = "pathological_tests_library",
++    script = "pathological_tests.py",
++    deps = {"//src:libcmark_shared": "lib"},
++    args = "--library-dir lib",
++)
++
++command_test(
++    name = "entity_library",
++    srcs = ["cmark.py", "entity_tests.py"],
++    deps = {
++        "//config:py_constants": "generated/cmark_constants.py",
++        "//src:libcmark_shared": "lib",
++        "//tools:entities_inc": "src/entities.inc",
++    },
++    toolchains = ["python"],
++    cmd = """set -eu
++mkdir -p run_test/generated
++cp cmark.py entity_tests.py run_test/
++cp generated/cmark_constants.py run_test/generated/
++python3 run_test/entity_tests.py --library-dir lib
++""",
++    deterministic = True,
++)
+diff --git a/test/cmark.py b/test/cmark.py
+index f9200f3..7a223a6 100644
+--- a/test/cmark.py
++++ b/test/cmark.py
+@@ -5,6 +5,13 @@ from ctypes import *
+ from subprocess import Popen, PIPE
+ import platform
+ import os
++import sys
++
++_TEST_DIR = os.path.dirname(os.path.abspath(__file__))
++_GENERATED_DIR = os.path.join(_TEST_DIR, "generated")
++if _GENERATED_DIR not in sys.path:
++    sys.path.insert(0, _GENERATED_DIR)
++from cmark_constants import CMARK_OPT_DEFAULT, CMARK_OPT_UNSAFE
+ 
+ class cmark_mem(Structure):
+     _fields_ = [("calloc", c_void_p),
+@@ -27,8 +34,7 @@ def to_html(lib, text):
+ 
+     textbytes = text.encode('utf-8')
+     textlen = len(textbytes)
+-    # 1 << 17 == CMARK_OPT_UNSAFE
+-    cstring = markdown(textbytes, textlen, 1 << 17)
++    cstring = markdown(textbytes, textlen, CMARK_OPT_UNSAFE)
+     result = string_at(cstring).decode('utf-8')
+     free_func(cstring)
+ 
+@@ -52,8 +58,8 @@ def to_commonmark(lib, text):
+ 
+     textbytes = text.encode('utf-8')
+     textlen = len(textbytes)
+-    node = parse_document(textbytes, textlen, 0)
+-    cstring = render_commonmark(node, 0, 0)
++    node = parse_document(textbytes, textlen, CMARK_OPT_DEFAULT)
++    cstring = render_commonmark(node, CMARK_OPT_DEFAULT, 0)
+     result = string_at(cstring).decode('utf-8')
+     free_func(cstring)
+     free_node(node)
+diff --git a/tools/BUILD.anneal b/tools/BUILD.anneal
+new file mode 100644
+index 0000000..31a100b
+--- /dev/null
++++ b/tools/BUILD.anneal
+@@ -0,0 +1,28 @@
++filegroup(
++    name = "gen_from_meta",
++    srcs = ["gen_from_meta.py"],
++)
++
++filegroup(
++    name = "check_drift",
++    srcs = ["check_drift.py"],
++)
++
++genrule(
++    name = "case_fold_inc",
++    srcs = ["make_case_fold_inc.py"],
++    deps = {"//data:case_folding": "CaseFolding.txt"},
++    outs = ["case_fold.inc"],
++    toolchains = ["python"],
++    cmd = "python3 make_case_fold_inc.py < CaseFolding.txt > $(OUTS)",
++    deterministic = True,
++)
++
++genrule(
++    name = "entities_inc",
++    srcs = ["make_entities_inc.py"],
++    outs = ["entities.inc"],
++    toolchains = ["python"],
++    cmd = "python3 make_entities_inc.py > $(OUTS)",
++    deterministic = True,
++)
+diff --git a/tools/check_drift.py b/tools/check_drift.py
+new file mode 100644
+index 0000000..2a64a32
+--- /dev/null
++++ b/tools/check_drift.py
+@@ -0,0 +1,63 @@
++#!/usr/bin/env python3
++"""Verify cross-language files have not drifted from config/cmark.ncl."""
++
++import argparse
++import json
++import re
++import sys
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--meta", required=True)
++    parser.add_argument("--cmake", required=True)
++    parser.add_argument("--racket", required=True)
++    args = parser.parse_args()
++
++    with open(args.meta, "r", encoding="utf-8") as f:
++        meta = json.load(f)
++
++    v = meta["version"]
++    expected_version = f"{v['major']}.{v['minor']}.{v['patch']}"
++    errors = []
++
++    with open(args.cmake, "r", encoding="utf-8") as f:
++        cmake_text = f.read()
++    m = re.search(r"project\s*\(\s*cmark\b[^)]*\bVERSION\s+([0-9]+\.[0-9]+\.[0-9]+)", cmake_text, re.S)
++    if not m:
++        errors.append("CMakeLists.txt: could not locate project(cmark ... VERSION ...)")
++    elif m.group(1) != expected_version:
++        errors.append(
++            f"CMakeLists.txt version drift: found {m.group(1)}, expected {expected_version} from config/cmark.ncl"
++        )
++
++    with open(args.racket, "r", encoding="utf-8") as f:
++        racket_text = f.read()
++    racket_bits = {
++        name: int(bit)
++        for name, bit in re.findall(r"\[([a-z0-9-]+)\s+([0-9]+)\]", racket_text)
++    }
++    for opt in meta["options"]:
++        if "bit" not in opt:
++            continue
++        rkt_name = opt["name"].removeprefix("CMARK_OPT_").lower().replace("_", "-")
++        expected_bit = int(opt["bit"])
++        actual_bit = racket_bits.get(rkt_name)
++        if actual_bit != expected_bit:
++            errors.append(
++                f"wrappers/wrapper.rkt option '{rkt_name}' drift: found {actual_bit}, expected bit {expected_bit}"
++            )
++
++    if errors:
++        for err in errors:
++            print(f"ERROR: {err}", file=sys.stderr)
++        sys.exit(1)
++
++    print(
++        f"drift check passed: CMakeLists.txt version={expected_version} and "
++        f"wrappers/wrapper.rkt ({len([o for o in meta['options'] if 'bit' in o])} option bits) match config/cmark.ncl"
++    )
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/gen_from_meta.py b/tools/gen_from_meta.py
+new file mode 100644
+index 0000000..86228d7
+--- /dev/null
++++ b/tools/gen_from_meta.py
+@@ -0,0 +1,182 @@
++#!/usr/bin/env python3
++"""Generate C headers, pkg-config metadata, and Python constants from cmark-meta.json."""
++
++import argparse
++import json
++import sys
++
++
++def version_parts(meta):
++    v = meta["version"]
++    major, minor, patch = int(v["major"]), int(v["minor"]), int(v["patch"])
++    return major, minor, patch, f"{major}.{minor}.{patch}"
++
++
++def gen_version_h(meta, template_path):
++    major, minor, patch, _ = version_parts(meta)
++    with open(template_path, "r", encoding="utf-8") as f:
++        text = f.read()
++    return (
++        text.replace("@PROJECT_VERSION_MAJOR@", str(major))
++        .replace("@PROJECT_VERSION_MINOR@", str(minor))
++        .replace("@PROJECT_VERSION_PATCH@", str(patch))
++    )
++
++
++def gen_libcmark_pc(meta, template_path):
++    _, _, _, ver_str = version_parts(meta)
++    prefix = meta["install_prefix"]
++    with open(template_path, "r", encoding="utf-8") as f:
++        text = f.read()
++    return (
++        text.replace("@CMAKE_INSTALL_PREFIX@", prefix)
++        .replace("@CMAKE_INSTALL_FULL_LIBDIR@", f"{prefix}/lib")
++        .replace("@CMAKE_INSTALL_FULL_INCLUDEDIR@", f"{prefix}/include")
++        .replace("@PROJECT_VERSION@", ver_str)
++    )
++
++
++def gen_export_h():
++    return """
++#ifndef CMARK_EXPORT_H
++#define CMARK_EXPORT_H
++
++#ifdef CMARK_STATIC_DEFINE
++#  define CMARK_EXPORT
++#  define CMARK_NO_EXPORT
++#else
++#  ifndef CMARK_EXPORT
++#    ifdef cmark_EXPORTS
++        /* We are building this library */
++#      define CMARK_EXPORT __attribute__((visibility("default")))
++#    else
++        /* We are using this library */
++#      define CMARK_EXPORT __attribute__((visibility("default")))
++#    endif
++#  endif
++
++#  ifndef CMARK_NO_EXPORT
++#    define CMARK_NO_EXPORT __attribute__((visibility("hidden")))
++#  endif
++#endif
++
++#ifndef CMARK_DEPRECATED
++#  define CMARK_DEPRECATED __attribute__ ((__deprecated__))
++#endif
++
++#ifndef CMARK_DEPRECATED_EXPORT
++#  define CMARK_DEPRECATED_EXPORT CMARK_EXPORT CMARK_DEPRECATED
++#endif
++
++#ifndef CMARK_DEPRECATED_NO_EXPORT
++#  define CMARK_DEPRECATED_NO_EXPORT CMARK_NO_EXPORT CMARK_DEPRECATED
++#endif
++
++#endif /* CMARK_EXPORT_H */
++"""
++
++
++def gen_options_h(meta):
++    lines = [
++        "/* Autogenerated from config/cmark.ncl via tools/gen_from_meta.py. */",
++        "#ifndef CMARK_OPTIONS_H",
++        "#define CMARK_OPTIONS_H",
++        "",
++        "/**",
++        " * ## Options",
++        " */",
++        "",
++    ]
++
++    section_headers = {
++        "rendering": "### Options affecting rendering",
++        "parsing": "### Options affecting parsing",
++    }
++    emitted_sections = set()
++
++    for opt in meta["options"]:
++        cat = opt["category"]
++        if cat in section_headers and cat not in emitted_sections:
++            emitted_sections.add(cat)
++            lines.extend([
++                "/**",
++                f" * {section_headers[cat]}",
++                " */",
++                "",
++            ])
++        lines.append(f"/** {opt['doc']}")
++        lines.append(" */")
++        if "bit" in opt:
++            expr = f"(1 << {int(opt['bit'])})"
++        else:
++            expr = str(int(opt["value"]))
++        lines.append(f"#define {opt['name']} {expr}")
++        lines.append("")
++
++    lines.append("#endif /* CMARK_OPTIONS_H */")
++    lines.append("")
++    return "\n".join(lines)
++
++
++def gen_py_constants(meta):
++    major, minor, patch, ver_str = version_parts(meta)
++    ver_int = (major << 16) | (minor << 8) | patch
++    lines = [
++        "# Autogenerated from config/cmark.ncl via tools/gen_from_meta.py.",
++        "# Do not edit manually; update config/cmark.ncl instead.",
++        "",
++        f"CMARK_VERSION_MAJOR = {major}",
++        f"CMARK_VERSION_MINOR = {minor}",
++        f"CMARK_VERSION_PATCH = {patch}",
++        f"CMARK_VERSION = 0x{ver_int:06X}",
++        f'CMARK_VERSION_STRING = "{ver_str}"',
++        "",
++    ]
++    for opt in meta["options"]:
++        if "bit" in opt:
++            val_expr = f"1 << {int(opt['bit'])}"
++        else:
++            val_expr = str(int(opt["value"]))
++        lines.append(f"{opt['name']} = {val_expr}")
++    lines.append("")
++    return "\n".join(lines)
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--meta", required=True, help="Path to cmark-meta.json")
++    parser.add_argument(
++        "--kind",
++        required=True,
++        choices=["version-h", "options-h", "export-h", "pkgconfig", "py-constants"],
++    )
++    parser.add_argument("--template", help="Optional input template path")
++    parser.add_argument("--out", required=True, help="Output file path")
++    args = parser.parse_args()
++
++    with open(args.meta, "r", encoding="utf-8") as f:
++        meta = json.load(f)
++
++    if args.kind == "version-h":
++        if not args.template:
++            sys.exit("--template is required for version-h")
++        content = gen_version_h(meta, args.template)
++    elif args.kind == "options-h":
++        content = gen_options_h(meta)
++    elif args.kind == "export-h":
++        content = gen_export_h()
++    elif args.kind == "pkgconfig":
++        if not args.template:
++            sys.exit("--template is required for pkgconfig")
++        content = gen_libcmark_pc(meta, args.template)
++    elif args.kind == "py-constants":
++        content = gen_py_constants(meta)
++    else:
++        raise AssertionError(args.kind)
++
++    with open(args.out, "w", encoding="utf-8", newline="\n") as f:
++        f.write(content)
++
++
++if __name__ == "__main__":
++    main()

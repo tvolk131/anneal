@@ -1,0 +1,15 @@
+{
+  "headers": ["zlib.h"],
+  "types": {
+    "z_stream": ["next_in", "avail_in", "total_in", "next_out", "avail_out", "total_out", "msg", "state", "zalloc", "zfree", "opaque", "data_type", "adler", "reserved"],
+    "gz_header": ["text", "time", "xflags", "os", "extra", "extra_len", "extra_max", "name", "name_max", "comment", "comm_max", "hcrc", "done"]
+  },
+  "constants": ["Z_OK", "Z_STREAM_END", "Z_NEED_DICT", "Z_DATA_ERROR", "Z_BUF_ERROR", "Z_FINISH", "Z_SYNC_FLUSH", "Z_DEFLATED", "Z_BEST_COMPRESSION", "Z_DEFAULT_STRATEGY", "MAX_WBITS", "MAX_MEM_LEVEL"],
+  "cases": [
+    {"name": "checksums", "argv": ["checksums"], "expect_exit": 0},
+    {"name": "roundtrip", "argv": ["roundtrip"], "expect_exit": 0},
+    {"name": "gzip stream", "argv": ["stream"], "expect_exit": 0},
+    {"name": "compress bound", "argv": ["bound"], "expect_exit": 0},
+    {"name": "major version", "argv": ["version"], "expect_exit": 0}
+  ]
+}

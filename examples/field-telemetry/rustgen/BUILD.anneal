@@ -1,0 +1,7 @@
+npm_workspace(
+    name = "bindings",
+    data = {"//schema:readings": "readings.json"},
+    scripts = {
+        "generate": {"kind": "build", "output_dirs": ["generated"], "deterministic": True},
+    },
+)

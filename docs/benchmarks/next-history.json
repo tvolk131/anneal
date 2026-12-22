@@ -1,0 +1,116 @@
+{
+  "candidate_sha256": "c62fcce8073e5251fc129696f8347afea8dfb37015f57b7ba25b90b82747cb3a",
+  "host": "Darwin-arm64",
+  "reference_sha256": "50685d5dc5ed1dbde72342665e220b84a225a3f01b06dae8fced5ec5621674d1",
+  "workspaces": [
+    {
+      "commit": "66bf12246d69d90cb8103ddd9221a2b640f6865c",
+      "phases": {
+        "breaking": {
+          "client_sha256": "360bbecfbc90d9d787a74753094ffb52911a9e8a374dc65c386fe747cf59fee9",
+          "complete": false,
+          "exit": 1,
+          "failures": {
+            "pnpm_workspace build //web:web build": "action_failed",
+            "pnpm_workspace test //web:web test": "test_failed"
+          },
+          "release": "dependency_failed",
+          "web": {
+            "failed": 3,
+            "skipped": 0,
+            "total": 3
+          }
+        },
+        "clean": {
+          "client_sha256": "80134bc818d3cb6795730f125d956b34acec7742c7ed7ce21187106a6b215f03",
+          "complete": true,
+          "exit": 0,
+          "failures": {},
+          "release": "ok",
+          "web": {
+            "failed": 0,
+            "skipped": 0,
+            "total": 3
+          }
+        },
+        "repaired": {
+          "client_sha256": "80134bc818d3cb6795730f125d956b34acec7742c7ed7ce21187106a6b215f03",
+          "complete": true,
+          "exit": 0,
+          "failures": {},
+          "release": "ok",
+          "web": {
+            "failed": 0,
+            "skipped": 0,
+            "total": 3
+          }
+        }
+      },
+      "targets": [
+        "//api:api",
+        "//api:ts_types",
+        "//config:app_config",
+        "//config:config_check",
+        "//release:bundle",
+        "//release:smoke",
+        "//web:web"
+      ],
+      "tree": "8f177726e09aa02f263181e80765c74759a15c41"
+    },
+    {
+      "commit": "776ccc4dcbb3871937dc01f2ef7fbee5315ac75d",
+      "phases": {
+        "breaking": {
+          "client_sha256": "360bbecfbc90d9d787a74753094ffb52911a9e8a374dc65c386fe747cf59fee9",
+          "complete": false,
+          "exit": 1,
+          "failures": {
+            "pnpm_workspace build //web:web build": "action_failed",
+            "pnpm_workspace test //web:web test": "test_failed"
+          },
+          "release": "dependency_failed",
+          "web": {
+            "failed": 3,
+            "skipped": 0,
+            "total": 3
+          }
+        },
+        "clean": {
+          "client_sha256": "80134bc818d3cb6795730f125d956b34acec7742c7ed7ce21187106a6b215f03",
+          "complete": true,
+          "exit": 0,
+          "failures": {},
+          "release": "ok",
+          "web": {
+            "failed": 0,
+            "skipped": 0,
+            "total": 3
+          }
+        },
+        "repaired": {
+          "client_sha256": "80134bc818d3cb6795730f125d956b34acec7742c7ed7ce21187106a6b215f03",
+          "complete": true,
+          "exit": 0,
+          "failures": {},
+          "release": "ok",
+          "web": {
+            "failed": 0,
+            "skipped": 0,
+            "total": 3
+          }
+        }
+      },
+      "targets": [
+        "//api:api",
+        "//api:ts_types",
+        "//config:app_config",
+        "//config:config_check",
+        "//release:bundle",
+        "//release:image",
+        "//release:smoke",
+        "//web:web"
+      ],
+      "tree": "bb34bbc9fe8f7b2598d2f502037526fec74d8949"
+    }
+  ]
+}

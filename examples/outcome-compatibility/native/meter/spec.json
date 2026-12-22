@@ -1,0 +1,9 @@
+{
+  "headers": ["meter.h"],
+  "types": {"meter": ["count", "total", "peak"]},
+  "constants": ["METER_OK", "METER_FULL", "METER_CAPACITY"],
+  "cases": [
+    {"name": "mean", "argv": ["2", "4", "9"], "stdout": "json_superset", "expect_exit": 0},
+    {"name": "empty", "argv": [], "stdout": "json_superset", "expect_exit": 0}
+  ]
+}

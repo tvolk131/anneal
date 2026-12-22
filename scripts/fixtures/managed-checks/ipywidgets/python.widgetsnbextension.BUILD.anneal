@@ -1,0 +1,71 @@
+load("//tools/anneal:macros.bzl", "generated_version_file", "python_syntax_test", "ts_package_targets")
+
+NBEXT_PY_SRCS = [
+    "setup.py",
+    "widgetsnbextension/__init__.py",
+]
+
+generated_version_file(
+    name = "generated_version",
+    pkg = "python/widgetsnbextension",
+    kind = "widgetsnbextension_py",
+    out = "_version.py",
+)
+
+ts_package_targets(
+    name = "widgetsnbextension",
+    pkg = "python/widgetsnbextension",
+    npm_key = "notebook_manager",
+    has_tsconfig = False,
+    srcs = [
+        "src/embed_widgets.js",
+        "src/extension.js",
+        "src/manager.js",
+        "src/save_state.js",
+        "src/widget_output.js",
+    ],
+    generated_deps = {
+        "//python/widgetsnbextension:generated_version": "widgetsnbextension/_version.py",
+    },
+    extra_srcs = NBEXT_PY_SRCS + [
+        "amd-public-path.js",
+        "pyproject.toml",
+        "setup.cfg",
+        "src/widget_output.css",
+        "webpack.config.js",
+        "widgetsnbextension.json",
+    ],
+    deps = [
+        "//packages/base:meta",
+        "//packages/base-manager:meta",
+        "//packages/controls:meta",
+        "//packages/html-manager:meta",
+        "//packages/output:meta",
+    ],
+)
+
+python_syntax_test(
+    name = "syntax_test",
+    srcs = NBEXT_PY_SRCS,
+    generated_deps = {
+        "//python/widgetsnbextension:generated_version": "widgetsnbextension/_version.py",
+    },
+)
+
+command_test(
+    name = "config_test",
+    srcs = [
+        "pyproject.toml",
+        "setup.cfg",
+        "widgetsnbextension.json",
+    ],
+    toolchains = ["python"],
+    cmd = """python3 -c '
+import json, tomllib
+tomllib.load(open("pyproject.toml", "rb"))
+cfg = json.load(open("widgetsnbextension.json", encoding="utf-8"))
+assert "load_extensions" in cfg
+print("OK: widgetsnbextension metadata verified")
+'""",
+    deterministic = True,
+)

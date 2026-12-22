@@ -1,0 +1,14 @@
+command_test(
+    name = "abi",
+    srcs = [
+        "check_abi.py",
+    ],
+    deps = {
+        "//core:core[lib:wallet-core]": "core_lib",
+        "//bindings:swift": "swift",
+        "//bindings:kotlin": "kotlin",
+    },
+    toolchains = ["rust", "python"],
+    cmd = "python3 -I check_abi.py -v",
+    deterministic = True,
+)

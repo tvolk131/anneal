@@ -1,0 +1,9 @@
+{
+  "description": "Paired candidate-vs-baseline budgets per step class. Budget = max(rel x baseline p50, absolute floor). Wall time gates; CPU and RSS use the same rule but are reported, not gated. Floors absorb process-spawn and timer jitter on short steps.",
+  "classes": {
+    "noop": {"rel": 0.05, "abs_ms": 15, "cpu_abs_ms": 15, "rss_rel": 0.10, "rss_abs_mib": 4},
+    "warm": {"rel": 0.05, "abs_ms": 25, "cpu_abs_ms": 25, "rss_rel": 0.10, "rss_abs_mib": 8},
+    "cold": {"rel": 0.10, "abs_ms": 150, "cpu_abs_ms": 250, "rss_rel": 0.10, "rss_abs_mib": 16},
+    "dependency": {"rel": 0.10, "abs_ms": 100, "cpu_abs_ms": 200, "rss_rel": 0.10, "rss_abs_mib": 16}
+  }
+}

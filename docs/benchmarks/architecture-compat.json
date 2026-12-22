@@ -1,0 +1,715 @@
+{
+  "cross": [
+    {
+      "chain": "qualified",
+      "compiler_hits": 0,
+      "executed": 7,
+      "platform": "macos-aarch64",
+      "position": 0,
+      "revisit": false,
+      "toolchain": "usual",
+      "verdict": "pass"
+    },
+    {
+      "chain": "qualified",
+      "compiler_hits": 0,
+      "executed": 7,
+      "platform": "macos-aarch64",
+      "position": 1,
+      "revisit": false,
+      "toolchain": "stable",
+      "verdict": "pass"
+    },
+    {
+      "chain": "qualified",
+      "compiler_hits": 0,
+      "executed": 7,
+      "platform": "macos-aarch64",
+      "position": 2,
+      "revisit": false,
+      "toolchain": "recent",
+      "verdict": "pass"
+    },
+    {
+      "chain": "qualified",
+      "compiler_hits": 0,
+      "executed": 7,
+      "platform": "macos-aarch64",
+      "position": 3,
+      "revisit": false,
+      "toolchain": "floor",
+      "verdict": "pass"
+    },
+    {
+      "chain": "qualified",
+      "compiler_hits": 0,
+      "executed": 0,
+      "platform": "macos-aarch64",
+      "position": 4,
+      "revisit": true,
+      "toolchain": "usual",
+      "verdict": "pass"
+    },
+    {
+      "chain": "extended",
+      "compiler_hits": 0,
+      "executed": 7,
+      "platform": "macos-aarch64",
+      "position": 0,
+      "revisit": false,
+      "toolchain": "usual",
+      "verdict": "pass"
+    },
+    {
+      "chain": "extended",
+      "compiler_hits": 0,
+      "executed": 7,
+      "platform": "macos-aarch64",
+      "position": 1,
+      "revisit": false,
+      "toolchain": "recent",
+      "verdict": "pass"
+    },
+    {
+      "chain": "extended",
+      "compiler_hits": 0,
+      "executed": 7,
+      "platform": "macos-aarch64",
+      "position": 2,
+      "revisit": false,
+      "toolchain": "floor",
+      "verdict": "pass"
+    },
+    {
+      "chain": "extended",
+      "compiler_hits": 0,
+      "executed": 7,
+      "platform": "macos-aarch64",
+      "position": 3,
+      "revisit": false,
+      "toolchain": "below-floor-1.85.1",
+      "verdict": "pass"
+    },
+    {
+      "chain": "extended",
+      "compiler_hits": 0,
+      "executed": 7,
+      "platform": "macos-aarch64",
+      "position": 4,
+      "revisit": false,
+      "toolchain": "old-nightly",
+      "verdict": "pass"
+    },
+    {
+      "chain": "extended",
+      "compiler_hits": 0,
+      "executed": 7,
+      "platform": "macos-aarch64",
+      "position": 5,
+      "revisit": false,
+      "toolchain": "host-1.99.1",
+      "verdict": "pass"
+    },
+    {
+      "chain": "extended",
+      "compiler_hits": 0,
+      "executed": 0,
+      "platform": "macos-aarch64",
+      "position": 6,
+      "revisit": true,
+      "toolchain": "usual",
+      "verdict": "pass"
+    },
+    {
+      "chain": "qualified",
+      "compiler_hits": 2,
+      "executed": 7,
+      "platform": "linux-aarch64",
+      "position": 0,
+      "revisit": false,
+      "toolchain": "usual",
+      "verdict": "pass"
+    },
+    {
+      "chain": "qualified",
+      "compiler_hits": 2,
+      "executed": 7,
+      "platform": "linux-aarch64",
+      "position": 1,
+      "revisit": false,
+      "toolchain": "stable",
+      "verdict": "pass"
+    },
+    {
+      "chain": "qualified",
+      "compiler_hits": 2,
+      "executed": 7,
+      "platform": "linux-aarch64",
+      "position": 2,
+      "revisit": false,
+      "toolchain": "recent",
+      "verdict": "pass"
+    },
+    {
+      "chain": "qualified",
+      "compiler_hits": 2,
+      "executed": 7,
+      "platform": "linux-aarch64",
+      "position": 3,
+      "revisit": false,
+      "toolchain": "floor",
+      "verdict": "pass"
+    },
+    {
+      "chain": "qualified",
+      "compiler_hits": 0,
+      "executed": 0,
+      "platform": "linux-aarch64",
+      "position": 4,
+      "revisit": true,
+      "toolchain": "usual",
+      "verdict": "pass"
+    }
+  ],
+  "findings": [
+    {
+      "check": "incremental-then-hermetic-same-store",
+      "hermetic_ok": false,
+      "incremental_rerun_executed": 5,
+      "kind": "finding",
+      "ok": false,
+      "platform": "macos-aarch64",
+      "toolchain": "usual"
+    },
+    {
+      "check": "sibling-wrapper",
+      "kind": "preflight",
+      "ok": false,
+      "platform": "macos-aarch64",
+      "setup_failure": "wrapper-closure-outside-sandbox",
+      "toolchain": "stable"
+    },
+    {
+      "check": "generated-config",
+      "kind": "preflight",
+      "ok": false,
+      "platform": "macos-aarch64",
+      "setup_failure": "pinned-config-missing-xcrun",
+      "toolchain": "stable"
+    },
+    {
+      "check": "sibling-wrapper",
+      "kind": "preflight",
+      "ok": false,
+      "platform": "macos-aarch64",
+      "setup_failure": "wrapper-closure-outside-sandbox",
+      "toolchain": "recent"
+    },
+    {
+      "check": "sibling-wrapper",
+      "kind": "preflight",
+      "ok": false,
+      "platform": "macos-aarch64",
+      "setup_failure": "wrapper-closure-outside-sandbox",
+      "toolchain": "floor"
+    },
+    {
+      "check": "sibling-wrapper",
+      "kind": "preflight",
+      "ok": false,
+      "platform": "macos-aarch64",
+      "setup_failure": "wrapper-closure-outside-sandbox",
+      "toolchain": "beta"
+    },
+    {
+      "check": "generated-config",
+      "kind": "preflight",
+      "ok": false,
+      "platform": "macos-aarch64",
+      "setup_failure": "pinned-config-missing-xcrun",
+      "toolchain": "beta"
+    },
+    {
+      "check": "sibling-wrapper",
+      "kind": "preflight",
+      "ok": false,
+      "platform": "macos-aarch64",
+      "setup_failure": "wrapper-closure-outside-sandbox",
+      "toolchain": "nightly"
+    },
+    {
+      "check": "generated-config",
+      "kind": "preflight",
+      "ok": false,
+      "platform": "macos-aarch64",
+      "setup_failure": "pinned-config-missing-xcrun",
+      "toolchain": "nightly"
+    },
+    {
+      "check": "local-root-replaced-in-place",
+      "executed_after": 0,
+      "first_release": "1.88.0",
+      "kind": "finding",
+      "ok": false,
+      "platform": "macos-aarch64",
+      "probe_after": "1.88.0",
+      "replaced_with": "1.99.1",
+      "toolchain": "mutable-root"
+    },
+    {
+      "check": "sibling-wrapper",
+      "kind": "preflight",
+      "ok": false,
+      "platform": "macos-aarch64",
+      "setup_failure": "wrapper-closure-outside-sandbox",
+      "toolchain": "below-floor-1.85.1"
+    },
+    {
+      "check": "sibling-wrapper",
+      "kind": "preflight",
+      "ok": false,
+      "platform": "macos-aarch64",
+      "setup_failure": "wrapper-closure-outside-sandbox",
+      "toolchain": "below-floor-1.74.0"
+    },
+    {
+      "check": "sibling-wrapper",
+      "kind": "preflight",
+      "ok": false,
+      "platform": "macos-aarch64",
+      "setup_failure": "wrapper-closure-outside-sandbox",
+      "toolchain": "old-nightly"
+    },
+    {
+      "check": "sibling-wrapper",
+      "kind": "preflight",
+      "ok": false,
+      "platform": "macos-aarch64",
+      "setup_failure": "wrapper-closure-outside-sandbox",
+      "toolchain": "host-1.99.1"
+    },
+    {
+      "check": "incremental-then-hermetic-same-store",
+      "hermetic_ok": true,
+      "incremental_rerun_executed": 0,
+      "kind": "finding",
+      "ok": true,
+      "platform": "linux-aarch64",
+      "toolchain": "usual"
+    },
+    {
+      "check": "sibling-wrapper",
+      "kind": "preflight",
+      "ok": false,
+      "platform": "linux-aarch64",
+      "setup_failure": "wrapper-closure-outside-sandbox",
+      "toolchain": "stable"
+    },
+    {
+      "check": "sibling-wrapper",
+      "kind": "preflight",
+      "ok": false,
+      "platform": "linux-aarch64",
+      "setup_failure": "wrapper-closure-outside-sandbox",
+      "toolchain": "recent"
+    },
+    {
+      "check": "sibling-wrapper",
+      "kind": "preflight",
+      "ok": false,
+      "platform": "linux-aarch64",
+      "setup_failure": "wrapper-closure-outside-sandbox",
+      "toolchain": "floor"
+    },
+    {
+      "check": "sibling-wrapper",
+      "kind": "preflight",
+      "ok": false,
+      "platform": "linux-aarch64",
+      "setup_failure": "wrapper-closure-outside-sandbox",
+      "toolchain": "beta"
+    },
+    {
+      "check": "sibling-wrapper",
+      "kind": "preflight",
+      "ok": false,
+      "platform": "linux-aarch64",
+      "setup_failure": "wrapper-closure-outside-sandbox",
+      "toolchain": "nightly"
+    }
+  ],
+  "identities": {
+    "beta": {
+      "date": "2026-12-13",
+      "manifest_sha256": "1e904ec81a49e5d0f544c0d852d8b3c69281ae57f000171236183f637b2308e7",
+      "platforms": {
+        "linux-x86_64": {
+          "cargo": {
+            "sha256": "1250df0c159ce2838ec90dcd1b10b0a5b66e83be0fe4f8aaaadc2cabb03135fe",
+            "url": "https://static.rust-lang.org/dist/2026-12-13/cargo-beta-x86_64-unknown-linux-gnu.tar.xz"
+          },
+          "rust-std": {
+            "sha256": "7fd5d0279be20c206516840170c13cdb978b6205b131f30683d7816a6b8d7b81",
+            "url": "https://static.rust-lang.org/dist/2026-12-13/rust-std-beta-x86_64-unknown-linux-gnu.tar.xz"
+          },
+          "rustc": {
+            "sha256": "e284304b66073963d3f6a0fff10d00e5052728f8b6c05149c92cc0ce7a417f2e",
+            "url": "https://static.rust-lang.org/dist/2026-12-13/rustc-beta-x86_64-unknown-linux-gnu.tar.xz"
+          }
+        },
+        "macos-aarch64": {
+          "cargo": {
+            "sha256": "26195a8f0ef159318a2672569bc3d701aa298c2696a19f2745022be03bcda011",
+            "url": "https://static.rust-lang.org/dist/2026-12-13/cargo-beta-aarch64-apple-darwin.tar.xz"
+          },
+          "rust-std": {
+            "sha256": "476a9f5233e4d468900fe2b76d34be43cabf1f61bcf3587729978b12606ac01c",
+            "url": "https://static.rust-lang.org/dist/2026-12-13/rust-std-beta-aarch64-apple-darwin.tar.xz"
+          },
+          "rustc": {
+            "sha256": "cec12fa48e855d06a0794702836b6fb3a7f31b0e7888d58434323bbc6c61cf5e",
+            "url": "https://static.rust-lang.org/dist/2026-12-13/rustc-beta-aarch64-apple-darwin.tar.xz"
+          }
+        }
+      },
+      "release": "1.101.0-beta.6",
+      "rustc": "1.101.0-beta.6 (6e31388c6 2026-12-12)",
+      "spec": "pinned:beta@2026-12-13"
+    },
+    "nightly": {
+      "date": "2026-12-17",
+      "manifest_sha256": "898ab7c94500d4a2e185abf522213e931c5bba6f1ab23810371867eadcd2ee7f",
+      "platforms": {
+        "linux-x86_64": {
+          "cargo": {
+            "sha256": "8dd8c3be8a7bcc236a72bc97107e060060784011f2b300f15179dad742b27c68",
+            "url": "https://static.rust-lang.org/dist/2026-12-17/cargo-nightly-x86_64-unknown-linux-gnu.tar.xz"
+          },
+          "rust-std": {
+            "sha256": "ff44d6cbd66e9586dc3730f222e80a77064f8434ee539dcf81f70ff5c88159f0",
+            "url": "https://static.rust-lang.org/dist/2026-12-17/rust-std-nightly-x86_64-unknown-linux-gnu.tar.xz"
+          },
+          "rustc": {
+            "sha256": "a8c4e73e1f33d8b1c0f41ebc8b2c7eac6469cf6aa91b6e4f6074183ddcb7d418",
+            "url": "https://static.rust-lang.org/dist/2026-12-17/rustc-nightly-x86_64-unknown-linux-gnu.tar.xz"
+          }
+        },
+        "macos-aarch64": {
+          "cargo": {
+            "sha256": "a6deb86bea0f5a6a23baa9afda1befbbbc02ee3b2480735cd7e507fcb88f99b6",
+            "url": "https://static.rust-lang.org/dist/2026-12-17/cargo-nightly-aarch64-apple-darwin.tar.xz"
+          },
+          "rust-std": {
+            "sha256": "13bd9673c3d6ad2b115d4127b894f72fb0acb0ef3ca1bab83fac628cfadc10e8",
+            "url": "https://static.rust-lang.org/dist/2026-12-17/rust-std-nightly-aarch64-apple-darwin.tar.xz"
+          },
+          "rustc": {
+            "sha256": "54f7303eedaa67263d059ab91396c81c53785b6a4c96b0c288490d423b6fba2c",
+            "url": "https://static.rust-lang.org/dist/2026-12-17/rustc-nightly-aarch64-apple-darwin.tar.xz"
+          }
+        }
+      },
+      "release": "1.102.0-nightly",
+      "rustc": "1.102.0-nightly (09a4ad6b6 2026-12-16)",
+      "spec": "pinned:nightly@2026-12-17"
+    },
+    "stable": {
+      "date": "2026-11-27",
+      "manifest_sha256": "5b7037aed7436905b9c8ebc5af92554df9e045408a294a8f08f216ff7687d273",
+      "platforms": {
+        "linux-x86_64": {
+          "cargo": {
+            "sha256": "f0a81f7ea2e3238e85fadb3b9f5bc03111ed368697a04dd350567f6ed836d638",
+            "url": "https://static.rust-lang.org/dist/2026-11-27/cargo-1.100.1-x86_64-unknown-linux-gnu.tar.xz"
+          },
+          "rust-std": {
+            "sha256": "27c6ff8ce7d6a968dc98c74e0c214a92a1e7b61d7c2b027189040bc649a4bdc1",
+            "url": "https://static.rust-lang.org/dist/2026-11-27/rust-std-1.100.1-x86_64-unknown-linux-gnu.tar.xz"
+          },
+          "rustc": {
+            "sha256": "e8e8f0a79da23a7526aea34f2da59e96ea8f51e4ef5e5a3831f71f41e63a495e",
+            "url": "https://static.rust-lang.org/dist/2026-11-27/rustc-1.100.1-x86_64-unknown-linux-gnu.tar.xz"
+          }
+        },
+        "macos-aarch64": {
+          "cargo": {
+            "sha256": "cac3f5071773bce283547d7077c6503762d416f30eaf6cfdb0fca7664bd1887f",
+            "url": "https://static.rust-lang.org/dist/2026-11-27/cargo-1.100.1-aarch64-apple-darwin.tar.xz"
+          },
+          "rust-std": {
+            "sha256": "8095a1b29a4ea8cc9233515a47aacc7708c2ff79a5b9b914242ce4dff1627b84",
+            "url": "https://static.rust-lang.org/dist/2026-11-27/rust-std-1.100.1-aarch64-apple-darwin.tar.xz"
+          },
+          "rustc": {
+            "sha256": "48a4996564c1abca4cc127fb6c4a074fa3f30a5a4e28541352410507dd994201",
+            "url": "https://static.rust-lang.org/dist/2026-11-27/rustc-1.100.1-aarch64-apple-darwin.tar.xz"
+          }
+        }
+      },
+      "release": "1.100.1",
+      "rustc": "1.100.1 (20ddd0171 2026-11-25)",
+      "spec": "pinned:1.100.1"
+    }
+  },
+  "results": {
+    "linux-aarch64/beta": {
+      "anneal_sha256": "58dc8d9faa0f1ba184530a098016a89c60dc7e774b21e7e8578218eccf925edf",
+      "problems": [],
+      "provider": "pinned",
+      "rustc_commit": "6e31388c6c7cbb58ebaff166c1f1b45d3fce77e4",
+      "rustc_release": "1.101.0-beta.6",
+      "spec": "pinned:beta@2026-12-13",
+      "steps": 22,
+      "steps_passed": 22,
+      "tier": "advisory",
+      "verdict": "advisory-pass-with-workarounds",
+      "workarounds": [
+        "portable-rustc-wrapper"
+      ],
+      "wrapper": "explicit"
+    },
+    "linux-aarch64/floor": {
+      "anneal_sha256": "58dc8d9faa0f1ba184530a098016a89c60dc7e774b21e7e8578218eccf925edf",
+      "problems": [],
+      "provider": "pinned",
+      "rustc_commit": "6b00bc3880198600130e1cf62b8f8a93494488cc",
+      "rustc_release": "1.88.0",
+      "spec": "pinned:1.88.0",
+      "steps": 22,
+      "steps_passed": 22,
+      "tier": "qualified",
+      "verdict": "qualified-with-workarounds",
+      "workarounds": [
+        "portable-rustc-wrapper"
+      ],
+      "wrapper": "explicit"
+    },
+    "linux-aarch64/nightly": {
+      "anneal_sha256": "58dc8d9faa0f1ba184530a098016a89c60dc7e774b21e7e8578218eccf925edf",
+      "problems": [
+        "anneal-setup:declared-output-missing"
+      ],
+      "provider": "pinned",
+      "rustc_commit": "09a4ad6b65feb4e363c5625faf96a1e53db026b5",
+      "rustc_release": "1.102.0-nightly",
+      "spec": "pinned:nightly@2026-12-17",
+      "steps": 1,
+      "steps_passed": 0,
+      "tier": "advisory",
+      "verdict": "advisory-fail",
+      "workarounds": [
+        "portable-rustc-wrapper"
+      ],
+      "wrapper": "explicit"
+    },
+    "linux-aarch64/recent": {
+      "anneal_sha256": "58dc8d9faa0f1ba184530a098016a89c60dc7e774b21e7e8578218eccf925edf",
+      "problems": [],
+      "provider": "pinned",
+      "rustc_commit": "58cf8f9c35b355199727627d07ae34a4e2846d67",
+      "rustc_release": "1.99.1",
+      "spec": "pinned:1.99.1",
+      "steps": 22,
+      "steps_passed": 22,
+      "tier": "qualified",
+      "verdict": "qualified-with-workarounds",
+      "workarounds": [
+        "portable-rustc-wrapper"
+      ],
+      "wrapper": "explicit"
+    },
+    "linux-aarch64/stable": {
+      "anneal_sha256": "58dc8d9faa0f1ba184530a098016a89c60dc7e774b21e7e8578218eccf925edf",
+      "problems": [],
+      "provider": "local",
+      "rustc_commit": "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf",
+      "rustc_release": "1.100.1",
+      "spec": "local:/usr/local/rustup/toolchains/1.100.1-aarch64-unknown-linux-gnu",
+      "steps": 22,
+      "steps_passed": 22,
+      "tier": "qualified",
+      "verdict": "qualified-with-workarounds",
+      "workarounds": [
+        "portable-rustc-wrapper"
+      ],
+      "wrapper": "explicit"
+    },
+    "linux-aarch64/usual": {
+      "anneal_sha256": "58dc8d9faa0f1ba184530a098016a89c60dc7e774b21e7e8578218eccf925edf",
+      "problems": [],
+      "provider": "nix",
+      "rustc_commit": "59807616e1fa2540724bfbac14d7976d7e4a3860",
+      "rustc_release": "1.95.0",
+      "spec": "nix",
+      "steps": 22,
+      "steps_passed": 22,
+      "tier": "qualified",
+      "verdict": "qualified",
+      "workarounds": [],
+      "wrapper": "explicit"
+    },
+    "macos-aarch64/below-floor-1.74.0": {
+      "anneal_sha256": "af6268fdb78af53f7b71e0549ebf2d5393bbc9c736b4fd40cd469c2edfb61a64",
+      "problems": [
+        "divergence:ok anneal=False native=True",
+        "divergence:skipped anneal=0 native=1",
+        "divergence:total anneal=3 native=5",
+        "divergence:total anneal=4 native=6",
+        "divergence:total anneal=5 native=7",
+        "reuse:expected all hits, executed=1"
+      ],
+      "provider": "local",
+      "rustc_commit": "79e9716c980570bfd1f666e3b16ac583f0168962",
+      "rustc_release": "1.74.0",
+      "spec": "local:~/.rustup/toolchains/1.74.0-aarch64-apple-darwin",
+      "steps": 22,
+      "steps_passed": 3,
+      "tier": "advisory",
+      "verdict": "advisory-fail",
+      "workarounds": [],
+      "wrapper": "explicit"
+    },
+    "macos-aarch64/below-floor-1.85.1": {
+      "anneal_sha256": "af6268fdb78af53f7b71e0549ebf2d5393bbc9c736b4fd40cd469c2edfb61a64",
+      "problems": [],
+      "provider": "local",
+      "rustc_commit": "4eb161250e340c8f48f66e2b929ef4a5bed7c181",
+      "rustc_release": "1.85.1",
+      "spec": "local:~/.rustup/toolchains/1.85.1-aarch64-apple-darwin",
+      "steps": 22,
+      "steps_passed": 22,
+      "tier": "advisory",
+      "verdict": "advisory-pass",
+      "workarounds": [],
+      "wrapper": "explicit"
+    },
+    "macos-aarch64/beta": {
+      "anneal_sha256": "af6268fdb78af53f7b71e0549ebf2d5393bbc9c736b4fd40cd469c2edfb61a64",
+      "problems": [],
+      "provider": "pinned",
+      "rustc_commit": "6e31388c6c7cbb58ebaff166c1f1b45d3fce77e4",
+      "rustc_release": "1.101.0-beta.6",
+      "spec": "pinned:beta@2026-12-13",
+      "steps": 22,
+      "steps_passed": 22,
+      "tier": "advisory",
+      "verdict": "advisory-pass-with-workarounds",
+      "workarounds": [
+        "macos-xcrun-tool-entry",
+        "portable-rustc-wrapper"
+      ],
+      "wrapper": "explicit"
+    },
+    "macos-aarch64/floor": {
+      "anneal_sha256": "af6268fdb78af53f7b71e0549ebf2d5393bbc9c736b4fd40cd469c2edfb61a64",
+      "problems": [],
+      "provider": "local",
+      "rustc_commit": "6b00bc3880198600130e1cf62b8f8a93494488cc",
+      "rustc_release": "1.88.0",
+      "spec": "local:~/.rustup/toolchains/1.88.0-aarch64-apple-darwin",
+      "steps": 22,
+      "steps_passed": 22,
+      "tier": "qualified",
+      "verdict": "qualified-with-workarounds",
+      "workarounds": [
+        "portable-rustc-wrapper"
+      ],
+      "wrapper": "explicit"
+    },
+    "macos-aarch64/host-1.99.1": {
+      "anneal_sha256": "af6268fdb78af53f7b71e0549ebf2d5393bbc9c736b4fd40cd469c2edfb61a64",
+      "problems": [],
+      "provider": "host",
+      "rustc_commit": "58cf8f9c35b355199727627d07ae34a4e2846d67",
+      "rustc_release": "1.99.1",
+      "spec": "host:~/.rustup/toolchains/1.99.1-aarch64-apple-darwin/bin",
+      "steps": 22,
+      "steps_passed": 22,
+      "tier": "advisory",
+      "verdict": "advisory-pass",
+      "workarounds": [],
+      "wrapper": "explicit"
+    },
+    "macos-aarch64/nightly": {
+      "anneal_sha256": "af6268fdb78af53f7b71e0549ebf2d5393bbc9c736b4fd40cd469c2edfb61a64",
+      "problems": [
+        "anneal-setup:declared-output-missing"
+      ],
+      "provider": "pinned",
+      "rustc_commit": "09a4ad6b65feb4e363c5625faf96a1e53db026b5",
+      "rustc_release": "1.102.0-nightly",
+      "spec": "pinned:nightly@2026-12-17",
+      "steps": 1,
+      "steps_passed": 0,
+      "tier": "advisory",
+      "verdict": "advisory-fail",
+      "workarounds": [
+        "macos-xcrun-tool-entry",
+        "portable-rustc-wrapper"
+      ],
+      "wrapper": "explicit"
+    },
+    "macos-aarch64/old-nightly": {
+      "anneal_sha256": "af6268fdb78af53f7b71e0549ebf2d5393bbc9c736b4fd40cd469c2edfb61a64",
+      "problems": [],
+      "provider": "local",
+      "rustc_commit": "18d13b5332916ffca8eadb9106d54b5b434e9978",
+      "rustc_release": "1.95.0-nightly",
+      "spec": "local:~/.rustup/toolchains/nightly-2026-02-10-aarch64-apple-darwin",
+      "steps": 22,
+      "steps_passed": 22,
+      "tier": "advisory",
+      "verdict": "advisory-pass",
+      "workarounds": [],
+      "wrapper": "explicit"
+    },
+    "macos-aarch64/recent": {
+      "anneal_sha256": "af6268fdb78af53f7b71e0549ebf2d5393bbc9c736b4fd40cd469c2edfb61a64",
+      "problems": [],
+      "provider": "local",
+      "rustc_commit": "58cf8f9c35b355199727627d07ae34a4e2846d67",
+      "rustc_release": "1.99.1",
+      "spec": "local:~/.rustup/toolchains/1.99.1-aarch64-apple-darwin",
+      "steps": 22,
+      "steps_passed": 22,
+      "tier": "qualified",
+      "verdict": "qualified-with-workarounds",
+      "workarounds": [
+        "portable-rustc-wrapper"
+      ],
+      "wrapper": "explicit"
+    },
+    "macos-aarch64/stable": {
+      "anneal_sha256": "af6268fdb78af53f7b71e0549ebf2d5393bbc9c736b4fd40cd469c2edfb61a64",
+      "problems": [],
+      "provider": "pinned",
+      "rustc_commit": "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf",
+      "rustc_release": "1.100.1",
+      "spec": "pinned:1.100.1",
+      "steps": 22,
+      "steps_passed": 22,
+      "tier": "qualified",
+      "verdict": "qualified-with-workarounds",
+      "workarounds": [
+        "macos-xcrun-tool-entry",
+        "portable-rustc-wrapper"
+      ],
+      "wrapper": "explicit"
+    },
+    "macos-aarch64/usual": {
+      "anneal_sha256": "af6268fdb78af53f7b71e0549ebf2d5393bbc9c736b4fd40cd469c2edfb61a64",
+      "problems": [],
+      "provider": "nix",
+      "rustc_commit": "59807616e1fa2540724bfbac14d7976d7e4a3860",
+      "rustc_release": "1.95.0",
+      "spec": "nix",
+      "steps": 22,
+      "steps_passed": 22,
+      "tier": "qualified",
+      "verdict": "qualified",
+      "workarounds": [],
+      "wrapper": "explicit"
+    }
+  },
+  "schema": "architecture-compat/v1"
+}

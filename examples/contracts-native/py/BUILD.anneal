@@ -1,0 +1,6 @@
+python_workspace(
+    name = "contract_test",
+    srcs = ["test_contract.py"],
+    deps = ["//:pyo3_mixed_package"],
+    test = ["-m", "unittest", "-v", "test_contract.py"],
+)

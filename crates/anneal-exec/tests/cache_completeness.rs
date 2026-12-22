@@ -23,6 +23,9 @@ fn a_cached_check_needs_its_stamp_and_a_test_needs_its_verdict_and_log() {
         let mut entry = cache.lookup(&key).unwrap().unwrap();
         if action.is_test() {
             assert!(entry.outputs.contains_key(TEST_RESULT_OUTPUT));
+            // Simulate a legacy entry on disk. Publishing over the correct
+            // result via insert would now be a conflicting write.
+            assert!(cache.remove_entry(&key).unwrap());
             entry.test_exit_code = None;
             cache.insert(&key, &entry).unwrap();
             let rerun = exec.execute(&action).unwrap();
@@ -30,11 +33,14 @@ fn a_cached_check_needs_its_stamp_and_a_test_needs_its_verdict_and_log() {
             assert_eq!(rerun.test_exit_code, Some(5));
             entry.test_exit_code = Some(5);
         }
+        assert!(cache.remove_entry(&key).unwrap());
         entry.outputs.clear();
         cache.insert(&key, &entry).unwrap();
         let rerun = exec.execute(&action).unwrap();
         assert!(!rerun.cache_hit);
         assert_eq!(rerun.outputs, first.outputs);
+        assert!(exec.execute(&action).unwrap().cache_hit);
+        assert!(!cache.is_quarantined(&key).unwrap());
     }
 }
 

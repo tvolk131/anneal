@@ -1,0 +1,90 @@
+# Graduate #2: dtolnay/anyhow (Rust cargo_workspace + reviewed Cargo.lock patch).
+# Reuses pinned survey target //:survey_anyhow without duplicating pins.
+
+version = 1
+name = "graduate-anyhow"
+description = "dtolnay/anyhow Rust error-handling crate with unit+integration+doc suite, Error::is inversion fault, recovery, and clean-vs-warm parity."
+initial_source = "pinned"
+
+[sources.pinned]
+workspace = "scripts/fixtures/corpus/survey/sources"
+target = "//:survey_anyhow"
+
+[setup]
+patches = ["scripts/fixtures/corpus/graduates/patches/anyhow-lock.patch"]
+
+[[setup.edits]]
+path = "anneal.toml"
+content = "# Anneal workspace configuration for dtolnay/anyhow (graduated from survey).\n"
+
+[[setup.edits]]
+path = "BUILD.anneal"
+content = '''
+cargo_workspace(
+    name = "anyhow",
+    exclude_integration_tests = ["anyhow:compiletest"],
+    env = {
+        "CARGO_BUILD_JOBS": "2",
+        "CARGO_PROFILE_DEV_CODEGEN_UNITS": "1",
+        "CARGO_PROFILE_DEV_DEBUG": "0",
+        "CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG": "0",
+        "CARGO_PROFILE_DEV_STRIP": "symbols",
+        "CARGO_PROFILE_TEST_CODEGEN_UNITS": "1",
+        "CARGO_PROFILE_TEST_DEBUG": "0",
+        "CARGO_PROFILE_TEST_BUILD_OVERRIDE_DEBUG": "0",
+        "CARGO_PROFILE_TEST_STRIP": "symbols",
+    },
+)
+'''
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:anyhow"]
+min_total_cases = 100
+failed_cases_count = 0
+allow_zero_case_actions = true
+
+[[steps]]
+name = "inject-error-is-inversion-fault"
+kind = "edit"
+path = "src/error.rs"
+replace = "        self.downcast_ref::<E>().is_some()"
+with = "        self.downcast_ref::<E>().is_none()"
+expected_matches = 1
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+targets_contain = ["//:anyhow"]
+min_failed_cases = 1
+allow_zero_case_actions = true
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:anyhow"]
+min_total_cases = 100
+failed_cases_count = 0
+allow_zero_case_actions = true

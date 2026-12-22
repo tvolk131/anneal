@@ -1,0 +1,17 @@
+{"probes": [
+  {"name": "pageviews by website",
+   "sql": "SELECT count(*) AS pageviews, count(DISTINCT visit_id) AS visits FROM website_event WHERE website_id = $1 AND event_type = 1",
+   "params": ["b0000000-0000-4000-8000-000000000001"]},
+  {"name": "team websites",
+   "sql": "SELECT name, created_by FROM website WHERE team_id = $1 AND deleted_at IS NULL ORDER BY name",
+   "params": ["90000000-0000-4000-8000-000000000001"]},
+  {"name": "event data keys",
+   "sql": "SELECT data_key, string_value, number_value FROM event_data WHERE website_id = $1 ORDER BY data_key",
+   "params": ["b0000000-0000-4000-8000-000000000002"]},
+  {"name": "session data",
+   "sql": "SELECT data_key, string_value FROM session_data WHERE session_id = $1 ORDER BY data_key",
+   "params": ["c0000000-0000-4000-8000-000000000003"]},
+  {"name": "record pageview",
+   "sql": "INSERT INTO website_event (event_id, website_id, session_id, visit_id, url_path, page_title, event_type) VALUES ($1, $2, $3, $4, '/pricing', 'Pricing', 1) RETURNING url_path, event_type",
+   "params": ["d0000000-0000-4000-8000-0000000000ff", "b0000000-0000-4000-8000-000000000002", "c0000000-0000-4000-8000-000000000003", "70000000-0000-4000-8000-0000000000ff"]}
+]}

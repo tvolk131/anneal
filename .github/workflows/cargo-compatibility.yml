@@ -1,0 +1,223 @@
+name: Cargo compatibility
+
+# Qualifies Anneal-managed Cargo workspaces across rustc/Cargo versions.
+# Anneal is built once with our usual (Nix) toolchain and then drives other
+# project toolchains, comparing every step with a clean native Cargo run.
+# See docs/cargo-compatibility.md for tiers, specs and how to read results.
+#
+# - pull_request (harness changes only): offline tests and plan validation.
+# - daily: resolve official channel identities; Linux early warning on the
+#   pinned beta and nightly; escalates to the weekly set on a new stable.
+# - weekly and manual: the qualification set on Linux and macOS.
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/cargo-compatibility.yml
+      - scripts/architecture-compat/**
+      - docs/benchmarks/architecture-compat.json
+  schedule:
+    - cron: '23 5 * * *'
+    - cron: '41 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      set:
+        description: Toolchain set from scripts/architecture-compat/matrix.json
+        type: choice
+        options: [weekly, release, daily, pr]
+        default: weekly
+      platforms:
+        description: Runners to qualify on
+        type: choice
+        options: [both, linux, macos]
+        default: both
+      quick:
+        description: Run the quick step subset
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  offline:
+    name: offline harness checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Unit tests and plan validation (no network, no Cargo)
+        run: |
+          python3 -B -m unittest discover -s scripts/architecture-compat -p "test_*.py"
+          python3 -B scripts/architecture-compat/compat.py validate
+
+  plan:
+    name: resolve identities and choose a set
+    if: github.event_name != 'pull_request'
+    needs: offline
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      set: ${{ steps.choose.outputs.set }}
+      runners: ${{ steps.choose.outputs.runners }}
+      new_stable: ${{ steps.detect.outputs.new_stable }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Resolve official channel manifests into pinned identities
+        run: |
+          mkdir -p "$RUNNER_TEMP/plan"
+          python3 -B scripts/architecture-compat/compat.py identities --out "$RUNNER_TEMP/plan/identities.json"
+      - name: Compare with the recorded identities
+        id: detect
+        run: |
+          python3 -B scripts/architecture-compat/compat.py detect \
+            --current "$RUNNER_TEMP/plan/identities.json" --github-output "$GITHUB_OUTPUT"
+      - name: Choose the toolchain set and runners
+        id: choose
+        env:
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          INPUT_SET: ${{ inputs.set }}
+          INPUT_PLATFORMS: ${{ inputs.platforms }}
+          NEW_STABLE: ${{ steps.detect.outputs.new_stable }}
+          STABLE_SPEC: ${{ steps.detect.outputs.stable_spec }}
+        run: |
+          set -eu
+          set_name=daily
+          platforms=linux
+          if [ "$EVENT" = workflow_dispatch ]; then
+            set_name="$INPUT_SET"
+            platforms="$INPUT_PLATFORMS"
+          elif [ "$SCHEDULE" = '41 6 * * 1' ] || [ "$NEW_STABLE" = true ]; then
+            set_name=weekly
+            platforms=both
+          fi
+          if [ "$NEW_STABLE" = true ]; then
+            echo "::notice::New stable Rust ($STABLE_SPEC) is not in docs/benchmarks/architecture-compat.json; qualifying it now."
+          fi
+          case "$platforms" in
+            both) runners='["ubuntu-24.04","macos-15"]' ;;
+            linux) runners='["ubuntu-24.04"]' ;;
+            macos) runners='["macos-15"]' ;;
+          esac
+          echo "set=$set_name" >> "$GITHUB_OUTPUT"
+          echo "runners=$runners" >> "$GITHUB_OUTPUT"
+          python3 -B scripts/architecture-compat/compat.py matrix --set "$set_name" \
+            --identities "$RUNNER_TEMP/plan/identities.json" > "$RUNNER_TEMP/plan/matrix-args.txt"
+          cat "$RUNNER_TEMP/plan/matrix-args.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cargo-compat-plan
+          path: ${{ runner.temp }}/plan/
+
+  qualify:
+    name: qualify (${{ matrix.os }}, ${{ needs.plan.outputs.set }})
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.plan.outputs.runners) }}
+    env:
+      QUICK: ${{ inputs.quick && '--quick' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: cargo-compat-plan
+          path: ${{ runner.temp }}/plan
+
+      - uses: DeterminateSystems/determinate-nix-action@v3
+
+      - uses: actions/cache@v4
+        if: runner.os == 'macOS'
+        with:
+          path: ~/.cargo/registry
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-${{ runner.os }}-
+
+      # Exercise the same sibling wrapper that users get from the Nix build,
+      # including when the project uses an independently pinned toolchain.
+      - name: Qualify Cargo and the sibling wrapper (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          nix develop --command bash -ec '
+            cargo build --locked -p anneal-cli -p anneal-rustc-wrapper
+            mkdir -p "$RUNNER_TEMP/results"
+            mapfile -t args < "$RUNNER_TEMP/plan/matrix-args.txt"
+            python3 -B scripts/architecture-compat/compat.py run \
+              --anneal target/debug/anneal \
+              --preflight --cross $QUICK "${args[@]}" \
+              --scratch "$RUNNER_TEMP/compat" --out "$RUNNER_TEMP/results/macos.jsonl"
+          '
+
+      - name: Resolve Linux Nix toolchains
+        if: runner.os == 'Linux'
+        id: tools
+        run: |
+          nix develop --command sh -ec '
+            echo "manifest=$ANNEAL_TOOLCHAIN_MANIFEST" >> "$GITHUB_OUTPUT"
+            echo "path=$PATH" >> "$GITHUB_OUTPUT"
+          '
+
+      # Hosted Ubuntu can fail the sealed network-namespace probe, so qualify
+      # in the same privileged container ci.yml uses.
+      - name: Qualify inside the Linux sandbox container
+        if: runner.os == 'Linux'
+        env:
+          ANNEAL_TOOLCHAIN_MANIFEST: ${{ steps.tools.outputs.manifest }}
+          ANNEAL_LINUX_TEST_PATH: ${{ steps.tools.outputs.path }}
+          ANNEAL_LINUX_RESULTS_DIR: ${{ runner.temp }}/results
+          ANNEAL_LINUX_SANDBOX_COMMAND: |
+            set -euo pipefail
+            cargo build --locked -p anneal-cli -p anneal-rustc-wrapper
+            mapfile -t args < /results/matrix-args.txt
+            python3 -B scripts/architecture-compat/compat.py run \
+              --anneal /target/debug/anneal \
+              --preflight --cross ${{ inputs.quick && '--quick' || '' }} "${args[@]}" \
+              --scratch /tmp/compat --out /results/linux.jsonl
+        run: |
+          mkdir -p "$ANNEAL_LINUX_RESULTS_DIR"
+          cp "$RUNNER_TEMP/plan/matrix-args.txt" "$ANNEAL_LINUX_RESULTS_DIR/"
+          ./scripts/test-linux-sandbox-docker.sh
+
+      - name: Summarize and propose an updated record
+        if: always()
+        run: |
+          shopt -s nullglob
+          files=("$RUNNER_TEMP"/results/*.jsonl)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No compatibility evidence was produced." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          nix develop --command bash -ec '
+            python3 -B scripts/architecture-compat/compat.py report --annotate \
+              "$RUNNER_TEMP"/results/*.jsonl --out "$RUNNER_TEMP/results/summary.md"
+            python3 -B scripts/architecture-compat/compat.py record "$RUNNER_TEMP"/results/*.jsonl \
+              --identities "$RUNNER_TEMP/plan/identities.json" \
+              --previous docs/benchmarks/architecture-compat.json \
+              --out "$RUNNER_TEMP/results/architecture-compat.json"
+          '
+          cat "$RUNNER_TEMP/results/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cargo-compat-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/results/*.jsonl
+            ${{ runner.temp }}/results/summary.md
+            ${{ runner.temp }}/results/architecture-compat.json
+          if-no-files-found: ignore

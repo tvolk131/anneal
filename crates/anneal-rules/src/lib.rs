@@ -29,14 +29,18 @@ mod context;
 mod diagnostics;
 mod http;
 mod nickel_eval;
+mod npm_workspace;
 mod oci;
 mod pkg;
 mod pnpm_workspace;
 mod providers;
 mod python_workspace;
+mod repository;
 mod rule;
 mod rules;
 mod schema;
+mod service;
+mod source_tree;
 /// Typed persistent state (DESIGN.md §2.1/§2.5/§2.6, Appendix A ruling 4): the
 /// state taxonomy grown in place out of the snapshot mechanics.
 mod state;
@@ -51,14 +55,22 @@ pub use context::{
 pub use diagnostics::{start_rule_timings, take_rule_timings, RuleTiming};
 pub use http::{HttpArchive, HttpFile};
 pub use nickel_eval::NickelEval;
+pub use npm_workspace::NpmWorkspace;
 pub use oci::OciImage;
 pub use pkg::TarPkg;
 pub use pnpm_workspace::PnpmWorkspace;
 pub use providers::{Artifact, ArtifactSource, FileSet, ProviderSet};
 pub use python_workspace::PythonWorkspace;
+pub use repository::GitRepository;
+pub use repository::GithubRepository;
 pub use rule::{Analysis, Rule, RuleError};
 pub use rules::{builtin_rules, Alias, CommandTest, FileGroup, GenRule, RuleRegistry};
 pub use schema::{AttrSchema, AttrType};
+pub use service::{BrowserTest, Service};
+pub use source_tree::OverlayTree;
+pub use source_tree::PatchTree;
+pub use source_tree::Subtree;
 pub use state::{
     Attestation, Concurrency, PersistentStateDecl, StateActionExt, StateHandle, StateKind,
 };
+pub use toolchain::provision_toolchain;

@@ -1,0 +1,84 @@
+# Wave Corpus: wooorm/longest-streak 3.1.0 (javascript)
+# wooorm/longest-streak substring streak counter packaged via tar_pkg and running upstream node:test TAP suite.
+
+version = 1
+name = "wave-longest-streak"
+description = "wooorm/longest-streak substring streak counter packaged via tar_pkg and running upstream node:test TAP suite."
+initial_source = "pinned"
+
+[sources.pinned]
+workspace = "scripts/fixtures/corpus/wave/sources"
+target = "//:wave_longest_streak"
+
+[setup]
+
+[[setup.edits]]
+path = "anneal.toml"
+content = "# Anneal workspace configuration for wooorm/longest-streak 3.1.0.\n"
+
+[[setup.edits]]
+path = "BUILD.anneal"
+content = '''
+tar_pkg(
+    name = "longest_streak_pkg",
+    srcs = ["package.json", "index.js"],
+    out = "longest-streak.tar",
+)
+
+command_test(
+    name = "longest_streak_node_tests",
+    srcs = ["package.json", "index.js", "test.js"],
+    toolchains = ["node", "posix-runtime"],
+    cmd = "node --test --test-reporter=tap test.js",
+)
+'''
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:longest_streak_pkg", "//:longest_streak_node_tests"]
+min_total_cases = 1
+failed_cases_count = 0
+
+[[steps]]
+name = "inject-longest-streak-off-by-one-fault"
+kind = "edit"
+path = "index.js"
+replace = "  return max"
+with = "  return max + 1"
+expected_matches = 1
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+targets_contain = ["//:longest_streak_node_tests"]
+min_failed_cases = 1
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+compare_outputs = ["tar_pkg //:longest_streak_pkg"]
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:longest_streak_pkg", "//:longest_streak_node_tests"]
+min_total_cases = 1
+failed_cases_count = 0

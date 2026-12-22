@@ -1,0 +1,13 @@
+{
+  "anneal": "<repo>/target/field/after/anneal",
+  "date": "2026-12-16",
+  "deployment_or_cluster_access": false,
+  "helm": "v3.16.4 (pinned archive toolchain)",
+  "matched": 10,
+  "peak_scratch_mib": 57.3,
+  "platform": "darwin-arm64",
+  "scenarios": 10,
+  "study": "contracts-deploy",
+  "upstream": "stefanprodan/podinfo@6b7aab8a10d6ee8b895b0a5048f4ab0966ed29ff charts/podinfo (6.7.1)",
+  "yaml_parser": "PyYAML 6.0.2 pure-Python (pinned sdist)"
+}

@@ -37,6 +37,44 @@ class VerificationStudies(unittest.TestCase):
                 fault["restored"]["with_native"]["native_checks"][0]["status"], "passed"
             )
 
+    def test_managed_faults_and_restoration(self):
+        runner = runpy.run_path(str(SCRIPTS / "replay-managed-checks.py"))
+        meta, *trials = records("managed-checks.jsonl")
+        self.assertEqual(meta["fixtures_sha256"], runner["hash_directory_files"](runner["DEFAULT_FIXTURE_DIR"]))
+        self.assertFalse(meta["with_native_used"])
+        self.assertEqual(len(trials), 7)
+        runner["validate_results"](trials)
+        for row in trials:
+            for report in row.values():
+                if isinstance(report, dict) and "actions" in report:
+                    self.assertIsNone(report["native_checks"])
+        self.assertNotIn("/Users/", json.dumps(trials))
+
+    def test_locked_fastapi_detects_regression_with_one_npm_installation(self):
+        clean, broken, repaired = records("locked-fastapi.jsonl")
+        self.assertEqual([clean["ok"], broken["ok"], repaired["ok"]], [True, False, True])
+        self.assertEqual(broken["types"], "action_failed")
+        self.assertEqual((broken["pytest"]["failed"], broken["node"]["failed"]), (11, 1))
+        self.assertEqual(clean["summary"]["executed"], 398)
+        self.assertEqual(repaired["summary"]["local_hits"], 395)
+
+    def test_fresh_adoption_replays_detect_behavior_regressions(self):
+        rows = records("fresh-adoption.jsonl")
+        self.assertEqual(len(rows), 6)
+        for name in ("aho", "click"):
+            clean, broken, fixed = [row for row in rows if row["project"] == name]
+            self.assertEqual([clean["phase"], broken["phase"], fixed["phase"]],
+                             ["clean", "fault", "recovered"])
+            self.assertEqual([clean["ok"], broken["ok"], fixed["ok"]], [True, False, True])
+            self.assertEqual([broken["mode"], fixed["mode"]], ["affected", "affected"])
+            self.assertEqual(clean["cases"], fixed["cases"])
+            self.assertEqual(set(clean["cases"]), set(broken["cases"]))
+            self.assertEqual(len(clean["cases"]), 7 if name == "aho" else 1)
+            for suite, cases in clean["cases"].items():
+                self.assertEqual(cases["failed"], 0)
+                self.assertGreater(broken["cases"][suite]["failed"], 0)
+                self.assertEqual(broken["cases"][suite]["total"], cases["total"])
+
     def test_polyglot_workload_matrix(self):
         batches = records("polyglot-agents.jsonl")
         expected = {

@@ -1,4 +1,6 @@
 //! CLI integration tests for `cargo_workspace(name = "ws", incremental_tests = True)`.
+mod common;
+
 use serde_json::{json, Value};
 use std::{fs, path::Path, process::Command};
 
@@ -15,16 +17,7 @@ const BUILD_RS: &str = r#"fn main() {
 
 fn anneal(root: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_anneal"));
-    for (key, _) in std::env::vars_os() {
-        if key.to_str().is_some_and(|k| {
-            k.starts_with("ANNEAL_")
-                && k != "ANNEAL_TOOLCHAIN_MANIFEST"
-                && k != "ANNEAL_RUSTC_WRAPPER"
-        }) {
-            command.env_remove(key);
-        }
-    }
-    command
+    common::clear_inherited_anneal_env(&mut command)
         .current_dir(root)
         .env_remove("CI")
         .env("ANNEAL_STORE_DIR", "local")

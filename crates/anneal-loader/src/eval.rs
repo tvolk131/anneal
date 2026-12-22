@@ -7,9 +7,10 @@
 //! checks and string→label coercion — happens later in `validate`, where the rule
 //! registry is in hand.
 
-use std::cell::RefCell;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 use starlark::any::ProvidesStaticType;
 use starlark::collections::SmallMap;
@@ -22,8 +23,10 @@ use starlark::values::list::ListRef;
 use starlark::values::none::NoneType;
 use starlark::values::Value;
 
+use crate::libraries::{self, External};
+
 /// A raw attribute value, mirroring the Starlark types a `BUILD` file can write.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RawValue {
     String(String),
     Int(i64),
@@ -36,12 +39,115 @@ pub(crate) enum RawValue {
 }
 
 /// A target as recorded during evaluation, before schema validation.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RawTarget {
-    pub kind: &'static str,
+    pub kind: String,
     pub name: String,
     pub attrs: BTreeMap<String, RawValue>,
     pub location: Option<String>,
+}
+
+/// Output of evaluating one `BUILD` file, including every `.bzl` file transitively
+/// loaded during evaluation (as clean workspace-relative paths).
+#[derive(Debug)]
+pub(crate) struct EvalOutput {
+    pub targets: Vec<RawTarget>,
+    pub bzl_deps: Vec<PathBuf>,
+}
+
+#[derive(Clone)]
+struct CachedBzl {
+    module: FrozenModule,
+    /// Clean workspace-relative paths of all `.bzl` files transitively loaded
+    /// by this module (including the module itself).
+    deps: BTreeSet<PathBuf>,
+}
+
+/// Shared Starlark globals (standard library + Anneal rule primitives), built once
+/// per process instead of once per `BUILD` file.
+fn shared_globals() -> &'static Globals {
+    static GLOBALS: OnceLock<Globals> = OnceLock::new();
+    GLOBALS.get_or_init(|| GlobalsBuilder::standard().with(build_globals).build())
+}
+
+/// Reusable Starlark evaluation session for loading one or more `BUILD` files in
+/// a workspace, sharing immutable globals and evaluated `.bzl` [`FrozenModule`]s.
+pub(crate) struct EvalSession {
+    workspace_root: Option<PathBuf>,
+    bzl_cache: RefCell<HashMap<PathBuf, CachedBzl>>,
+    bzl_evals: Cell<usize>,
+    /// `anneal.libraries.lock`, read on the first `@alias//` load only.
+    external: OnceCell<Result<Option<External>, String>>,
+}
+
+impl EvalSession {
+    pub(crate) fn new(workspace_root: Option<&Path>) -> Self {
+        EvalSession {
+            workspace_root: workspace_root.map(Path::to_path_buf),
+            bzl_cache: RefCell::new(HashMap::new()),
+            bzl_evals: Cell::new(0),
+            external: OnceCell::new(),
+        }
+    }
+
+    /// The workspace's locked libraries (never fetches; reads only the lock).
+    fn external(&self, load_path: &str) -> anyhow::Result<&External> {
+        let Some(root) = &self.workspace_root else {
+            return Err(anyhow::anyhow!(
+                "cannot load {load_path:?} without a workspace root on disk"
+            ));
+        };
+        match self.external.get_or_init(|| External::open(root)) {
+            Ok(Some(external)) => Ok(external),
+            Ok(None) => Err(anyhow::anyhow!(
+                "cannot load {load_path:?}: this workspace has no {}; declare libraries in {} \
+                 and run `anneal libraries sync` (loads never fetch)",
+                libraries::LOCK_FILE,
+                libraries::MANIFEST_FILE
+            )),
+            Err(e) => Err(anyhow::anyhow!("cannot load {load_path:?}: {e}")),
+        }
+    }
+
+    pub(crate) fn bzl_evals(&self) -> usize {
+        self.bzl_evals.get()
+    }
+
+    /// Parse and evaluate one `BUILD` file, returning its raw target declarations
+    /// and every transitive `.bzl` file loaded during evaluation.
+    pub(crate) fn evaluate(
+        &self,
+        filename: &str,
+        package: &str,
+        source: &str,
+    ) -> Result<EvalOutput, starlark::Error> {
+        let ast = AstModule::parse(filename, source.to_owned(), &Dialect::Standard)?;
+        let globals = shared_globals();
+        let loading = RefCell::new(Vec::new());
+        let recorded_deps = RefCell::new(BTreeSet::new());
+        let loader = WorkspaceBzlLoader {
+            session: self,
+            current_package: package.to_owned(),
+            library: None,
+            loading: &loading,
+            recorded_deps: &recorded_deps,
+        };
+        let collector = Collector {
+            targets: RefCell::new(Vec::new()),
+            seen: RefCell::new(BTreeSet::new()),
+        };
+        Module::with_temp_heap(|module| {
+            let mut eval = Evaluator::new(&module);
+            eval.extra = Some(&collector);
+            eval.set_loader(&loader);
+            eval.eval_module(ast, globals)?;
+            starlark::Result::Ok(())
+        })?;
+        Ok(EvalOutput {
+            targets: collector.targets.into_inner(),
+            bzl_deps: recorded_deps.into_inner().into_iter().collect(),
+        })
+    }
 }
 
 /// Per-evaluation collector, reached by rule primitives via `eval.extra`.
@@ -84,7 +190,7 @@ fn record<'v>(
     }
 
     collector.targets.borrow_mut().push(RawTarget {
-        kind,
+        kind: kind.to_owned(),
         name,
         attrs,
         location,
@@ -153,6 +259,14 @@ fn build_globals(builder: &mut GlobalsBuilder) {
         record(eval, "command_test", name, kwargs)
     }
 
+    fn browser_test<'v>(
+        #[starlark(require = named)] name: String,
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<NoneType> {
+        record(eval, "browser_test", name, kwargs)
+    }
+
     fn http_file<'v>(
         #[starlark(require = named)] name: String,
         #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
@@ -167,6 +281,54 @@ fn build_globals(builder: &mut GlobalsBuilder) {
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<NoneType> {
         record(eval, "http_archive", name, kwargs)
+    }
+
+    fn service<'v>(
+        #[starlark(require = named)] name: String,
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<NoneType> {
+        record(eval, "service", name, kwargs)
+    }
+
+    fn subtree<'v>(
+        #[starlark(require = named)] name: String,
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<NoneType> {
+        record(eval, "subtree", name, kwargs)
+    }
+
+    fn overlay_tree<'v>(
+        #[starlark(require = named)] name: String,
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<NoneType> {
+        record(eval, "overlay_tree", name, kwargs)
+    }
+
+    fn patch_tree<'v>(
+        #[starlark(require = named)] name: String,
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<NoneType> {
+        record(eval, "patch_tree", name, kwargs)
+    }
+
+    fn git_repository<'v>(
+        #[starlark(require = named)] name: String,
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<NoneType> {
+        record(eval, "git_repository", name, kwargs)
+    }
+
+    fn github_repository<'v>(
+        #[starlark(require = named)] name: String,
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<NoneType> {
+        record(eval, "github_repository", name, kwargs)
     }
 
     fn tar_pkg<'v>(
@@ -217,6 +379,14 @@ fn build_globals(builder: &mut GlobalsBuilder) {
         record(eval, "nickel_eval", name, kwargs)
     }
 
+    fn npm_workspace<'v>(
+        #[starlark(require = named)] name: String,
+        #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<NoneType> {
+        record(eval, "npm_workspace", name, kwargs)
+    }
+
     fn pnpm_workspace<'v>(
         #[starlark(require = named)] name: String,
         #[starlark(kwargs)] kwargs: SmallMap<String, Value<'v>>,
@@ -237,35 +407,71 @@ fn build_globals(builder: &mut GlobalsBuilder) {
 /// Starlark [`FileLoader`] resolving `.bzl` macro files inside a workspace.
 /// Supports `//pkg:file.bzl`, `//:file.bzl`, and package-relative `:file.bzl`,
 /// including transitive `.bzl` loads, with cycle detection and workspace-escape
-/// rejection.
-struct WorkspaceBzlLoader {
-    workspace_root: Option<PathBuf>,
+/// rejection. `@alias//pkg:file.bzl` loads a locked external library (see
+/// [`crate::libraries`]); inside a library, `//` and `:` stay within it.
+struct WorkspaceBzlLoader<'a> {
+    session: &'a EvalSession,
     current_package: String,
-    globals: Globals,
-    cache: RefCell<HashMap<PathBuf, FrozenModule>>,
-    loading: RefCell<Vec<PathBuf>>,
+    /// The locked library the loading file belongs to (`None`: the workspace).
+    library: Option<String>,
+    loading: &'a RefCell<Vec<PathBuf>>,
+    recorded_deps: &'a RefCell<BTreeSet<PathBuf>>,
 }
 
-impl WorkspaceBzlLoader {
-    fn resolve_bzl(&self, load_path: &str) -> anyhow::Result<(PathBuf, String)> {
-        let Some(ws_root) = &self.workspace_root else {
+/// A resolved `load()` target.
+struct ResolvedBzl {
+    abs: PathBuf,
+    /// Workspace-relative path recorded for cache invalidation.
+    rel: PathBuf,
+    package: String,
+    library: Option<String>,
+    /// Display name used in diagnostics and spans.
+    display: String,
+}
+
+impl WorkspaceBzlLoader<'_> {
+    fn resolve_bzl(&self, load_path: &str) -> anyhow::Result<ResolvedBzl> {
+        let Some(ws_root) = &self.session.workspace_root else {
             return Err(anyhow::anyhow!(
                 "cannot load {load_path:?} without a workspace root on disk"
             ));
         };
-        let (pkg, file) = if let Some(rest) = load_path.strip_prefix("//") {
+        let invalid = || {
+            anyhow::anyhow!(
+                "invalid load path {load_path:?}: expected `//pkg:file.bzl`, `:file.bzl` \
+                 or `@library//pkg:file.bzl`"
+            )
+        };
+        // Which tree the path is relative to: a locked library or the workspace.
+        let (library, local) = if let Some(after_at) = load_path.strip_prefix('@') {
+            let (alias, rest) = after_at.split_once("//").ok_or_else(invalid)?;
+            libraries::validate_alias(alias)
+                .map_err(|e| anyhow::anyhow!("{e} in {load_path:?}"))?;
+            let external = self.session.external(load_path)?;
+            let lib = external
+                .lookup(self.library.as_deref(), alias)
+                .map_err(|e| anyhow::anyhow!("cannot load {load_path:?}: {e}"))?;
+            (Some(lib), &load_path[load_path.len() - rest.len() - 2..])
+        } else if let Some(name) = &self.library {
+            let lib = self
+                .session
+                .external(load_path)?
+                .library(name)
+                .map_err(|e| anyhow::anyhow!("cannot load {load_path:?}: {e}"))?;
+            (Some(lib), load_path)
+        } else {
+            (None, load_path)
+        };
+
+        let (pkg, file) = if let Some(rest) = local.strip_prefix("//") {
             let Some((pkg, file)) = rest.split_once(':') else {
-                return Err(anyhow::anyhow!(
-                    "invalid load path {load_path:?}: expected `//pkg:file.bzl` or `:file.bzl`"
-                ));
+                return Err(invalid());
             };
             (pkg.to_owned(), file)
-        } else if let Some(file) = load_path.strip_prefix(':') {
+        } else if let Some(file) = local.strip_prefix(':') {
             (self.current_package.clone(), file)
         } else {
-            return Err(anyhow::anyhow!(
-                "invalid load path {load_path:?}: expected `//pkg:file.bzl` or `:file.bzl`"
-            ));
+            return Err(invalid());
         };
 
         if !file.ends_with(".bzl") {
@@ -304,17 +510,58 @@ impl WorkspaceBzlLoader {
             }
         }
 
-        let abs = ws_root.join(&rel);
-        Ok((abs, pkg))
+        match library {
+            None => Ok(ResolvedBzl {
+                abs: ws_root.join(&rel),
+                display: String::new(),
+                rel,
+                package: pkg,
+                library: None,
+            }),
+            Some(lib) => {
+                let rel_str = rel.to_string_lossy().into_owned();
+                libraries::tree::validate_path(&rel_str)
+                    .map_err(|e| anyhow::anyhow!("cannot load {load_path:?}: {e}"))?;
+                let dir = self
+                    .session
+                    .external(load_path)?
+                    .dir(lib)
+                    .map_err(|e| anyhow::anyhow!("cannot load {load_path:?}: {e}"))?;
+                Ok(ResolvedBzl {
+                    abs: dir.join(&rel),
+                    rel: Path::new(&libraries::store::store_rel(&lib.tree)).join(&rel),
+                    display: format!("@{}@{}//{rel_str}", lib.name, lib.version),
+                    package: pkg,
+                    library: Some(lib.name.clone()),
+                })
+            }
+        }
     }
 }
 
-impl FileLoader for WorkspaceBzlLoader {
+impl FileLoader for WorkspaceBzlLoader<'_> {
     fn load(&self, path: &str) -> starlark::Result<FrozenModule> {
-        let (abs, pkg) = self.resolve_bzl(path).map_err(starlark::Error::new_other)?;
+        let resolved = self.resolve_bzl(path).map_err(starlark::Error::new_other)?;
+        let ResolvedBzl {
+            abs,
+            rel,
+            package: pkg,
+            library,
+            display,
+        } = resolved;
+        // Any library resolution depends on the lock: record it so a lock
+        // change (upgrade, downgrade, revert) re-evaluates this package.
+        if library.is_some() {
+            self.recorded_deps
+                .borrow_mut()
+                .insert(PathBuf::from(libraries::LOCK_FILE));
+        }
 
-        if let Some(cached) = self.cache.borrow().get(&abs) {
-            return Ok(cached.clone());
+        if let Some(cached) = self.session.bzl_cache.borrow().get(&abs) {
+            self.recorded_deps
+                .borrow_mut()
+                .extend(cached.deps.iter().cloned());
+            return Ok(cached.module.clone());
         }
 
         {
@@ -327,42 +574,62 @@ impl FileLoader for WorkspaceBzlLoader {
         }
 
         let source = std::fs::read_to_string(&abs).map_err(|e| {
-            starlark::Error::new_other(anyhow::anyhow!(
-                "loading {path:?} (`{}`): {e}",
-                abs.display()
-            ))
+            starlark::Error::new_other(if display.is_empty() {
+                anyhow::anyhow!("loading {path:?} (`{}`): {e}", abs.display())
+            } else {
+                // Inside a library, `//` and `:` resolve within the library only.
+                anyhow::anyhow!("loading {path:?} (`{display}`): {e}")
+            })
         })?;
 
         self.loading.borrow_mut().push(abs.clone());
+        let child_deps = RefCell::new(BTreeSet::new());
         let eval_result = (|| -> starlark::Result<FrozenModule> {
-            let ast = AstModule::parse(&abs.to_string_lossy(), source, &Dialect::Standard)?;
-            let child_loader = WorkspaceBzlLoader {
-                workspace_root: self.workspace_root.clone(),
-                current_package: pkg,
-                globals: self.globals.clone(),
-                cache: RefCell::new(self.cache.borrow().clone()),
-                loading: RefCell::new(self.loading.borrow().clone()),
+            let name = if display.is_empty() {
+                abs.to_string_lossy().into_owned()
+            } else {
+                display
             };
+            let ast = AstModule::parse(&name, source, &Dialect::Standard)?;
+            let child_loader = WorkspaceBzlLoader {
+                session: self.session,
+                current_package: pkg,
+                library: library.clone(),
+                loading: self.loading,
+                recorded_deps: &child_deps,
+            };
+            let globals = shared_globals();
             let frozen = Module::with_temp_heap(|module| -> starlark::Result<FrozenModule> {
                 {
                     let mut eval = Evaluator::new(&module);
                     eval.set_loader(&child_loader);
                     // Deliberately no `Collector` in `eval.extra`: `.bzl` files define
                     // functions/constants, never top-level targets.
-                    eval.eval_module(ast, &self.globals)?;
+                    eval.eval_module(ast, globals)?;
                 }
                 module.freeze().map_err(starlark::Error::from)
             })?;
-            // Merge any newly cached transitive loads back up.
-            for (k, v) in child_loader.cache.into_inner() {
-                self.cache.borrow_mut().insert(k, v);
-            }
+            self.session
+                .bzl_evals
+                .set(self.session.bzl_evals.get().saturating_add(1));
             Ok(frozen)
         })();
         self.loading.borrow_mut().pop();
 
         let frozen = eval_result?;
-        self.cache.borrow_mut().insert(abs, frozen.clone());
+        let mut deps = child_deps.into_inner();
+        deps.insert(rel);
+        if library.is_some() {
+            deps.insert(PathBuf::from(libraries::LOCK_FILE));
+        }
+        self.recorded_deps.borrow_mut().extend(deps.iter().cloned());
+        self.session.bzl_cache.borrow_mut().insert(
+            abs,
+            CachedBzl {
+                module: frozen.clone(),
+                deps,
+            },
+        );
         Ok(frozen)
     }
 }
@@ -376,25 +643,7 @@ pub(crate) fn evaluate(
     package: &str,
     source: &str,
 ) -> Result<Vec<RawTarget>, starlark::Error> {
-    let ast = AstModule::parse(filename, source.to_owned(), &Dialect::Standard)?;
-    let globals = GlobalsBuilder::standard().with(build_globals).build();
-    let loader = WorkspaceBzlLoader {
-        workspace_root: workspace_root.map(Path::to_path_buf),
-        current_package: package.to_owned(),
-        globals: globals.clone(),
-        cache: RefCell::new(HashMap::new()),
-        loading: RefCell::new(Vec::new()),
-    };
-    let collector = Collector {
-        targets: RefCell::new(Vec::new()),
-        seen: RefCell::new(BTreeSet::new()),
-    };
-    Module::with_temp_heap(|module| {
-        let mut eval = Evaluator::new(&module);
-        eval.extra = Some(&collector);
-        eval.set_loader(&loader);
-        eval.eval_module(ast, &globals)?;
-        starlark::Result::Ok(())
-    })?;
-    Ok(collector.targets.into_inner())
+    EvalSession::new(workspace_root)
+        .evaluate(filename, package, source)
+        .map(|out| out.targets)
 }

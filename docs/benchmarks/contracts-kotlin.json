@@ -1,0 +1,24 @@
+{
+  "host": "Darwin-arm64",
+  "jna_sha256": "34ed1e1f27fa896bca50dbc4e99cf3732967cec387a7a0d5e3486c09673fe8c6",
+  "phases": [
+    {
+      "compile_exit": 0,
+      "jvm": "passed",
+      "kotlin_sha256": "89add860e8ba8800d7179990e494ec6286df5626653b68b260936fd7714cddb5",
+      "phase": "clean"
+    },
+    {
+      "compile_exit": 1,
+      "jvm": "blocked_missing_urgent",
+      "kotlin_sha256": "0fc2cf1d06acbb0430ab0840977562fcb63630d962d1c2b1074e619d09fd7e73",
+      "phase": "breaking"
+    },
+    {
+      "compile_exit": 0,
+      "jvm": "passed",
+      "kotlin_sha256": "89add860e8ba8800d7179990e494ec6286df5626653b68b260936fd7714cddb5",
+      "phase": "recovery"
+    }
+  ]
+}

@@ -1,0 +1,204 @@
+name: Rule Certification
+
+on:
+  schedule:
+    # Daily continuous stock-rule certification across Linux (enforced) and macOS.
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Certification profile (`full` includes all 9 digest-pinned upstreams; `offline-only` skips network checks)"
+        type: choice
+        default: full
+        options:
+          - full
+          - offline-only
+      replicates:
+        description: "Number of independent cold replicates per target (2..=16)"
+        type: string
+        default: "2"
+      fail_on_any_divergence:
+        description: "Fail the workflow even on audited known-divergent stock rules"
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - "scripts/rule-assurance/**"
+      - "examples/rule-assurance/**"
+      - "docs/rule-assurance.md"
+      - "crates/anneal-cas/**"
+      - "crates/anneal-rustc-wrapper/**"
+      - "crates/anneal-rules/**"
+      - "crates/anneal-exec/**"
+      - "crates/anneal-store/**"
+      - "crates/anneal-cli/src/repro*"
+      - ".github/workflows/rule-certification.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  offline-tests:
+    name: offline unit tests & schema validation
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: DeterminateSystems/determinate-nix-action@v3
+
+      - name: Run rule-assurance unit tests and static validation
+        run: |
+          nix develop --command bash -ec '
+            python3 -B -m unittest discover -s scripts/rule-assurance -p "test_*.py" -v
+            python3 -B scripts/rule-assurance/validate.py --validate-only
+            python3 -B scripts/rule-assurance/certify.py --validate-only
+          '
+
+  certify:
+    name: certify (${{ matrix.label }})
+    needs: offline-tests
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            label: linux-enforced
+            artifact_suffix: linux
+          - os: macos-15
+            label: macos-seatbelt
+            artifact_suffix: macos
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: DeterminateSystems/determinate-nix-action@v3
+
+      - uses: actions/cache@v4
+        if: matrix.os == 'macos-15'
+        with:
+          path: ~/.cargo/registry
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-${{ runner.os }}-
+
+      - name: Compute certification flags
+        id: cfg
+        shell: bash
+        env:
+          CERT_REPLICATES: ${{ inputs.replicates || '2' }}
+        run: |
+          include_network="false"
+          if [[ "${{ github.event_name }}" == "schedule" ]]; then
+            include_network="true"
+          elif [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.profile || 'full' }}" == "full" ]]; then
+            include_network="true"
+          fi
+          replicates="$CERT_REPLICATES"
+          if [[ ! "$replicates" =~ ^([2-9]|1[0-6])$ ]]; then
+            echo "Invalid replicates value: $replicates (expected 2..=16)" >&2
+            exit 2
+          fi
+          echo "include_network=$include_network" >> "$GITHUB_OUTPUT"
+          echo "replicates=$replicates" >> "$GITHUB_OUTPUT"
+          echo "fail_on_any_divergence=${{ inputs.fail_on_any_divergence || false }}" >> "$GITHUB_OUTPUT"
+
+      - name: Run stock-rule certification (macOS host)
+        if: matrix.os == 'macos-15'
+        env:
+          CERT_INCLUDE_NETWORK: ${{ steps.cfg.outputs.include_network }}
+          CERT_REPLICATES: ${{ steps.cfg.outputs.replicates }}
+          CERT_FAIL_ANY_DIV: ${{ steps.cfg.outputs.fail_on_any_divergence }}
+        run: |
+          mkdir -p certification-artifacts
+          nix develop --command bash -ec '
+            cargo build --locked -p anneal-cli -p anneal-rustc-wrapper
+            args=(
+              --anneal target/debug/anneal
+              --isolate-static
+              --replicates "$CERT_REPLICATES"
+              --max-scratch-mib 1536
+              --jsonl certification-artifacts/certification-macos.jsonl
+              --summary-json certification-artifacts/certification-macos-summary.json
+              --report-md certification-artifacts/certification-macos.md
+            )
+            if [[ "$CERT_INCLUDE_NETWORK" == "true" ]]; then
+              args+=(--include-network)
+            fi
+            if [[ "$CERT_FAIL_ANY_DIV" == "true" ]]; then
+              args+=(--fail-on-any-divergence)
+            fi
+            python3 -B scripts/rule-assurance/certify.py "${args[@]}"
+          '
+
+      - name: Resolve Linux Nix toolchains
+        if: matrix.os == 'ubuntu-24.04'
+        id: tools
+        run: |
+          nix develop --command sh -ec '
+            echo "manifest=$ANNEAL_TOOLCHAIN_MANIFEST" >> "$GITHUB_OUTPUT"
+            echo "path=$PATH" >> "$GITHUB_OUTPUT"
+          '
+
+      - name: Run stock-rule certification (Linux enforced sandbox container)
+        if: matrix.os == 'ubuntu-24.04'
+        env:
+          ANNEAL_TOOLCHAIN_MANIFEST: ${{ steps.tools.outputs.manifest }}
+          ANNEAL_LINUX_TEST_PATH: ${{ steps.tools.outputs.path }}
+          ANNEAL_LINUX_SANDBOX_COMMAND: |
+            set -e
+            cargo build --locked -p anneal-cli -p anneal-rustc-wrapper
+            rm -rf /target/rule-certification
+            mkdir -p /target/rule-certification /tmp/anneal-cert-scratch
+            args=(
+              --anneal /target/debug/anneal
+              --require-enforced
+              --isolate-static
+              --replicates "${{ steps.cfg.outputs.replicates }}"
+              --scratch-dir /tmp/anneal-cert-scratch
+              --max-scratch-mib 1536
+              --jsonl /target/rule-certification/certification-linux.jsonl
+              --summary-json /target/rule-certification/certification-linux-summary.json
+              --report-md /target/rule-certification/certification-linux.md
+            )
+            if [[ "${{ steps.cfg.outputs.include_network }}" == "true" ]]; then
+              args+=(--include-network)
+            fi
+            if [[ "${{ steps.cfg.outputs.fail_on_any_divergence }}" == "true" ]]; then
+              args+=(--fail-on-any-divergence)
+            fi
+            python3 -B /work/scripts/rule-assurance/certify.py "${args[@]}"
+        run: ./scripts/test-linux-sandbox-docker.sh
+
+      - name: Export Linux certification evidence artifacts from Docker volume
+        if: always() && matrix.os == 'ubuntu-24.04'
+        run: |
+          mkdir -p certification-artifacts
+          docker run --rm \
+            -v anneal-linux-sandbox-target:/target:ro \
+            -v "$PWD/certification-artifacts:/out" \
+            anneal-linux-sandbox-test \
+            bash -ec 'if [ -d /target/rule-certification ]; then cp -r /target/rule-certification/. /out/; fi'
+
+      - name: Publish certification Markdown to job summary
+        if: always()
+        shell: bash
+        run: |
+          md="certification-artifacts/certification-${{ matrix.artifact_suffix }}.md"
+          if [[ -f "$md" ]]; then
+            cat "$md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No certification Markdown report was produced for ${{ matrix.label }}." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload sanitized certification evidence artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rule-certification-${{ matrix.artifact_suffix }}
+          path: certification-artifacts/
+          retention-days: 30
+          if-no-files-found: warn

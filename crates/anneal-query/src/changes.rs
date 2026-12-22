@@ -26,8 +26,10 @@
 //! --show-prefix`) and stripped to be workspace-relative. Changes outside the
 //! workspace directory are ignored.
 
+use std::collections::BTreeSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// A failed git invocation: the command's stderr, or why it could not run.
 #[derive(Debug)]
@@ -42,10 +44,27 @@ impl std::fmt::Display for ChangesError {
 impl std::error::Error for ChangesError {}
 
 fn git(root: &Path, args: &[&str]) -> Result<String, ChangesError> {
-    let out = Command::new("git")
-        .env("GIT_OPTIONAL_LOCKS", "0")
+    git_with_env(root, args, false)
+}
+
+fn git_pathspec(root: &Path, args: &[&str]) -> Result<String, ChangesError> {
+    git_with_env(root, args, true)
+}
+
+fn git_with_env(
+    root: &Path,
+    args: &[&str],
+    enable_magic_pathspecs: bool,
+) -> Result<String, ChangesError> {
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
         .args(args)
-        .current_dir(root)
+        .current_dir(root);
+    if enable_magic_pathspecs {
+        cmd.env_remove("GIT_LITERAL_PATHSPECS")
+            .env_remove("GIT_NOGLOB_PATHSPECS");
+    }
+    let out = cmd
         .output()
         .map_err(|e| ChangesError(format!("running git {args:?}: {e}")))?;
     if !out.status.success() {
@@ -93,17 +112,101 @@ fn rebase_to_workspace(paths: Vec<PathBuf>, prefix: Option<&Path>) -> Vec<PathBu
         .collect()
 }
 
+/// Whether `root` is unmistakably the root of a normal, non-overridden Git
+/// working tree so `git rev-parse --show-prefix` is guaranteed to be empty.
+///
+/// Falls back to `false` (calling `workspace_prefix`) whenever any Git location
+/// or config override environment variable is present, when `.git` is missing,
+/// a symlink, or a linked-worktree `.git` file, or when `.git/config` mentions
+/// `worktree`.
+fn is_standard_repo_root(root: &Path) -> bool {
+    const OVERRIDE_VARS: &[&str] = &[
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+    ];
+    if OVERRIDE_VARS.iter().any(|v| std::env::var_os(v).is_some()) {
+        return false;
+    }
+    let git_dir = root.join(".git");
+    if !git_dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    if git_dir.join("HEAD").symlink_metadata().is_err()
+        || !git_dir
+            .join("objects")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir())
+        || !git_dir
+            .join("refs")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir())
+    {
+        return false;
+    }
+    // If a worktree-specific config file exists, let git resolve the prefix.
+    match git_dir.join("config.worktree").symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return false,
+    }
+    let config_path = git_dir.join("config");
+    let Ok(meta) = config_path.symlink_metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > 64 * 1024 {
+        return false;
+    }
+    let Ok(config) = std::fs::read_to_string(&config_path) else {
+        return false;
+    };
+    !config_may_relocate_worktree(&config)
+}
+
+/// Conservative check for `.git/config` directives that could relocate the worktree
+/// (`core.worktree`, `[include]`, or `[includeIf ...]`), without falsely triggering
+/// on `extensions.worktreeConfig = true` when no `.git/config.worktree` exists.
+fn config_may_relocate_worktree(config: &str) -> bool {
+    for raw in config.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with('[') {
+            if lower.starts_with("[include]")
+                || lower.starts_with("[include ")
+                || lower.starts_with("[includeif")
+            {
+                return true;
+            }
+            continue;
+        }
+        let key = lower
+            .split_once('=')
+            .map_or(lower.as_str(), |(k, _)| k)
+            .trim();
+        if key == "worktree" {
+            return true;
+        }
+    }
+    false
+}
+
 /// Files that differ from `git_ref` (a literal ref: branch, tag, SHA). Does
 /// not include untracked files — compose with [`untracked`] when the working
 /// tree's never-committed files matter.
 pub fn changed_since(root: &Path, git_ref: &str) -> Result<Vec<PathBuf>, ChangesError> {
-    let prefix = workspace_prefix(root)?;
-    // A rename across package boundaries invalidates both packages.
-    // NUL records preserve whitespace, newlines and literal arrows.
-    let raw = paths(&git(
+    // `--relative` filters to `root` and strips the workspace prefix in a single
+    // git invocation. A rename across package boundaries invalidates both
+    // packages (`--no-renames`), and NUL records preserve unusual filenames.
+    Ok(paths(&git(
         root,
         &[
             "diff",
+            "--relative",
             "--name-only",
             "--no-renames",
             "-z",
@@ -111,8 +214,7 @@ pub fn changed_since(root: &Path, git_ref: &str) -> Result<Vec<PathBuf>, Changes
             git_ref,
             "--",
         ],
-    )?);
-    Ok(rebase_to_workspace(raw, prefix.as_deref()))
+    )?))
 }
 
 /// Where `HEAD` diverged from `git_ref`, and the files changed since.
@@ -171,7 +273,6 @@ fn is_anneal_store(path: &Path) -> bool {
 /// (`R  old -> new`) contribute both sides: the old path's owner is affected
 /// by the removal, the new path's by the addition.
 pub fn dirty(root: &Path) -> Result<Vec<PathBuf>, ChangesError> {
-    let prefix = workspace_prefix(root)?;
     let text = git(
         root,
         &[
@@ -182,12 +283,56 @@ pub fn dirty(root: &Path) -> Result<Vec<PathBuf>, ChangesError> {
             "--untracked-files=normal",
         ],
     )?;
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let prefix = if is_standard_repo_root(root) {
+        None
+    } else {
+        workspace_prefix(root)?
+    };
     Ok(
         rebase_to_workspace(parse_porcelain(&text), prefix.as_deref())
             .into_iter()
             .filter(|p| !is_anneal_store(p))
             .collect(),
     )
+}
+
+/// Like [`dirty`], but expands untracked directories to individual files in a
+/// single `git status` invocation while excluding Anneal's `.anneal/` store
+/// directory structurally so un-gitignored stores are never traversed.
+///
+/// Paths are returned sorted, deduplicated, and workspace-relative.
+pub fn dirty_files(root: &Path) -> Result<Vec<PathBuf>, ChangesError> {
+    let text = git_pathspec(
+        root,
+        &[
+            "status",
+            "--porcelain",
+            "--no-renames",
+            "-z",
+            "--untracked-files=all",
+            "--",
+            ".",
+            ":(exclude).anneal/",
+        ],
+    )?;
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let prefix = if is_standard_repo_root(root) {
+        None
+    } else {
+        workspace_prefix(root)?
+    };
+    let mut files: Vec<PathBuf> = rebase_to_workspace(parse_porcelain(&text), prefix.as_deref())
+        .into_iter()
+        .filter(|p| !is_anneal_store(p) && !p.to_string_lossy().ends_with('/'))
+        .collect();
+    files.sort();
+    files.dedup();
+    Ok(files)
 }
 
 /// With rename detection off, each porcelain record is XY, space, path.
@@ -228,8 +373,34 @@ pub fn tracked<'p>(
     if paths.peek().is_none() || !has_git_worktree(root)? {
         return Ok(Vec::new());
     }
+    // ls-files has no --pathspec-from-file. A generated client or source
+    // archive can exceed ARG_MAX, especially on macOS. Keep the argv short
+    // and require a successful index lookup for every batch before returning.
+    let mut batch = Vec::new();
+    let mut bytes = 0;
+    let mut found = BTreeSet::new();
+    for path in paths {
+        let cost = path.as_os_str().len() + 1 + size_of::<usize>();
+        if !batch.is_empty() && bytes + cost > 64 * 1024 {
+            tracked_batch(root, &batch, &mut found)?;
+            batch.clear();
+            bytes = 0;
+        }
+        batch.push(path);
+        bytes += cost;
+    }
+    tracked_batch(root, &batch, &mut found)?;
+    Ok(found.into_iter().collect())
+}
+
+fn tracked_batch(
+    root: &Path,
+    paths: &[&Path],
+    found: &mut BTreeSet<PathBuf>,
+) -> Result<(), ChangesError> {
     let out = Command::new("git")
         .current_dir(root)
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_LITERAL_PATHSPECS", "1")
         .args(["ls-files", "-z", "--"])
         .args(paths)
@@ -242,11 +413,13 @@ pub fn tracked<'p>(
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .split('\0')
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .collect())
+    found.extend(
+        String::from_utf8_lossy(&out.stdout)
+            .split('\0')
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
+    );
+    Ok(())
 }
 
 /// Prove that a working copy is a regular file from HEAD with an unchanged
@@ -298,6 +471,7 @@ pub fn check_committed_file(root: &Path, path: &Path, bytes: &[u8]) -> Result<()
 /// check returns false outside a repository or on any git failure.
 pub fn ignored(root: &Path, path: &Path) -> bool {
     Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .args(["check-ignore", "-q", "--"])
         .arg(path)
         .current_dir(root)
@@ -305,6 +479,111 @@ pub fn ignored(root: &Path, path: &Path) -> bool {
         .ok()
         .and_then(|s| s.code())
         == Some(0)
+}
+
+/// Check which of `paths` are covered by git's ignore rules in a single
+/// `git check-ignore -z --stdin` subprocess.
+///
+/// Returns `Ok(empty)` without spawning git when `paths` is empty. Directory
+/// probes may include a trailing `/` (matching `git check-ignore` conventions);
+/// matching entries are returned verbatim as Git reports them.
+pub fn ignored_batch<'p>(
+    root: &Path,
+    paths: impl IntoIterator<Item = &'p str>,
+) -> Result<BTreeSet<String>, ChangesError> {
+    let mut payload = Vec::new();
+    for path in paths {
+        if path.is_empty() || path.contains('\0') {
+            continue;
+        }
+        payload.extend_from_slice(path.as_bytes());
+        payload.push(0);
+    }
+    if payload.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut child = Command::new("git")
+        .current_dir(root)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["check-ignore", "-z", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| ChangesError(format!("running git check-ignore: {e}")))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| ChangesError("missing stdin pipe for git check-ignore".into()))?;
+    // Small payloads fit well within OS pipe buffers, avoiding a thread spawn.
+    let output = if payload.len() <= 8192 {
+        let write_res = stdin.write_all(&payload);
+        drop(stdin);
+        let out = child
+            .wait_with_output()
+            .map_err(|e| ChangesError(format!("waiting for git check-ignore: {e}")))?;
+        if let Err(err) = write_res {
+            if !matches!(out.status.code(), Some(0 | 1)) {
+                return Err(ChangesError(format!(
+                    "writing git check-ignore stdin: {err}"
+                )));
+            }
+        }
+        out
+    } else {
+        let writer = std::thread::spawn(move || stdin.write_all(&payload));
+        let out = child
+            .wait_with_output()
+            .map_err(|e| ChangesError(format!("waiting for git check-ignore: {e}")))?;
+        let write_res = writer
+            .join()
+            .map_err(|_| ChangesError("git check-ignore stdin writer panicked".into()))?;
+        if let Err(err) = write_res {
+            if !matches!(out.status.code(), Some(0 | 1)) {
+                return Err(ChangesError(format!(
+                    "writing git check-ignore stdin: {err}"
+                )));
+            }
+        }
+        out
+    };
+    match output.status.code() {
+        Some(0 | 1) => {
+            let mut matched = BTreeSet::new();
+            for raw in output.stdout.split(|&b| b == 0) {
+                if raw.is_empty() {
+                    continue;
+                }
+                if let Ok(path) = std::str::from_utf8(raw) {
+                    matched.insert(path.to_owned());
+                }
+            }
+            Ok(matched)
+        }
+        _ => Err(ChangesError(format!(
+            "git check-ignore failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))),
+    }
+}
+
+/// Generated destinations that Git would see. A lookup error must never
+/// imply that a generated file is safe to install.
+pub fn unignored<'p>(
+    root: &Path,
+    paths: impl Iterator<Item = &'p Path>,
+) -> Result<Vec<PathBuf>, ChangesError> {
+    let paths: Vec<_> = paths.collect();
+    if paths.is_empty() || !has_git_worktree(root)? {
+        return Ok(Vec::new());
+    }
+    let ignored = ignored_batch(root, paths.iter().filter_map(|path| path.to_str()))?;
+    Ok(paths
+        .into_iter()
+        .filter(|path| path.to_str().is_none_or(|path| !ignored.contains(path)))
+        .map(Path::to_path_buf)
+        .collect())
 }
 
 #[cfg(test)]
@@ -508,6 +787,153 @@ mod tests {
             dirty(&ws).unwrap(),
             vec![PathBuf::from("pkg/new.rs")],
             "dirty must strip workspace prefix and ignore sibling changes"
+        );
+    }
+
+    #[test]
+    fn large_materialization_checks_the_whole_index_and_ignore_list() {
+        let r = repo();
+        fs::write(r.root.join(".gitignore"), "/gen/\n").unwrap();
+        let mut paths: Vec<_> = (0..16000)
+            .map(|n| PathBuf::from(format!("gen/{n:05}/source path with spaces.js")))
+            .collect();
+        paths.push(PathBuf::from("base.txt"));
+        paths.push(PathBuf::from("untracked.txt"));
+        let all = || paths.iter().map(PathBuf::as_path);
+        assert_eq!(
+            tracked(&r.root, all()).unwrap(),
+            [PathBuf::from("base.txt")]
+        );
+        assert_eq!(
+            unignored(&r.root, all()).unwrap(),
+            [PathBuf::from("base.txt"), PathBuf::from("untracked.txt")]
+        );
+    }
+
+    #[test]
+    fn ignored_batch_handles_files_directories_empty_and_malformed_worktrees() {
+        let r = repo();
+        fs::write(r.root.join(".gitignore"), "/gen/out.json\n/gen/dir/\n").unwrap();
+        git_ok(&r.root, &["add", "."]);
+        git_ok(&r.root, &["commit", "-q", "-m", "gitignore"]);
+
+        assert!(ignored_batch(&r.root, std::iter::empty())
+            .unwrap()
+            .is_empty());
+
+        let matched = ignored_batch(
+            &r.root,
+            [
+                "gen/out.json",
+                "gen/dir/",
+                "gen/not_ignored.json",
+                "base.txt",
+            ],
+        )
+        .unwrap();
+        assert!(matched.contains("gen/out.json"), "{matched:?}");
+        assert!(matched.contains("gen/dir/"), "{matched:?}");
+        assert!(!matched.contains("gen/not_ignored.json"), "{matched:?}");
+        assert!(!matched.contains("base.txt"), "{matched:?}");
+
+        // Malformed worktree must return Err rather than silently claiming clean.
+        let broken = tempfile::tempdir().unwrap();
+        fs::write(
+            broken.path().join(".git"),
+            "gitdir: /nonexistent/broken/gitdir\n",
+        )
+        .unwrap();
+        assert!(dirty(broken.path()).is_err());
+        assert!(changed_since(broken.path(), "HEAD").is_err());
+        assert!(ignored_batch(broken.path(), ["a.txt"]).is_err());
+    }
+
+    #[test]
+    fn dirty_and_changed_since_handle_deletions_and_custom_worktree_config() {
+        let r = repo();
+        fs::remove_file(r.root.join("base.txt")).unwrap();
+        assert_eq!(dirty(&r.root).unwrap(), vec![PathBuf::from("base.txt")]);
+        assert_eq!(
+            changed_since(&r.root, "HEAD").unwrap(),
+            vec![PathBuf::from("base.txt")]
+        );
+        // Clean tree fast path returns empty without errors.
+        git_ok(&r.root, &["checkout", "--", "base.txt"]);
+        assert!(dirty(&r.root).unwrap().is_empty());
+        assert!(is_standard_repo_root(&r.root));
+
+        // A fake empty `.git` directory inside a real repo must NOT trip the root fast path.
+        let nested = r.root.join("sub");
+        fs::create_dir_all(nested.join(".git")).unwrap();
+        assert!(!is_standard_repo_root(&nested));
+    }
+
+    #[test]
+    fn standard_repo_root_allows_worktree_config_extension_without_override_file() {
+        let r = repo();
+        let cfg_path = r.root.join(".git/config");
+        let orig = fs::read_to_string(&cfg_path).unwrap();
+
+        // `extensions.worktreeConfig = true` without `.git/config.worktree` is safe.
+        fs::write(
+            &cfg_path,
+            format!("{orig}\n[extensions]\n\tworktreeConfig = true\n"),
+        )
+        .unwrap();
+        assert!(is_standard_repo_root(&r.root));
+
+        // Presence of `.git/config.worktree` forces conservative fallback.
+        fs::write(r.root.join(".git/config.worktree"), "[core]\n").unwrap();
+        assert!(!is_standard_repo_root(&r.root));
+        fs::remove_file(r.root.join(".git/config.worktree")).unwrap();
+        assert!(is_standard_repo_root(&r.root));
+
+        // `[include]` or `core.worktree` forces conservative fallback.
+        fs::write(&cfg_path, format!("{orig}\n[include]\n\tpath = extra\n")).unwrap();
+        assert!(!is_standard_repo_root(&r.root));
+        fs::write(
+            &cfg_path,
+            format!("{orig}\n[core]\n\tworktree = /tmp/other\n"),
+        )
+        .unwrap();
+        assert!(!is_standard_repo_root(&r.root));
+    }
+
+    #[test]
+    fn dirty_files_expands_untracked_dirs_excludes_anneal_store_and_handles_nested_workspaces() {
+        let r = repo();
+        assert!(dirty_files(&r.root).unwrap().is_empty());
+
+        // Untracked nested directory expands to individual files; `.anneal/` is excluded,
+        // while a nested `sub/.anneal/x.txt` file is preserved.
+        fs::create_dir_all(r.root.join(".anneal/store/objects")).unwrap();
+        fs::write(r.root.join(".anneal/store/objects/blob"), b"x").unwrap();
+        fs::create_dir_all(r.root.join("newdir/sub")).unwrap();
+        fs::write(r.root.join("newdir/sub/file.rs"), "fn f() {}\n").unwrap();
+        fs::create_dir_all(r.root.join("sub/.anneal")).unwrap();
+        fs::write(r.root.join("sub/.anneal/keep.txt"), "k\n").unwrap();
+        fs::write(r.root.join("base.txt"), "edited\n").unwrap();
+
+        let files = dirty_files(&r.root).unwrap();
+        assert_eq!(
+            files,
+            vec![
+                PathBuf::from("base.txt"),
+                PathBuf::from("newdir/sub/file.rs"),
+                PathBuf::from("sub/.anneal/keep.txt"),
+            ]
+        );
+
+        // Nested workspace: sibling changes ignored, untracked nested workspace files included,
+        // and nested `.anneal/` excluded.
+        let ws = r.root.join("apps/ws");
+        fs::create_dir_all(ws.join(".anneal/store")).unwrap();
+        fs::write(ws.join(".anneal/store/obj"), b"o").unwrap();
+        fs::create_dir_all(ws.join("pkg/deep")).unwrap();
+        fs::write(ws.join("pkg/deep/a.rs"), "pub fn a() {}\n").unwrap();
+        assert_eq!(
+            dirty_files(&ws).unwrap(),
+            vec![PathBuf::from("pkg/deep/a.rs")]
         );
     }
 }

@@ -66,6 +66,9 @@ pub struct ProviderSet {
     /// (`//pkg:target[group]`), e.g. `bin:api-server`, `bins`, `libs`, or a
     /// `pnpm_workspace` build script name.
     pub groups: BTreeMap<String, FileSet>,
+    /// Runtime service specification exposed by `service(...)` targets (and
+    /// forwarded through `alias(...)`).
+    pub service: Option<crate::service::ServiceInfo>,
 }
 
 impl ProviderSet {
@@ -74,6 +77,7 @@ impl ProviderSet {
         self.groups.get(group).map(|fs| ProviderSet {
             files: Some(fs.clone()),
             groups: BTreeMap::new(),
+            service: None,
         })
     }
 
@@ -137,6 +141,8 @@ pub(crate) fn resolve_routed_deps(
         return Ok(ctx
             .deps()
             .iter()
+            // Service binaries and data belong only in their private staging directory.
+            .filter(|dep| dep.providers.service.is_none())
             .filter_map(|dep| dep.providers.files.as_ref())
             .flat_map(|fs| fs.files.iter().cloned())
             .collect());

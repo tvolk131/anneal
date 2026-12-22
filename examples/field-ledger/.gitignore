@@ -1,0 +1,6 @@
+.anneal/
+node_modules/
+.venv/
+__pycache__/
+/pygen/contract.json
+/books/ledger_client/

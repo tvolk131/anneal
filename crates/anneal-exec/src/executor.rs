@@ -15,13 +15,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anneal_action::{
-    action_digest, Action, ArtifactKind, CachePolicy, ExecutionMode, ExpectedHash, InputSource,
-    QueryError, QueryResult, QueryRunner, QuerySpec, StateAccess,
+    action_digest, action_family_digest, Action, ArtifactKind, CachePolicy, ExecutionMode,
+    ExpectedHash, InputSource, QueryError, QueryResult, QueryRunner, QuerySpec, StateAccess,
 };
 use anneal_cas::Cas;
 use anneal_core::{Digest, Sha512Digest};
+use anneal_store::assurance::Minimum;
 use anneal_store::{
-    ProducerClaim, Provenance, Recovered, Store, StoredResult, Verify, WarmManifest, WorkspaceGuard,
+    ProducerClaim, Provenance, Recovered, Store, StoredResult, WarmManifest, WorkspaceGuard,
 };
 
 use crate::error::ExecError;
@@ -39,6 +40,13 @@ use crate::warm;
 
 /// Disambiguates per-run sandbox directories for normal (non-snapshot) actions.
 static SANDBOX_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Advisory upper bound for waiting behind an active peer producer. Normal
+/// completions wake in parallel within milliseconds via action-cache publication,
+/// crashes release kernel locks immediately, and cancellation interrupts promptly.
+/// A generous window avoids thundering-herd timeouts on multi-second compiles
+/// while still recovering from a `SIGSTOP`ped peer.
+const CLAIM_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reuse {
@@ -88,6 +96,16 @@ enum LocalLookup {
 }
 
 impl ActionResult {
+    /// The semantic result, without scheduling and diagnostic details.
+    pub fn stored(&self) -> StoredResult {
+        StoredResult {
+            exit_code: self.exit_code,
+            test_exit_code: self.test_exit_code,
+            outputs: self.outputs.clone(),
+            provenance: self.provenance.clone(),
+        }
+    }
+
     fn cached(stored: StoredResult, remote_cache_hit: bool) -> Self {
         Self {
             exit_code: stored.exit_code,
@@ -129,7 +147,7 @@ impl ActionResult {
 #[derive(Debug, Clone)]
 pub struct PhaseTimings {
     pub action: String,
-    /// Stage the declared inputs into a fresh sandbox (hardlink/clone from the CAS).
+    /// Stage the declared inputs into a fresh sandbox (verified private clone or copy from the CAS).
     pub materialize: Duration,
     /// Restore the snapshot into the sandbox (a cold start with no snapshot is ~0).
     pub restore: Duration,
@@ -137,6 +155,8 @@ pub struct PhaseTimings {
     pub run: Duration,
     /// State supplied to Cargo before this selected test ran.
     pub test_compile: Option<&'static str>,
+    /// Why a selected Cargo test could not use or publish its private state.
+    pub test_fallback: Option<&'static str>,
     /// Whether the test ran directly from a captured Cargo launch.
     pub direct_test: bool,
     /// Inside run, time in the compilation and test invocations. The
@@ -168,6 +188,8 @@ pub trait Executor {
 
 /// Executes actions on the local machine.
 pub struct LocalExecutor {
+    // Fields drop in order. Finish all deletions before releasing the workspace lock.
+    reclaimer: crate::reclaim::Reclaimer,
     /// The `.anneal` store (see `anneal-store`): layout, persistence, and the
     /// read view. Cloned-cheap; shared state lives behind `Arc`s.
     store: Store,
@@ -205,8 +227,16 @@ pub struct LocalExecutor {
     rustc_cache_enabled: bool,
     verify_macro_inputs: bool,
     rerun_tests: bool,
+    policy: crate::ExecutionPolicy,
+    recheck_cache: bool,
+    admission: crate::Admission,
     rustc_wrapper: OnceLock<Option<PathBuf>>,
     rustc_cache_stats: std::sync::Arc<crate::rustc_cache::RustcCacheStatsInner>,
+}
+
+enum RunRoot {
+    Unique(Digest),
+    Named(PathBuf),
 }
 
 // Transient sandboxes own borrowed sources until capture finishes. Errors
@@ -222,16 +252,85 @@ impl Drop for TransientSandbox<'_> {
         if let Some(sources) = prepared.sources.take() {
             let _ = sources.put_back(&self.executor.guard, &prepared.cwd);
         }
-        if let Some(stamp) = prepared.vendor_stamp.take() {
-            let _ = crate::test_vendor::put_back(&self.executor.guard, &prepared.cwd, stamp);
-        }
         if !self.executor.retain_sandboxes {
-            let _ = fs::remove_dir_all(&prepared.root);
+            self.executor.reclaimer.retire(&prepared.root);
         }
     }
 }
 
 impl LocalExecutor {
+    pub(crate) fn mark_family(&self, action: &Action, key: &Digest) -> io::Result<()> {
+        let cache = self.guard.actions();
+        // A session-only remote refusal has no locally verified conflict.
+        if !cache.is_quarantined(key)? {
+            return Ok(());
+        }
+        let family = action_family_digest(action);
+        if self.admission_policy().quarantine_family {
+            cache.quarantine_family(&family, key)?;
+        }
+        cache.record_regression(&family, key)
+    }
+
+    pub(crate) fn publish_local(
+        &self,
+        action: &Action,
+        key: &Digest,
+        result: &StoredResult,
+    ) -> io::Result<()> {
+        if let Err(e) = self.guard.actions().insert(key, result) {
+            if anneal_store::is_quarantine_error(&e) {
+                self.mark_family(action, key)?;
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Quarantine is permanent for this key. Keep running the action for
+    /// callers that need its output, without trusting or republishing a hit.
+    fn quarantined(&self, key: &Digest, action: &Action) -> io::Result<bool> {
+        let quarantined = self.blocked(action, key)?;
+        if quarantined {
+            eprintln!(
+                "warning: cache key {} for {} is quarantined, executing without reuse",
+                key.to_hex(),
+                action.name()
+            );
+        }
+        Ok(quarantined)
+    }
+
+    pub fn execution_policy(mut self, policy: crate::ExecutionPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    pub fn policy(&self) -> &crate::ExecutionPolicy {
+        &self.policy
+    }
+
+    pub fn admission(mut self, admission: crate::Admission) -> Self {
+        self.admission = admission;
+        self
+    }
+
+    pub fn admission_policy(&self) -> crate::Admission {
+        self.admission
+    }
+
+    pub fn recheck_cache(mut self, enabled: bool) -> Self {
+        self.recheck_cache = enabled;
+        self
+    }
+
+    pub fn effective_action<'a>(
+        &self,
+        action: &'a Action,
+    ) -> Result<std::borrow::Cow<'a, Action>, ExecError> {
+        self.policy.prepare(action)
+    }
+
     /// Open a local executor over the store rooted at `store_root` (e.g.
     /// `.anneal/`). The store is opened and a **detached** write guard is
     /// created (no workspace flock) — the embedder form. Mutating CLI commands
@@ -250,6 +349,7 @@ impl LocalExecutor {
     /// store) are cheap.
     pub fn with_store_guard(store: Store, guard: WorkspaceGuard) -> Self {
         LocalExecutor {
+            reclaimer: Default::default(),
             store,
             guard,
             retain_sandboxes: false,
@@ -262,6 +362,9 @@ impl LocalExecutor {
             rustc_cache_enabled: true,
             verify_macro_inputs: false,
             rerun_tests: false,
+            policy: Default::default(),
+            recheck_cache: false,
+            admission: Default::default(),
             rustc_wrapper: OnceLock::new(),
             rustc_cache_stats: std::sync::Arc::new(
                 crate::rustc_cache::RustcCacheStatsInner::default(),
@@ -276,7 +379,7 @@ impl LocalExecutor {
         self
     }
 
-    fn action_permit(&self) -> Result<Option<ProducerClaim>, ExecError> {
+    fn action_permit(&self) -> Result<Option<crate::budget::BudgetPermit>, ExecError> {
         crate::budget::Pool::Action
             .acquire(&self.guard, self.machine_jobs, is_cancelled)
             .map_err(|e| {
@@ -321,7 +424,8 @@ impl LocalExecutor {
 
     /// Attach a content-addressed remote cache (HTTP or GitHub Actions).
     pub fn with_remote_cache(mut self, config: RemoteCacheConfig) -> Self {
-        self.remote = Some(RemoteCache::new(config));
+        self.remote =
+            Some(RemoteCache::new(config).with_local_actions(self.store.actions().clone()));
         self
     }
 
@@ -370,7 +474,7 @@ impl LocalExecutor {
     /// Fail sealed execution when the platform grade is below the configured floor
     /// or when a host-probed (unpinned) toolchain is attached under `--require-enforced`.
     fn check_enforcement_floor(&self, action: &Action) -> Result<(), ExecError> {
-        if !self.require_enforced
+        if !(self.require_enforced || self.policy.is_hermit())
             || !matches!(action.execution_mode(), ExecutionMode::Sealed)
             || action.oci_spec().is_some()
             || action.zip_extract_spec().is_some()
@@ -450,7 +554,8 @@ impl LocalExecutor {
     /// merely non-zero exit, which is a normal result) the scheduler stops dispatching
     /// new work, lets in-flight actions drain, and returns that error.
     pub fn execute_graph(&self, actions: &[Action]) -> Result<Vec<ActionResult>, ExecError> {
-        scheduler::run_graph(self, self.parallelism, actions, None)
+        let probe = |action: &Action| self.is_action_in_flight(action);
+        scheduler::run_graph(self, self.parallelism, actions, None, Some(&probe))
     }
 
     /// Like [`execute_graph`](Self::execute_graph), but `observe` is called once
@@ -466,7 +571,8 @@ impl LocalExecutor {
         actions: &[Action],
         observe: &ProgressFn<'_>,
     ) -> Result<Vec<ActionResult>, ExecError> {
-        scheduler::run_graph(self, self.parallelism, actions, Some(observe))
+        let probe = |action: &Action| self.is_action_in_flight(action);
+        scheduler::run_graph(self, self.parallelism, actions, Some(observe), Some(&probe))
     }
 }
 
@@ -515,24 +621,144 @@ pub(crate) fn warm_dir_key(action: &Action) -> Digest {
     Digest::of(&buf)
 }
 
+/// Domain-separated producer claim key for `StateAccess::Produce` actions.
+/// Incorporates `owner_key` (excluded from `action_digest`) so workspace-sharded
+/// producers run concurrently without false serialization while shared-state
+/// producers coalesce cleanly.
+fn produce_claim_key(action_key: &Digest, owner_key: &Digest) -> Digest {
+    let mut buf = Vec::with_capacity(96);
+    buf.extend_from_slice(b"anneal-claim-produce-v1\0");
+    buf.extend_from_slice(action_key.as_bytes());
+    buf.extend_from_slice(owner_key.as_bytes());
+    Digest::of(&buf)
+}
+
+/// Domain-separated producer claim key for `StateAccess::Mutate` actions.
+/// Keeps incremental producers disjoint from concurrent hermetic runs (which
+/// reject `warm_state` entries) while still letting incremental peers coalesce.
+fn mutate_claim_key(action_key: &Digest) -> Digest {
+    let mut buf = Vec::with_capacity(64);
+    buf.extend_from_slice(b"anneal-claim-mutate-v1\0");
+    buf.extend_from_slice(action_key.as_bytes());
+    Digest::of(&buf)
+}
+
 impl LocalExecutor {
+    fn provenance_acceptable(&self, action: &Action, provenance: Option<&Provenance>) -> bool {
+        let wants_hermetic = action.config().axes().exec_mode == anneal_core::ExecMode::Hermetic;
+        match provenance {
+            Some(p) => {
+                (!wants_hermetic || !p.warm_state)
+                    && (!self.require_enforced || p.tier == trust::CacheTier::Promotable)
+            }
+            None => !wants_hermetic && !self.require_enforced,
+        }
+    }
+
+    /// Derive the advisory producer-coalescing claim key for a cacheable
+    /// deterministic action, or `None` when this executor cannot publish a
+    /// locally reusable hit under its current admission/enforcement posture.
+    fn action_claim_key(&self, action: &Action, key: &Digest) -> Option<Digest> {
+        let controlled = action.oci_spec().is_some() || action.zip_extract_spec().is_some();
+        let can_publish_local = self.admission.local == Minimum::Declared || controlled;
+        if !can_publish_local {
+            return None;
+        }
+        if self.require_enforced && self.provenance_for(action).tier != trust::CacheTier::Promotable
+        {
+            return None;
+        }
+        Some(match action.state_owner() {
+            // Stateless deterministic actions (including `command_test`, split
+            // Cargo `test-run`, and `Read`-only actions whose `Read` state key
+            // is already part of `action_digest`) coalesce directly on `key`.
+            None => *key,
+            // Interleaved warm-state actions (`StateAccess::Mutate`) coalesce
+            // across incremental worktrees without blocking concurrent hermetic
+            // peers that require `warm_state == false`.
+            Some(owner) if owner.access == StateAccess::Mutate => mutate_claim_key(key),
+            // Phase-separated producers (`StateAccess::Produce`) key by both
+            // `action_digest` and `owner.key` so per-checkout installs never
+            // serialize while shared-state producers coalesce.
+            Some(owner) => produce_claim_key(key, &owner.key),
+        })
+    }
+
+    /// Non-destructive check used by the graph scheduler to defer dispatching a
+    /// ready action when another producer is already executing it and unclaimed
+    /// ready work is available.
+    fn is_action_in_flight(&self, action: &Action) -> bool {
+        let Ok(prepared) = self.effective_action(action) else {
+            return false;
+        };
+        let action = prepared.as_ref();
+        if let CachePolicy::FixedOutput { expected } = action.cache_policy() {
+            return match expected {
+                ExpectedHash::Sha256(pin) => {
+                    let claim_key = Digest::of(format!("anneal-fetch-sha256-v1:{pin}").as_bytes());
+                    !self.cas().has(&pin) && self.guard.is_producer_claimed(&claim_key)
+                }
+                ExpectedHash::Sha512(_) => {
+                    let key = action_digest(action);
+                    self.guard.is_producer_in_flight(&key, &key)
+                }
+            };
+        }
+        if !self.deterministic_cache_eligible(action) {
+            return false;
+        }
+        let retry = self.rerun_tests
+            && (action.is_test() || action.outputs().contains_key(crate::TEST_RESULT_OUTPUT));
+        if retry || self.checks_macro_inputs(action) {
+            return false;
+        }
+        let challengeable =
+            !action.is_test() && !action.outputs().contains_key(crate::TEST_RESULT_OUTPUT);
+        if challengeable && self.recheck_cache {
+            return false;
+        }
+        let key = action_digest(action);
+        let Some(claim_key) = self.action_claim_key(action, &key) else {
+            return false;
+        };
+        if let Some(owner) = action
+            .state_owner()
+            .filter(|s| s.access == StateAccess::Produce)
+        {
+            let all_slots_present = owner.paths.iter().all(|p| {
+                self.store
+                    .snapshots()
+                    .has(&snapshot_slot_key(&owner.key, p))
+            });
+            return !all_slots_present && self.guard.is_producer_claimed(&claim_key);
+        }
+        self.guard.is_producer_in_flight(&claim_key, &key)
+    }
+
     /// A claim only schedules work. Both lookups use the caller's full cache
     /// policy, including tree completeness and provenance where applicable.
     /// Keep the claim until local publication, never through remote upload.
     fn lookup_or_claim(
         &self,
-        claim_key: Option<Digest>,
+        claim_spec: Option<(Digest, Digest)>,
+        ready: impl Fn() -> bool,
         lookup: impl Fn() -> io::Result<Option<StoredResult>>,
     ) -> Result<LocalLookup, ExecError> {
         if let Some(stored) = lookup()? {
             return Ok(LocalLookup::Hit(ActionResult::cached(stored, false)));
         }
-        let Some(key) = claim_key else {
+        let Some((claim_key, action_key)) = claim_spec else {
             return Ok(LocalLookup::Miss(None));
         };
         let claim = self
             .guard
-            .claim_producer_cancellable(&key, Duration::from_secs(10), is_cancelled)
+            .claim_producer_for_action(
+                &claim_key,
+                &action_key,
+                CLAIM_WAIT_TIMEOUT,
+                is_cancelled,
+                ready,
+            )
             .ok();
         if is_cancelled() {
             return Err(ExecError::Cancelled);
@@ -542,6 +768,15 @@ impl LocalExecutor {
             Some(stored) => LocalLookup::Hit(ActionResult::cached(stored, false)),
             None => LocalLookup::Miss(claim),
         })
+    }
+
+    // Only the absence of verified content is a miss. Permission and
+    // filesystem errors must reach the caller instead of triggering writes.
+    fn cached_bytes(&self, digest: &Digest) -> io::Result<Option<Vec<u8>>> {
+        match self.cas().get(digest) {
+            Err(e) if anneal_cas::is_corruption(&e) => Ok(None),
+            result => result,
+        }
     }
 
     // Bare SHA-256 hits skip the action cache, but GC still needs a root
@@ -607,34 +842,46 @@ impl LocalExecutor {
             }
             ExpectedHash::Sha512(_) => key,
         };
-        let claim = match self.lookup_or_claim(Some(claim_key), || match expected {
-            ExpectedHash::Sha256(pin) => {
-                if !self.cas().has(&pin) {
-                    return Ok(None);
+        let claim = match self.lookup_or_claim(
+            Some((claim_key, claim_key)),
+            || true,
+            || match expected {
+                ExpectedHash::Sha256(pin) => {
+                    if !self.cas().has_verified(&pin)? {
+                        return Ok(None);
+                    }
+                    self.retain_pin(&claim_key, pin)?;
+                    Ok(Some(StoredResult {
+                        exit_code: 0,
+                        test_exit_code: None,
+                        outputs: BTreeMap::from([(out_name.clone(), pin)]),
+                        // We know the content, not which machine produced it.
+                        provenance: None,
+                    }))
                 }
-                self.retain_pin(&claim_key, pin)?;
-                Ok(Some(StoredResult {
-                    exit_code: 0,
-                    test_exit_code: None,
-                    outputs: BTreeMap::from([(out_name.clone(), pin)]),
-                    // We know the content, not which machine produced it.
-                    provenance: None,
-                }))
-            }
-            ExpectedHash::Sha512(_) => {
-                let stored = self
-                    .store
-                    .actions()
-                    .lookup_verified(&key, self.cas(), Verify::Stats)?
-                    .filter(|s| s.exit_code == 0 && s.outputs.contains_key(&out_name));
-                if stored.is_some() {
-                    self.store
-                        .actions()
-                        .touch_if_older(&key, Duration::from_secs(86_400));
+                ExpectedHash::Sha512(pin) => {
+                    let cache = self.store.actions();
+                    let Some(stored) = cache.lookup(&key)? else {
+                        return Ok(None);
+                    };
+                    // The action record is just an index. A valid SHA-256 blob
+                    // under the wrong mapping still has to pass the original pin.
+                    if !complete_result(action, &stored) {
+                        cache.discard_incomplete(&key, &stored)?;
+                        return Ok(None);
+                    }
+                    let Some(bytes) = self.cached_bytes(&stored.outputs[&out_name])? else {
+                        return Ok(None);
+                    };
+                    if Sha512Digest::of(&bytes) != pin {
+                        cache.discard_incomplete(&key, &stored)?;
+                        return Ok(None);
+                    }
+                    cache.touch_if_older(&key, Duration::from_secs(86_400));
+                    Ok(Some(stored))
                 }
-                Ok(stored)
-            }
-        })? {
+            },
+        )? {
             LocalLookup::Hit(hit) => return Ok(hit),
             LocalLookup::Miss(claim) => claim,
         };
@@ -745,7 +992,7 @@ impl LocalExecutor {
                 failure_output: None,
             }
         } else {
-            let result = self.run_core(action, self.sandbox_root(&key), Reuse::Cold, false)?;
+            let result = self.run_core(action, RunRoot::Unique(key), Reuse::Cold, false)?;
             if !result.success() {
                 return Ok(result);
             }
@@ -797,6 +1044,17 @@ impl LocalExecutor {
         Ok(result)
     }
 
+    /// Gate publication and replay attestation on the same effective
+    /// execution contract. Without its remapping wrapper a Darwin Cargo
+    /// build can still run, but may embed the unique sandbox path.
+    pub fn deterministic_cache_eligible(&self, action: &Action) -> bool {
+        !self.policy.is_hermit()
+            && action.cache_policy() == CachePolicy::Deterministic
+            && matches!(action.execution_mode(), ExecutionMode::Sealed)
+            && (!action.env().contains_key("ANNEAL_CARGO_REMAP_BUILD_ROOT")
+                || (crate::rustc_cache::is_eligible(action) && self.rustc_wrapper().is_some()))
+    }
+
     fn rustc_wrapper(&self) -> Option<&PathBuf> {
         self.rustc_wrapper
             .get_or_init(crate::rustc_cache::resolve_wrapper_binary)
@@ -816,7 +1074,7 @@ impl LocalExecutor {
         reuse: Reuse,
         artifacts: Option<crate::test_artifacts::Artifacts>,
     ) -> Option<crate::rustc_cache::RustcCacheSession> {
-        if !crate::rustc_cache::is_eligible(action) {
+        if self.policy.is_hermit() || !crate::rustc_cache::is_eligible(action) {
             return None;
         }
         let host_cwd = fs::canonicalize(&prepared.cwd).unwrap_or_else(|_| prepared.cwd.clone());
@@ -826,11 +1084,25 @@ impl LocalExecutor {
             self.rustc_wrapper()?.clone(),
             &host_cwd,
             &guest_cwd,
-            self.rustc_cache_enabled && reuse != Reuse::Cold,
+            prepared.unique_root && guest_cwd == host_cwd,
+            self.rustc_cache_enabled
+                && reuse != Reuse::Cold
+                && self.admission.local == Minimum::Declared,
             self.machine_jobs,
             self.store.clone(),
             self.guard.clone(),
-            self.remote.clone(),
+            if self.admission.remote == Minimum::Declared
+                && self.admission.local == Minimum::Declared
+                && reuse != Reuse::Cold
+            {
+                // Compiler entries have no signed action evidence protocol.
+                self.remote
+                    .as_ref()
+                    .filter(|r| !r.config().require_signed_evidence())
+                    .cloned()
+            } else {
+                None
+            },
             self.require_enforced,
             artifacts,
             std::sync::Arc::clone(&self.rustc_cache_stats),
@@ -853,7 +1125,7 @@ impl LocalExecutor {
     ) -> Result<(staging::PreparedSandbox, Duration), ExecError> {
         let started = Instant::now();
         if root.exists() {
-            fs::remove_dir_all(&root)?;
+            anneal_store::remove_dir_all_resilient(&root)?;
         }
         let snapshots = self.store.snapshots();
         let owner = action.state_owner().filter(|owner| match reuse {
@@ -882,7 +1154,7 @@ impl LocalExecutor {
                 let slot = snapshot_slot_key(&state.key, path);
                 let restored =
                     snapshots.restore(self.store.cas(), &slot, &prepared.cwd.join(path))?;
-                if !restored && reuse != Reuse::IfAvailable {
+                if !restored && (state.access == StateAccess::Read || reuse != Reuse::IfAvailable) {
                     return Err(ExecError::VerificationFailed {
                         action: action.name().to_owned(),
                         reason: format!("missing snapshot for {}", path.display()),
@@ -913,7 +1185,7 @@ impl LocalExecutor {
                 "--machine-jobs requires anneal-rustc-wrapper and a working local compiler socket for Cargo actions",
             ).into());
         }
-        let output = run_command(
+        let mut output = run_command(
             action,
             &SandboxSpec {
                 command,
@@ -927,12 +1199,23 @@ impl LocalExecutor {
                 rustc_cache: session.as_ref().map(|session| session.mount()),
                 artifact_mount: artifacts.as_ref().and_then(|a| a.mount()),
             },
+            #[cfg(target_os = "macos")]
+            crate::rustc_cache::is_eligible(action)
+                .then(|| self.guard.cargo_writer_stdin())
+                .transpose()?,
         )?;
         // Cargo test reports both compiler and test failures as nonzero.
         // A failed permit is an infrastructure error, never a test verdict.
         if session.as_ref().is_some_and(|s| s.permit_failed()) {
             return Err(io::Error::other("could not acquire a compiler permit").into());
         }
+        crate::cargo_artifacts::collect(
+            action,
+            command,
+            &prepared.root,
+            &prepared.cwd,
+            &mut output,
+        );
         if output.exit_code == 0 {
             if let Some(session) = session {
                 session.share_outputs(self.store.cas(), &self.rustc_cache_stats);
@@ -995,7 +1278,7 @@ impl LocalExecutor {
     fn run_core(
         &self,
         action: &Action,
-        root: PathBuf,
+        root: RunRoot,
         reuse: Reuse,
         save_owner: bool,
     ) -> Result<ActionResult, ExecError> {
@@ -1026,12 +1309,15 @@ impl LocalExecutor {
             .as_ref()
             .map(|c| self.guard.warm(&crate::test_compile::key(c)));
         let txn = warm.as_ref().map(|w| w.lock());
-        let root = match &warm {
-            Some(w) => self
-                .store
-                .sandboxes_root()
-                .join(format!("test-{}", w.key())),
-            None => root,
+        let (root, unique) = match (&warm, root) {
+            (Some(w), _) => (
+                self.store
+                    .sandboxes_root()
+                    .join(format!("test-{}", w.key())),
+                false,
+            ),
+            (None, RunRoot::Unique(key)) => (self.sandbox_root(&key), true),
+            (None, RunRoot::Named(path)) => (path, false),
         };
         let private = Self::private_test(action);
         let save_owner = save_owner && !private;
@@ -1071,6 +1357,7 @@ impl LocalExecutor {
                 }
             }
         }
+        sandbox.prepared.unique_root = unique;
         let prepared = &sandbox.prepared;
         let t_restore = started.elapsed() - t_materialize;
 
@@ -1102,7 +1389,7 @@ impl LocalExecutor {
                     let mut result =
                         self.run_prepared(step, prepared, reuse, artifacts, command)?;
                     if compiling {
-                        cargo_compile = start.elapsed();
+                        cargo_compile += start.elapsed();
                         if launch.is_some() && result.exit_code == 0 {
                             crate::test_launch::Launch::verify_capture(&prepared.tmp)?;
                             captured = true;
@@ -1186,7 +1473,8 @@ impl LocalExecutor {
                 run: t_run,
                 capture: t_capture,
                 save: t_save,
-                test_compile,
+                test_compile: test_compile.map(|s| s.state),
+                test_fallback: test_compile.and_then(|s| s.fallback),
                 direct_test,
                 cargo_compile,
                 cargo_test,
@@ -1250,12 +1538,7 @@ impl LocalExecutor {
             .state_owner()
             .expect("run_warm is only called for state owners (Produce/Mutate)");
         if Self::private_test(action) {
-            return self.run_core(
-                action,
-                self.sandbox_root(&action_digest(action)),
-                reuse,
-                false,
-            );
+            return self.run_core(action, RunRoot::Unique(action_digest(action)), reuse, false);
         }
         let verify = self.checks_macro_inputs(action) && reuse == Reuse::IfAvailable;
         if self.unguarded_cargo_state(action) {
@@ -1265,12 +1548,7 @@ impl LocalExecutor {
                     reason: "checking macro inputs requires anneal-rustc-wrapper".to_owned(),
                 });
             }
-            return self.run_core(
-                action,
-                self.sandbox_root(&action_digest(action)),
-                reuse,
-                false,
-            );
+            return self.run_core(action, RunRoot::Unique(action_digest(action)), reuse, false);
         }
         let wkey = warm_dir_key(action);
 
@@ -1283,6 +1561,7 @@ impl LocalExecutor {
         // The desired declared inputs as path -> digest (the action is already resolved).
         // Tree inputs expand to their regular-file entries so warm sync reconciles them
         // with per-file mtime fidelity.
+        let mut layout = warm::TreeLayout::default();
         let mut desired: BTreeMap<PathBuf, Digest> = BTreeMap::new();
         let mut writable_inputs: BTreeSet<PathBuf> = BTreeSet::new();
         let mut executable_inputs: BTreeSet<PathBuf> = BTreeSet::new();
@@ -1302,13 +1581,24 @@ impl LocalExecutor {
                 }
                 ArtifactKind::Tree if staging::mount_tree(action, input) => continue,
                 ArtifactKind::Tree => {
-                    for (rel, file_digest) in
-                        anneal_snapshot::tree::files_under(self.store.cas(), d, &input.path)?
-                    {
-                        if input.writable {
-                            writable_inputs.insert(rel.clone());
+                    use anneal_snapshot::tree::{decode_manifest, TreeEntryKind};
+                    layout.directory(&input.path);
+                    for entry in decode_manifest(self.store.cas(), d)? {
+                        let rel = input.path.join(entry.path);
+                        match entry.kind {
+                            TreeEntryKind::Dir => layout.directory(&rel),
+                            TreeEntryKind::Symlink(target) => layout.link(rel, target),
+                            TreeEntryKind::File { digest, executable } => {
+                                if input.writable {
+                                    writable_inputs.insert(rel.clone());
+                                }
+                                if executable {
+                                    layout.executable(&rel);
+                                    executable_inputs.insert(rel.clone());
+                                }
+                                desired.insert(rel, digest);
+                            }
                         }
-                        desired.insert(rel, file_digest);
                     }
                 }
             }
@@ -1332,6 +1622,24 @@ impl LocalExecutor {
                 _ => None,
             },
         };
+        let tree_layout = layout.digest();
+        let baseline = baseline.filter(|old| {
+            old.tree_layout() == tree_layout
+                && layout.intact(
+                    &warm_dir,
+                    action.working_directory(),
+                    desired
+                        .keys()
+                        .chain(old.iter().map(|(path, _)| path))
+                        .chain(action.outputs().values()),
+                )
+        });
+        if reuse == Reuse::Required && baseline.is_none() {
+            return Err(ExecError::VerificationFailed {
+                action: action.name().to_owned(),
+                reason: "staged tree layout changed or drifted".to_owned(),
+            });
+        }
         let reuse = if verify && baseline.is_none() {
             eprintln!(
                 "macro inputs: establishing clean baseline for {}",
@@ -1344,6 +1652,26 @@ impl LocalExecutor {
         // BEGIN the transaction: clear the commit record before mutating.
         txn.begin()?;
 
+        // Input-only reuse has no mutable outputs. Never ask a guest
+        // program to remember or enumerate what its predecessor wrote.
+        let baseline = baseline.filter(|_| {
+            !owner.paths.is_empty()
+                || warm::retain_inputs(
+                    &warm_dir,
+                    action
+                        .inputs()
+                        .values()
+                        .filter(|input| !staging::mount_tree(action, input))
+                        .map(|input| input.path.as_path()),
+                )
+                .is_ok()
+        });
+        if reuse == Reuse::Required && baseline.is_none() {
+            return Err(ExecError::VerificationFailed {
+                action: action.name().to_owned(),
+                reason: "could not reset warm inputs".to_owned(),
+            });
+        }
         let t_materialize;
         let mut t_restore = Duration::ZERO;
         let prepared = if let Some(old) = &baseline {
@@ -1371,6 +1699,12 @@ impl LocalExecutor {
             prepared
         };
 
+        // Record the inputs as staged. Recording after the command would
+        // associate a tool's edits with the original input digests.
+        let record_start = Instant::now();
+        let staged = WarmManifest::record(action.name(), &prepared.cwd, &desired)?
+            .with_tree_layout(tree_layout);
+        let record_time = record_start.elapsed();
         let run_start = Instant::now();
         let cmd_out = self.run_prepared(action, &prepared, reuse, None, action.command())?;
         let mut t_run = run_start.elapsed();
@@ -1446,11 +1780,8 @@ impl LocalExecutor {
                 }
             }
             t_save = s.elapsed();
-            txn.commit(&WarmManifest::record(
-                action.name(),
-                &prepared.cwd,
-                &desired,
-            )?)?;
+            txn.commit(&staged)?;
+            t_save += record_time;
             captured
         } else {
             // Failed build: leave the manifest absent → next run cold-populates. No teardown.
@@ -1466,6 +1797,7 @@ impl LocalExecutor {
                 capture: t_capture,
                 save: t_save,
                 test_compile: None,
+                test_fallback: None,
                 direct_test: false,
                 cargo_compile: Duration::ZERO,
                 cargo_test: Duration::ZERO,
@@ -1487,6 +1819,30 @@ impl LocalExecutor {
         })
     }
 
+    /// The result of an in-process builtin (`oci_image`, `zip_extract`) that
+    /// produces its single output directly into the CAS.
+    fn builtin_result(
+        &self,
+        action: &Action,
+        out_name: String,
+        outcome: Result<Digest, String>,
+    ) -> ActionResult {
+        let (exit_code, outputs, failure_output) = match outcome {
+            Ok(digest) => (0, BTreeMap::from([(out_name, digest)]), None),
+            Err(msg) => (1, BTreeMap::new(), Some(msg)),
+        };
+        ActionResult {
+            exit_code,
+            test_exit_code: None,
+            outputs,
+            cache_hit: false,
+            remote_cache_hit: false,
+            provenance: Some(self.provenance_for(action)),
+            skipped_dependency: None,
+            failure_output,
+        }
+    }
+
     /// Run an action **outside the action cache**, in a caller-named sandbox, with
     /// explicit snapshot restore/save. With both off, bypass the compiler cache as
     /// well. A restore-only verification run requires its owner snapshot to exist.
@@ -1499,6 +1855,9 @@ impl LocalExecutor {
     ) -> Result<ActionResult, ExecError> {
         guard_valid(action)?;
         guard_resolved(action)?;
+        self.check_enforcement_floor(action)?;
+        let prepared_action = self.effective_action(action)?;
+        let action = prepared_action.as_ref();
         let root = self.store.sandboxes_root().join(sandbox_name);
         let reuse = match (restore, save) {
             (false, false) => Reuse::Cold,
@@ -1507,7 +1866,7 @@ impl LocalExecutor {
             (true, true) => Reuse::IfAvailable,
         };
         let _permit = self.action_permit()?;
-        self.run_core(action, root, reuse, save)
+        self.run_core(action, RunRoot::Named(root), reuse, save)
     }
 
     /// Run (or cache-hit) a tool query: a sealed, network-denied, output-less action
@@ -1523,35 +1882,69 @@ impl LocalExecutor {
     ///   byte-stable output across input edits is the early-cutoff keystone. Same-
     ///   identity runs serialize on a per-identity lock; the root is wiped and
     ///   re-materialized each run (queries have no warm state by construction).
-    /// - **Cache entries are namespaced** (`anneal-query-v1`) and store the stdout
+    /// - **Cache entries are namespaced** (`anneal-query-v2`) and store the stdout
     ///   blob digest; a hit reads the blob back from the CAS.
     pub fn run_query(&self, spec: &QuerySpec) -> Result<QueryResult, ExecError> {
         let action = spec.action();
         guard_valid(action)?;
         guard_resolved(action)?;
         self.check_enforcement_floor(action)?;
+        let prepared_action = self.effective_action(action)?;
+        let action = prepared_action.as_ref();
 
-        let key = query_key(action);
-        if let Some(stored) = self.store.actions().lookup(&key)? {
-            if let Some(digest) = stored.outputs.get(QUERY_STDOUT) {
-                if let Some(stdout) = self.store.cas().get(digest)? {
-                    return Ok(QueryResult {
-                        stdout,
-                        cache_hit: true,
-                    });
+        let queries_root = self.store.queries_root();
+        let key = query_key(action, &queries_root);
+        // Query stdout has no independent validation record yet. A stricter
+        // local policy therefore always evaluates it from scratch.
+        let query_cache = self.admission.local == Minimum::Declared
+            && !self.policy.is_hermit()
+            && !self.quarantined(&key, action)?;
+        let mut query_claim = None;
+        if query_cache
+            && !self.recheck_cache
+            && !anneal_store::challenge::sample(&key, self.admission.sample_percent)
+        {
+            let lookup_query = || -> io::Result<Option<Vec<u8>>> {
+                if let Some(stored) = self.store.actions().lookup(&key)? {
+                    if let Some(digest) = stored.outputs.get(QUERY_STDOUT) {
+                        if let Some(stdout) = self.cached_bytes(digest)? {
+                            return Ok(Some(stdout));
+                        }
+                        // Keep the mapping for conflict detection during repair.
+                    }
                 }
-                // Blob missing from the CAS (no GC exists yet, but fail open to a
-                // re-run rather than closed on a torn store).
+                Ok(None)
+            };
+            if let Some(stdout) = lookup_query()? {
+                return Ok(QueryResult {
+                    stdout,
+                    cache_hit: true,
+                });
             }
+            // Acquire the cross-process producer claim before taking the
+            // per-identity local lock so waiting peers never block local work.
+            let claim = self
+                .guard
+                .claim_producer_for_action(&key, &key, CLAIM_WAIT_TIMEOUT, is_cancelled, || true)
+                .ok();
+            if is_cancelled() {
+                return Err(ExecError::Cancelled);
+            }
+            if let Some(stdout) = lookup_query()? {
+                return Ok(QueryResult {
+                    stdout,
+                    cache_hit: true,
+                });
+            }
+            query_claim = claim;
         }
-
         let identity = query_identity(action);
         let lock = self.store.key_lock(&identity);
         let _guard = lock.lock().unwrap();
 
-        let root = self.store.queries_root().join(&identity.to_hex()[..16]);
+        let root = queries_root.join(&identity.to_hex()[..16]);
         if root.exists() {
-            fs::remove_dir_all(&root)?;
+            anneal_store::remove_dir_all_resilient(&root)?;
         }
         let prepared = staging::prepare_at(&self.guard, action, root, false, false, false)?;
 
@@ -1572,8 +1965,11 @@ impl LocalExecutor {
             rustc_cache: None,
             artifact_mount: None,
         };
-        let sandbox::PreparedCommand { mut cmd, _accounts } =
-            sandbox::build_command(action, &sandbox_spec).map_err(ExecError::Sandbox)?;
+        let sandbox::PreparedCommand {
+            mut cmd,
+            _accounts,
+            _service_sock_dir,
+        } = sandbox::build_command(action, &sandbox_spec).map_err(ExecError::Sandbox)?;
         isolate_process_group(&mut cmd);
         cmd.stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -1599,16 +1995,20 @@ impl LocalExecutor {
             });
         }
 
-        let digest = self.store.cas().put(&stdout)?;
-        self.guard.actions().insert(
-            &key,
-            &StoredResult {
-                exit_code: 0,
-                test_exit_code: None,
-                outputs: BTreeMap::from([(QUERY_STDOUT.to_owned(), digest)]),
-                provenance: Some(self.provenance_for(action)),
-            },
-        )?;
+        if query_cache {
+            let digest = self.store.cas().put(&stdout)?;
+            self.publish_local(
+                action,
+                &key,
+                &StoredResult {
+                    exit_code: 0,
+                    test_exit_code: None,
+                    outputs: BTreeMap::from([(QUERY_STDOUT.to_owned(), digest)]),
+                    provenance: Some(self.provenance_for(action)),
+                },
+            )?;
+        }
+        drop(query_claim);
         Ok(QueryResult {
             stdout,
             cache_hit: false,
@@ -1643,6 +2043,9 @@ impl LocalExecutor {
     ) -> Result<ActionResult, ExecError> {
         guard_valid(action)?;
         guard_resolved(action)?;
+        self.check_enforcement_floor(action)?;
+        let prepared_action = self.effective_action(action)?;
+        let action = prepared_action.as_ref();
         if action.state_owner().is_none() {
             return Err(ExecError::VerificationFailed {
                 action: action.name().to_owned(),
@@ -1658,6 +2061,32 @@ impl LocalExecutor {
 /// is the one party that can run a query. The inherent [`LocalExecutor::run_query`]
 /// keeps its rich `ExecError`; the contract surface renders it.
 impl QueryRunner for LocalExecutor {
+    fn prepare_source(
+        &self,
+        actions: &[Action],
+        producer: &str,
+        output: &str,
+    ) -> Result<Digest, QueryError> {
+        let results = self
+            .execute_graph(actions)
+            .map_err(|e| QueryError(e.to_string()))?;
+        let mut tree = None;
+        for (action, result) in actions.iter().zip(results) {
+            if !result.success() {
+                return Err(QueryError(format!(
+                    "{} failed (exit {}): {}",
+                    action.name(),
+                    result.exit_code,
+                    result.failure_output.unwrap_or_default()
+                )));
+            }
+            if action.name() == producer {
+                tree = result.outputs.get(output).copied();
+            }
+        }
+        tree.ok_or_else(|| QueryError(format!("{producer} did not produce source tree {output}")))
+    }
+
     fn run_query(&self, spec: &QuerySpec) -> Result<QueryResult, QueryError> {
         self.run_query(spec).map_err(|e| QueryError(e.to_string()))
     }
@@ -1672,6 +2101,8 @@ impl Executor for LocalExecutor {
         guard_resolved(action)?;
         self.check_enforcement_floor(action)?;
 
+        let prepared_action = self.effective_action(action)?;
+        let action = prepared_action.as_ref();
         // Fixed-output (FOD) fetches are cached by their *output* hash, not their inputs,
         // and verified against the pin — a different execution path entirely (§FOD).
         if let CachePolicy::FixedOutput { expected } = action.cache_policy() {
@@ -1681,66 +2112,78 @@ impl Executor for LocalExecutor {
         let key = action_digest(action);
         let owner = action.state_owner();
         let is_produce = matches!(owner.map(|s| s.access), Some(StateAccess::Produce));
-        let warm_eligible = self.warm_reuse && owner.is_some();
-        // Save phase-separated `Produce` snapshots to the CAS for downstream `Read`
-        // consumers; private `Mutate` state skips per-build save when warm reuse keeps
-        // the tree live in place.
+        let eligible = self.deterministic_cache_eligible(action);
+        let quarantined = eligible && self.quarantined(&key, action)?;
+        let mut cacheable = eligible && !quarantined;
+        let challengeable = cacheable
+            && !action.is_test()
+            && !action.outputs().contains_key(crate::TEST_RESULT_OUTPUT);
+        let recheck = challengeable && self.recheck_cache;
+        let sample =
+            challengeable && anneal_store::challenge::sample(&key, self.admission.sample_percent);
+        let mut challenge = None;
+        let mut cold = quarantined || recheck || self.policy.is_hermit();
+        let warm_eligible = self.warm_reuse && owner.is_some() && !cold;
+        // A fresh Produce action still supplies its downstream Read consumers.
         let save_owner = owner.is_some() && (is_produce || !warm_eligible);
-        let cacheable = action.cache_policy() == CachePolicy::Deterministic
-            && matches!(action.execution_mode(), ExecutionMode::Sealed);
 
         let verify_macros = self.checks_macro_inputs(action);
         let mut producer_claim = None;
         let retry = self.rerun_tests
             && (action.is_test() || action.outputs().contains_key(crate::TEST_RESULT_OUTPUT));
-        if cacheable && !verify_macros && !retry {
-            // Coalesce cold deterministic work across checkouts. Never wait
-            // for a peer while holding a machine permit or a warm-state lock.
-            // A selected Cargo test can include a whole compilation. A peer
-            // may reuse a published success, but Cargo failures are never
-            // published below and explicit retries bypass this block.
-            let cargo_test = action.is_test() && crate::rustc_cache::is_eligible(action);
-            let stateless = action.states().is_empty()
-                && (cargo_test
-                    || (!action.is_test()
-                        && !action.outputs().contains_key(crate::TEST_RESULT_OUTPUT)));
-            let claim_key = (action.is_local_extraction() || stateless).then_some(key);
-            match self.lookup_or_claim(claim_key, || {
-                let Some(stored) =
-                    self.store
-                        .actions()
-                        .lookup_verified(&key, self.cas(), Verify::Stats)?
-                else {
+        if cacheable && !verify_macros && !retry && !cold {
+            // Coalesce cold deterministic work across checkouts — including
+            // deterministic `command_test`, split Cargo `test-run`, `Read`,
+            // `Mutate`, and shared `Produce` actions — while never waiting for
+            // a peer while holding a machine permit or a warm-state lock.
+            // Non-cacheable actions, quarantined keys, macro verification, and
+            // explicit test retries (`--rerun`/`--failed`) bypass this block.
+            let claim_spec = self.action_claim_key(action, &key).map(|ck| (ck, key));
+            let wants_provenance_check = action.config().axes().exec_mode
+                == anneal_core::ExecMode::Hermetic
+                || self.require_enforced;
+            let ready = || {
+                if let Some(o) = owner.filter(|_| is_produce) {
+                    for path in &o.paths {
+                        let slot = snapshot_slot_key(&o.key, path);
+                        if !self.store.snapshots().has(&slot) {
+                            return false;
+                        }
+                    }
+                }
+                if wants_provenance_check {
+                    let Ok(Some(stored)) = self.store.actions().lookup(&key) else {
+                        return false;
+                    };
+                    if !self.provenance_acceptable(action, stored.provenance.as_ref()) {
+                        return false;
+                    }
+                }
+                true
+            };
+            match self.lookup_or_claim(claim_spec, ready, || {
+                let Some(stored) = self.store.actions().lookup(&key)? else {
                     return Ok(None);
                 };
                 if !complete_result(action, &stored) {
+                    // A torn or pre-verdict entry was never a valid result
+                    // for this contract. Avoid comparing it to the repair.
+                    self.guard.actions().discard_incomplete(&key, &stored)?;
                     return Ok(None);
                 }
-                let trees_ok = stored.outputs.iter().all(|(name, digest)| {
-                    if action.output_kind(name) == ArtifactKind::Tree {
-                        anneal_snapshot::tree::has_all_blobs(self.store.cas(), digest)
-                            .unwrap_or(false)
-                    } else {
-                        true
+                let provenance_ok = self.provenance_acceptable(action, stored.provenance.as_ref());
+                if provenance_ok
+                    && self.admits(action, &key, &stored, false)?
+                    && self.outputs_present(action, &stored.outputs)?
+                {
+                    if let Some(o) = owner.filter(|_| is_produce) {
+                        for path in &o.paths {
+                            let slot = snapshot_slot_key(&o.key, path);
+                            if !self.store.snapshots().has_verified(self.cas(), &slot)? {
+                                return Ok(None);
+                            }
+                        }
                     }
-                });
-                let snapshots_ok = match owner {
-                    Some(o) if is_produce => o
-                        .paths
-                        .iter()
-                        .all(|p| self.store.snapshots().has(&snapshot_slot_key(&o.key, p))),
-                    _ => true,
-                };
-                let wants_hermetic =
-                    action.config().axes().exec_mode == anneal_core::ExecMode::Hermetic;
-                let provenance_ok = match &stored.provenance {
-                    Some(p) => {
-                        (!wants_hermetic || !p.warm_state)
-                            && (!self.require_enforced || p.tier == trust::CacheTier::Promotable)
-                    }
-                    None => !wants_hermetic && !self.require_enforced,
-                };
-                if trees_ok && snapshots_ok && provenance_ok {
                     self.store
                         .actions()
                         .touch_if_older(&key, std::time::Duration::from_secs(86_400));
@@ -1748,22 +2191,50 @@ impl Executor for LocalExecutor {
                 }
                 Ok(None)
             })? {
+                LocalLookup::Hit(hit) if sample => {
+                    challenge = Some(hit.stored());
+                    cold = true;
+                }
                 LocalLookup::Hit(hit) => return Ok(hit),
                 LocalLookup::Miss(claim) => producer_claim = claim,
             }
 
             // Local miss: consult remote cache for actions that do not need to
             // materialize a local `Produce` snapshot slot.
-            if !is_produce {
+            if !cold && !is_produce {
                 if let Some(remote) = &self.remote {
-                    match remote.fetch_action(&key, action, self.store.cas(), self.require_enforced)
-                    {
+                    match remote.fetch_action_inner(
+                        &key,
+                        action,
+                        self.store.cas(),
+                        None,
+                        self.require_enforced,
+                        |entry| self.admits(action, &key, entry, true),
+                    ) {
                         Ok(Some(stored)) => {
-                            self.guard.actions().insert(&key, &stored)?;
-                            return Ok(ActionResult::cached(stored, true));
+                            if self.admission.local != Minimum::Declared
+                                || self.admission.remote != Minimum::Declared
+                            {
+                                self.verify_outputs(action, &stored.outputs)?;
+                            }
+                            if sample {
+                                // A sampled remote mapping must never be visible
+                                // locally until the independent build succeeds.
+                                challenge = Some(stored);
+                                cold = true;
+                            } else {
+                                self.publish_local(action, &key, &stored)?;
+                                return Ok(ActionResult::cached(stored, true));
+                            }
                         }
                         Ok(None) => {}
                         Err(msg) => {
+                            // A conflict may have arrived after the local miss.
+                            if remote.is_key_quarantined(&key) {
+                                self.mark_family(action, &key)?;
+                                cacheable = false;
+                                cold = true;
+                            }
                             eprintln!(
                                 "warning: remote cache fetch failed for {} ({msg}); falling back to local execution",
                                 action.name()
@@ -1774,7 +2245,27 @@ impl Executor for LocalExecutor {
             }
         }
 
+        // A rejected hit must not return through a warm snapshot or a
+        // nested compiler cache. Required upstream state is still mounted.
+        cold |= self.admission.local != Minimum::Declared;
         let permit = self.action_permit()?;
+        let verify_bytes =
+            self.admission.local != Minimum::Declared || recheck || challenge.is_some();
+        // Cold sandbox preparation verifies each private input while
+        // materializing it, before any command can run. Only inputs that
+        // bypass that path need a separate CAS preflight. In particular,
+        // a Linux mount verifies a derived tree, not the backing CAS files.
+        if verify_bytes {
+            let internal = action.oci_spec().is_some() || action.zip_extract_spec().is_some();
+            for input in action.inputs().values() {
+                if !internal && cold && !staging::mount_tree(action, input) {
+                    continue;
+                }
+                if let InputSource::Blob(digest) = &input.source {
+                    self.verify_artifact(digest, input.kind)?;
+                }
+            }
+        }
         let result = if let Some(spec) = action.oci_spec() {
             let out_name = action
                 .outputs()
@@ -1782,28 +2273,11 @@ impl Executor for LocalExecutor {
                 .next()
                 .cloned()
                 .expect("validated oci_image has one output");
-            match crate::oci::build_oci_image(spec, action, self.store.cas()) {
-                Ok(digest) => ActionResult {
-                    exit_code: 0,
-                    test_exit_code: None,
-                    outputs: BTreeMap::from([(out_name, digest)]),
-                    cache_hit: false,
-                    remote_cache_hit: false,
-                    provenance: Some(self.provenance_for(action)),
-                    skipped_dependency: None,
-                    failure_output: None,
-                },
-                Err(msg) => ActionResult {
-                    exit_code: 1,
-                    test_exit_code: None,
-                    outputs: BTreeMap::new(),
-                    cache_hit: false,
-                    remote_cache_hit: false,
-                    provenance: Some(self.provenance_for(action)),
-                    skipped_dependency: None,
-                    failure_output: Some(msg),
-                },
-            }
+            self.builtin_result(
+                action,
+                out_name,
+                crate::oci::build_oci_image(spec, action, self.store.cas()),
+            )
         } else if let Some(spec) = action.zip_extract_spec() {
             let out_name = action
                 .outputs()
@@ -1811,53 +2285,70 @@ impl Executor for LocalExecutor {
                 .next()
                 .cloned()
                 .expect("validated zip_extract has one output");
-            match crate::zip_extract::extract_zip_tree(spec, action, self.store.cas()) {
-                Ok(digest) => ActionResult {
-                    exit_code: 0,
-                    test_exit_code: None,
-                    outputs: BTreeMap::from([(out_name, digest)]),
-                    cache_hit: false,
-                    remote_cache_hit: false,
-                    provenance: Some(self.provenance_for(action)),
-                    skipped_dependency: None,
-                    failure_output: None,
-                },
-                Err(msg) => ActionResult {
-                    exit_code: 1,
-                    test_exit_code: None,
-                    outputs: BTreeMap::new(),
-                    cache_hit: false,
-                    remote_cache_hit: false,
-                    provenance: Some(self.provenance_for(action)),
-                    skipped_dependency: None,
-                    failure_output: Some(msg),
-                },
-            }
+            self.builtin_result(
+                action,
+                out_name,
+                crate::zip_extract::extract_zip_tree(spec, action, self.store.cas()),
+            )
+        } else if cold {
+            self.run_core(action, RunRoot::Unique(key), Reuse::Cold, is_produce)?
         } else if verify_macros && (!warm_eligible || action.is_test()) {
-            self.run_core(action, self.sandbox_root(&key), Reuse::Cold, false)?
+            self.run_core(action, RunRoot::Unique(key), Reuse::Cold, false)?
         } else if warm_eligible {
             self.run_warm(action, save_owner, Reuse::IfAvailable)?
         } else {
-            let root = self.sandbox_root(&key);
+            let root = RunRoot::Unique(key);
             self.run_core(action, root, Reuse::IfAvailable, save_owner)?
         };
 
         drop(permit);
+        // A fresh capture can deduplicate against an existing CAS object.
+        // Verify those bytes even when no result mapping will be admitted.
+        if verify_bytes && result.success() {
+            self.verify_outputs(action, &result.outputs)?;
+        }
         // A broken wrapper connection can also fail before the server sees
         // the request. Do not publish failed compile-and-test invocations.
         let failed_compilation_or_test = result.test_exit_code.is_some_and(|c| c != 0)
             && crate::rustc_cache::is_eligible(action);
         if result.exit_code == 0 && cacheable && !failed_compilation_or_test {
-            let stored = StoredResult {
-                exit_code: result.exit_code,
-                test_exit_code: result.test_exit_code,
-                outputs: result.outputs.clone(),
-                provenance: result.provenance.clone(),
-            };
-            self.guard.actions().insert(&key, &stored)?;
+            let stored = result.stored();
+            if let Some(previous) = challenge {
+                if let Some(reason) = anneal_store::detect_conflict(&previous, &stored) {
+                    self.guard
+                        .actions()
+                        .quarantine(&key, &previous, &stored, reason.clone())?;
+                    self.mark_family(action, &key)?;
+                    return Err(ExecError::VerificationFailed {
+                        action: action.name().into(),
+                        reason: format!("cache conflict, quarantined {key}: {reason}"),
+                    });
+                }
+            }
+            if self.admits(action, &key, &stored, false)? {
+                self.publish_local(action, &key, &stored)?;
+            } else if let Err(e) = self.guard.actions().check_without_insert(&key, &stored) {
+                if anneal_store::is_quarantine_error(&e) {
+                    self.mark_family(action, &key)?;
+                }
+                return Err(e.into());
+            }
             drop(producer_claim);
             if let Some(remote) = &self.remote {
+                if !self.admits(action, &key, &stored, true)? {
+                    return Ok(result);
+                }
+                if !verify_bytes && self.admission.remote != Minimum::Declared {
+                    self.verify_outputs(action, &stored.outputs)?;
+                }
                 if let Err(msg) = remote.upload_action(&key, action, &stored, self.store.cas()) {
+                    if remote.is_key_quarantined(&key) {
+                        self.mark_family(action, &key)?;
+                        return Err(ExecError::VerificationFailed {
+                            action: action.name().to_owned(),
+                            reason: msg,
+                        });
+                    }
                     eprintln!(
                         "warning: remote cache upload failed for {} ({msg})",
                         action.name()

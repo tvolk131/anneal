@@ -1,0 +1,265 @@
+name: Distribution Build & Test (Manual)
+
+# Manually invoked only: builds local non-Nix release binaries, audits host
+# portability, packages deterministic archives with SHA-256 checksums, tests
+# clean installation / upgrade / tamper rejection, and uploads workflow run
+# artifacts. Never publishes releases, signs artifacts, or uses secrets.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version label (default: Cargo workspace version + -dev.<short-sha>)"
+        required: false
+        default: ""
+        type: string
+      portability_mode:
+        description: "Dynamic library portability audit mode"
+        required: false
+        default: "strict"
+        type: choice
+        options:
+          - strict
+          - warn
+      upload_artifacts:
+        description: "Upload packaged archives and SHA256SUMS as workflow run artifacts"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dist-manual-${{ github.ref }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  dist-unit-tests:
+    name: dist script tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04
+          - macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run distribution packaging and installer unit tests
+        run: python3 -B -m unittest discover -s scripts/dist -p "test_*.py" -v
+
+  build-and-test:
+    name: package & verify (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-24.04
+          - platform: macos-aarch64
+            os: macos-15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Build outside Nix using the native OS SDK / glibc so release binaries
+      # do not link against `/nix/store` paths.
+      - name: Install Rust toolchain (non-Nix)
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: dist-cargo-${{ matrix.platform }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: dist-cargo-${{ matrix.platform }}-
+
+      - name: Resolve version and deterministic SOURCE_DATE_EPOCH
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -eu
+          if [ -n "$INPUT_VERSION" ]; then
+            ver="$INPUT_VERSION"
+          else
+            base_ver="$(python3 -c 'import sys; sys.path.insert(0, "scripts/dist"); import package; from pathlib import Path; print(package.infer_version_from_cargo(Path(".")))')"
+            short_sha="$(git rev-parse --short=8 HEAD)"
+            ver="${base_ver}-dev.${short_sha}"
+          fi
+          epoch="$(git show -s --format=%ct HEAD)"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "source_date_epoch=$epoch" >> "$GITHUB_OUTPUT"
+
+      - name: Build release binaries together
+        env:
+          RUSTC_WRAPPER: ""
+        run: cargo build --locked --release -p anneal-cli -p anneal-rustc-wrapper
+
+      - name: Audit binary portability
+        env:
+          DIST_PLATFORM: ${{ matrix.platform }}
+          PORTABILITY_MODE: ${{ inputs.portability_mode }}
+        run: |
+          set -eu
+          args=(--platform "$DIST_PLATFORM")
+          if [ "$PORTABILITY_MODE" = "strict" ]; then
+            args+=(--strict)
+          fi
+          python3 scripts/dist/portability.py "${args[@]}" \
+            target/release/anneal \
+            target/release/anneal-rustc-wrapper
+
+      - name: Package deterministically twice and verify byte equality
+        env:
+          DIST_VERSION: ${{ steps.meta.outputs.version }}
+          DIST_PLATFORM: ${{ matrix.platform }}
+          PORTABILITY_MODE: ${{ inputs.portability_mode }}
+          SOURCE_DATE_EPOCH: ${{ steps.meta.outputs.source_date_epoch }}
+        run: |
+          set -eu
+          rm -rf dist-a dist-b
+          python3 scripts/dist/package.py \
+            --bin-dir target/release \
+            --version "$DIST_VERSION" \
+            --platform "$DIST_PLATFORM" \
+            --source-date-epoch "$SOURCE_DATE_EPOCH" \
+            --portability-check "$PORTABILITY_MODE" \
+            --out-dir dist-a
+          python3 scripts/dist/package.py \
+            --bin-dir target/release \
+            --version "$DIST_VERSION" \
+            --platform "$DIST_PLATFORM" \
+            --source-date-epoch "$SOURCE_DATE_EPOCH" \
+            --portability-check "$PORTABILITY_MODE" \
+            --out-dir dist-b
+          arc="anneal-${DIST_VERSION}-${DIST_PLATFORM}.tar.gz"
+          cmp "dist-a/$arc" "dist-b/$arc"
+          cmp "dist-a/${arc}.sha256" "dist-b/${arc}.sha256"
+          cmp "dist-a/SHA256SUMS" "dist-b/SHA256SUMS"
+
+      - name: Install from local archive via composite action
+        id: setup
+        uses: ./.github/actions/setup-anneal
+        with:
+          from-dir: dist-a
+          version: ${{ steps.meta.outputs.version }}
+          platform: ${{ matrix.platform }}
+          install-prefix: ${{ runner.temp }}/anneal-clean-prefix
+          skill-dir: ${{ runner.temp }}/agent-skills
+
+      - name: Verify clean non-Nix execution, upgrade, and tamper rejection
+        env:
+          DIST_VERSION: ${{ steps.meta.outputs.version }}
+          DIST_PLATFORM: ${{ matrix.platform }}
+          PORTABILITY_MODE: ${{ inputs.portability_mode }}
+          INSTALLED_BIN_DIR: ${{ steps.setup.outputs.bin-dir }}
+          INSTALLED_WRAPPER: ${{ steps.setup.outputs.wrapper-path }}
+          INSTALLED_SKILL_DIR: ${{ steps.setup.outputs.skill-dir }}
+          INSTALL_PREFIX: ${{ runner.temp }}/anneal-clean-prefix
+        run: |
+          set -eu
+          work="$(mktemp -d "${RUNNER_TEMP:-/tmp}/anneal-dist-verify.XXXXXX")"
+          trap 'rm -rf "$work"' EXIT
+
+          # Create minimal fixture workspace and run in a scrubbed non-Nix env
+          mkdir -p "$work/home" "$work/ws"
+          printf 'hello\n' > "$work/ws/hello.txt"
+          printf 'filegroup(name = "hello", srcs = ["hello.txt"])\n' > "$work/ws/BUILD"
+
+          env -i HOME="$work/home" PATH="$INSTALLED_BIN_DIR:/usr/bin:/bin" \
+            anneal --version
+
+          doctor_json="$(env -i HOME="$work/home" PATH="$INSTALLED_BIN_DIR:/usr/bin:/bin" \
+            anneal --workspace-root "$work/ws" doctor --json)"
+          printf '%s\n' "$doctor_json"
+          python3 -c '
+          import json, os, sys
+          doc = json.loads(sys.argv[1])
+          assert doc["ok"] is True, doc
+          wrapper = doc.get("rustc_wrapper")
+          assert wrapper and os.path.realpath(wrapper) == os.path.realpath(sys.argv[2]), (wrapper, sys.argv[2])
+          ' "$doctor_json" "$INSTALLED_WRAPPER"
+
+          test -f "$INSTALLED_SKILL_DIR/SKILL.md"
+          test -f "$INSTALLED_SKILL_DIR/agents/openai.yaml"
+
+          # Verify clean upgrade to a second local version archive
+          upgrade_ver="${DIST_VERSION}.upgrade"
+          python3 scripts/dist/package.py \
+            --bin-dir target/release \
+            --version "$upgrade_ver" \
+            --platform "$DIST_PLATFORM" \
+            --portability-check "$PORTABILITY_MODE" \
+            --out-dir "$work/upgrade-dist"
+          env -i HOME="$work/home" PATH="/usr/bin:/bin" \
+            sh scripts/dist/install.sh \
+              --from-dir "$work/upgrade-dist" \
+              --version "$upgrade_ver" \
+              --platform "$DIST_PLATFORM" \
+              --prefix "$INSTALL_PREFIX"
+
+          # Verify tampered archive fails closed on SHA-256 mismatch without disturbing existing install
+          mkdir -p "$work/tamper"
+          arc="anneal-${DIST_VERSION}-${DIST_PLATFORM}.tar.gz"
+          cp "dist-a/$arc" "$work/tamper/$arc"
+          cp "dist-a/${arc}.sha256" "$work/tamper/${arc}.sha256"
+          printf 'X' >> "$work/tamper/$arc"
+          if env -i HOME="$work/home" PATH="/usr/bin:/bin" \
+            sh scripts/dist/install.sh \
+              --archive "$work/tamper/$arc" \
+              --prefix "$INSTALL_PREFIX" 2>"$work/tamper.err"; then
+            echo "ERROR: tampered archive unexpectedly succeeded" >&2
+            exit 1
+          fi
+          cat "$work/tamper.err"
+          grep -q "SHA-256 verification failed" "$work/tamper.err"
+          # Existing installed binary must still work after rejected tamper attempt
+          env -i HOME="$work/home" PATH="$INSTALLED_BIN_DIR:/usr/bin:/bin" \
+            anneal --version
+
+      - name: Upload packaged artifact for workflow run
+        if: ${{ inputs.upload_artifacts }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: anneal-dist-${{ matrix.platform }}
+          path: |
+            dist-a/anneal-*.tar.gz
+            dist-a/anneal-*.tar.gz.sha256
+            dist-a/SHA256SUMS
+          retention-days: 7
+          if-no-files-found: error
+
+  aggregate-checksums:
+    name: aggregate SHA256SUMS
+    needs: build-and-test
+    if: ${{ inputs.upload_artifacts }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download matrix archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: anneal-dist-*
+          path: dist-all
+
+      - name: Build unified SHA256SUMS
+        run: |
+          set -eu
+          python3 scripts/dist/package.py \
+            --merge-checksums dist-all \
+            --checksums-out dist-checksums/SHA256SUMS
+          cat dist-checksums/SHA256SUMS
+
+      - name: Upload unified SHA256SUMS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: anneal-dist-checksums
+          path: dist-checksums/SHA256SUMS
+          retention-days: 7
+          if-no-files-found: error

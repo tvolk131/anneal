@@ -1,0 +1,34 @@
+# Runs pinned `wasm-bindgen-cli` 0.2.121 to generate the web ES module loader,
+# TypeScript declarations (`invoice_wasm.d.ts`), and transformed Wasm binary.
+genrule(
+    name = "pkg",
+    deps = {
+        "//rust:wasm": "invoice_wasm.wasm",
+    },
+    out_dirs = ["pkg"],
+    toolchains = ["wasm-tools"],
+    deterministic = True,
+    cmd = """
+set -eu
+mkdir -p pkg
+wasm-bindgen --target web --out-dir pkg --out-name invoice_wasm invoice_wasm.wasm
+""",
+)
+
+# Narrow contract projection: publishes ONLY the generated TypeScript
+# declaration file (`invoice_wasm.d.ts`). When an internal Rust change alters
+# `.wasm` bytecode without changing exported `#[wasm_bindgen]` signatures, this
+# target emits byte-identical output so `//web:typecheck` (`tsc --noEmit`) hits
+# Anneal's content-addressed cache.
+genrule(
+    name = "dts",
+    deps = {
+        "//bindings:pkg": "pkg",
+    },
+    outs = ["invoice_wasm.d.ts"],
+    deterministic = True,
+    cmd = """
+set -eu
+cp pkg/invoice_wasm.d.ts "$(OUTS)"
+""",
+)

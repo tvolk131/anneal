@@ -1,0 +1,9 @@
+load("//third_party/anneal_contracts:core.bzl", "ts_typecheck")
+
+# Same producer, a different destination chosen by this consumer.
+ts_typecheck(
+    name = "typecheck",
+    srcs = ["tsconfig.json", "lib/report.ts"],
+    node_modules = "//tools:npm[env]",
+    inputs = {"//api:ts": "lib/api.ts"},
+)

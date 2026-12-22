@@ -1,0 +1,7 @@
+npm_workspace(
+    name = "web_npm",
+    services = ["//server:kv"],
+    scripts = {
+        "test": {"kind": "test"},
+    },
+)

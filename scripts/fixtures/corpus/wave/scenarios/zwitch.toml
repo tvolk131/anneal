@@ -1,0 +1,84 @@
+# Wave Corpus: wooorm/zwitch 2.0.4 (javascript)
+# wooorm/zwitch property-based AST handler dispatcher packaged via tar_pkg and running upstream node:test TAP suite.
+
+version = 1
+name = "wave-zwitch"
+description = "wooorm/zwitch property-based AST handler dispatcher packaged via tar_pkg and running upstream node:test TAP suite."
+initial_source = "pinned"
+
+[sources.pinned]
+workspace = "scripts/fixtures/corpus/wave/sources"
+target = "//:wave_zwitch"
+
+[setup]
+
+[[setup.edits]]
+path = "anneal.toml"
+content = "# Anneal workspace configuration for wooorm/zwitch 2.0.4.\n"
+
+[[setup.edits]]
+path = "BUILD.anneal"
+content = '''
+tar_pkg(
+    name = "zwitch_pkg",
+    srcs = ["package.json", "index.js"],
+    out = "zwitch.tar",
+)
+
+command_test(
+    name = "zwitch_node_tests",
+    srcs = ["package.json", "index.js", "test.js"],
+    toolchains = ["node", "posix-runtime"],
+    cmd = "node --test --test-reporter=tap test.js",
+)
+'''
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:zwitch_pkg", "//:zwitch_node_tests"]
+min_total_cases = 1
+failed_cases_count = 0
+
+[[steps]]
+name = "inject-zwitch-dispatch-fault"
+kind = "edit"
+path = "index.js"
+replace = "      return fn.call(this, value, ...parameters)"
+with = "      return undefined"
+expected_matches = 1
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+targets_contain = ["//:zwitch_node_tests"]
+min_failed_cases = 1
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+compare_outputs = ["tar_pkg //:zwitch_pkg"]
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:zwitch_pkg", "//:zwitch_node_tests"]
+min_total_cases = 1
+failed_cases_count = 0

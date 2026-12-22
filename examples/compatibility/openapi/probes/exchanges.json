@@ -1,0 +1,11 @@
+{
+  "comment": "Requests recorded from inventory clients built against 1.0.0, with the status each received.",
+  "exchanges": [
+    {"name": "list items", "method": "GET", "path": "/items", "query": {"limit": "10"}, "expect_status": 200},
+    {"name": "read item", "method": "GET", "path": "/items/1", "expect_status": 200},
+    {"name": "read item without description", "method": "GET", "path": "/items/2", "expect_status": 200},
+    {"name": "read missing item", "method": "GET", "path": "/items/99", "expect_status": 404},
+    {"name": "create item", "method": "POST", "path": "/items", "body": {"title": "Chair", "quantity": 4}, "expect_status": 201},
+    {"name": "create without title", "method": "POST", "path": "/items", "body": {"title": ""}, "invalid_request": true, "expect_status": 422}
+  ]
+}

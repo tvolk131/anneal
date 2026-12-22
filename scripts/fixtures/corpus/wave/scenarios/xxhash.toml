@@ -1,0 +1,137 @@
+# Wave Corpus: Cyan4973/xxHash v0.8.4 (c)
+# Cyan4973/xxHash C library + xxhsum CLI compiled with Nix cc, packaged via tar_pkg, verified against official XXH32/64/XXH3 vectors.
+
+version = 1
+name = "wave-xxhash"
+description = "Cyan4973/xxHash C library + xxhsum CLI compiled with Nix cc, packaged via tar_pkg, verified against official XXH32/64/XXH3 vectors."
+initial_source = "pinned"
+
+[sources.pinned]
+workspace = "scripts/fixtures/corpus/wave/sources"
+target = "//:wave_xxhash"
+
+[setup]
+
+[[setup.edits]]
+path = "anneal.toml"
+content = "# Anneal workspace configuration for Cyan4973/xxHash v0.8.4.\n"
+
+[[setup.edits]]
+path = "BUILD.anneal"
+content = '''
+XXH_SRCS = [
+    "xxhash.c",
+    "xxhash.h",
+    "xxh3.h",
+    "cli/xxhsum.c",
+    "cli/xsum_arch.h",
+    "cli/xsum_bench.c",
+    "cli/xsum_bench.h",
+    "cli/xsum_config.h",
+    "cli/xsum_os_specific.c",
+    "cli/xsum_os_specific.h",
+    "cli/xsum_output.c",
+    "cli/xsum_output.h",
+    "cli/xsum_sanity_check.c",
+    "cli/xsum_sanity_check.h",
+]
+
+genrule(
+    name = "xxhsum_cli",
+    srcs = XXH_SRCS,
+    outs = ["xxhsum"],
+    toolchains = ["rust", "posix-runtime"],
+    cmd = "cc -O2 -I. xxhash.c cli/xxhsum.c cli/xsum_os_specific.c cli/xsum_output.c cli/xsum_sanity_check.c cli/xsum_bench.c -o xxhsum",
+    deterministic = True,
+)
+
+tar_pkg(
+    name = "xxhash_pkg",
+    srcs = ["xxhash.h"],
+    deps = {"//:xxhsum_cli": "bin/xxhsum"},
+    out = "xxhash.tar",
+)
+
+command_test(
+    name = "xxhash_cli_tests",
+    srcs = ["README.md"],
+    deps = {"//:xxhsum_cli": "bin/xxhsum"},
+    toolchains = ["posix-runtime", "python"],
+    cmd = """set -u
+cp bin/xxhsum "$TMPDIR/xxhsum" && chmod 755 "$TMPDIR/xxhsum"
+python3 - << 'PYEOF'
+import os, subprocess, sys
+from pathlib import Path
+exe = str(Path(os.environ["TMPDIR"]) / "xxhsum")
+print("TAP version 13")
+print("1..4")
+failed = 0
+def check(i, name, ok):
+    global failed
+    print(f"{'ok' if ok else 'not ok'} {i} - {name}")
+    if not ok:
+        failed += 1
+r0 = subprocess.run([exe, "-H0"], input=b"", capture_output=True)
+check(1, "xxh32_empty_vector", r0.returncode == 0 and b"02cc5d05" in r0.stdout)
+r1 = subprocess.run([exe, "-H1"], input=b"", capture_output=True)
+check(2, "xxh64_empty_vector", r1.returncode == 0 and b"ef46db3751d8e999" in r1.stdout)
+r2 = subprocess.run([exe, "-H3"], input=b"", capture_output=True)
+check(3, "xxh3_64_empty_vector", r2.returncode == 0 and b"2d06800538d394c2" in r2.stdout)
+r3 = subprocess.run([exe, "-H0", "README.md"], capture_output=True)
+ck = subprocess.run([exe, "-c"], input=r3.stdout, capture_output=True)
+check(4, "xxh32_readme_check_roundtrip", r3.returncode == 0 and ck.returncode == 0 and b"926bd781" in r3.stdout)
+sys.exit(1 if failed else 0)
+PYEOF
+""",
+)
+'''
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:xxhsum_cli", "//:xxhash_pkg", "//:xxhash_cli_tests"]
+min_total_cases = 1
+failed_cases_count = 0
+
+[[steps]]
+name = "inject-xxh32-avalanche-fault"
+kind = "edit"
+path = "xxhash.h"
+replace = "    hash ^= hash >> 15;"
+with = "    hash ^= hash >> 14;"
+expected_matches = 1
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+targets_contain = ["//:xxhash_cli_tests"]
+min_failed_cases = 1
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+compare_outputs = ["genrule //:xxhsum_cli", "tar_pkg //:xxhash_pkg"]
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:xxhsum_cli", "//:xxhash_pkg", "//:xxhash_cli_tests"]
+min_total_cases = 1
+failed_cases_count = 0

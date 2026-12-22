@@ -97,6 +97,8 @@ version = "0.0.0"
 dependencies = [
  "anneal-core",
  "cow-core",
+ "libc",
+ "rustix",
  "tempfile",
 ]
 
@@ -118,6 +120,7 @@ dependencies = [
  "cow-core",
  "flate2",
  "libc",
+ "rustix",
  "serde",
  "serde_json",
  "tar",
@@ -140,11 +143,14 @@ dependencies = [
  "anneal-action",
  "anneal-cas",
  "anneal-core",
+ "anneal-rustc-wrapper",
  "anneal-snapshot",
  "anneal-store",
  "cow-core",
  "flate2",
  "libc",
+ "ring",
+ "rustix",
  "serde_json",
  "tempfile",
  "toml",
@@ -215,6 +221,7 @@ dependencies = [
  "anneal-core",
  "anneal-snapshot",
  "libc",
+ "rustix",
  "tempfile",
 ]
 

@@ -1,0 +1,41 @@
+# Opt-in, local-only deployment contract example. Its own Anneal workspace.
+# Helm is a digest-pinned upstream release; Python comes from the Nix manifest.
+
+[[verify.required]]
+target = "//:env_contract"
+kind = "test"
+min_cases = 1
+
+[[verify.required]]
+target = "//:port_contract"
+kind = "test"
+min_cases = 1
+
+[[verify.required]]
+target = "//:asset_contract"
+kind = "test"
+min_cases = 1
+
+[toolchains.helm.platforms.macos-aarch64]
+sha256 = "e2442d8f05d53d84c39b869bc5fe5affad247ee2f4c706a040919c146edb1f94"
+strip_prefix = "darwin-arm64"
+url = "https://get.helm.sh/helm-v3.16.4-darwin-arm64.tar.gz"
+
+[toolchains.helm.platforms.macos-aarch64.tools]
+helm = "helm"
+
+[toolchains.helm.platforms.linux-x86_64]
+sha256 = "fc307327959aa38ed8f9f7e66d45492bb022a66c3e5da6063958254b9767d179"
+strip_prefix = "linux-amd64"
+url = "https://get.helm.sh/helm-v3.16.4-linux-amd64.tar.gz"
+
+[toolchains.helm.platforms.linux-x86_64.tools]
+helm = "helm"
+
+[toolchains.helm.platforms.linux-aarch64]
+sha256 = "d3f8f15b3d9ec8c8678fbf3280c3e5902efabe5912e2f9fcf29107efbc8ead69"
+strip_prefix = "linux-arm64"
+url = "https://get.helm.sh/helm-v3.16.4-linux-arm64.tar.gz"
+
+[toolchains.helm.platforms.linux-aarch64.tools]
+helm = "helm"

@@ -8,9 +8,9 @@ use sha2::{Digest as _, Sha256, Sha512};
 ///
 /// Content-addressing is the single mechanism behind caching, deduplication, and
 /// reproducibility (§1.5), so this is the most pervasive vocabulary type. The inner
-/// bytes are private: a `Digest` can only be produced by hashing content
-/// ([`Digest::of`]) or by parsing a known-good hex string ([`Digest::from_hex`]),
-/// never by stuffing in arbitrary bytes.
+/// bytes are private. Hash content with [`Digest::of`] or decode an expected
+/// address from its hex or fixed-width binary representation. Either wire
+/// format still requires verification against the actual content.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Digest([u8; 32]);
 
@@ -23,6 +23,13 @@ impl Digest {
         let mut buf = [0u8; 32];
         buf.copy_from_slice(&out);
         Digest(buf)
+    }
+
+    /// Decode the fixed-width SHA-256 field of a binary manifest.
+    /// Like [`Self::from_hex`], this parses an address without hashing its
+    /// representation. The array type enforces the encoded length.
+    pub fn from_sha256_bytes(encoded: [u8; 32]) -> Self {
+        Self(encoded)
     }
 
     /// Parse a 64-character lowercase/uppercase hex string.
@@ -245,6 +252,7 @@ mod tests {
     fn hex_round_trip() {
         let d = Digest::of(b"some content");
         assert_eq!(Digest::from_hex(&d.to_hex()).unwrap(), d);
+        assert_eq!(Digest::from_sha256_bytes(*d.as_bytes()), d);
     }
 
     #[test]

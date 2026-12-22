@@ -1,0 +1,2 @@
+# Standalone workspace for the external rule library example.
+# Libraries are declared in anneal.libraries.toml and pinned in anneal.libraries.lock.

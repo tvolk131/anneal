@@ -20,7 +20,7 @@ would deliver the same improvement.
 Times in seconds for the last worker to finish each batch. Totals add
 one of each phase. The first four configurations use Cargo directly.
 The two Anneal configurations use a shared compiler cache and private
-targets. [All phase and per-agent measurements](hdd-cache.jsonl)
+targets. [All phase and per-agent measurements](history.zip "ZIP member hdd-cache.jsonl")
 
 | Storage and builder | Fresh | Unchanged | Edit | Test | Total |
 | --- | ---: | ---: | ---: | ---: | ---: |

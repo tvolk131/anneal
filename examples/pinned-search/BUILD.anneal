@@ -1,0 +1,38 @@
+# BurntSushi/aho-corasick 1.1.3, peeled commit and archive bytes.
+github_repository(
+    name = "upstream",
+    repo = "BurntSushi/aho-corasick",
+    rev = "56256dca1bcd2365fd1dc987c1c06195429a2e2c",
+    sha256 = "b63614acd239e11a4524b3ac5520ef0a3778c382540470b74a5e8364a969f9fe",
+)
+
+# Upstream is a library and omits Cargo.lock from Git. Supply our lockfile
+# and a tiny binary adapter without changing the upstream sources.
+overlay_tree(
+    name = "sources",
+    src = "//:upstream",
+    files = {
+        "Cargo.lock": "search.lock",
+        "src/bin/search.rs": "search.rs",
+    },
+)
+
+cargo_workspace(
+    name = "search",
+    src = "//:sources",
+    exclude = ["benchmarks", "aho-corasick-debug", "fuzz"],
+)
+
+service(
+    name = "matcher",
+    executable = "//:search[bin:search]",
+    readiness = {"kind": "unix_socket"},
+)
+
+command_test(
+    name = "integration",
+    services = ["//:matcher"],
+    srcs = ["check.py"],
+    toolchains = ["python"],
+    cmd = "python3 -I check.py",
+)

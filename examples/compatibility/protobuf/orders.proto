@@ -1,0 +1,27 @@
+// Copied unchanged (below this header) from examples/contracts-protobuf/schema/orders.proto.
+// Current contract. Producers and new clients are generated from this file.
+// Changes must stay wire compatible with schema/released/v1/orders.proto.
+syntax = "proto3";
+
+package contracts.orders.v1;
+
+enum Status {
+  STATUS_UNSPECIFIED = 0;
+  STATUS_OPEN = 1;
+  STATUS_PAID = 2;
+}
+
+message Order {
+  string id = 1;
+  int64 amount_cents = 2;
+  repeated string skus = 3;
+  Status status = 4;
+}
+
+message GetOrderRequest {
+  string id = 1;
+}
+
+service OrderService {
+  rpc GetOrder(GetOrderRequest) returns (Order);
+}

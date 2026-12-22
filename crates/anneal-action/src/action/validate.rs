@@ -3,13 +3,30 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
 
-use super::{ActionError, Toolchain};
+use super::{ActionError, Input, InputSource, Toolchain};
 
 pub(super) fn validate_logical_name(kind: &str, name: &str) -> Result<(), ActionError> {
     if name.is_empty() || name.chars().any(char::is_whitespace) || name.contains('\0') {
         return Err(ActionError::new(format!("{kind} {name:?} is invalid")));
     }
     Ok(())
+}
+
+/// Workspace scans use a source's exact relative path as its map key.
+/// A space in that path is data, not a separator. Keep symbolic names
+/// (and references to produced outputs) on the usual stricter grammar.
+pub(super) fn validate_input(name: &str, input: &Input) -> Result<(), ActionError> {
+    if matches!(input.source, InputSource::Blob(_)) && input.path.to_str() == Some(name) {
+        if name
+            .chars()
+            .any(|c| c == '\0' || (c != ' ' && c.is_whitespace()))
+        {
+            return Err(ActionError::new(format!("input name {name:?} is invalid")));
+        }
+    } else {
+        validate_logical_name("input name", name)?;
+    }
+    validate_relative_path("input path", &input.path, false)
 }
 
 pub(super) fn validate_action_name(name: &str) -> Result<(), ActionError> {
@@ -236,6 +253,34 @@ mod tests {
     }
 
     #[test]
+    fn source_paths_allow_literal_spaces_without_relaxing_symbolic_names() {
+        let make = |name: &str, path: &str| {
+            Action::builder("a", ["./tool"])
+                .source_input(name, path, Digest::of(b"asset"))
+                .try_build()
+        };
+        for path in ["logo/Logo Black.ai", "assets/Assembly (ARM).sublime-syntax"] {
+            let action = make(path, path).unwrap();
+            assert_eq!(action.inputs()[path].path, Path::new(path));
+        }
+        for path in [
+            "../Logo Black.ai",
+            "/Logo Black.ai",
+            "a\tb",
+            "a\nb",
+            "a\0b",
+            "",
+        ] {
+            assert!(make(path, path).is_err());
+        }
+        assert!(make("asset name", "logo.png").is_err());
+        assert!(Action::builder("a", ["./tool"])
+            .output("bad name", "file")
+            .try_build()
+            .is_err());
+    }
+
+    #[test]
     fn rejects_paths_that_can_escape_the_sandbox() {
         let bad_abs = Action::builder("a", ["./tool"])
             .source_input("in", "/tmp/in", Digest::of(b"in"))
@@ -248,6 +293,29 @@ mod tests {
             .try_build()
             .unwrap_err();
         assert!(bad_parent.to_string().contains("must not contain `..`"));
+    }
+
+    #[test]
+    fn input_only_reuse_requires_a_single_mutator_at_the_root() {
+        let action = || Action::builder("a", ["./tool"]);
+        let key = Digest::of(b"inputs");
+        assert!(action().state_mutate(key, vec![]).try_build().is_ok());
+        for invalid in [
+            action().state_read(key, vec![]),
+            action().state_produce(key, vec![]),
+            action()
+                .working_directory("nested")
+                .state_mutate(key, vec![]),
+            action()
+                .state_read(Digest::of(b"vendor"), vec!["vendor".into()])
+                .state_mutate(key, vec![]),
+        ] {
+            assert!(invalid
+                .try_build()
+                .unwrap_err()
+                .to_string()
+                .contains("no paths"));
+        }
     }
 
     #[test]

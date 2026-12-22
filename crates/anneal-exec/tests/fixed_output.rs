@@ -185,3 +185,69 @@ fn reused_sha256_archive_survives_automatic_gc_without_inventing_provenance() {
     let exec = LocalExecutor::new(tmp.path()).unwrap();
     assert!(exec.execute(&offline).unwrap().cache_hit);
 }
+
+#[test]
+fn a_corrupt_pinned_blob_is_refetched_and_verified_by_default() {
+    use anneal_action::ExpectedHash;
+    use anneal_core::Sha512Digest;
+    let tmp = tempfile::tempdir().unwrap();
+    let exec = LocalExecutor::new(tmp.path()).unwrap();
+    for (text, expected) in [
+        ("crate", ExpectedHash::Sha256(Digest::of(b"crate"))),
+        ("other", ExpectedHash::Sha512(Sha512Digest::of(b"other"))),
+    ] {
+        let action = support::shell_action("fetch", format!("printf {text} > out"))
+            .output("archive", "out")
+            .fixed_output_hash(expected)
+            .build();
+        let first = exec.execute(&action).unwrap();
+        let d = first.outputs["archive"].to_hex();
+        let path = exec
+            .store()
+            .store_root()
+            .join("objects")
+            .join(&d[..2])
+            .join(&d[2..]);
+        std::fs::write(&path, b"wrong").unwrap();
+        let repaired = exec.execute(&action).unwrap();
+        assert!(repaired.success() && !repaired.cache_hit);
+        assert_eq!(std::fs::read(&path).unwrap(), text.as_bytes());
+        assert!(exec.execute(&action).unwrap().cache_hit);
+        assert!(exec
+            .store()
+            .actions()
+            .list_quarantined()
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[test]
+fn sha512_rejects_an_intact_object_indexed_under_the_wrong_pin() {
+    use anneal_action::{action_digest, ExpectedHash};
+    use anneal_core::Sha512Digest;
+    let tmp = tempfile::tempdir().unwrap();
+    let exec = LocalExecutor::new(tmp.path()).unwrap();
+    let action = support::shell_action("fetch", "printf right > out")
+        .output("archive", "out")
+        .fixed_output_hash(ExpectedHash::Sha512(Sha512Digest::of(b"right")))
+        .build();
+    let key = action_digest(&action);
+    let wrong = exec.cas().put(b"wrong").unwrap();
+    exec.store()
+        .actions()
+        .insert(
+            &key,
+            &anneal_store::StoredResult {
+                outputs: std::collections::BTreeMap::from([("archive".into(), wrong)]),
+                exit_code: 0,
+                test_exit_code: None,
+                provenance: None,
+            },
+        )
+        .unwrap();
+    let result = exec.execute(&action).unwrap();
+    assert!(result.success() && !result.cache_hit);
+    assert_eq!(result.outputs["archive"], Digest::of(b"right"));
+    assert!(exec.execute(&action).unwrap().cache_hit);
+}

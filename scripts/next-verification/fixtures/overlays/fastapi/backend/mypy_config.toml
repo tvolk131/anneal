@@ -1,0 +1,20 @@
+[tool.mypy]
+strict = true
+exclude = ["venv", ".venv", "alembic"]
+
+# Narrow overrides ONLY for 4 pre-existing upstream FastAPI 0.8.0 typing drift sites
+# under Python 3.13 / Pydantic 2.12 / SQLModel 0.0.22 / mypy 1.14+:
+#   - app/core/config.py:69 (MultiHostUrl vs PostgresDsn)
+#   - app/api/routes/{users,items}.py (Sequence[Model] vs list[ModelPublic], unused ignore)
+#   - app/tests/crud/test_user.py:47 (legacy `disabled=True` kwarg on UserCreate)
+[[tool.mypy.overrides]]
+module = ["app.core.config"]
+disable_error_code = ["return-value"]
+
+[[tool.mypy.overrides]]
+module = ["app.api.routes.users", "app.api.routes.items"]
+disable_error_code = ["arg-type", "unused-ignore"]
+
+[[tool.mypy.overrides]]
+module = ["app.tests.crud.test_user"]
+disable_error_code = ["call-arg"]

@@ -4,11 +4,11 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,21 @@ struct Launch {
     binary: PathBuf,
     cwd: PathBuf,
     env: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+// Cargo chooses the test executable, including its internal directory layout.
+// Validate the sandbox boundary again on replay after checkpoint publication.
+fn test_binary(root: &Path, binary: &Path) -> io::Result<bool> {
+    if !binary.is_absolute() {
+        return Ok(false);
+    }
+    let metadata = binary.symlink_metadata()?;
+    Ok(metadata.is_file()
+        && metadata.permissions().mode() & 0o111 != 0
+        && binary
+            .canonicalize()?
+            .parent()
+            .is_some_and(|dir| dir.starts_with(root.join("target"))))
 }
 
 fn launch(capture: bool) -> io::Result<()> {
@@ -44,12 +59,13 @@ fn launch(capture: bool) -> io::Result<()> {
         }
         let file = fs::File::open(&record)?;
         fs::remove_file(&record)?;
-        serde_json::from_reader(file.take(16 * 1024 * 1024))?
+        // serde_json reads one byte at a time. A Cargo environment can
+        // otherwise cost tens of thousands of file reads per test launch.
+        serde_json::from_reader(BufReader::new(file.take(16 * 1024 * 1024)))?
     };
     if !launch.cwd.is_absolute()
         || !launch.cwd.canonicalize()?.starts_with(&root)
-        || !launch.binary.is_absolute()
-        || launch.binary.canonicalize()?.parent() != Some(root.join("target/debug/deps").as_path())
+        || !test_binary(&root, &launch.binary)?
     {
         return Err(invalid());
     }
@@ -85,4 +101,39 @@ pub(super) fn run(capture: bool) -> ! {
         std::process::exit(101)
     }
     std::process::exit(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn runner_accepts_private_executables_independent_of_cargo_layout() {
+        let root = env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("anneal-runner-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let old = root.join("target/debug/deps/test");
+        let new = root.join("target/debug/build/pkg/hash/out/test");
+        for file in [&old, &new] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "test").unwrap();
+            assert!(!test_binary(&root, file).unwrap());
+            fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(test_binary(&root, file).unwrap());
+        }
+        assert!(!test_binary(&root, Path::new("relative")).unwrap());
+        assert!(!test_binary(&root, &root.join("target")).unwrap());
+        let external = root.join("outside");
+        fs::create_dir(&external).unwrap();
+        fs::rename(&new, external.join("test")).unwrap();
+        symlink(&old, &new).unwrap();
+        assert!(!test_binary(&root, &new).unwrap());
+        symlink(&external, root.join("target/alias")).unwrap();
+        assert!(!test_binary(&root, &root.join("target/alias/test")).unwrap());
+        assert!(!test_binary(&root, &root.join("target/../outside/test")).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
 }

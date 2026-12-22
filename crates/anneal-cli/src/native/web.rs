@@ -1,6 +1,6 @@
 //! Read-only JS/TS test suggestions for unconfigured repositories.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -23,15 +23,59 @@ struct Script<'a> {
     focus: Focus,
 }
 
+#[cfg(test)]
 pub(super) fn suggest(
-    dir: &Path,
+    root: &Path,
+    rel: &Path,
     changed: &[PathBuf],
     line: Option<u32>,
     evidence: &mut Option<coverage::Coverage>,
 ) -> Vec<Test> {
-    suggest_with_options(dir, changed, line, evidence, false, &BTreeSet::new(), None)
+    let mut cache = BTreeMap::new();
+    suggest_cached(root, rel, changed, line, evidence, &mut cache)
 }
 
+pub(super) fn suggest_cached(
+    root: &Path,
+    rel: &Path,
+    changed: &[PathBuf],
+    line: Option<u32>,
+    evidence: &mut Option<coverage::Coverage>,
+    ancestor_cache: &mut BTreeMap<PathBuf, Option<(Vec<String>, &'static str)>>,
+) -> Vec<Test> {
+    let manager = rel.ancestors().skip(1).find_map(|parent| {
+        let member = rel.strip_prefix(parent).ok()?;
+        let entry = ancestor_cache
+            .entry(parent.to_path_buf())
+            .or_insert_with(|| {
+                let base = root.join(parent);
+                let pkg = read_pkg(&base)?;
+                let ws = workspaces_from_dir(&base, &pkg);
+                if ws.is_empty() {
+                    return None;
+                }
+                Some((ws, detect_pm(&base, &pkg)))
+            });
+        let (ws, pm) = entry.as_ref()?;
+        workspace_matches(ws, member).then_some(*pm)
+    });
+    let dir = root.join(rel);
+    let Some(pkg) = read_pkg(&dir) else {
+        return Vec::new();
+    };
+    suggest_with_pkg(
+        &dir,
+        &pkg,
+        changed,
+        line,
+        evidence,
+        false,
+        &BTreeSet::new(),
+        manager,
+    )
+}
+
+#[cfg(test)]
 pub(super) fn suggest_with_options(
     dir: &Path,
     changed: &[PathBuf],
@@ -44,9 +88,32 @@ pub(super) fn suggest_with_options(
     let Some(pkg) = read_pkg(dir) else {
         return Vec::new();
     };
-    let pm = workspace_manager.unwrap_or_else(|| detect_pm(dir, &pkg));
+    suggest_with_pkg(
+        dir,
+        &pkg,
+        changed,
+        line,
+        evidence,
+        include_build,
+        skip_scripts,
+        workspace_manager,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn suggest_with_pkg(
+    dir: &Path,
+    pkg: &Value,
+    changed: &[PathBuf],
+    line: Option<u32>,
+    evidence: &mut Option<coverage::Coverage>,
+    include_build: bool,
+    skip_scripts: &BTreeSet<String>,
+    workspace_manager: Option<&str>,
+) -> Vec<Test> {
+    let pm = workspace_manager.unwrap_or_else(|| detect_pm(dir, pkg));
     let mut out: Vec<Test> = Vec::new();
-    if let Some(Script { name, flag, focus }) = pick_script(&pkg, skip_scripts) {
+    if let Some(Script { name, flag, focus }) = pick_script(pkg, skip_scripts) {
         let mut push = |targets: &[String], why: String, heuristic: bool, scope: &'static str| {
             let mut argv = vec![pm.into(), "run".into(), name.to_owned()];
             if pm == "npm" && (flag.is_some() || !targets.is_empty()) {
@@ -63,28 +130,37 @@ pub(super) fn suggest_with_options(
         if changed.is_empty() {
             let s = if flag.is_some() { " (one-shot)" } else { "" };
             push(&[], format!("package.json `{name}`{s}"), false, "full");
+        } else if focus == Focus::None {
+            push(&[], format!("project script `{name}`"), false, "full");
         } else {
-            let (mut files, mut dirs) = (BTreeSet::new(), BTreeSet::new());
             let mut edited = BTreeSet::new();
+            let mut non_test = Vec::new();
             for rel in changed.iter().take(64).filter_map(|p| sanitize_rel(p)) {
                 if is_test(&rel) && is_file(dir, &rel) {
                     edited.insert(rel);
-                } else if let Some((t, is_dir)) = find_related(dir, &rel) {
-                    if is_dir {
-                        dirs.insert(t);
-                    } else {
-                        files.insert(t);
-                    }
+                } else {
+                    non_test.push(rel);
                 }
             }
-            if focus != Focus::None {
-                *evidence = coverage::find(dir, changed, line, coverage::Format::Lcov, |path| {
-                    sanitize_rel(Path::new(path)).is_some() && is_test(path) && is_file(dir, path)
-                });
-            }
+            *evidence = coverage::find(dir, changed, line, coverage::Format::Lcov, |path| {
+                sanitize_rel(Path::new(path)).is_some() && is_test(path) && is_file(dir, path)
+            });
             let covered = evidence
                 .as_ref()
                 .and_then(|c| c.targets(changed, &edited, 8));
+            let (mut files, mut dirs) = (BTreeSet::new(), BTreeSet::new());
+            if covered.is_none() || focus == Focus::FilesAndDirs {
+                let want_sibling_files = covered.is_none();
+                for rel in &non_test {
+                    if let Some((t, is_dir)) = find_related(dir, rel, want_sibling_files) {
+                        if is_dir {
+                            dirs.insert(t);
+                        } else {
+                            files.insert(t);
+                        }
+                    }
+                }
+            }
             if let Some(targets) = covered {
                 push(
                     &targets,
@@ -92,7 +168,7 @@ pub(super) fn suggest_with_options(
                     false,
                     "focused",
                 );
-            } else if focus != Focus::None {
+            } else {
                 let guessed = edited.is_empty();
                 files.extend(edited);
                 if !files.is_empty() && files.len() <= 8 {
@@ -118,7 +194,7 @@ pub(super) fn suggest_with_options(
         }
     }
     if include_build {
-        if let Some(name) = pick_build_script(&pkg, skip_scripts) {
+        if let Some(name) = pick_build_script(pkg, skip_scripts) {
             let kind = if name == "build" { "build" } else { "check" };
             out.push(
                 Test::new(
@@ -133,62 +209,35 @@ pub(super) fn suggest_with_options(
     out
 }
 
+#[cfg(test)]
 pub(super) fn workspaces(dir: &Path) -> Vec<String> {
     let Some(pkg) = read_pkg(dir) else {
         return Vec::new();
     };
-    let arr = pkg.get("workspaces").and_then(|w| {
-        w.as_array()
-            .or_else(|| w.get("packages").and_then(Value::as_array))
-    });
-    arr.into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect()
+    workspaces_from_dir(dir, &pkg)
+}
+
+pub(super) fn workspaces_from_dir(dir: &Path, pkg: &Value) -> Vec<String> {
+    let from_pkg = crate::workspace::package_json_workspaces(pkg);
+    if !from_pkg.is_empty() {
+        return from_pkg;
+    }
+    if safe_meta(dir, "pnpm-workspace.yaml").is_some_and(|m| m.is_file() && m.len() <= 64 * 1024) {
+        if let Ok(text) = fs::read_to_string(dir.join("pnpm-workspace.yaml")) {
+            return crate::workspace::pnpm_workspace_packages(
+                &text,
+                crate::workspace::PnpmList::Project,
+            );
+        }
+    }
+    Vec::new()
 }
 
 pub(super) fn workspace_matches(patterns: &[String], rel: &Path) -> bool {
-    let s = rel.to_string_lossy().replace('\\', "/");
-    let s = s.trim_matches('/');
-    if s.is_empty() || patterns.is_empty() {
-        return false;
-    }
-    let mut matched = false;
-    for raw in patterns {
-        let (neg, pat) = match raw.strip_prefix('!') {
-            Some(p) => (true, p),
-            None => (false, raw.as_str()),
-        };
-        if pattern_matches(pat, s) {
-            matched = !neg;
-        }
-    }
-    matched
+    crate::workspace::workspace_member_matches(patterns, &rel.to_string_lossy().replace('\\', "/"))
 }
 
-fn pattern_matches(raw: &str, rel: &str) -> bool {
-    let pat = raw.trim_start_matches("./").trim_matches('/');
-    if pat.is_empty() {
-        return false;
-    }
-    if let Some(prefix) = pat.strip_suffix("/**") {
-        rel.strip_prefix(prefix)
-            .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1)
-    } else if let Some(prefix) = pat.strip_suffix("/*") {
-        rel.strip_prefix(prefix)
-            .and_then(|rest| rest.strip_prefix('/'))
-            .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
-    } else if pat == "*" {
-        !rel.contains('/')
-    } else {
-        rel == pat
-    }
-}
-
-fn read_pkg(dir: &Path) -> Option<Value> {
+pub(super) fn read_pkg(dir: &Path) -> Option<Value> {
     let ok = dir.is_dir()
         && safe_meta(dir, "package.json").is_some_and(|m| m.is_file() && m.len() <= 1 << 20);
     ok.then(|| fs::read_to_string(dir.join("package.json")).ok())
@@ -256,6 +305,13 @@ fn has_watch_token(tokens: &[&str]) -> bool {
 fn is_runnable_build(cmd: &str) -> bool {
     let t = cmd.trim();
     if t.is_empty() {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    if ["curl ", "wget ", "rm -rf", "docker "]
+        .iter()
+        .any(|d| lower.contains(d))
+    {
         return false;
     }
     let toks: Vec<&str> = t.split_ascii_whitespace().collect();
@@ -337,34 +393,52 @@ fn is_test(rel: &str) -> bool {
             .is_some_and(|s| s.ends_with(".test") || s.ends_with(".spec"))
 }
 
-fn find_related(dir: &Path, rel: &str) -> Option<(String, bool)> {
+fn find_related(dir: &Path, rel: &str, want_sibling_files: bool) -> Option<(String, bool)> {
     let p = Path::new(rel);
     let (mut tdir, mut cur) = (None, p.parent());
     while let Some(anc) = cur {
         let Some(s) = anc.to_str().filter(|s| !s.is_empty()) else {
             break;
         };
-        tdir = tdir.or_else(|| {
-            ["__tests__", "tests", "test"]
-                .into_iter()
-                .map(|d| format!("{s}/{d}"))
-                .find(|c| is_dir(dir, c))
-        });
-        if is_file(dir, &format!("{s}/package.json")) {
-            return tdir
-                .or_else(|| is_dir(dir, &format!("{s}/src")).then(|| s.to_owned()))
-                .map(|d| (d, true));
+        if safe_meta(dir, s).is_some_and(|m| m.is_dir()) {
+            let anc_abs = dir.join(s);
+            tdir = tdir.or_else(|| {
+                ["__tests__", "tests", "test"].into_iter().find_map(|d| {
+                    fs::symlink_metadata(anc_abs.join(d))
+                        .is_ok_and(|m| m.is_dir())
+                        .then(|| format!("{s}/{d}"))
+                })
+            });
+            if fs::symlink_metadata(anc_abs.join("package.json")).is_ok_and(|m| m.is_file()) {
+                return tdir
+                    .or_else(|| {
+                        fs::symlink_metadata(anc_abs.join("src"))
+                            .is_ok_and(|m| m.is_dir())
+                            .then(|| s.to_owned())
+                    })
+                    .map(|d| (d, true));
+            }
         }
         cur = anc.parent();
     }
     if let Some(d) = tdir {
         return Some((d, true));
     }
+    if !want_sibling_files {
+        return None;
+    }
     let (ext, stem) = (p.extension()?.to_str()?, p.file_stem()?.to_str()?);
     if !has_word(EXTS, ext) && !matches!(ext, "vue" | "svelte") {
         return None;
     }
     let par = p.parent().and_then(Path::to_str).unwrap_or("");
+    let par_abs = if par.is_empty() {
+        dir.to_path_buf()
+    } else if safe_meta(dir, par).is_some_and(|m| m.is_dir()) {
+        dir.join(par)
+    } else {
+        return None;
+    };
     for (k, e) in [
         ("spec", ext),
         ("test", ext),
@@ -373,12 +447,14 @@ fn find_related(dir: &Path, rel: &str) -> Option<(String, bool)> {
         ("spec", "js"),
         ("test", "js"),
     ] {
-        let cand = if par.is_empty() {
-            format!("{stem}.{k}.{e}")
-        } else {
-            format!("{par}/{stem}.{k}.{e}")
-        };
-        if has_word(EXTS, e) && is_file(dir, &cand) {
+        let name = format!("{stem}.{k}.{e}");
+        if has_word(EXTS, e) && fs::symlink_metadata(par_abs.join(&name)).is_ok_and(|m| m.is_file())
+        {
+            let cand = if par.is_empty() {
+                name
+            } else {
+                format!("{par}/{name}")
+            };
             return Some((cand, false));
         }
     }
@@ -391,10 +467,6 @@ fn has_word(list: &str, needle: &str) -> bool {
 
 fn is_file(root: &Path, rel: &str) -> bool {
     safe_meta(root, rel).is_some_and(|m| m.is_file())
-}
-
-fn is_dir(root: &Path, rel: &str) -> bool {
-    safe_meta(root, rel).is_some_and(|m| m.is_dir())
 }
 
 fn safe_meta(root: &Path, rel: &str) -> Option<fs::Metadata> {
@@ -422,7 +494,7 @@ mod tests {
     use tempfile::tempdir;
 
     fn suggest(dir: &Path, changed: &[PathBuf]) -> Vec<Test> {
-        super::suggest(dir, changed, None, &mut None)
+        super::suggest(dir, Path::new(""), changed, None, &mut None)
     }
 
     fn touch(root: &Path, rel: &str, body: &str) {
@@ -436,6 +508,24 @@ mod tests {
     fn argvs(dir: &Path, changed: &[&str]) -> Vec<Vec<String>> {
         let paths: Vec<PathBuf> = changed.iter().map(PathBuf::from).collect();
         suggest(dir, &paths).into_iter().map(|t| t.argv).collect()
+    }
+
+    #[test]
+    fn member_uses_owning_workspace_manager_before_adoption() {
+        let tmp = tempdir().unwrap();
+        touch(
+            tmp.path(),
+            "package.json",
+            r#"{"workspaces":["packages/*"]}"#,
+        );
+        touch(tmp.path(), "yarn.lock", "");
+        touch(
+            tmp.path(),
+            "packages/base/package.json",
+            r#"{"scripts":{"test:unit":"node --test"}}"#,
+        );
+        let tests = super::suggest(tmp.path(), Path::new("packages/base"), &[], None, &mut None);
+        assert_eq!(tests[0].argv, ["yarn", "run", "test:unit"]);
     }
 
     #[test]

@@ -14,7 +14,7 @@ anneal-loader = { path = "../anneal-loader" }
 anneal-analysis = { path = "../anneal-analysis" }
 anneal-rules = { path = "../anneal-rules" }
 anneal-action = { path = "../anneal-action" }
-anneal-exec = { path = "../anneal-exec" }
+anneal-exec.workspace = true
 tempfile = "3"
 
 [lints]

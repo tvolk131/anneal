@@ -1,0 +1,123 @@
+# Wave Corpus: zserge/jsmn v1.1.0 (c)
+# zserge/jsmn header-only C JSON tokenizer compiled & packaged via tar_pkg and tested in default + JSMN_STRICT modes (32 tests).
+
+version = 1
+name = "wave-jsmn"
+description = "zserge/jsmn header-only C JSON tokenizer compiled & packaged via tar_pkg and tested in default + JSMN_STRICT modes (32 tests)."
+initial_source = "pinned"
+
+[sources.pinned]
+workspace = "scripts/fixtures/corpus/wave/sources"
+target = "//:wave_jsmn"
+
+[setup]
+
+[[setup.edits]]
+path = "anneal.toml"
+content = "# Anneal workspace configuration for zserge/jsmn v1.1.0.\n"
+
+[[setup.edits]]
+path = "BUILD.anneal"
+content = '''
+genrule(
+    name = "jsmn_example_bin",
+    srcs = ["jsmn.h", "example/simple.c"],
+    outs = ["jsmn_simple"],
+    toolchains = ["rust", "posix-runtime"],
+    cmd = "cc -O2 -I. example/simple.c -o jsmn_simple",
+    deterministic = True,
+)
+
+tar_pkg(
+    name = "jsmn_pkg",
+    srcs = ["jsmn.h"],
+    deps = {"//:jsmn_example_bin": "bin/jsmn_simple"},
+    out = "jsmn.tar",
+)
+
+command_test(
+    name = "jsmn_c_tests",
+    srcs = ["jsmn.h", "test/tests.c", "test/test.h", "test/testutil.h"],
+    toolchains = ["rust", "posix-runtime", "python"],
+    cmd = """set -u
+mkdir -p "$TMPDIR/bin"
+cc -O2 -I. test/tests.c -o "$TMPDIR/bin/jsmn_tests" || exit 2
+cc -O2 -I. -DJSMN_STRICT test/tests.c -o "$TMPDIR/bin/jsmn_strict_tests" || exit 2
+python3 - << 'PYEOF'
+import os, re, subprocess, sys
+from pathlib import Path
+td = Path(os.environ["TMPDIR"]) / "bin"
+events = []
+overall_ok = True
+for mode in ("jsmn_tests", "jsmn_strict_tests"):
+    p = subprocess.run([str(td / mode)], capture_output=True, text=True)
+    out = p.stdout + p.stderr
+    mp = re.search(r"PASSED:\s*(\d+)", out)
+    mf = re.search(r"FAILED:\s*(\d+)", out)
+    passed = int(mp.group(1)) if mp else 0
+    failed = int(mf.group(1)) if mf else (0 if p.returncode == 0 else 1)
+    for i in range(1, passed + 1):
+        events.append(("ok", f"{mode}_pass_{i}"))
+    for j in range(1, failed + 1):
+        events.append(("not ok", f"{mode}_fail_{j}"))
+    if p.returncode != 0 or failed > 0:
+        overall_ok = False
+print("TAP version 13")
+print(f"1..{len(events)}")
+for idx, (st, nm) in enumerate(events, 1):
+    print(f"{st} {idx} - {nm}")
+sys.exit(0 if overall_ok else 1)
+PYEOF
+""",
+)
+'''
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:jsmn_example_bin", "//:jsmn_pkg", "//:jsmn_c_tests"]
+min_total_cases = 1
+failed_cases_count = 0
+
+[[steps]]
+name = "inject-jsmn-token-count-fault"
+kind = "edit"
+path = "jsmn.h"
+replace = "  return count;"
+with = "  return count + 1;"
+expected_matches = 1
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+targets_contain = ["//:jsmn_c_tests"]
+min_failed_cases = 1
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+compare_outputs = ["tar_pkg //:jsmn_pkg"]
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:jsmn_example_bin", "//:jsmn_pkg", "//:jsmn_c_tests"]
+min_total_cases = 1
+failed_cases_count = 0

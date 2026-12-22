@@ -1,0 +1,291 @@
+{
+  "anneal": {
+    "cold": {
+      "exit_code": 0,
+      "otool_l": "<SCRATCH>/anneal-ws/py/pyo3_mixed/pyo3_mixed.so:\n\t@rpath/pyo3_mixed.so (compatibility version 0.0.0, current version 0.0.0)\n\t/nix/store/<NIX_HASH>-libiconv-113/lib/libiconv.2.dylib (compatibility version 7.0.0, current version 7.0.0)\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1345.100.2)\n",
+      "receipt": {
+        "binary_format": "macho-64",
+        "extension_relpath": "pyo3_mixed/pyo3_mixed.so",
+        "module": "pyo3_mixed.pyo3_mixed",
+        "sha256": "ccfd53ed0070afc6a823800188279f8ee83711d2c9fdeace04a4cbd0c51e98ff",
+        "size_bytes": 989232,
+        "source_artifact": "built_ext",
+        "upstream": {
+          "archive_sha256": "da9b05ed82a0306692241c6851d631aa4cbe0bf6fa0b40adffebdbcc87629045",
+          "repo": "PyO3/maturin",
+          "rev": "3bec0a32ae2b67ad4fac0194f762f44141e51473",
+          "subdir": "test-crates/pyo3-mixed",
+          "tag": "v1.16.0"
+        }
+      },
+      "summary": {
+        "actions_cached": 3,
+        "actions_demanded": 36,
+        "cargo_build_cached": false,
+        "cases_failed": 0,
+        "cases_reported": 5,
+        "cases_skipped": 0,
+        "py_env_cached": false,
+        "rustc_cache_hits": null,
+        "rustc_cache_misses": null,
+        "stage_cached": false
+      },
+      "wall_s": 24.08
+    },
+    "incompatible": {
+      "error_excerpt": "TypeError: get_21() missing 1 required positional argument: 'scale'",
+      "receipt": {
+        "binary_format": "macho-64",
+        "extension_relpath": "pyo3_mixed/pyo3_mixed.so",
+        "module": "pyo3_mixed.pyo3_mixed",
+        "sha256": "9677d2a9a992b007cfdbc9842e509ffb32f7aad0d62da3f9ecea2c9b953ea173",
+        "size_bytes": 1117856,
+        "source_artifact": "built_ext",
+        "upstream": {
+          "archive_sha256": "da9b05ed82a0306692241c6851d631aa4cbe0bf6fa0b40adffebdbcc87629045",
+          "repo": "PyO3/maturin",
+          "rev": "3bec0a32ae2b67ad4fac0194f762f44141e51473",
+          "subdir": "test-crates/pyo3-mixed",
+          "tag": "v1.16.0"
+        }
+      },
+      "rust_build_exit_code": 0,
+      "rust_build_wall_s": 8.595,
+      "summary": {
+        "cases_reported": 5,
+        "failed_cases": [
+          "test_contract.TestPyO3MixedContract.test_rust_ffi_callback_gil_and_assets",
+          "test_contract.TestPyO3MixedContract.test_rust_python_contract_surface",
+          "test_contract.TestPyO3MixedContract.test_upstream_pyo3_mixed_suite"
+        ],
+        "failed_count": 3
+      },
+      "test_exit_code": 1,
+      "test_wall_s": 0.551
+    },
+    "incremental_internal_edit": {
+      "exit_code": 0,
+      "receipt": {
+        "binary_format": "macho-64",
+        "extension_relpath": "pyo3_mixed/pyo3_mixed.so",
+        "module": "pyo3_mixed.pyo3_mixed",
+        "sha256": "35c6646115f5da8621c5c26f955b077a2c8733856166e3aa6c079fe7ee6aaed0",
+        "size_bytes": 989296,
+        "source_artifact": "built_ext",
+        "upstream": {
+          "archive_sha256": "da9b05ed82a0306692241c6851d631aa4cbe0bf6fa0b40adffebdbcc87629045",
+          "repo": "PyO3/maturin",
+          "rev": "3bec0a32ae2b67ad4fac0194f762f44141e51473",
+          "subdir": "test-crates/pyo3-mixed",
+          "tag": "v1.16.0"
+        }
+      },
+      "summary": {
+        "actions_cached": 32,
+        "actions_demanded": 36,
+        "rustc_cache_hits": 0,
+        "rustc_cache_misses": 0
+      },
+      "wall_s": 5.765
+    },
+    "internal_edit": {
+      "exit_code": 0,
+      "receipt": {
+        "binary_format": "macho-64",
+        "extension_relpath": "pyo3_mixed/pyo3_mixed.so",
+        "module": "pyo3_mixed.pyo3_mixed",
+        "sha256": "1612a5620fb1b6579b8b54b15a1d63b1724757276b1067300e7e13fd58849579",
+        "size_bytes": 989488,
+        "source_artifact": "built_ext",
+        "upstream": {
+          "archive_sha256": "da9b05ed82a0306692241c6851d631aa4cbe0bf6fa0b40adffebdbcc87629045",
+          "repo": "PyO3/maturin",
+          "rev": "3bec0a32ae2b67ad4fac0194f762f44141e51473",
+          "subdir": "test-crates/pyo3-mixed",
+          "tag": "v1.16.0"
+        }
+      },
+      "sha256_changed_vs_baseline": true,
+      "summary": {
+        "actions_cached": 32,
+        "actions_demanded": 36,
+        "cargo_build_cached": false,
+        "cases_failed": 0,
+        "cases_reported": 5,
+        "cases_skipped": 0,
+        "py_env_cached": true,
+        "rustc_cache_hits": null,
+        "rustc_cache_misses": null,
+        "stage_cached": false
+      },
+      "wall_s": 10.271
+    },
+    "recovery": {
+      "exit_code": 0,
+      "matches_baseline_sha256": true,
+      "receipt": {
+        "binary_format": "macho-64",
+        "extension_relpath": "pyo3_mixed/pyo3_mixed.so",
+        "module": "pyo3_mixed.pyo3_mixed",
+        "sha256": "ccfd53ed0070afc6a823800188279f8ee83711d2c9fdeace04a4cbd0c51e98ff",
+        "size_bytes": 989232,
+        "source_artifact": "built_ext",
+        "upstream": {
+          "archive_sha256": "da9b05ed82a0306692241c6851d631aa4cbe0bf6fa0b40adffebdbcc87629045",
+          "repo": "PyO3/maturin",
+          "rev": "3bec0a32ae2b67ad4fac0194f762f44141e51473",
+          "subdir": "test-crates/pyo3-mixed",
+          "tag": "v1.16.0"
+        }
+      },
+      "summary": {
+        "actions_cached": 35,
+        "actions_demanded": 36,
+        "cargo_build_cached": true,
+        "cases_failed": 0,
+        "cases_reported": 5,
+        "cases_skipped": 0,
+        "py_env_cached": true,
+        "rustc_cache_hits": null,
+        "rustc_cache_misses": null,
+        "stage_cached": true
+      },
+      "wall_s": 0.434
+    },
+    "stale_isolation": {
+      "exit_code": 0,
+      "planted_decoys": [
+        "py/.venv/lib/python3.13/site-packages/pyo3_mixed/pyo3_mixed.cpython-313-darwin.so",
+        "py/pyo3_mixed/pyo3_mixed.cpython-313-darwin.so"
+      ],
+      "poison_direct_get_42": 1998,
+      "poison_sha256": "23b4871f7653bfed6217b9103f3e22107159caa2e73c4c848e1dfe7353f36288",
+      "receipt": {
+        "binary_format": "macho-64",
+        "extension_relpath": "pyo3_mixed/pyo3_mixed.so",
+        "module": "pyo3_mixed.pyo3_mixed",
+        "sha256": "ccfd53ed0070afc6a823800188279f8ee83711d2c9fdeace04a4cbd0c51e98ff",
+        "size_bytes": 989232,
+        "source_artifact": "built_ext",
+        "upstream": {
+          "archive_sha256": "da9b05ed82a0306692241c6851d631aa4cbe0bf6fa0b40adffebdbcc87629045",
+          "repo": "PyO3/maturin",
+          "rev": "3bec0a32ae2b67ad4fac0194f762f44141e51473",
+          "subdir": "test-crates/pyo3-mixed",
+          "tag": "v1.16.0"
+        }
+      },
+      "summary": {
+        "actions_cached": 35,
+        "actions_demanded": 36,
+        "cargo_build_cached": true,
+        "cases_failed": 0,
+        "cases_reported": 5,
+        "cases_skipped": 0,
+        "py_env_cached": true,
+        "rustc_cache_hits": null,
+        "rustc_cache_misses": null,
+        "stage_cached": true
+      },
+      "wall_s": 0.474
+    },
+    "verify_full": {
+      "exit_code": 0,
+      "wall_s": 7.604
+    }
+  },
+  "environment": {
+    "anneal_binary": "<REPO_ROOT>/target/field/after/anneal",
+    "arch": "arm64",
+    "maturin_version": "maturin 1.12.6",
+    "os": "Darwin 27.2.0",
+    "python_version": "Python 3.13.13",
+    "rustc_version": "rustc 1.95.0 (59807616e 2026-04-14) (built from a source tarball)",
+    "uv_version": "uv 0.11.16 (aarch64-apple-darwin)"
+  },
+  "native": {
+    "cold": {
+      "build_wall_s": 18.896,
+      "exit_code": 0,
+      "loaded_path": "<SCRATCH>/native/pyo3-mixed/pyo3_mixed/pyo3_mixed.cpython-313-darwin.so",
+      "loaded_sha256": "201c4971a6737ff44b10599f2f5557ba15379a51fe5d41b9b4c657036dec59e7",
+      "observed_get_21": 21,
+      "observed_get_42": 42,
+      "otool_l": "<SCRATCH>/native/pyo3-mixed/pyo3_mixed/pyo3_mixed.cpython-313-darwin.so:\n\t@rpath/pyo3_mixed.cpython-313-darwin.so (compatibility version 0.0.0, current version 0.0.0)\n\t/nix/store/<NIX_HASH>-libiconv-113/lib/libiconv.2.dylib (compatibility version 7.0.0, current version 7.0.0)\n\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1345.100.2)\n",
+      "probe_wall_s": 0.114,
+      "size_bytes": 997472,
+      "stderr": "",
+      "stdout": "{\"loaded_path\": \"<SCRATCH>/native/pyo3-mixed/pyo3_mixed/pyo3_mixed.cpython-313-darwin.so\", \"loaded_sha256\": \"201c4971a6737ff44b10599f2f5557ba15379a51fe5d41b9b4c657036dec59e7\", \"size_bytes\": 997472, \"observed_get_21\": 21, \"observed_get_42\": 42}",
+      "wall_s": 19.01
+    },
+    "incompatible_after_rebuild": {
+      "build_wall_s": 2.687,
+      "error_excerpt": "TypeError: get_21() missing 1 required positional argument: 'scale'",
+      "exit_code": 1,
+      "probe_wall_s": 0.233,
+      "stderr": "Traceback (most recent call last):\n  File \"<string>\", line 9, in <module>\n    val21 = pyo3_mixed.get_21()\nTypeError: get_21() missing 1 required positional argument: 'scale'",
+      "stdout": "",
+      "wall_s": 2.92
+    },
+    "internal_edit": {
+      "build_wall_s": 3.549,
+      "exit_code": 0,
+      "loaded_path": "<SCRATCH>/native/pyo3-mixed/pyo3_mixed/pyo3_mixed.cpython-313-darwin.so",
+      "loaded_sha256": "ced45135f70586ae138efbf83483ea8160f2a91c40e53e0daffa393ce59db9cf",
+      "observed_get_21": 21,
+      "observed_get_42": 42,
+      "probe_wall_s": 0.241,
+      "sha256_changed_vs_baseline": true,
+      "size_bytes": 997760,
+      "stderr": "",
+      "stdout": "{\"loaded_path\": \"<SCRATCH>/native/pyo3-mixed/pyo3_mixed/pyo3_mixed.cpython-313-darwin.so\", \"loaded_sha256\": \"ced45135f70586ae138efbf83483ea8160f2a91c40e53e0daffa393ce59db9cf\", \"size_bytes\": 997760, \"observed_get_21\": 21, \"observed_get_42\": 42}",
+      "wall_s": 3.79
+    },
+    "recovery": {
+      "build_wall_s": 1.942,
+      "exit_code": 0,
+      "loaded_path": "<SCRATCH>/native/pyo3-mixed/pyo3_mixed/pyo3_mixed.cpython-313-darwin.so",
+      "loaded_sha256": "e79c4087e6590f56cda9fe5f145a3abcd7a0ab9cc4c4b280b419d1d892c6d70e",
+      "observed_get_21": 21,
+      "observed_get_42": 42,
+      "probe_wall_s": 0.204,
+      "size_bytes": 997472,
+      "stderr": "",
+      "stdout": "{\"loaded_path\": \"<SCRATCH>/native/pyo3-mixed/pyo3_mixed/pyo3_mixed.cpython-313-darwin.so\", \"loaded_sha256\": \"e79c4087e6590f56cda9fe5f145a3abcd7a0ab9cc4c4b280b419d1d892c6d70e\", \"size_bytes\": 997472, \"observed_get_21\": 21, \"observed_get_42\": 42}",
+      "wall_s": 2.147
+    },
+    "stale_hazard": {
+      "exit_code": 0,
+      "false_pass": true,
+      "loaded_path": "<SCRATCH>/native/pyo3-mixed/pyo3_mixed/pyo3_mixed.cpython-313-darwin.so",
+      "loaded_sha256": "ced45135f70586ae138efbf83483ea8160f2a91c40e53e0daffa393ce59db9cf",
+      "loaded_stale_sha256_matches_prior": true,
+      "observed_get_21": 21,
+      "observed_get_42": 42,
+      "probe_wall_s": 0.078,
+      "size_bytes": 997760,
+      "skipped_rebuild": true,
+      "stderr": "",
+      "stdout": "{\"loaded_path\": \"<SCRATCH>/native/pyo3-mixed/pyo3_mixed/pyo3_mixed.cpython-313-darwin.so\", \"loaded_sha256\": \"ced45135f70586ae138efbf83483ea8160f2a91c40e53e0daffa393ce59db9cf\", \"size_bytes\": 997760, \"observed_get_21\": 21, \"observed_get_42\": 42}",
+      "wall_s": 0.078
+    }
+  },
+  "schema_version": 1,
+  "scratch": {
+    "budget_mib": 1638.4,
+    "cleaned_up": true,
+    "path": "<SCRATCH>",
+    "peak_bytes": 421482991,
+    "peak_mib": 401.96,
+    "within_budget": true
+  },
+  "upstream": {
+    "archive_sha256": "da9b05ed82a0306692241c6851d631aa4cbe0bf6fa0b40adffebdbcc87629045",
+    "cargo_lock_crates": 15,
+    "maturin_native_version": "1.12.6",
+    "repo": "PyO3/maturin",
+    "rev": "3bec0a32ae2b67ad4fac0194f762f44141e51473",
+    "subdir": "test-crates/pyo3-mixed",
+    "tag": "v1.16.0"
+  }
+}

@@ -1,0 +1,5 @@
+npm_workspace(
+    name = "app",
+    data = {"//codegen:client": "client"},
+    scripts = {"test": {"kind": "test"}},
+)

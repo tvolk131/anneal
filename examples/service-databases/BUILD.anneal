@@ -1,0 +1,47 @@
+service(
+    name = "db",
+    preset = "postgres",
+    init_sql = ["schema.sql", "seed.sql"],
+)
+
+service(
+    name = "cache",
+    preset = "redis",
+    srcs = ["seed.redis"],
+    init_cmd = """
+        while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            redis-cli -s "$ANNEAL_SERVICE_SOCK" $line >/dev/null
+        done < seed.redis
+    """,
+)
+
+command_test(
+    name = "round_trip",
+    services = ["//:db", "//:cache"],
+    toolchains = ["postgres", "redis"],
+    cmd = """
+        set -eu
+        export PGHOST="$ANNEAL_SERVICE_DB_PGHOST"
+        export PGPORT="$ANNEAL_SERVICE_DB_PGPORT"
+        export PGUSER="$ANNEAL_SERVICE_DB_PGUSER"
+        export PGDATABASE="$ANNEAL_SERVICE_DB_PGDATABASE"
+        socket="$ANNEAL_SERVICE_CACHE_SOCK"
+
+        # Seeded fixtures from init_sql and init_cmd are ready before the test runs.
+        test "$(psql -XAt -v ON_ERROR_STOP=1 -c "SELECT label FROM items WHERE id = 1")" = "fixture"
+        test "$(redis-cli -s "$socket" GET fixture:ready)" = "ok"
+
+        # Each test run starts with private, unpolluted state.
+        test "$(psql -XAt -v ON_ERROR_STOP=1 -c 'SELECT count(*) FROM items')" = 1
+        test "$(redis-cli -s "$socket" EXISTS item)" = 0
+
+        psql -X -v ON_ERROR_STOP=1 -c "INSERT INTO items (id, label) VALUES (42, 'ephemeral');"
+        value="$(psql -XAt -v ON_ERROR_STOP=1 -c 'SELECT id FROM items WHERE id = 42')"
+        test "$value" = 42
+        test "$(redis-cli -s "$socket" SET item "$value")" = OK
+        test "$(redis-cli -s "$socket" GET item)" = 42
+        echo '1..1'
+        echo 'ok 1 - database fixtures and cache round trip'
+    """,
+)

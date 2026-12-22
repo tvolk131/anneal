@@ -1,0 +1,5 @@
+{"cases": [
+  {"name": "write invoice", "argv": ["write"], "stdout": "exact", "expect_exit": 0},
+  {"name": "read stored invoice", "argv": ["read"], "stdout": "json_superset", "expect_exit": 0},
+  {"name": "status values", "argv": ["statuses"], "stdout": "json_superset", "expect_exit": 0}
+]}

@@ -1,0 +1,17 @@
+{
+  "comment": "Cargo/rustc compatibility tiers. See docs/cargo-compatibility.md. 'channel:<c>' resolves to the dated pinned spec in the identity record, so a run is reproducible after the channel moves.",
+  "toolchains": [
+    {"id": "usual", "spec": "nix", "tier": "qualified", "sets": ["pr", "weekly", "release"],
+     "why": "The toolchain Anneal is built and tested with (flake.lock)."},
+    {"id": "stable", "spec": "channel:stable", "tier": "qualified", "sets": ["weekly", "release"],
+     "why": "Latest stable, pinned by its official channel manifest."},
+    {"id": "recent", "spec": "pinned:1.99.1", "tier": "qualified", "sets": ["weekly", "release"],
+     "why": "Previous stable minor (last patch), what most teams pin."},
+    {"id": "floor", "spec": "pinned:1.88.0", "tier": "qualified", "sets": ["weekly"],
+     "why": "Oldest stable the qualification claims. Raise deliberately."},
+    {"id": "beta", "spec": "channel:beta", "tier": "advisory", "sets": ["daily", "weekly", "release"],
+     "why": "Early warning about the next stable."},
+    {"id": "nightly", "spec": "channel:nightly", "tier": "advisory", "sets": ["daily"],
+     "why": "Earliest warning. Breakage here is triaged, never gating."}
+  ]
+}

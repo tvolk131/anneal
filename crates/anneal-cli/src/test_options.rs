@@ -95,7 +95,8 @@ pub fn apply_case(actions: &mut [Action], case: Option<&str>) -> Result<(), Stri
             a.is_test()
                 && a.name().starts_with("cargo_workspace test ")
                 && a.name().contains("[test:")
-                && a.command().starts_with(&["cargo".into(), "test".into()])
+                && (a.command().starts_with(&["cargo".into(), "test".into()])
+                    || a.local_ipc() != anneal_action::LocalIpc::None)
         })
         .filter(|_| tests.next().is_none())
     else {

@@ -1,0 +1,8 @@
+load("//third_party/anneal_contracts:core.bzl", "py_unittest")
+
+# A Python client checks its calls and field reads against the raw spec.
+py_unittest(
+    name = "contract_test",
+    srcs = ["client.py", "test_client.py"],
+    inputs = {"//api:openapi": "spec/openapi.json"},
+)

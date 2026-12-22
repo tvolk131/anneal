@@ -139,5 +139,18 @@ impl std::error::Error for QueryError {}
 /// a query-free analysis run wires none, and rule tests can inject a fake
 /// instead of a real engine.
 pub trait QueryRunner {
+    /// Prepare the analyzer's validated closure of pinned archive and tree rules.
+    /// This capability is deliberately unavailable through RuleContext.
+    fn prepare_source(
+        &self,
+        _actions: &[Action],
+        _producer: &str,
+        _output: &str,
+    ) -> Result<Digest, QueryError> {
+        Err(QueryError(
+            "this executor cannot prepare external workspace sources".into(),
+        ))
+    }
+
     fn run_query(&self, spec: &QuerySpec) -> Result<QueryResult, QueryError>;
 }

@@ -1,0 +1,7 @@
+pnpm_workspace(
+    name = "web_pnpm",
+    services = ["//server:kv"],
+    scripts = {
+        "test": {"kind": "test"},
+    },
+)

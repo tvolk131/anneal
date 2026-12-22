@@ -16,34 +16,24 @@ pub(super) fn suggest(
     let Some(doc) = read_pyproject(dir) else {
         return Vec::new();
     };
-    let (pt, ev, start, tps, tests) = if let Some((ev, tps)) = detect_pytest(dir, &doc) {
+    suggest_with_doc(dir, &doc, changed, line, evidence)
+}
+
+pub(super) fn suggest_with_doc(
+    dir: &Path,
+    doc: &Value,
+    changed: &[PathBuf],
+    line: Option<u32>,
+    evidence: &mut Option<coverage::Coverage>,
+) -> Vec<Test> {
+    let (pt, ev, start, tps, mut unittest_tests) = if let Some((ev, tps)) = detect_pytest(dir, doc)
+    {
         if changed.is_empty() {
             return vec![full_cmd(true, ev, None)];
         }
-        let roots: Vec<_> = ["tests", "test"]
-            .into_iter()
-            .filter(|r| walk(dir, r, Some(true)))
-            .map(str::to_owned)
-            .collect();
-        let mut found = if !tps.is_empty() {
-            scan(dir, &tps, true, false, 6)
-        } else if !roots.is_empty() {
-            let mut f = scan(dir, &[String::new()], true, false, 0);
-            f.extend(scan(dir, &roots, true, false, 6));
-            f
-        } else {
-            let f = scan(dir, &[String::new()], true, false, 0);
-            if f.is_empty() {
-                scan(dir, &[String::new()], true, false, 6)
-            } else {
-                f
-            }
-        };
-        found.sort();
-        found.dedup();
-        (true, ev, None, tps, found)
-    } else if let Some((start, tests)) = detect_unittest(dir) {
-        (false, "", start, Vec::new(), tests)
+        (true, ev, None, tps, None)
+    } else if let Some((start, tests)) = detect_unittest(dir, false) {
+        (false, "", start, Vec::new(), Some(tests))
     } else {
         return Vec::new();
     };
@@ -81,6 +71,12 @@ pub(super) fn suggest(
     if let Some(cmd) = target_cmd(dir, pt, start, &edited, None) {
         return vec![cmd, full()];
     }
+    // Defer the bounded pytest directory walk until coverage and edited-test
+    // paths did not already determine the focused command.
+    let tests = match unittest_tests.take() {
+        Some(tests) => tests,
+        None => scan_pytest_tests(dir, &tps),
+    };
     let (mut hits, mut srcs) = (BTreeSet::new(), BTreeSet::new());
     for rel in &rels {
         let m = match_source(rel, &tests, pt);
@@ -96,7 +92,34 @@ pub(super) fn suggest(
     }
 }
 
-fn read_pyproject(dir: &Path) -> Option<Value> {
+fn scan_pytest_tests(dir: &Path, tps: &[String]) -> Vec<String> {
+    let mut found = if !tps.is_empty() {
+        scan(dir, tps, true, false, 6)
+    } else {
+        let roots: Vec<_> = ["tests", "test"]
+            .into_iter()
+            .filter(|r| walk(dir, r, Some(true)))
+            .map(str::to_owned)
+            .collect();
+        if !roots.is_empty() {
+            let mut f = scan(dir, &[String::new()], true, false, 0);
+            f.extend(scan(dir, &roots, true, false, 6));
+            f
+        } else {
+            let f = scan(dir, &[String::new()], true, false, 0);
+            if f.is_empty() {
+                scan(dir, &[String::new()], true, false, 6)
+            } else {
+                f
+            }
+        }
+    };
+    found.sort();
+    found.dedup();
+    found
+}
+
+pub(super) fn read_pyproject(dir: &Path) -> Option<Value> {
     if !walk(dir, "pyproject.toml", Some(false)) {
         return None;
     }
@@ -104,6 +127,21 @@ fn read_pyproject(dir: &Path) -> Option<Value> {
         .parse::<Value>()
         .ok()
         .filter(Value::is_table)
+}
+
+pub(super) fn dependency_only_doc(dir: &Path, doc: &Value) -> bool {
+    doc.get("tool").and_then(|v| v.get("pytest")).is_none()
+        && [
+            "tests",
+            "test",
+            "pytest.ini",
+            "setup.cfg",
+            "conftest.py",
+            "tox.ini",
+        ]
+        .iter()
+        .all(|p| dir.join(p).symlink_metadata().is_err())
+        && scan(dir, &[String::new()], true, false, 0).is_empty()
 }
 
 fn detect_pytest(dir: &Path, doc: &Value) -> Option<(&'static str, Vec<String>)> {
@@ -217,15 +255,19 @@ fn setup_cfg_pytest(dir: &Path, is_pytest: impl Fn(&str) -> bool) -> Option<&'st
     None
 }
 
-fn detect_unittest(dir: &Path) -> Option<(Option<&'static str>, Vec<String>)> {
-    if [
-        "pytest.ini",
-        "conftest.py",
-        "tests/conftest.py",
-        "test/conftest.py",
-    ]
-    .iter()
-    .any(|p| walk(dir, p, Some(false)))
+fn detect_unittest(
+    dir: &Path,
+    check_pytest_markers: bool,
+) -> Option<(Option<&'static str>, Vec<String>)> {
+    if check_pytest_markers
+        && [
+            "pytest.ini",
+            "conftest.py",
+            "tests/conftest.py",
+            "test/conftest.py",
+        ]
+        .iter()
+        .any(|p| walk(dir, p, Some(false)))
     {
         return None;
     }
@@ -318,7 +360,7 @@ fn scan(dir: &Path, roots: &[String], pt: bool, init: bool, max_d: usize) -> Vec
         let Ok(rd) = fs::read_dir(&abs) else { continue };
         let mut ents: Vec<_> = rd.take(budget).filter_map(Result::ok).collect();
         budget = budget.saturating_sub(ents.len());
-        ents.sort_by_key(|e| e.file_name());
+        ents.sort_by_cached_key(|e| e.file_name());
         for e in ents {
             let (Ok(name), Ok(ft)) = (e.file_name().into_string(), e.file_type()) else {
                 continue;

@@ -1,0 +1,101 @@
+diff --git a/.gitignore b/.gitignore
+index 7ff5916..b6932be 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -36,3 +36,5 @@ cmark
+ .anneal/
+ /src/generated/
+ /test/generated/
++/src/case_fold.inc
++/src/entities.inc
+diff --git a/BUILD.anneal b/BUILD.anneal
+index 233298e..74ae3bc 100644
+--- a/BUILD.anneal
++++ b/BUILD.anneal
+@@ -41,8 +41,6 @@ filegroup(
+ genrule(
+     name = "tracked_generated",
+     deps = {
+-        "//tools:case_fold_inc": "src/case_fold.inc",
+-        "//tools:entities_inc": "src/entities.inc",
+         "//man:cmark_3": "man/man3/cmark.3",
+     },
+     outs = ["tracked_generated.stamp"],
+diff --git a/anneal.toml b/anneal.toml
+index c644ecf..3a98310 100644
+--- a/anneal.toml
++++ b/anneal.toml
+@@ -3,20 +3,21 @@
+ [toolchains]
+ 
+ # Untracked generated inputs materialized by `anneal setup` for native CMake
+-# and direct Python test invocations (kept out of Git via .gitignore).
++# and direct C / Python runs (kept out of Git via .gitignore).
+ [[materialize]]
+ target = "//src:native_headers"
+ 
++[[materialize]]
++target = "//src:native_tables"
++
+ [[materialize]]
+ target = "//test:native_constants"
+ 
+-# Tracked generated copies kept in Git for upstream compatibility; refresh via
++# Tracked generated man page kept in Git for upstream compatibility; refresh via
+ # `anneal materialize //:tracked_generated --refresh` and verify with
+-# `anneal materialize --check`.
++# `anneal materialize --check`. `anneal setup` skips tracked groups.
+ [[materialize]]
+ target = "//:tracked_generated"
+ tracked = [
+-    "src/case_fold.inc",
+-    "src/entities.inc",
+     "man/man3/cmark.3",
+ ]
+diff --git a/src/BUILD.anneal b/src/BUILD.anneal
+index 39335a2..d34e706 100644
+--- a/src/BUILD.anneal
++++ b/src/BUILD.anneal
+@@ -1,5 +1,3 @@
+-load("//:macros.bzl", "file_drift_test")
+-
+ LIB_SRCS = [
+     "blocks.c",
+     "buffer.c",
+@@ -83,6 +81,19 @@ genrule(
+     deterministic = True,
+ )
+ 
++# Materialization target for `anneal setup` so native C builds see src/case_fold.inc
++# and src/entities.inc without tracking generated tables in Git.
++genrule(
++    name = "native_tables",
++    deps = {
++        "//tools:case_fold_inc": "case_fold.inc",
++        "//tools:entities_inc": "entities.inc",
++    },
++    outs = ["native_tables.stamp"],
++    cmd = "printf 'ok\\n' > $(OUTS)",
++    deterministic = True,
++)
++
+ genrule(
+     name = "libcmark_static",
+     srcs = LIB_SRCS + HEADERS,
+@@ -169,16 +180,3 @@ print("cli_version_test passed:", out)
+     deterministic = True,
+ )
+ 
+-file_drift_test(
+-    name = "case_fold_drift_test",
+-    generated = "//tools:case_fold_inc",
+-    checked_in = "case_fold.inc",
+-    label = "src/case_fold.inc",
+-)
+-
+-file_drift_test(
+-    name = "entities_drift_test",
+-    generated = "//tools:entities_inc",
+-    checked_in = "entities.inc",
+-    label = "src/entities.inc",
+-)

@@ -19,8 +19,8 @@
 //! fixed guest path (`/work`), so emitted paths are machine-independent and
 //! query outputs can converge across machines. On macOS there is no mount
 //! namespace; the *host* path leaks into the output, so query outputs are
-//! stable per-checkout but not across machines — consistent with §2.8, where
-//! `LoudBestEffort` hosts never produce into shared caches anyway.
+//! stable per checkout. Separate checkout roots can still share one local
+//! action cache, so include the visible query root in the result key.
 
 use anneal_action::Action;
 use anneal_core::Digest;
@@ -32,9 +32,14 @@ pub(crate) const QUERY_STDOUT: &str = "__query_stdout";
 
 /// The cache key for a query: the full action digest (inputs included),
 /// namespaced so query entries and ordinary action entries can never collide.
-pub(crate) fn query_key(action: &Action) -> Digest {
+pub(crate) fn query_key(action: &Action, queries_root: &std::path::Path) -> Digest {
     let mut buf = Vec::new();
-    buf.extend_from_slice(b"anneal-query-v1\n");
+    // Query identity already commits to the sandbox suffix and cwd. Include
+    // the per-checkout parent on hosts where the tool can observe it. Linux
+    // sees the same /work bind in every checkout.
+    let visible_root = crate::sandbox::guest_cwd_for(queries_root, queries_root);
+    buf.extend_from_slice(b"anneal-query-v2\n");
+    buf.extend_from_slice(visible_root.as_os_str().as_encoded_bytes());
     buf.extend_from_slice(anneal_action::action_digest(action).as_bytes());
     Digest::of(&buf)
 }

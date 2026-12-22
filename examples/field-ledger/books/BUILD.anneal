@@ -1,0 +1,6 @@
+python_workspace(
+    name = "books",
+    srcs = ["balance.py", "tests/__init__.py", "tests/test_balance.py"],
+    deps = {"//pygen:client": "ledger_client"},
+    test = ["-m", "unittest", "discover", "-s", "tests", "-t", "."],
+)

@@ -1,0 +1,236 @@
+# Anneal Repository Rule Assurance Manifest (v1).
+#
+# Validates stock first-party rules, third-party `.bzl` custom generators,
+# deliberately flawed negative controls, and a digest-pinned upstream `lz4/lz4`
+# C + packaging integration through the exact same public CLI command:
+#
+#   anneal reproducibility check //:target --replicates 2 --json
+#
+# Offline checks run by default; pass `--include-network` (or `--suite upstream
+# --include-network`) to include the digest-pinned upstream `lz4/lz4` suite.
+
+manifest_version = 1
+name = "anneal-rule-assurance"
+description = "Unified reproducibility assurance suite covering stock rules, third-party .bzl rules, negative controls, and pinned upstream lz4/lz4 integration."
+
+[defaults]
+replicates = 2
+execution_policy = "standard"
+timeout_seconds = 300
+
+# ---------------------------------------------------------------------------
+# Offline onboarding suite (examples/rule-assurance)
+# ---------------------------------------------------------------------------
+
+[[checks]]
+id = "stock-tar-pkg"
+title = "Stock tar_pkg release archive"
+suite = "offline"
+rule_origin = "stock"
+rule_kind = "tar_pkg"
+workspace = "../../examples/rule-assurance"
+target = "//:stock_tar"
+expected = "match"
+requires_network = false
+tags = ["stock", "packaging", "tar"]
+description = "Stock first-party tar_pkg produces byte-identical gzip tarballs across replicates."
+
+[[checks]]
+id = "stock-oci-image"
+title = "Stock oci_image container archive"
+suite = "offline"
+rule_origin = "stock"
+rule_kind = "oci_image"
+workspace = "../../examples/rule-assurance"
+target = "//:stock_oci"
+expected = "match"
+requires_network = false
+tags = ["stock", "packaging", "oci"]
+description = "Stock first-party daemonless oci_image produces byte-identical OCI tarballs."
+
+[[checks]]
+id = "third-party-custom-manifest"
+title = "Fixed third-party .bzl manifest generator"
+suite = "offline"
+rule_origin = "third_party"
+rule_kind = "bzl_macro/genrule"
+workspace = "../../examples/rule-assurance"
+target = "//:custom_manifest"
+expected = "match"
+requires_network = false
+tags = ["third-party", "bzl", "fixed"]
+description = "Deterministic custom .bzl generator (sorted inputs, content-addressed build_id, fixed epoch)."
+
+[[checks]]
+id = "mixed-custom-release-tar"
+title = "Stock tar_pkg consuming third-party .bzl manifest"
+suite = "offline"
+rule_origin = "mixed"
+rule_kind = "bzl_macro+tar_pkg"
+workspace = "../../examples/rule-assurance"
+target = "//:custom_release_tar"
+declared_by = "custom_release"
+expected = "match"
+requires_network = false
+tags = ["mixed", "packaging", "tar", "fixed"]
+description = "End-to-end deterministic composition of a third-party .bzl generator and stock tar_pkg."
+
+[[checks]]
+id = "mixed-custom-release-oci"
+title = "Stock oci_image consuming third-party .bzl manifest"
+suite = "offline"
+rule_origin = "mixed"
+rule_kind = "bzl_macro+oci_image"
+workspace = "../../examples/rule-assurance"
+target = "//:custom_release_oci"
+declared_by = "custom_release"
+expected = "match"
+requires_network = false
+tags = ["mixed", "packaging", "oci", "fixed"]
+description = "End-to-end deterministic composition of a third-party .bzl generator and stock oci_image."
+
+[[checks]]
+id = "third-party-flawed-manifest"
+title = "Deliberately flawed .bzl generator (negative control)"
+suite = "offline"
+rule_origin = "third_party"
+rule_kind = "bzl_macro/genrule"
+workspace = "../../examples/rule-assurance"
+target = "//:flawed_manifest"
+expected = "divergent"
+requires_network = false
+tags = ["third-party", "bzl", "flawed", "negative-control"]
+description = "Embeds live wall-clock, UUID4, sandbox cwd/pid, and unsorted readdir; must return exit code 1."
+
+[[checks]]
+id = "mixed-flawed-release-tar"
+title = "Stock tar_pkg fed a flawed .bzl output (propagation control)"
+suite = "offline"
+rule_origin = "mixed"
+rule_kind = "bzl_macro+tar_pkg"
+workspace = "../../examples/rule-assurance"
+target = "//:flawed_release_tar"
+declared_by = "flawed_release"
+expected = "divergent"
+requires_network = false
+tags = ["mixed", "packaging", "tar", "flawed", "negative-control"]
+description = "Proves upstream nondeterminism propagates through stock tar_pkg and is caught by the same check."
+
+[[checks]]
+id = "third-party-cooperative-manifest"
+title = "Cooperative SOURCE_DATE_EPOCH .bzl generator"
+suite = "offline"
+rule_origin = "third_party"
+rule_kind = "bzl_macro/genrule"
+workspace = "../../examples/rule-assurance"
+target = "//:cooperative_manifest"
+expected = "divergent"
+expected_by_policy = { standard = "divergent", normalized = "match" }
+requires_network = false
+tags = ["third-party", "bzl", "cooperative", "source-date-epoch"]
+description = "Honors SOURCE_DATE_EPOCH when set; diverges under standard policy and matches under normalized policy."
+
+# ---------------------------------------------------------------------------
+# Pinned upstream integration suite (examples/rule-assurance/upstream-lz4)
+# Optional network on first fetch; offline once cached in CAS.
+# ---------------------------------------------------------------------------
+
+[[checks]]
+id = "upstream-lz4-cli"
+title = "Pinned upstream lz4/lz4 v1.10.0 C CLI compilation"
+suite = "upstream"
+rule_origin = "third_party"
+rule_kind = "github_repository+bzl_macro/genrule"
+workspace = "../../examples/rule-assurance/upstream-lz4"
+target = "//:lz4_cli"
+expected = "match"
+requires_network = true
+tags = ["upstream", "c", "bzl", "lz4"]
+description = "Compiles digest-pinned lz4/lz4 v1.10.0 C sources via a reusable .bzl macro."
+
+[checks.upstream_pin]
+repo = "lz4/lz4"
+rev = "ebb370ca83af193212df4dcbadcc5d87bc0de2f0"
+sha256 = "eb1a93e934d4fd29df6e2061ba0bf447568561764d758f4a5662c0e29370ffa9"
+build_file = "BUILD.anneal"
+target_name = "lz4_upstream"
+
+[[checks]]
+id = "upstream-lz4-compressed"
+title = "Pinned upstream lz4 README compression"
+suite = "upstream"
+rule_origin = "third_party"
+rule_kind = "github_repository+bzl_macro/genrule"
+workspace = "../../examples/rule-assurance/upstream-lz4"
+target = "//:lz4_readme_compressed"
+expected = "match"
+requires_network = true
+tags = ["upstream", "c", "bzl", "lz4"]
+description = "Executes the compiled upstream lz4 CLI to compress upstream README.md deterministically."
+
+[checks.upstream_pin]
+repo = "lz4/lz4"
+rev = "ebb370ca83af193212df4dcbadcc5d87bc0de2f0"
+sha256 = "eb1a93e934d4fd29df6e2061ba0bf447568561764d758f4a5662c0e29370ffa9"
+build_file = "BUILD.anneal"
+target_name = "lz4_upstream"
+
+[[checks]]
+id = "upstream-lz4-release-tar"
+title = "Stock tar_pkg over pinned upstream lz4 + custom manifest"
+suite = "upstream"
+rule_origin = "mixed"
+rule_kind = "github_repository+bzl_macro+tar_pkg"
+workspace = "../../examples/rule-assurance/upstream-lz4"
+target = "//:lz4_release_tar"
+expected = "match"
+requires_network = true
+tags = ["upstream", "packaging", "tar", "lz4"]
+description = "Packages real upstream lz4 CLI, compressed asset, and custom .bzl manifest with stock tar_pkg."
+
+[checks.upstream_pin]
+repo = "lz4/lz4"
+rev = "ebb370ca83af193212df4dcbadcc5d87bc0de2f0"
+sha256 = "eb1a93e934d4fd29df6e2061ba0bf447568561764d758f4a5662c0e29370ffa9"
+build_file = "BUILD.anneal"
+target_name = "lz4_upstream"
+
+[[checks]]
+id = "upstream-lz4-release-oci"
+title = "Stock oci_image over pinned upstream lz4 + custom manifest"
+suite = "upstream"
+rule_origin = "mixed"
+rule_kind = "github_repository+bzl_macro+oci_image"
+workspace = "../../examples/rule-assurance/upstream-lz4"
+target = "//:lz4_release_oci"
+expected = "match"
+requires_network = true
+tags = ["upstream", "packaging", "oci", "lz4"]
+description = "Packages real upstream lz4 CLI, compressed asset, and custom .bzl manifest with stock oci_image."
+
+[checks.upstream_pin]
+repo = "lz4/lz4"
+rev = "ebb370ca83af193212df4dcbadcc5d87bc0de2f0"
+sha256 = "eb1a93e934d4fd29df6e2061ba0bf447568561764d758f4a5662c0e29370ffa9"
+build_file = "BUILD.anneal"
+target_name = "lz4_upstream"
+
+[[checks]]
+id = "upstream-lz4-flawed-manifest"
+title = "Deliberately flawed upstream lz4 manifest (negative control)"
+suite = "upstream"
+rule_origin = "third_party"
+rule_kind = "github_repository+bzl_macro/genrule"
+workspace = "../../examples/rule-assurance/upstream-lz4"
+target = "//:lz4_release_manifest_flawed"
+expected = "divergent"
+requires_network = true
+tags = ["upstream", "bzl", "flawed", "negative-control", "lz4"]
+description = "Flawed manifest generator over real upstream lz4 outputs; must return exit code 1."
+
+[checks.upstream_pin]
+repo = "lz4/lz4"
+rev = "ebb370ca83af193212df4dcbadcc5d87bc0de2f0"
+sha256 = "eb1a93e934d4fd29df6e2061ba0bf447568561764d758f4a5662c0e29370ffa9"
+build_file = "BUILD.anneal"
+target_name = "lz4_upstream"

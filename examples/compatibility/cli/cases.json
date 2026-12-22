@@ -1,0 +1,13 @@
+{
+  "comment": "Invocations that scripts built against inv 1.0.0 rely on. Previous must satisfy expect_exit.",
+  "timeout_seconds": 20,
+  "cases": [
+    {"name": "list json", "argv": ["list", "--json"], "stdout": "json_superset", "expect_exit": 0},
+    {"name": "list json filtered", "argv": ["list", "--json", "--min-qty", "1"], "stdout": "json_superset", "expect_exit": 0},
+    {"name": "list tsv", "argv": ["list"], "stdout": "exact", "expect_exit": 0},
+    {"name": "show json", "argv": ["show", "lamp", "--json"], "stdout": "json_superset", "expect_exit": 0},
+    {"name": "show unknown sku", "argv": ["show", "chair"], "stdout": "ignore", "expect_exit": 3},
+    {"name": "usage error", "argv": ["list", "--min-qty", "many"], "stdout": "ignore", "expect_exit": 2},
+    {"name": "no command", "argv": [], "stdout": "ignore", "expect_exit": 2}
+  ]
+}

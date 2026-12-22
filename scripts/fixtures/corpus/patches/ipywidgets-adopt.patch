@@ -1,0 +1,2383 @@
+diff --git a/.gitignore b/.gitignore
+index 93cb476..2f1c974 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -51,3 +51,11 @@ ui-tests/playwright-report
+ **/docs/typedoc/
+ 
+ .yarn
++.anneal/
++
++.anneal/
++/packages/base/src/version.ts
++/packages/controls/src/version.ts
++/python/ipywidgets/ipywidgets/_version.py
++/python/jupyterlab_widgets/jupyterlab_widgets/_version.py
++/python/widgetsnbextension/widgetsnbextension/_version.py
+diff --git a/BUILD.anneal b/BUILD.anneal
+new file mode 100644
+index 0000000..2a80f26
+--- /dev/null
++++ b/BUILD.anneal
+@@ -0,0 +1,83 @@
++filegroup(
++    name = "tsconfig_base",
++    srcs = ["tsconfigbase.json"],
++)
++
++# Consumer target backing [[materialize]] tracked version files in anneal.toml.
++# Routes every generated version file to its exact workspace-relative path.
++command_test(
++    name = "generated_versions",
++    deps = {
++        "//packages/base:generated_version": "packages/base/src/version.ts",
++        "//packages/controls:generated_version": "packages/controls/src/version.ts",
++        "//python/ipywidgets:generated_version": "python/ipywidgets/ipywidgets/_version.py",
++        "//python/jupyterlab_widgets:generated_version": "python/jupyterlab_widgets/jupyterlab_widgets/_version.py",
++        "//python/widgetsnbextension:generated_version": "python/widgetsnbextension/widgetsnbextension/_version.py",
++    },
++    cmd = """set -eu
++for f in \
++  packages/base/src/version.ts \
++  packages/controls/src/version.ts \
++  python/ipywidgets/ipywidgets/_version.py \
++  python/jupyterlab_widgets/jupyterlab_widgets/_version.py \
++  python/widgetsnbextension/widgetsnbextension/_version.py
++do
++  test -s "$f"
++done
++echo 'OK: all 5 generated polyglot version files staged'
++""",
++    deterministic = True,
++)
++
++command_test(
++    name = "workspace_integrity_test",
++    srcs = [
++        "package.json",
++        "tsconfigbase.json",
++    ],
++    deps = {
++        "//spec:versions": "_anneal/versions.json",
++        "//tools/anneal:check_workspace_integrity": "_anneal/check_workspace_integrity.mjs",
++        "//packages/base:package_json": "_anneal/pkgs/base/package.json",
++        "//packages/base-manager:package_json": "_anneal/pkgs/base-manager/package.json",
++        "//packages/controls:package_json": "_anneal/pkgs/controls/package.json",
++        "//packages/output:package_json": "_anneal/pkgs/output/package.json",
++        "//packages/html-manager:package_json": "_anneal/pkgs/html-manager/package.json",
++        "//packages/schema:package_json": "_anneal/pkgs/schema/package.json",
++        "//python/jupyterlab_widgets:package_json": "_anneal/pkgs/jupyterlab_widgets/package.json",
++        "//python/widgetsnbextension:package_json": "_anneal/pkgs/widgetsnbextension/package.json",
++        "//examples/web1:package_json": "_anneal/pkgs/web1/package.json",
++        "//examples/web2:package_json": "_anneal/pkgs/web2/package.json",
++        "//examples/web3:package_json": "_anneal/pkgs/web3/package.json",
++        "//examples/web4:package_json": "_anneal/pkgs/web4/package.json",
++    },
++    toolchains = ["node"],
++    cmd = """node _anneal/check_workspace_integrity.mjs \
++  _anneal/versions.json \
++  package.json \
++  tsconfigbase.json \
++  _anneal/pkgs/base/package.json \
++  _anneal/pkgs/base-manager/package.json \
++  _anneal/pkgs/controls/package.json \
++  _anneal/pkgs/output/package.json \
++  _anneal/pkgs/html-manager/package.json \
++  _anneal/pkgs/schema/package.json \
++  _anneal/pkgs/jupyterlab_widgets/package.json \
++  _anneal/pkgs/widgetsnbextension/package.json \
++  _anneal/pkgs/web1/package.json \
++  _anneal/pkgs/web2/package.json \
++  _anneal/pkgs/web3/package.json \
++  _anneal/pkgs/web4/package.json
++""",
++    deterministic = True,
++)
++
++alias(
++    name = "versions",
++    actual = "//spec:versions",
++)
++
++alias(
++    name = "protocol_bundle",
++    actual = "//release:protocol_bundle",
++)
+diff --git a/anneal.toml b/anneal.toml
+new file mode 100644
+index 0000000..a2e0587
+--- /dev/null
++++ b/anneal.toml
+@@ -0,0 +1,4 @@
++# Anneal workspace configuration for jupyter-widgets/ipywidgets 8.1.7 (managed graph).
++
++[[materialize]]
++target = "//:generated_versions"
+diff --git a/examples/web1/BUILD.anneal b/examples/web1/BUILD.anneal
+new file mode 100644
+index 0000000..1d590d2
+--- /dev/null
++++ b/examples/web1/BUILD.anneal
+@@ -0,0 +1,23 @@
++load("//tools/anneal:macros.bzl", "ts_package_targets")
++
++ts_package_targets(
++    name = "web1",
++    pkg = "examples/web1",
++    npm_key = "-",
++    has_tsconfig = False,
++    srcs = [
++        "index.js",
++        "manager.js",
++        "test/index.js",
++    ],
++    extra_srcs = [
++        "index.html",
++        "karma.config.js",
++        "webpack.config.js",
++    ],
++    deps = [
++        "//packages/base:meta",
++        "//packages/base-manager:meta",
++        "//packages/controls:meta",
++    ],
++)
+diff --git a/examples/web2/BUILD.anneal b/examples/web2/BUILD.anneal
+new file mode 100644
+index 0000000..80bebdb
+--- /dev/null
++++ b/examples/web2/BUILD.anneal
+@@ -0,0 +1,28 @@
++load("//tools/anneal:macros.bzl", "python_syntax_test", "ts_package_targets")
++
++ts_package_targets(
++    name = "web2",
++    pkg = "examples/web2",
++    npm_key = "-",
++    has_tsconfig = False,
++    srcs = [
++        "index.js",
++        "manager.js",
++    ],
++    extra_srcs = [
++        "index.html",
++        "webpack.config.js",
++        "widget_code.py",
++        "widget_state.json",
++    ],
++    deps = [
++        "//packages/base:meta",
++        "//packages/base-manager:meta",
++        "//packages/controls:meta",
++    ],
++)
++
++python_syntax_test(
++    name = "widget_code_syntax_test",
++    srcs = ["widget_code.py"],
++)
+diff --git a/examples/web3/BUILD.anneal b/examples/web3/BUILD.anneal
+new file mode 100644
+index 0000000..a558096
+--- /dev/null
++++ b/examples/web3/BUILD.anneal
+@@ -0,0 +1,23 @@
++load("//tools/anneal:macros.bzl", "ts_package_targets")
++
++ts_package_targets(
++    name = "web3",
++    pkg = "examples/web3",
++    npm_key = "-",
++    srcs = [
++        "src/index.ts",
++        "src/manager.ts",
++    ],
++    extra_srcs = [
++        "index.html",
++        "scripts/copyfiles.js",
++        "src/widgets.css",
++        "webpack.config.js",
++        "widget_code.json",
++    ],
++    deps = [
++        "//packages/base:meta",
++        "//packages/controls:meta",
++        "//packages/html-manager:meta",
++    ],
++)
+diff --git a/examples/web4/BUILD.anneal b/examples/web4/BUILD.anneal
+new file mode 100644
+index 0000000..45e011d
+--- /dev/null
++++ b/examples/web4/BUILD.anneal
+@@ -0,0 +1,18 @@
++load("//tools/anneal:macros.bzl", "ts_package_targets")
++
++ts_package_targets(
++    name = "web4",
++    pkg = "examples/web4",
++    npm_key = "-",
++    has_tsconfig = False,
++    srcs = [
++        "index.js",
++    ],
++    extra_srcs = [
++        "index.html",
++        "webpack.config.js",
++    ],
++    deps = [
++        "//packages/html-manager:meta",
++    ],
++)
+diff --git a/packages/base-manager/BUILD.anneal b/packages/base-manager/BUILD.anneal
+new file mode 100644
+index 0000000..8285b3b
+--- /dev/null
++++ b/packages/base-manager/BUILD.anneal
+@@ -0,0 +1,16 @@
++load("//tools/anneal:macros.bzl", "ts_package_targets")
++
++ts_package_targets(
++    name = "base_manager",
++    pkg = "packages/base-manager",
++    npm_key = "base_manager",
++    srcs = [
++        "src/index.ts",
++        "src/latex.ts",
++        "src/manager-base.ts",
++        "src/utils.ts",
++    ],
++    deps = [
++        "//packages/base:meta",
++    ],
++)
+diff --git a/packages/base-manager/test/src/manager_test.ts b/packages/base-manager/test/src/manager_test.ts
+index 2acb8a7..065ddbf 100644
+--- a/packages/base-manager/test/src/manager_test.ts
++++ b/packages/base-manager/test/src/manager_test.ts
+@@ -1,6 +1,7 @@
+ import { DummyManager, MockComm } from './dummy-manager';
+ 
+ import * as widgets from '@jupyter-widgets/base';
++import { CONTROL_COMM_PROTOCOL_VERSION, CONTROL_COMM_TARGET } from '../../lib';
+ 
+ import { expect } from 'chai';
+ 
+@@ -33,6 +34,54 @@ describe('ManagerBase', function () {
+     });
+   });
+ 
++  describe('protocol versions', function () {
++    it('advertises widget wire protocol 2.2.0 and preserves control and base module versions', function () {
++      expect(widgets.PROTOCOL_VERSION).to.equal('2.2.0');
++      expect(widgets.JUPYTER_WIDGETS_VERSION).to.equal('2.0.0');
++      expect(CONTROL_COMM_PROTOCOL_VERSION).to.equal('1.0.0');
++    });
++
++    it('uses control protocol 1.0.0 in _loadFromKernel', async function () {
++      const created: Array<{ target: string; metadata: any }> = [];
++      class ControlTestManager extends DummyManager {
++        _create_comm(
++          target_name?: string,
++          model_id?: string,
++          data?: any,
++          metadata?: any
++        ): Promise<MockComm> {
++          created.push({ target: target_name || '', metadata });
++          const comm = new MockComm();
++          comm.send = () => {
++            comm._process_msg({
++              content: {
++                data: {
++                  method: 'update_states',
++                  states: {},
++                  buffer_paths: [],
++                },
++              },
++              buffers: [],
++            });
++            return '';
++          };
++          return Promise.resolve(comm);
++        }
++        async loadFromKernel(): Promise<void> {
++          await this._loadFromKernel();
++        }
++      }
++      const manager = new ControlTestManager();
++      await manager.loadFromKernel();
++      expect(created).to.deep.equal([
++        {
++          target: CONTROL_COMM_TARGET,
++          metadata: { version: '1.0.0' },
++        },
++      ]);
++    });
++  });
++
+   describe('setViewOptions', function () {
+     it('returns an object', function () {
+       expect(this.managerBase.setViewOptions()).to.deep.equal({});
+@@ -226,6 +275,72 @@ describe('ManagerBase', function () {
+       expect(model).to.be.rejected;
+     });
+ 
++    it('accepts a 2.2.0 peer', async function () {
++      const manager = this.managerBase;
++      const comm = new MockComm();
++      const model = await manager.handle_comm_open(comm, {
++        content: {
++          data: {
++            state: {
++              _model_name: 'TestWidget',
++              _model_module: 'test-widgets',
++              _model_module_version: '1.0.0',
++              value: 42,
++            },
++          },
++        },
++        metadata: {
++          version: '2.2.0',
++        },
++      });
++      expect(model.comm).to.equal(comm);
++      expect(model.get('value')).to.equal(42);
++    });
++
++    it('keeps accepting a 2.1 peer', async function () {
++      const manager = this.managerBase;
++      const comm = new MockComm();
++      const model = await manager.handle_comm_open(comm, {
++        content: {
++          data: {
++            state: {
++              _model_name: 'TestWidget',
++              _model_module: 'test-widgets',
++              _model_module_version: '1.0.0',
++              value: 21,
++            },
++          },
++        },
++        metadata: {
++          version: '2.1',
++        },
++      });
++      expect(model.comm).to.equal(comm);
++      expect(model.get('value')).to.equal(21);
++    });
++
++    it('rejects a 3.0.0 peer with incompatible major version', async function () {
++      const manager = this.managerBase;
++      const comm = new MockComm();
++      await expect(
++        manager.handle_comm_open(comm, {
++          content: {
++            data: {
++              state: {
++                _model_name: 'TestWidget',
++                _model_module: 'test-widgets',
++                _model_module_version: '1.0.0',
++                value: 50,
++              },
++            },
++          },
++          metadata: {
++            version: '3.0.0',
++          },
++        })
++      ).to.be.rejected;
++    });
++
+     it('allows setting initial state, including binary state', async function () {
+       const manager = this.managerBase;
+       const comm = new MockComm();
+@@ -294,8 +409,12 @@ describe('ManagerBase', function () {
+         view_module_version: '1.0.0',
+       };
+       const manager = this.managerBase;
++      const spy = sinon.spy(manager, '_create_comm');
+       const model = await manager.new_widget(spec);
+       expect(model.comm).to.not.be.undefined;
++      expect(spy.calledOnce).to.be.true;
++      expect(spy.firstCall.args[0]).to.equal('jupyter.widget');
++      expect(spy.firstCall.args[3]).to.deep.equal({ version: '2.2.0' });
+     });
+ 
+     it('creates a model even if the comm creation has errors', async function () {
+diff --git a/packages/base/BUILD.anneal b/packages/base/BUILD.anneal
+new file mode 100644
+index 0000000..8c07d33
+--- /dev/null
++++ b/packages/base/BUILD.anneal
+@@ -0,0 +1,34 @@
++load("//tools/anneal:macros.bzl", "generated_version_file", "ts_package_targets")
++
++generated_version_file(
++    name = "generated_version",
++    pkg = "packages/base",
++    kind = "base_ts",
++    out = "version.ts",
++)
++
++ts_package_targets(
++    name = "base",
++    pkg = "packages/base",
++    npm_key = "base",
++    srcs = [
++        "src/backbone-patch.ts",
++        "src/errorwidget.ts",
++        "src/index.ts",
++        "src/manager.ts",
++        "src/nativeview.ts",
++        "src/registry.ts",
++        "src/services-shim.ts",
++        "src/utils.ts",
++        "src/viewlist.ts",
++        "src/widget.ts",
++        "src/widget_layout.ts",
++        "src/widget_style.ts",
++    ],
++    generated_deps = {
++        "//packages/base:generated_version": "src/version.ts",
++    },
++    extra_srcs = [
++        "css/index.css",
++    ],
++)
+diff --git a/packages/controls/BUILD.anneal b/packages/controls/BUILD.anneal
+new file mode 100644
+index 0000000..0018436
+--- /dev/null
++++ b/packages/controls/BUILD.anneal
+@@ -0,0 +1,57 @@
++load("//tools/anneal:macros.bzl", "generated_version_file", "ts_package_targets")
++
++generated_version_file(
++    name = "generated_version",
++    pkg = "packages/controls",
++    kind = "controls_ts",
++    out = "version.ts",
++)
++
++ts_package_targets(
++    name = "controls",
++    pkg = "packages/controls",
++    npm_key = "controls",
++    srcs = [
++        "src/index.ts",
++        "src/lumino/accordion.ts",
++        "src/lumino/currentselection.ts",
++        "src/lumino/tabpanel.ts",
++        "src/utils.ts",
++        "src/widget_audio.ts",
++        "src/widget_bool.ts",
++        "src/widget_box.ts",
++        "src/widget_button.ts",
++        "src/widget_color.ts",
++        "src/widget_controller.ts",
++        "src/widget_core.ts",
++        "src/widget_date.ts",
++        "src/widget_datetime.ts",
++        "src/widget_description.ts",
++        "src/widget_float.ts",
++        "src/widget_image.ts",
++        "src/widget_int.ts",
++        "src/widget_link.ts",
++        "src/widget_selection.ts",
++        "src/widget_selectioncontainer.ts",
++        "src/widget_string.ts",
++        "src/widget_tagsinput.ts",
++        "src/widget_time.ts",
++        "src/widget_upload.ts",
++        "src/widget_video.ts",
++    ],
++    generated_deps = {
++        "//packages/controls:generated_version": "src/version.ts",
++    },
++    extra_srcs = [
++        "css/labvariables.css",
++        "css/lumino.css",
++        "css/materialcolors.css",
++        "css/nouislider-custom.css",
++        "css/nouislider.less",
++        "css/widgets-base.css",
++        "css/widgets.css",
++    ],
++    deps = [
++        "//packages/base:meta",
++    ],
++)
+diff --git a/packages/html-manager/BUILD.anneal b/packages/html-manager/BUILD.anneal
+new file mode 100644
+index 0000000..d427468
+--- /dev/null
++++ b/packages/html-manager/BUILD.anneal
+@@ -0,0 +1,30 @@
++load("//tools/anneal:macros.bzl", "ts_package_targets")
++
++ts_package_targets(
++    name = "html_manager",
++    pkg = "packages/html-manager",
++    npm_key = "html_manager",
++    srcs = [
++        "src/embed-amd-render.ts",
++        "src/embed.ts",
++        "src/htmlmanager.ts",
++        "src/index.ts",
++        "src/libembed-amd.ts",
++        "src/libembed.ts",
++        "src/output.ts",
++        "src/output_renderers.ts",
++    ],
++    extra_srcs = [
++        "amd-public-path.js",
++        "css/output.css",
++        "scripts/concat-amd-build.js",
++        "webpack.config.js",
++    ],
++    deps = [
++        "//packages/base:meta",
++        "//packages/base-manager:meta",
++        "//packages/controls:meta",
++        "//packages/output:meta",
++        "//packages/schema:meta",
++    ],
++)
+diff --git a/packages/output/BUILD.anneal b/packages/output/BUILD.anneal
+new file mode 100644
+index 0000000..9a352a6
+--- /dev/null
++++ b/packages/output/BUILD.anneal
+@@ -0,0 +1,33 @@
++load("//tools/anneal:macros.bzl", "ts_package_targets")
++
++ts_package_targets(
++    name = "output",
++    pkg = "packages/output",
++    npm_key = "output",
++    srcs = [
++        "src/index.ts",
++        "src/output.ts",
++    ],
++    deps = [
++        "//packages/base:meta",
++    ],
++)
++
++command_test(
++    name = "version_check",
++    srcs = ["src/output.ts"],
++    deps = {"//spec:versions": "versions.json"},
++    toolchains = ["python"],
++    cmd = """python3 -c '
++import json, re
++spec = json.load(open("versions.json", encoding="utf-8"))
++expected = spec["protocol"]["output"]
++text = open("src/output.ts", encoding="utf-8").read()
++m = re.search(r"OUTPUT_WIDGET_VERSION\\s*=\\s*([\\x27\\\"])([^\\x27\\\"]+)\\1", text)
++assert m, "OUTPUT_WIDGET_VERSION not found in src/output.ts"
++actual = m.group(2)
++assert actual == expected, f"OUTPUT_WIDGET_VERSION is {actual!r}, expected {expected!r} from spec/versions.ncl"
++print(f"OK: OUTPUT_WIDGET_VERSION == {actual}")
++'""",
++    deterministic = True,
++)
+diff --git a/packages/schema/BUILD.anneal b/packages/schema/BUILD.anneal
+new file mode 100644
+index 0000000..652025c
+--- /dev/null
++++ b/packages/schema/BUILD.anneal
+@@ -0,0 +1,87 @@
++load("//tools/anneal:macros.bzl", "python_syntax_test", "ts_package_targets")
++
++filegroup(
++    name = "schemas",
++    srcs = [
++        "v1/state.schema.json",
++        "v1/view.schema.json",
++        "v2/state.schema.json",
++        "v2/view.schema.json",
++    ],
++)
++
++filegroup(
++    name = "spec_docs",
++    srcs = [
++        "jupyterwidgetmodels.latest.json",
++        "jupyterwidgetmodels.latest.md",
++    ],
++)
++
++ts_package_targets(
++    name = "schema",
++    pkg = "packages/schema",
++    npm_key = "schema",
++    has_tsconfig = False,
++    srcs = [
++        "index.js",
++    ],
++    extra_srcs = [
++        "v1/state.schema.json",
++        "v1/view.schema.json",
++        "v2/state.schema.json",
++        "v2/view.schema.json",
++        "jupyterwidgetmodels.latest.json",
++        "jupyterwidgetmodels.latest.md",
++        "generate-spec.py",
++    ],
++)
++
++command_test(
++    name = "load_test",
++    srcs = [
++        "index.js",
++        "v1/state.schema.json",
++        "v1/view.schema.json",
++        "v2/state.schema.json",
++        "v2/view.schema.json",
++    ],
++    toolchains = ["node"],
++    cmd = """node -e '
++const schemas = require("./index.js");
++for (const ver of ["v1", "v2"]) {
++  if (!schemas[ver] || !schemas[ver].state || !schemas[ver].view) {
++    throw new Error("missing schema group: " + ver);
++  }
++  if (!schemas[ver].state.$schema || !schemas[ver].view.$schema) {
++    throw new Error("invalid JSON schema in " + ver);
++  }
++}
++console.log("OK: @jupyter-widgets/schema v1/v2 state & view schemas loaded");
++'""",
++    deterministic = True,
++)
++
++command_test(
++    name = "spec_consistency_test",
++    srcs = [
++        "v1/state.schema.json",
++        "v1/view.schema.json",
++        "v2/state.schema.json",
++        "v2/view.schema.json",
++        "jupyterwidgetmodels.latest.json",
++    ],
++    deps = {
++        "//spec:versions": "_anneal/versions.json",
++        "//tools/anneal:check_schema": "_anneal/check_schema.py",
++    },
++    toolchains = ["python"],
++    cmd = "python3 _anneal/check_schema.py _anneal/versions.json v1/state.schema.json v1/view.schema.json v2/state.schema.json v2/view.schema.json jupyterwidgetmodels.latest.json",
++    deterministic = True,
++)
++
++python_syntax_test(
++    name = "generator_syntax_test",
++    srcs = ["generate-spec.py"],
++    deps = ["//python/ipywidgets:sources"],
++)
+diff --git a/python/ipywidgets/BUILD.anneal b/python/ipywidgets/BUILD.anneal
+new file mode 100644
+index 0000000..87819b9
+--- /dev/null
++++ b/python/ipywidgets/BUILD.anneal
+@@ -0,0 +1,146 @@
++load("//tools/anneal:macros.bzl", "generated_version_file", "python_syntax_test")
++
++IPYWIDGETS_PY_SRCS = [
++    "setup.py",
++    "ipywidgets/__init__.py",
++    "ipywidgets/comm.py",
++    "ipywidgets/embed.py",
++    "ipywidgets/tests/__init__.py",
++    "ipywidgets/tests/test_embed.py",
++    "ipywidgets/widgets/__init__.py",
++    "ipywidgets/widgets/docutils.py",
++    "ipywidgets/widgets/domwidget.py",
++    "ipywidgets/widgets/interaction.py",
++    "ipywidgets/widgets/trait_types.py",
++    "ipywidgets/widgets/utils.py",
++    "ipywidgets/widgets/valuewidget.py",
++    "ipywidgets/widgets/widget.py",
++    "ipywidgets/widgets/widget_bool.py",
++    "ipywidgets/widgets/widget_box.py",
++    "ipywidgets/widgets/widget_button.py",
++    "ipywidgets/widgets/widget_color.py",
++    "ipywidgets/widgets/widget_controller.py",
++    "ipywidgets/widgets/widget_core.py",
++    "ipywidgets/widgets/widget_date.py",
++    "ipywidgets/widgets/widget_datetime.py",
++    "ipywidgets/widgets/widget_description.py",
++    "ipywidgets/widgets/widget_float.py",
++    "ipywidgets/widgets/widget_int.py",
++    "ipywidgets/widgets/widget_layout.py",
++    "ipywidgets/widgets/widget_link.py",
++    "ipywidgets/widgets/widget_media.py",
++    "ipywidgets/widgets/widget_output.py",
++    "ipywidgets/widgets/widget_selection.py",
++    "ipywidgets/widgets/widget_selectioncontainer.py",
++    "ipywidgets/widgets/widget_string.py",
++    "ipywidgets/widgets/widget_style.py",
++    "ipywidgets/widgets/widget_tagsinput.py",
++    "ipywidgets/widgets/widget_templates.py",
++    "ipywidgets/widgets/widget_time.py",
++    "ipywidgets/widgets/widget_upload.py",
++    "ipywidgets/widgets/tests/__init__.py",
++    "ipywidgets/widgets/tests/test_datetime_serializers.py",
++    "ipywidgets/widgets/tests/test_docutils.py",
++    "ipywidgets/widgets/tests/test_interaction.py",
++    "ipywidgets/widgets/tests/test_link.py",
++    "ipywidgets/widgets/tests/test_protocol_version.py",
++    "ipywidgets/widgets/tests/test_selectioncontainer.py",
++    "ipywidgets/widgets/tests/test_send_state.py",
++    "ipywidgets/widgets/tests/test_set_state.py",
++    "ipywidgets/widgets/tests/test_traits.py",
++    "ipywidgets/widgets/tests/test_utils.py",
++    "ipywidgets/widgets/tests/test_widget.py",
++    "ipywidgets/widgets/tests/test_widget_box.py",
++    "ipywidgets/widgets/tests/test_widget_button.py",
++    "ipywidgets/widgets/tests/test_widget_datetime.py",
++    "ipywidgets/widgets/tests/test_widget_float.py",
++    "ipywidgets/widgets/tests/test_widget_image.py",
++    "ipywidgets/widgets/tests/test_widget_naive_datetime.py",
++    "ipywidgets/widgets/tests/test_widget_output.py",
++    "ipywidgets/widgets/tests/test_widget_selection.py",
++    "ipywidgets/widgets/tests/test_widget_string.py",
++    "ipywidgets/widgets/tests/test_widget_templates.py",
++    "ipywidgets/widgets/tests/test_widget_time.py",
++    "ipywidgets/widgets/tests/test_widget_upload.py",
++    "ipywidgets/widgets/tests/utils.py",
++]
++
++IPYWIDGETS_DATA_SRCS = [
++    "pyproject.toml",
++    "setup.cfg",
++    "ipywidgets/state.schema.json",
++    "ipywidgets/view.schema.json",
++    "ipywidgets/widgets/tests/data/jupyter-logo-transparent.png",
++]
++
++generated_version_file(
++    name = "generated_version",
++    pkg = "python/ipywidgets",
++    kind = "ipywidgets_py",
++    out = "_version.py",
++)
++
++filegroup(
++    name = "sources",
++    srcs = IPYWIDGETS_PY_SRCS + IPYWIDGETS_DATA_SRCS,
++)
++
++python_syntax_test(
++    name = "syntax_test",
++    srcs = IPYWIDGETS_PY_SRCS,
++    generated_deps = {
++        "//python/ipywidgets:generated_version": "ipywidgets/_version.py",
++    },
++)
++
++command_test(
++    name = "metadata_test",
++    srcs = [
++        "setup.cfg",
++        "pyproject.toml",
++        "ipywidgets/state.schema.json",
++        "ipywidgets/view.schema.json",
++    ],
++    deps = {"//spec:versions": "_anneal/versions.json"},
++    toolchains = ["python"],
++    cmd = """python3 -c '
++import configparser, json, tomllib
++
++spec = json.load(open("_anneal/versions.json", encoding="utf-8"))
++py = spec["python"]
++
++pyproject = tomllib.load(open("pyproject.toml", "rb"))
++assert "build-system" in pyproject
++
++cfg = configparser.ConfigParser()
++cfg.read("setup.cfg", encoding="utf-8")
++requires = [line.strip() for line in cfg["options"]["install_requires"].splitlines() if line.strip()]
++expected_nb = f"widgetsnbextension~={py[\"widgetsnbextension\"]}"
++expected_lab = f"jupyterlab_widgets~={py[\"jupyterlab_widgets\"]}"
++assert expected_nb in requires, f"setup.cfg missing {expected_nb}; got {requires}"
++assert expected_lab in requires, f"setup.cfg missing {expected_lab}; got {requires}"
++
++for schema_path in ("ipywidgets/state.schema.json", "ipywidgets/view.schema.json"):
++    doc = json.load(open(schema_path, encoding="utf-8"))
++    assert "$schema" in doc and "properties" in doc, f"invalid schema: {schema_path}"
++
++print("OK: ipywidgets setup.cfg pins and embedded JSON schemas verified")
++'""",
++    deterministic = True,
++)
++
++python_workspace(
++    name = "protocol_pytest",
++    venv = "//tools/python:env[env]",
++    srcs = IPYWIDGETS_PY_SRCS + IPYWIDGETS_DATA_SRCS,
++    deps = {
++        "//python/ipywidgets:generated_version": "ipywidgets/_version.py",
++    },
++    test = ["-m", "pytest", "-v", "--tb=short", "-o", "cache_dir=.pytest_cache"],
++    env = {
++        "IPYTHONDIR": ".ipython_tmp",
++        "JUPYTER_CONFIG_DIR": ".jupyter_cfg_tmp",
++        "JUPYTER_DATA_DIR": ".jupyter_data_tmp",
++        "JUPYTER_RUNTIME_DIR": ".jupyter_rt_tmp",
++    },
++)
+diff --git a/python/ipywidgets/ipywidgets/widgets/tests/test_protocol_version.py b/python/ipywidgets/ipywidgets/widgets/tests/test_protocol_version.py
+new file mode 100644
+index 0000000..227f856
+--- /dev/null
++++ b/python/ipywidgets/ipywidgets/widgets/tests/test_protocol_version.py
+@@ -0,0 +1,103 @@
++# Copyright (c) Jupyter Development Team.
++# Distributed under the terms of the Modified BSD License.
++
++"""Regression tests for widget wire protocol version negotiation."""
++
++from unittest import mock
++
++import pytest
++
++import ipywidgets
++from ipywidgets import _version
++from ipywidgets.widgets import widget as widget_module
++from ipywidgets.widgets.widget import Widget
++from ipywidgets.widgets.widget_button import Button
++
++from .utils import DummyComm, setup  # noqa: F401
++
++
++def _button_comm_open_msg(version, description='peer-button'):
++    msg = {
++        'content': {
++            'data': {
++                'state': {
++                    '_model_module': '@jupyter-widgets/controls',
++                    '_model_module_version': _version.__jupyter_widgets_controls_version__,
++                    '_model_name': 'ButtonModel',
++                    '_view_module': '@jupyter-widgets/controls',
++                    '_view_module_version': _version.__jupyter_widgets_controls_version__,
++                    '_view_name': 'ButtonView',
++                    'description': description,
++                },
++            }
++        }
++    }
++    if version is not None:
++        msg['metadata'] = {'version': version}
++    return msg
++
++
++def test_protocol_and_preserved_versions():
++    assert ipywidgets.__protocol_version__ == '2.2.0'
++    assert _version.__protocol_version__ == '2.2.0'
++    assert _version.__control_protocol_version__ == '1.0.0'
++    assert _version.__jupyter_widgets_base_version__ == '2.0.0'
++    assert _version.__jupyter_widgets_controls_version__ == '2.0.0'
++    assert _version.__jupyter_widgets_output_version__ == '1.0.0'
++    assert ipywidgets.__version__ == '8.1.7'
++    assert _version.__html_manager_version__ == '^1.0.1'
++
++
++def test_widget_open_advertises_protocol_2_2_0():
++    captured = {}
++
++    def capture_create_comm(**kwargs):
++        captured.update(kwargs)
++        return DummyComm()
++
++    with mock.patch.object(widget_module.comm, 'create_comm', side_effect=capture_create_comm):
++        w = Widget()
++    try:
++        assert captured['target_name'] == 'jupyter.widget'
++        assert captured['metadata'] == {'version': '2.2.0'}
++    finally:
++        w.close()
++
++
++@pytest.mark.parametrize('peer_version', ['2.2.0', '2.1.0', '2.1'])
++def test_handle_comm_opened_accepts_2_2_and_2_1_peers(peer_version):
++    comm = DummyComm()
++    comm.comm_id = f'peer-{peer_version}'
++    msg = _button_comm_open_msg(peer_version, description=f'from-{peer_version}')
++
++    Widget.handle_comm_opened(comm, msg)
++    created = widget_module._instances[comm.comm_id]
++    try:
++        assert isinstance(created, Button)
++        assert created.comm is comm
++        assert created.description == f'from-{peer_version}'
++    finally:
++        created.close()
++
++
++@pytest.mark.parametrize('bad_version', [None, '', '1.0.0', '3.0.0'])
++def test_handle_comm_opened_rejects_incompatible_major(bad_version):
++    comm = DummyComm()
++    comm.comm_id = f'bad-{bad_version}'
++    msg = _button_comm_open_msg(bad_version)
++
++    with pytest.raises(ValueError, match='Incompatible widget protocol versions'):
++        Widget.handle_comm_opened(comm, msg)
++
++
++def test_control_comm_protocol_preserved_at_1_0_0():
++    prev_control_comm = Widget._control_comm
++    try:
++        comm = DummyComm()
++        Widget.handle_control_comm_opened(comm, {'metadata': {'version': '1.0.0'}})
++        assert Widget._control_comm is comm
++
++        with pytest.raises(ValueError, match='Incompatible widget control protocol versions'):
++            Widget.handle_control_comm_opened(DummyComm(), {'metadata': {'version': '2.2.0'}})
++    finally:
++        Widget._control_comm = prev_control_comm
+diff --git a/python/jupyterlab_widgets/BUILD.anneal b/python/jupyterlab_widgets/BUILD.anneal
+new file mode 100644
+index 0000000..72d0d1d
+--- /dev/null
++++ b/python/jupyterlab_widgets/BUILD.anneal
+@@ -0,0 +1,68 @@
++load("//tools/anneal:macros.bzl", "generated_version_file", "python_syntax_test", "ts_package_targets")
++
++LAB_PY_SRCS = [
++    "jupyterlab_widgets/__init__.py",
++]
++
++generated_version_file(
++    name = "generated_version",
++    pkg = "python/jupyterlab_widgets",
++    kind = "jupyterlab_widgets_py",
++    out = "_version.py",
++)
++
++ts_package_targets(
++    name = "jupyterlab_widgets",
++    pkg = "python/jupyterlab_widgets",
++    npm_key = "jupyterlab_manager",
++    srcs = [
++        "src/index.ts",
++        "src/manager.ts",
++        "src/output.ts",
++        "src/plugin.ts",
++        "src/renderer.ts",
++        "src/semvercache.ts",
++    ],
++    generated_deps = {
++        "//python/jupyterlab_widgets:generated_version": "jupyterlab_widgets/_version.py",
++    },
++    extra_srcs = LAB_PY_SRCS + [
++        "install.json",
++        "pyproject.toml",
++        "schema/plugin.json",
++    ],
++    deps = [
++        "//packages/base:meta",
++        "//packages/base-manager:meta",
++        "//packages/controls:meta",
++        "//packages/output:meta",
++    ],
++)
++
++python_syntax_test(
++    name = "syntax_test",
++    srcs = LAB_PY_SRCS,
++    generated_deps = {
++        "//python/jupyterlab_widgets:generated_version": "jupyterlab_widgets/_version.py",
++    },
++)
++
++command_test(
++    name = "extension_schema_test",
++    srcs = [
++        "install.json",
++        "pyproject.toml",
++        "schema/plugin.json",
++    ],
++    toolchains = ["python"],
++    cmd = """python3 -c '
++import json, tomllib
++tomllib.load(open("pyproject.toml", "rb"))
++install = json.load(open("install.json", encoding="utf-8"))
++assert install["packageName"] == "jupyterlab_widgets"
++schema = json.load(open("schema/plugin.json", encoding="utf-8"))
++assert "properties" in schema
++print("OK: jupyterlab_widgets extension schema & metadata verified")
++'""",
++    deterministic = True,
++)
+diff --git a/python/widgetsnbextension/BUILD.anneal b/python/widgetsnbextension/BUILD.anneal
+new file mode 100644
+index 0000000..9c4c321
+--- /dev/null
++++ b/python/widgetsnbextension/BUILD.anneal
+@@ -0,0 +1,71 @@
++load("//tools/anneal:macros.bzl", "generated_version_file", "python_syntax_test", "ts_package_targets")
++
++NBEXT_PY_SRCS = [
++    "setup.py",
++    "widgetsnbextension/__init__.py",
++]
++
++generated_version_file(
++    name = "generated_version",
++    pkg = "python/widgetsnbextension",
++    kind = "widgetsnbextension_py",
++    out = "_version.py",
++)
++
++ts_package_targets(
++    name = "widgetsnbextension",
++    pkg = "python/widgetsnbextension",
++    npm_key = "notebook_manager",
++    has_tsconfig = False,
++    srcs = [
++        "src/embed_widgets.js",
++        "src/extension.js",
++        "src/manager.js",
++        "src/save_state.js",
++        "src/widget_output.js",
++    ],
++    generated_deps = {
++        "//python/widgetsnbextension:generated_version": "widgetsnbextension/_version.py",
++    },
++    extra_srcs = NBEXT_PY_SRCS + [
++        "amd-public-path.js",
++        "pyproject.toml",
++        "setup.cfg",
++        "src/widget_output.css",
++        "webpack.config.js",
++        "widgetsnbextension.json",
++    ],
++    deps = [
++        "//packages/base:meta",
++        "//packages/base-manager:meta",
++        "//packages/controls:meta",
++        "//packages/html-manager:meta",
++        "//packages/output:meta",
++    ],
++)
++
++python_syntax_test(
++    name = "syntax_test",
++    srcs = NBEXT_PY_SRCS,
++    generated_deps = {
++        "//python/widgetsnbextension:generated_version": "widgetsnbextension/_version.py",
++    },
++)
++
++command_test(
++    name = "config_test",
++    srcs = [
++        "pyproject.toml",
++        "setup.cfg",
++        "widgetsnbextension.json",
++    ],
++    toolchains = ["python"],
++    cmd = """python3 -c '
++import json, tomllib
++tomllib.load(open("pyproject.toml", "rb"))
++cfg = json.load(open("widgetsnbextension.json", encoding="utf-8"))
++assert "load_extensions" in cfg
++print("OK: widgetsnbextension metadata verified")
++'""",
++    deterministic = True,
++)
+diff --git a/release/BUILD.anneal b/release/BUILD.anneal
+new file mode 100644
+index 0000000..8cf41fe
+--- /dev/null
++++ b/release/BUILD.anneal
+@@ -0,0 +1,43 @@
++tar_pkg(
++    name = "protocol_bundle",
++    deps = {
++        "//spec:versions": "versions.json",
++        "//packages/base:generated_version": "ts/base/version.ts",
++        "//packages/controls:generated_version": "ts/controls/version.ts",
++        "//python/ipywidgets:generated_version": "py/ipywidgets/_version.py",
++        "//python/jupyterlab_widgets:generated_version": "py/jupyterlab_widgets/_version.py",
++        "//python/widgetsnbextension:generated_version": "py/widgetsnbextension/_version.py",
++        "//packages/schema:schemas": "schemas",
++        "//packages/schema:spec_docs": "docs",
++    },
++    out = "ipywidgets-protocol-bundle.tar.gz",
++    prefix = "ipywidgets-protocol",
++)
++
++command_test(
++    name = "bundle_smoke",
++    deps = ["//release:protocol_bundle"],
++    toolchains = ["python"],
++    cmd = """set -eu
++tar tzf ipywidgets-protocol-bundle.tar.gz > contents.txt
++grep -F 'ipywidgets-protocol/versions.json' contents.txt > /dev/null
++grep -F 'ipywidgets-protocol/ts/base/version.ts' contents.txt > /dev/null
++grep -F 'ipywidgets-protocol/ts/controls/version.ts' contents.txt > /dev/null
++grep -F 'ipywidgets-protocol/py/ipywidgets/_version.py' contents.txt > /dev/null
++grep -F 'ipywidgets-protocol/schemas/v2/state.schema.json' contents.txt > /dev/null
++grep -F 'ipywidgets-protocol/docs/jupyterwidgetmodels.latest.json' contents.txt > /dev/null
++mkdir -p unpacked
++tar xzf ipywidgets-protocol-bundle.tar.gz -C unpacked
++python3 -c '
++import json
++v = json.load(open("unpacked/ipywidgets-protocol/versions.json"))
++assert v["protocol"]["jupyter_widgets"] == "2.2.0"
++assert v["protocol"]["control"] == "1.0.0"
++assert v["protocol"]["base"] == "2.0.0"
++assert v["protocol"]["controls"] == "2.0.0"
++assert v["protocol"]["output"] == "1.0.0"
++'
++echo 'OK: ipywidgets-protocol-bundle.tar.gz verified'
++""",
++    deterministic = True,
++)
+diff --git a/scripts/BUILD.anneal b/scripts/BUILD.anneal
+new file mode 100644
+index 0000000..76e0bb0
+--- /dev/null
++++ b/scripts/BUILD.anneal
+@@ -0,0 +1,17 @@
++load("//tools/anneal:macros.bzl", "python_syntax_test")
++
++python_syntax_test(
++    name = "python_scripts_syntax_test",
++    srcs = [
++        "milestone_check.py",
++        "strip_examples.py",
++    ],
++)
++
++command_test(
++    name = "package_integrity_syntax_test",
++    srcs = ["package-integrity.js"],
++    toolchains = ["node"],
++    cmd = "node --check package-integrity.js && echo 'OK: scripts/package-integrity.js syntax valid'",
++    deterministic = True,
++)
+diff --git a/spec/BUILD.anneal b/spec/BUILD.anneal
+new file mode 100644
+index 0000000..7ff8050
+--- /dev/null
++++ b/spec/BUILD.anneal
+@@ -0,0 +1,25 @@
++nickel_eval(
++    name = "versions",
++    src = "versions.ncl",
++    srcs = ["schema.ncl"],
++    out = "versions.json",
++    format = "json",
++)
++
++command_test(
++    name = "check",
++    deps = {"//spec:versions": "versions.json"},
++    toolchains = ["python"],
++    cmd = """python3 -c '
++import json
++data = json.load(open("versions.json"))
++for section in ("protocol", "python", "npm"):
++    assert section in data and isinstance(data[section], dict), f"missing {section}"
++assert data["protocol"]["jupyter_widgets"]
++assert data["protocol"]["base"]
++assert data["protocol"]["controls"]
++assert data["protocol"]["output"]
++print("spec/versions.json validated:", len(data["protocol"]), "protocol,", len(data["python"]), "python,", len(data["npm"]), "npm entries")
++'""",
++    deterministic = True,
++)
+diff --git a/spec/schema.ncl b/spec/schema.ncl
+new file mode 100644
+index 0000000..48406c8
+--- /dev/null
++++ b/spec/schema.ncl
+@@ -0,0 +1,42 @@
++# Typed Nickel contracts for ipywidgets cross-language protocol and package versions.
++let Semver =
++  std.contract.from_predicate (fun value =>
++    std.is_string value
++    && std.string.is_match "^[0-9]+\\.[0-9]+\\.[0-9]+$" value
++  )
++in
++
++let SemverRange =
++  std.contract.from_predicate (fun value =>
++    std.is_string value
++    && std.string.is_match "^[\\^~>=<]?[0-9]+\\.[0-9]+\\.[0-9]+$" value
++  )
++in
++
++{
++  VersionSpec = {
++    protocol | {
++      jupyter_widgets | Semver,
++      control | Semver,
++      base | Semver,
++      controls | Semver,
++      output | Semver,
++    },
++    python | {
++      ipywidgets | Semver,
++      widgetsnbextension | Semver,
++      jupyterlab_widgets | Semver,
++      html_manager_range | SemverRange,
++    },
++    npm | {
++      base | Semver,
++      base_manager | Semver,
++      controls | Semver,
++      output | Semver,
++      html_manager | Semver,
++      schema | Semver,
++      jupyterlab_manager | Semver,
++      notebook_manager | Semver,
++    },
++  },
++}
+diff --git a/spec/versions.ncl b/spec/versions.ncl
+new file mode 100644
+index 0000000..146a9c9
+--- /dev/null
++++ b/spec/versions.ncl
+@@ -0,0 +1,31 @@
++# Single source of truth for ipywidgets protocol and package versions.
++#
++# After updating this file, refresh tracked generated version files with:
++#   anneal materialize //:generated_versions --refresh
++let schema = import "schema.ncl" in
++
++{
++  protocol = {
++    jupyter_widgets = "2.2.0",
++    control = "1.0.0",
++    base = "2.0.0",
++    controls = "2.0.0",
++    output = "1.0.0",
++  },
++  python = {
++    ipywidgets = "8.1.7",
++    widgetsnbextension = "4.0.14",
++    jupyterlab_widgets = "3.0.15",
++    html_manager_range = "^1.0.1",
++  },
++  npm = {
++    base = "6.0.11",
++    base_manager = "1.0.12",
++    controls = "5.0.12",
++    output = "6.0.11",
++    html_manager = "1.0.14",
++    schema = "0.5.6",
++    jupyterlab_manager = "5.0.15",
++    notebook_manager = "8.0.15",
++  },
++} | schema.VersionSpec
+diff --git a/tools/anneal/BUILD.anneal b/tools/anneal/BUILD.anneal
+new file mode 100644
+index 0000000..7201be5
+--- /dev/null
++++ b/tools/anneal/BUILD.anneal
+@@ -0,0 +1,19 @@
++filegroup(
++    name = "gen_version",
++    srcs = ["gen_version.py"],
++)
++
++filegroup(
++    name = "check_ts_package",
++    srcs = ["check_ts_package.mjs"],
++)
++
++filegroup(
++    name = "check_workspace_integrity",
++    srcs = ["check_workspace_integrity.mjs"],
++)
++
++filegroup(
++    name = "check_schema",
++    srcs = ["check_schema.py"],
++)
+diff --git a/tools/anneal/check_schema.py b/tools/anneal/check_schema.py
+new file mode 100644
+index 0000000..d7597ee
+--- /dev/null
++++ b/tools/anneal/check_schema.py
+@@ -0,0 +1,58 @@
++#!/usr/bin/env python3
++"""Validate ipywidgets JSON schemas and latest widget model spec against spec/versions.json."""
++
++import json
++import sys
++from pathlib import Path
++
++
++def main() -> None:
++    if len(sys.argv) < 7:
++        raise SystemExit(
++            "usage: check_schema.py <versions.json> <v1/state> <v1/view> <v2/state> <v2/view> <latest.json>"
++        )
++    versions_path, v1_state, v1_view, v2_state, v2_view, latest_json = sys.argv[1:7]
++    spec = json.loads(Path(versions_path).read_text(encoding="utf-8"))
++    proto = spec["protocol"]
++
++    for p in (v1_state, v1_view, v2_state, v2_view):
++        doc = json.loads(Path(p).read_text(encoding="utf-8"))
++        assert "$schema" in doc, f"{p}: missing $schema"
++        assert "properties" in doc, f"{p}: missing properties"
++
++    v2_state_doc = json.loads(Path(v2_state).read_text(encoding="utf-8"))
++    assert v2_state_doc["properties"]["version_major"]["minimum"] == 2
++    assert v2_state_doc["properties"]["version_major"]["maximum"] == 2
++
++    models = json.loads(Path(latest_json).read_text(encoding="utf-8"))
++    assert isinstance(models, list) and len(models) > 20, "unexpected widget model count"
++
++    expected_module_versions = {
++        "@jupyter-widgets/base": proto["base"],
++        "@jupyter-widgets/controls": proto["controls"],
++        "@jupyter-widgets/output": proto["output"],
++    }
++
++    errors = []
++    for entry in models:
++        for role in ("model", "view"):
++            info = entry[role]
++            mod = info["module"]
++            ver = info["version"]
++            if mod in expected_module_versions and ver != expected_module_versions[mod]:
++                errors.append(
++                    f"{info['name']} ({role}) uses {mod}@{ver}, expected {expected_module_versions[mod]}"
++                )
++
++    if errors:
++        for e in errors:
++            print("FAIL:", e, file=sys.stderr)
++        raise SystemExit(1)
++
++    print(
++        f"OK: validated 4 JSON schemas and {len(models)} widget models against spec/versions.json"
++    )
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/anneal/check_ts_package.mjs b/tools/anneal/check_ts_package.mjs
+new file mode 100644
+index 0000000..ee25530
+--- /dev/null
++++ b/tools/anneal/check_ts_package.mjs
+@@ -0,0 +1,114 @@
++// Hermetic pure-Node validation & normalized metadata emitter for JS/TS workspace packages.
++import fs from 'node:fs';
++
++const NPM_NAME_MAP = {
++  base: '@jupyter-widgets/base',
++  base_manager: '@jupyter-widgets/base-manager',
++  controls: '@jupyter-widgets/controls',
++  output: '@jupyter-widgets/output',
++  html_manager: '@jupyter-widgets/html-manager',
++  schema: '@jupyter-widgets/schema',
++  jupyterlab_manager: '@jupyter-widgets/jupyterlab-manager',
++  notebook_manager: '@jupyter-widgets/notebook-manager',
++};
++
++const args = process.argv.slice(2);
++let outPath = null;
++const positional = [];
++for (let i = 0; i < args.length; i++) {
++  if (args[i] === '--out') {
++    outPath = args[++i];
++  } else {
++    positional.push(args[i]);
++  }
++}
++
++const [versionsPath, pkgPath, npmKey, tsconfigPath] = positional;
++if (!versionsPath || !pkgPath) {
++  console.error(
++    'usage: node check_ts_package.mjs [--out meta.json] <versions.json> <package.json> [npm_key] [tsconfig.json]'
++  );
++  process.exit(2);
++}
++
++const spec = JSON.parse(fs.readFileSync(versionsPath, 'utf8'));
++const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
++const errors = [];
++
++if (!pkg.name || typeof pkg.name !== 'string') {
++  errors.push(`${pkgPath}: missing string "name"`);
++}
++if (!pkg.version || typeof pkg.version !== 'string') {
++  errors.push(`${pkgPath}: missing string "version"`);
++}
++
++if (npmKey && npmKey !== '-') {
++  const expectedName = NPM_NAME_MAP[npmKey];
++  const expectedVersion = spec.npm[npmKey];
++  if (!expectedName || !expectedVersion) {
++    errors.push(`unknown npm_key "${npmKey}" in spec/versions.json`);
++  } else {
++    if (pkg.name !== expectedName) {
++      errors.push(
++        `${pkgPath}: name is "${pkg.name}", expected "${expectedName}"`
++      );
++    }
++    if (pkg.version !== expectedVersion) {
++      errors.push(
++        `${pkgPath}: version is "${pkg.version}", expected "${expectedVersion}" (from spec/versions.ncl)`
++      );
++    }
++  }
++}
++
++const expectedByPkgName = {};
++for (const [key, name] of Object.entries(NPM_NAME_MAP)) {
++  expectedByPkgName[name] = '^' + spec.npm[key];
++}
++
++const internalDeps = {};
++for (const depField of ['dependencies', 'devDependencies']) {
++  const deps = pkg[depField] || {};
++  for (const [depName, depRange] of Object.entries(deps).sort()) {
++    if (expectedByPkgName[depName]) {
++      internalDeps[depName] = depRange;
++      if (depRange !== expectedByPkgName[depName]) {
++        errors.push(
++          `${pkgPath}: ${depField}["${depName}"] is "${depRange}", expected "${expectedByPkgName[depName]}"`
++        );
++      }
++    }
++  }
++}
++
++let tsReferences = [];
++if (tsconfigPath && tsconfigPath !== '-') {
++  const tsconfig = JSON.parse(fs.readFileSync(tsconfigPath, 'utf8'));
++  if (!tsconfig.compilerOptions || typeof tsconfig.compilerOptions !== 'object') {
++    errors.push(`${tsconfigPath}: missing compilerOptions`);
++  }
++  if (tsconfig.references && !Array.isArray(tsconfig.references)) {
++    errors.push(`${tsconfigPath}: references must be an array`);
++  } else if (Array.isArray(tsconfig.references)) {
++    tsReferences = tsconfig.references.map((r) => r.path).sort();
++  }
++}
++
++if (errors.length > 0) {
++  for (const err of errors) {
++    console.error('FAIL:', err);
++  }
++  process.exit(1);
++}
++
++if (outPath) {
++  const meta = {
++    name: pkg.name,
++    version: pkg.version,
++    internalDependencies: internalDeps,
++    tsReferences,
++  };
++  fs.writeFileSync(outPath, JSON.stringify(meta, null, 2) + '\n', 'utf8');
++}
++
++console.log(`OK: ${pkg.name}@${pkg.version} manifest & internal pins verified`);
+diff --git a/tools/anneal/check_workspace_integrity.mjs b/tools/anneal/check_workspace_integrity.mjs
+new file mode 100644
+index 0000000..f499138
+--- /dev/null
++++ b/tools/anneal/check_workspace_integrity.mjs
+@@ -0,0 +1,77 @@
++// Hermetic pure-Node workspace manifest & tsconfig consistency check.
++import fs from 'node:fs';
++import path from 'node:path';
++
++const [versionsPath, rootPkgPath, tsconfigBasePath, ...memberPkgPaths] =
++  process.argv.slice(2);
++
++const spec = JSON.parse(fs.readFileSync(versionsPath, 'utf8'));
++const rootPkg = JSON.parse(fs.readFileSync(rootPkgPath, 'utf8'));
++const tsconfigBase = JSON.parse(fs.readFileSync(tsconfigBasePath, 'utf8'));
++const errors = [];
++
++if (!rootPkg.private) {
++  errors.push('root package.json must be private: true');
++}
++if (!Array.isArray(rootPkg.workspaces) || rootPkg.workspaces.length === 0) {
++  errors.push('root package.json must declare workspaces');
++}
++if (!tsconfigBase.compilerOptions?.composite) {
++  errors.push('tsconfigbase.json must enable compilerOptions.composite');
++}
++
++const versions = {};
++const memberPkgs = [];
++for (const p of memberPkgPaths) {
++  const data = JSON.parse(fs.readFileSync(p, 'utf8'));
++  versions[data.name] = data.version;
++  memberPkgs.push({ path: p, data });
++}
++
++// Ensure every npm version in spec/versions.ncl matches the member package.json
++const npmKeyToName = {
++  base: '@jupyter-widgets/base',
++  base_manager: '@jupyter-widgets/base-manager',
++  controls: '@jupyter-widgets/controls',
++  output: '@jupyter-widgets/output',
++  html_manager: '@jupyter-widgets/html-manager',
++  schema: '@jupyter-widgets/schema',
++  jupyterlab_manager: '@jupyter-widgets/jupyterlab-manager',
++  notebook_manager: '@jupyter-widgets/notebook-manager',
++};
++
++for (const [key, pkgName] of Object.entries(npmKeyToName)) {
++  const actual = versions[pkgName];
++  const expected = spec.npm[key];
++  if (actual !== expected) {
++    errors.push(
++      `spec/versions.ncl mismatch for ${pkgName}: package.json has ${actual}, spec has ${expected}`
++    );
++  }
++}
++
++// Verify all cross-workspace dependency pins match exact ^<version>
++for (const { path: pkgPath, data } of memberPkgs) {
++  const deps = data.dependencies || {};
++  for (const [depName, depRange] of Object.entries(deps)) {
++    if (versions[depName]) {
++      const desired = '^' + versions[depName];
++      if (depRange !== desired) {
++        errors.push(
++          `${pkgPath}: ${depName} is "${depRange}", expected "${desired}"`
++        );
++      }
++    }
++  }
++}
++
++if (errors.length > 0) {
++  for (const err of errors) {
++    console.error('FAIL:', err);
++  }
++  process.exit(1);
++}
++
++console.log(
++  `OK: verified root workspace + ${memberPkgs.length} member manifests against spec/versions.json`
++);
+diff --git a/tools/anneal/gen_version.py b/tools/anneal/gen_version.py
+new file mode 100644
+index 0000000..313894c
+--- /dev/null
++++ b/tools/anneal/gen_version.py
+@@ -0,0 +1,84 @@
++#!/usr/bin/env python3
++"""Generate language-specific ipywidgets version files from spec/versions.json."""
++
++import argparse
++import json
++from pathlib import Path
++
++
++def render(kind: str, data: dict) -> str:
++    proto = data["protocol"]
++    py = data["python"]
++
++    if kind == "base_ts":
++        return (
++            "// Copyright (c) Jupyter Development Team.\n"
++            "// Distributed under the terms of the Modified BSD License.\n"
++            "\n"
++            f"export const JUPYTER_WIDGETS_VERSION = '{proto['base']}';\n"
++            "\n"
++            f"export const PROTOCOL_VERSION = '{proto['jupyter_widgets']}';\n"
++        )
++    if kind == "controls_ts":
++        return (
++            "// Copyright (c) Jupyter Development Team.\n"
++            "// Distributed under the terms of the Modified BSD License.\n"
++            "\n"
++            "/**\n"
++            " * The version of the Jupyter controls widget attribute spec that this package\n"
++            " * implements.\n"
++            " */\n"
++            f"export const JUPYTER_CONTROLS_VERSION = '{proto['controls']}';\n"
++        )
++    if kind == "ipywidgets_py":
++        return (
++            "# Copyright (c) Jupyter Development Team.\n"
++            "# Distributed under the terms of the Modified BSD License.\n"
++            "\n"
++            f"__version__ = '{py['ipywidgets']}'\n"
++            "\n"
++            f"__protocol_version__ = '{proto['jupyter_widgets']}'\n"
++            f"__control_protocol_version__ = '{proto['control']}'\n"
++            "\n"
++            "# These are *protocol* versions for each package, *not* npm versions. "
++            "To check, look at each package's src/version.ts file for the protocol version the package implements.\n"
++            f"__jupyter_widgets_base_version__ = '{proto['base']}'\n"
++            f"__jupyter_widgets_output_version__ = '{proto['output']}'\n"
++            f"__jupyter_widgets_controls_version__ = '{proto['controls']}'\n"
++            "\n"
++            "# A compatible @jupyter-widgets/html-manager npm package semver range\n"
++            f"__html_manager_version__ = '{py['html_manager_range']}'\n"
++        )
++    if kind == "jupyterlab_widgets_py":
++        return (
++            "# Copyright (c) Jupyter Development Team.\n"
++            "# Distributed under the terms of the Modified BSD License.\n"
++            "\n"
++            f"__version__ = '{py['jupyterlab_widgets']}'\n"
++        )
++    if kind == "widgetsnbextension_py":
++        return (
++            "# Copyright (c) Jupyter Development Team.\n"
++            "# Distributed under the terms of the Modified BSD License.\n"
++            "\n"
++            f"__version__ = '{py['widgetsnbextension']}'\n"
++        )
++    raise SystemExit(f"unknown version target kind: {kind}")
++
++
++def main() -> None:
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--versions", required=True)
++    parser.add_argument("--kind", required=True)
++    parser.add_argument("--out", required=True)
++    args = parser.parse_args()
++
++    data = json.loads(Path(args.versions).read_text(encoding="utf-8"))
++    content = render(args.kind, data)
++    out = Path(args.out)
++    out.parent.mkdir(parents=True, exist_ok=True)
++    out.write_text(content, encoding="utf-8")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/anneal/macros.bzl b/tools/anneal/macros.bzl
+new file mode 100644
+index 0000000..58505fa
+--- /dev/null
++++ b/tools/anneal/macros.bzl
+@@ -0,0 +1,110 @@
++"""Reusable Starlark build macros for the ipywidgets monorepo (managed graph)."""
++
++def generated_version_file(name, pkg, kind, out, checked_in_src = None):
++    """Generate a version file from //spec:versions (managed output, not checked into Git)."""
++    genrule(
++        name = name,
++        deps = {
++            "//spec:versions": "versions.json",
++            "//tools/anneal:gen_version": "gen_version.py",
++        },
++        outs = [out],
++        toolchains = ["python"],
++        cmd = "python3 gen_version.py --versions versions.json --kind {kind} --out {out}".format(
++            kind = kind,
++            out = out,
++        ),
++        deterministic = True,
++    )
++
++def ts_package_targets(
++    name,
++    pkg,
++    npm_key,
++    srcs,
++    deps = [],
++    generated_deps = {},
++    has_tsconfig = True,
++    extra_srcs = [],
++    package_json = "package.json",
++    tsconfig = "tsconfig.json",
++):
++    """Declare source filegroup, transitive metadata genrule, and manifest test for a JS/TS package."""
++    all_srcs = [package_json] + srcs + extra_srcs
++    if has_tsconfig:
++        all_srcs = all_srcs + [tsconfig]
++
++    filegroup(
++        name = "sources",
++        srcs = all_srcs,
++    )
++
++    filegroup(
++        name = "package_json",
++        srcs = [package_json],
++    )
++
++    meta_deps = {
++        "//spec:versions": "_anneal/versions.json",
++        "//tools/anneal:check_ts_package": "_anneal/check_ts_package.mjs",
++    }
++    if has_tsconfig:
++        meta_deps["//:tsconfig_base"] = "_anneal/tsconfigbase.json"
++    for i, dep in enumerate(deps):
++        meta_deps[dep] = "_anneal/dep_{}".format(i)
++    for label, dest in generated_deps.items():
++        meta_deps[label] = dest
++
++    tsconfig_arg = tsconfig if has_tsconfig else "-"
++
++    genrule(
++        name = "meta",
++        srcs = all_srcs,
++        deps = meta_deps,
++        outs = ["package.meta.json"],
++        toolchains = ["node"],
++        cmd = "node _anneal/check_ts_package.mjs --out package.meta.json _anneal/versions.json {pkg_json} {key} {tsconfig}".format(
++            pkg_json = package_json,
++            key = npm_key,
++            tsconfig = tsconfig_arg,
++        ),
++        deterministic = True,
++    )
++
++    command_test(
++        name = name + "_manifest_test",
++        deps = {
++            "//{pkg}:meta".format(pkg = pkg): "package.meta.json",
++        },
++        toolchains = ["node"],
++        cmd = """node -e '
++const meta = JSON.parse(require("node:fs").readFileSync("package.meta.json", "utf8"));
++if (!meta.name || !meta.version) throw new Error("incomplete package metadata");
++console.log("OK:", meta.name + "@" + meta.version);
++'""",
++        deterministic = True,
++    )
++
++def python_syntax_test(name, srcs, deps = [], generated_deps = {}):
++    """Compile all listed Python files (including routed generated modules) in a sealed sandbox."""
++    dep_map = {}
++    for i, dep in enumerate(deps):
++        dep_map[dep] = "_anneal/dep_{}".format(i)
++    all_py = list(srcs)
++    for label, dest in generated_deps.items():
++        dep_map[label] = dest
++        all_py.append(dest)
++
++    quoted_srcs = " ".join(["'{}'".format(s) for s in all_py])
++
++    command_test(
++        name = name,
++        srcs = srcs,
++        deps = dep_map,
++        toolchains = ["python"],
++        cmd = "python3 -B -m py_compile {srcs} && echo 'OK: compiled {n} Python file(s)'".format(
++            srcs = quoted_srcs,
++            n = len(all_py),
++        ),
++        deterministic = True,
++    )
+diff --git a/tools/python/BUILD.anneal b/tools/python/BUILD.anneal
+new file mode 100644
+index 0000000..ce150ce
+--- /dev/null
++++ b/tools/python/BUILD.anneal
+@@ -0,0 +1,4 @@
++python_workspace(
++    name = "env",
++    srcs = [],
++)
+diff --git a/tools/python/pyproject.toml b/tools/python/pyproject.toml
+new file mode 100644
+index 0000000..3164591
+--- /dev/null
++++ b/tools/python/pyproject.toml
+@@ -0,0 +1,13 @@
++[project]
++name = "ipywidgets-anneal-env"
++version = "0.0.0"
++requires-python = ">=3.13,<3.14"
++dependencies = [
++    "comm>=0.1.3",
++    "ipython>=8.28",
++    "traitlets>=5.14",
++    "jsonschema>=4.23",
++    "ipykernel>=6.29",
++    "pytest>=8.3,<9",
++    "pytz>=2024.1",
++]
+diff --git a/tools/python/uv.lock b/tools/python/uv.lock
+new file mode 100644
+index 0000000..73b15ee
+--- /dev/null
++++ b/tools/python/uv.lock
+@@ -0,0 +1,573 @@
++version = 1
++revision = 3
++requires-python = "==3.13.*"
++
++[[package]]
++name = "appnope"
++version = "1.0.0"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/11/f7/a82489c2b6ebe32d3e2831895ae19c77861f0eadf3bb16034484d965dbb2/appnope-1.0.0.tar.gz", hash = "sha256:685db59cb6043c3c2e528adc0b3bce3a5f8d09bcf7492c6ea650d1b7421f3c49", size = 5454, upload-time = "2026-08-20T21:36:13.748Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/46/c7/6b687cb0f83d2a51017d47953f2ee430ffad6fec2a8ebc964e0718a33eb1/appnope-1.0.0-py3-none-any.whl", hash = "sha256:6fe0c04218aab65c54c4ff81638cdbf848d89f5653b74d68638a137f200dd16e", size = 4158, upload-time = "2026-08-20T21:36:12.444Z" },
++]
++
++[[package]]
++name = "asttokens"
++version = "3.0.2"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/25/1e/faf0f247f6f881b98fc4d6d07e14085cb89d13665084e6d6ac1dc2c03d0b/asttokens-3.0.2.tar.gz", hash = "sha256:3ecdbd8f2cc195f53ccada3a613538bb5f9ef6f6869129f13e03c30a677b8fe2", size = 63136, upload-time = "2026-07-12T03:31:49.084Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/d4/2b/04b8a15f3a1c77bc79ddf5c73875327f34b4fa75982df2b76e45e402d364/asttokens-3.0.2-py3-none-any.whl", hash = "sha256:9da13157f5b28becde0bd374fc677dcd3c290614264eff096f167c469cd9f933", size = 28702, upload-time = "2026-07-12T03:31:47.542Z" },
++]
++
++[[package]]
++name = "attrs"
++version = "26.1.0"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/9a/8e/82a0fe20a541c03148528be8cac2408564a6c9a0cc7e9171802bc1d26985/attrs-26.1.0.tar.gz", hash = "sha256:d03ceb89cb322a8fd706d4fb91940737b6642aa36998fe130a9bc96c985eff32", size = 952055, upload-time = "2026-03-19T14:22:25.026Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/64/b4/17d4b0b2a2dc85a6df63d1157e028ed19f90d4cd97c36717afef2bc2f395/attrs-26.1.0-py3-none-any.whl", hash = "sha256:c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309", size = 67548, upload-time = "2026-03-19T14:22:23.645Z" },
++]
++
++[[package]]
++name = "cffi"
++version = "2.1.1"
++source = { registry = "https://pypi.org/simple" }
++dependencies = [
++    { name = "pycparser", marker = "implementation_name != 'PyPy'" },
++]
++sdist = { url = "https://files.pythonhosted.org/packages/9e/ef/008a1939e372c06329a3fce4279c02f328488f3526744906eeec3da7ad5f/cffi-2.1.1.tar.gz", hash = "sha256:dd31f52ea1086513bb9df30f8fcee9b8918323ae067a3d5b78bc826a000712be", size = 530807, upload-time = "2026-08-03T21:21:18.939Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/9d/f4/035513d4117049066b4779dc3b7c0c0fdad175fa13731c9f4003f1cd1478/cffi-2.1.1-cp313-cp313-ios_13_0_arm64_iphoneos.whl", hash = "sha256:b5bdfd1c873d4e093aabc0ca84c4ca6dbc4f752afb5c86f146d9742580c9da2e", size = 194248, upload-time = "2026-08-03T21:19:59.399Z" },
++    { url = "https://files.pythonhosted.org/packages/76/af/2aeb4dbb5fc41a04161ae9ff1518de7cec08e164f44a8ce6a4cf7fd2cd1d/cffi-2.1.1-cp313-cp313-ios_13_0_arm64_iphonesimulator.whl", hash = "sha256:31348097ff5bbe827ccc41795d4dd099d9f0625e7def00ee653c137a490c2a6c", size = 196908, upload-time = "2026-08-03T21:20:00.746Z" },
++    { url = "https://files.pythonhosted.org/packages/a7/46/2e5fdde8555706dd98139a910ca11be02809f3f605ce956f655d0214e100/cffi-2.1.1-cp313-cp313-macosx_10_15_x86_64.whl", hash = "sha256:9d2055050ea716bd38b7f7f1579c275386646b4894c155a3e2f3cd62ed41b7c6", size = 184805, upload-time = "2026-08-03T21:20:02.02Z" },
++    { url = "https://files.pythonhosted.org/packages/55/41/4c7042f317b9217502988f0873af87e16ad606dc20f84e546e3e6ce9764c/cffi-2.1.1-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:19ee6127ee34de7d83ce3d371ebc5ed91addbdcc39f9ab15ce4eb35a4e534971", size = 184764, upload-time = "2026-08-03T21:20:03.141Z" },
++    { url = "https://files.pythonhosted.org/packages/43/1f/1c3d90d91811c8f86ced9ed637956c54bfe5b79ca98fe976d7f8c8979f6b/cffi-2.1.1-cp313-cp313-manylinux1_i686.manylinux2014_i686.manylinux_2_17_i686.manylinux_2_5_i686.whl", hash = "sha256:6a8dddef476fab96d066d578fc88526767b836ab5ab21754e1d5bf3879c31c7c", size = 214722, upload-time = "2026-08-03T21:20:04.377Z" },
++    { url = "https://files.pythonhosted.org/packages/37/6f/3b5ce4c3b2192d250f04908f2bfd91ef34552ec8f7716a5d4abdb8d67bb2/cffi-2.1.1-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:f16c709686a78c727bbbf059f92b0bf41c6fc60deec706d2dc19f529175a6125", size = 222369, upload-time = "2026-08-03T21:20:05.544Z" },
++    { url = "https://files.pythonhosted.org/packages/02/10/4b3c75dde3d9663c9e02ba05c2668b954f671d4bbe346413ca8c696b295a/cffi-2.1.1-cp313-cp313-manylinux2014_ppc64le.manylinux_2_17_ppc64le.whl", hash = "sha256:fcd22650c908d7b7da162bbfaab594a1227a15d1643a98c68b122ac642fa2264", size = 210175, upload-time = "2026-08-03T21:20:06.75Z" },
++    { url = "https://files.pythonhosted.org/packages/df/62/14f74b9543e605d17701dc797b815958b8bb70b7624ce1b832ddad48ed6c/cffi-2.1.1-cp313-cp313-manylinux2014_s390x.manylinux_2_17_s390x.whl", hash = "sha256:aa9511c62d14da7aacc9b4bf51f3f697a621e83b2d6919008243c3aad168eea3", size = 208670, upload-time = "2026-08-03T21:20:08.04Z" },
++    { url = "https://files.pythonhosted.org/packages/95/95/86342356ff5953b3fb06f7ef7c5bee212d45e770abc7218d451b9148313c/cffi-2.1.1-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:a931079504ecc49efed7744c476a5c343a92fabf66dec2db95edb1b2fdc770e2", size = 221824, upload-time = "2026-08-03T21:20:09.274Z" },
++    { url = "https://files.pythonhosted.org/packages/eb/ff/7b3429ff53aafe931ed8a5fc69f481bbef7ba6de87ddcbb63d08f483f613/cffi-2.1.1-cp313-cp313-musllinux_1_2_aarch64.whl", hash = "sha256:a2d7755bef5a12ed488f4ef1f1b69ee9191d7396083b755a5d2295f6edb4768b", size = 225148, upload-time = "2026-08-03T21:20:10.7Z" },
++    { url = "https://files.pythonhosted.org/packages/34/34/a95870b9221e09cf4f2ce3178b1a210abdfe63a1bd357da940418d7b8d15/cffi-2.1.1-cp313-cp313-musllinux_1_2_x86_64.whl", hash = "sha256:e0bcb7e0f677f543555d2adff3bf19c05f66cdb4796e5ff602442ab2fe3c4ef7", size = 223564, upload-time = "2026-08-03T21:20:12.165Z" },
++    { url = "https://files.pythonhosted.org/packages/70/ea/839b50531021a647fb5e929f72cf97bc1ff702b5472166164b5b6e76b851/cffi-2.1.1-cp313-cp313-win32.whl", hash = "sha256:334644fbac4eff73d985a17a91226df55d0f394160c4cfb880e084c8f7161cac", size = 175263, upload-time = "2026-08-03T21:20:13.559Z" },
++    { url = "https://files.pythonhosted.org/packages/60/a6/8b149b2c3f2e11aaa1618ef64500b45f50f22c57a977a4dff1aff1f91042/cffi-2.1.1-cp313-cp313-win_amd64.whl", hash = "sha256:1aa5645c30469b09530c4ebca77ebf8f17618293c58f8549cb1a543a50236e7d", size = 185688, upload-time = "2026-08-03T21:20:14.69Z" },
++    { url = "https://files.pythonhosted.org/packages/01/9a/11f687cb39d6a3504060d5242f04f48c735afb4d3d533958a20594890cb2/cffi-2.1.1-cp313-cp313-win_arm64.whl", hash = "sha256:63bbfd5ded17c4840ac07cd8f1c21ba9d9708141f840b324f422f41b207e3973", size = 180078, upload-time = "2026-08-03T21:20:15.917Z" },
++]
++
++[[package]]
++name = "colorama"
++version = "0.4.6"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/d8/53/6f443c9a4a8358a93a6792e2acffb9d9d5cb0a5cfd8802644b7b1c9a02e4/colorama-0.4.6.tar.gz", hash = "sha256:08695f5cb7ed6e0531a20572697297273c47b8cae5a63ffc6d6ed5c201be6e44", size = 27697, upload-time = "2022-10-25T02:36:22.414Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/d1/d6/3965ed04c63042e047cb6a3e6ed1a63a35087b6a609aa3a15ed8ac56c221/colorama-0.4.6-py2.py3-none-any.whl", hash = "sha256:4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6", size = 25335, upload-time = "2022-10-25T02:36:20.889Z" },
++]
++
++[[package]]
++name = "comm"
++version = "0.2.3"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/4c/13/7d740c5849255756bc17888787313b61fd38a0a8304fc4f073dfc46122aa/comm-0.2.3.tar.gz", hash = "sha256:2dc8048c10962d55d7ad693be1e7045d891b7ce8d999c97963a5e3e99c055971", size = 6319, upload-time = "2025-07-25T14:02:04.452Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/60/97/891a0971e1e4a8c5d2b20bbe0e524dc04548d2307fee33cdeba148fd4fc7/comm-0.2.3-py3-none-any.whl", hash = "sha256:c615d91d75f7f04f095b30d1c1711babd43bdc6419c1be9886a85f2f4e489417", size = 7294, upload-time = "2025-07-25T14:02:02.896Z" },
++]
++
++[[package]]
++name = "debugpy"
++version = "1.8.22"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/44/9d/3cb6693342acf96802dba89934a5b8da43c201d764ebd1f2c0514a3d42bd/debugpy-1.8.22.tar.gz", hash = "sha256:e489c7268e1c7b41e13b438d9c533d2a7af73fb59bf8cd30fead8286c1c39c4e", size = 1710877, upload-time = "2026-09-15T21:44:02.578Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/6b/f4/fee6d40f5865aa84e1100c9df1a0f2cf8991776b61f11f433ff277df4415/debugpy-1.8.22-cp313-cp313-macosx_15_0_universal2.whl", hash = "sha256:c21dd7e1ec22556bb41dc3bf6b86c603e440ec889c4acb27d7206354b2106c54", size = 2493531, upload-time = "2026-09-15T21:44:25.835Z" },
++    { url = "https://files.pythonhosted.org/packages/bc/4f/8df91270afbf61fc5ab202951f28451194a7eb093704b26da11cb0ecd308/debugpy-1.8.22-cp313-cp313-manylinux_2_34_x86_64.whl", hash = "sha256:c1ffb9953708b648ecf6acd2e5ad2c002bf68785ed618197dd4463a2a7226f39", size = 3994351, upload-time = "2026-09-15T21:44:27.31Z" },
++    { url = "https://files.pythonhosted.org/packages/4f/11/2e34a4f21d6155b0c58003fd6fca9819df7d6fe7d7acd83b146b648a57ee/debugpy-1.8.22-cp313-cp313-win32.whl", hash = "sha256:ba810a66b437e3c43ca0ce0892404f010338286263ca8e5108442d76a9485337", size = 5359071, upload-time = "2026-09-15T21:44:29.064Z" },
++    { url = "https://files.pythonhosted.org/packages/d0/f5/c2b3e8260388d7b76bc4e5a3a29648a0ca47dca6a2721d6549ff2d944eee/debugpy-1.8.22-cp313-cp313-win_amd64.whl", hash = "sha256:f49b1d6cecf326b63c06d7f517e4a6642777f758c58cb799e7bc5a6dd74721c2", size = 5400362, upload-time = "2026-09-15T21:44:30.857Z" },
++    { url = "https://files.pythonhosted.org/packages/56/3d/c7dc9f35bc9e22cdb53679f844bee40fd5cff871862f60595869a433400d/debugpy-1.8.22-py2.py3-none-any.whl", hash = "sha256:a9e9d3550e15ca479c59333e90845029190531f0cacfedab3b815a57bd913947", size = 5374857, upload-time = "2026-09-15T21:44:54.454Z" },
++]
++
++[[package]]
++name = "executing"
++version = "2.3.0"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/52/92/8a611141e42930c0f194f7504063ab87dfe970cf1a5af28e7703df448734/executing-2.3.0.tar.gz", hash = "sha256:15919cb5d667e5cb4e099511971d00d659573fff2dd5c4e6cd8b71636c7858d2", size = 1338003, upload-time = "2026-10-10T14:06:04.64Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/4d/dd/8bc67e7d5ffc1d88aa5af511189dfb76dc4e1e5b808fab186146ef2663e5/executing-2.3.0-py3-none-any.whl", hash = "sha256:736e859c9f8701f11fcf516856f26f562e04776387824b43a35a1dfe21c84122", size = 29393, upload-time = "2026-10-10T14:06:02.777Z" },
++]
++
++[[package]]
++name = "iniconfig"
++version = "2.3.1"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/01/e1/2069291243c926a2ff1cd706c7f3eeb9b62144bf60f77c9fb9ff2fb26bd3/iniconfig-2.3.1.tar.gz", hash = "sha256:67f4b9c50da0dedf52af349e7749a80a9057a5031199791b906c3bb3ae878960", size = 21209, upload-time = "2026-10-06T22:48:38.076Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/56/43/4ca9e49d27a1fcf6bece6f6aec0ea46bb9112489b93d4b688fb415457bdb/iniconfig-2.3.1-py3-none-any.whl", hash = "sha256:9121e2c1fdb355232495be3194c8dfe87ccc2d5dee45947b78e68f499790d7a7", size = 7552, upload-time = "2026-10-06T22:48:36.959Z" },
++]
++
++[[package]]
++name = "ipykernel"
++version = "7.4.0"
++source = { registry = "https://pypi.org/simple" }
++dependencies = [
++    { name = "appnope", marker = "sys_platform == 'darwin'" },
++    { name = "comm" },
++    { name = "debugpy" },
++    { name = "ipython" },
++    { name = "jupyter-client" },
++    { name = "jupyter-core" },
++    { name = "matplotlib-inline" },
++    { name = "nest-asyncio2" },
++    { name = "packaging" },
++    { name = "pyzmq" },
++    { name = "tornado" },
++    { name = "traitlets" },
++]
++sdist = { url = "https://files.pythonhosted.org/packages/7a/05/e5499c8b762387d83926bf0389e8fff888c9bf6e7af30566a8527bc12f4a/ipykernel-7.4.0.tar.gz", hash = "sha256:4330114d22b9b33575b2c7c68753fc8faabbbcfbc60b0cdff9f14dd4ce63742f", size = 192731, upload-time = "2026-09-29T16:33:11.468Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/a5/f8/8b5c10c7f36ab5a3b5c4703669e5b14e44e98782b58e535dd30670e8799a/ipykernel-7.4.0-py3-none-any.whl", hash = "sha256:a6757f790ddc5a6006b813d82da1a9dbb65b3a00f2b6607df776418c6566ec1c", size = 123184, upload-time = "2026-09-29T16:33:09.612Z" },
++]
++
++[[package]]
++name = "ipython"
++version = "9.19.1"
++source = { registry = "https://pypi.org/simple" }
++dependencies = [
++    { name = "colorama", marker = "sys_platform == 'win32'" },
++    { name = "ipython-pygments-lexers" },
++    { name = "jedi" },
++    { name = "matplotlib-inline" },
++    { name = "pexpect", marker = "sys_platform != 'emscripten' and sys_platform != 'win32'" },
++    { name = "prompt-toolkit" },
++    { name = "psutil", marker = "sys_platform != 'android' and sys_platform != 'cygwin' and sys_platform != 'emscripten'" },
++    { name = "pygments" },
++    { name = "stack-data" },
++    { name = "traitlets" },
++]
++sdist = { url = "https://files.pythonhosted.org/packages/00/7e/26321a87b91702b94b62a8d90acdbff90d7d928e0216457c24a30dc25b86/ipython-9.19.1.tar.gz", hash = "sha256:8d717edbe293adcb1b9fdeaad7ccfb1573f62d91bc10f0ae62604dbf31e6acac", size = 4438506, upload-time = "2026-11-23T09:06:30.123Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/06/1f/e56e6060d8607af0ef806d026914dd8e9ba77c8abd633eef94ce6d9eb529/ipython-9.19.1-py3-none-any.whl", hash = "sha256:06158707d8bb83f0bb0f03cc358de185dcf2fe99187bbce03e9971c22616a7c5", size = 649865, upload-time = "2026-11-23T09:06:28.274Z" },
++]
++
++[[package]]
++name = "ipython-pygments-lexers"
++version = "1.2.0"
++source = { registry = "https://pypi.org/simple" }
++dependencies = [
++    { name = "pygments" },
++]
++sdist = { url = "https://files.pythonhosted.org/packages/14/80/39a908d732c42694677cae5fa8d4023483f8b2fb4a0f62aec404a18be4fc/ipython_pygments_lexers-1.2.0.tar.gz", hash = "sha256:d610f5400a7a0d81db15fb96b0a066d422b574b1f1af7c93910435b5f4a34d68", size = 9319, upload-time = "2026-12-03T14:19:55.84Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/af/01/dcd28874ec2754588980cba7d957322b08e1ce916373353fa9a41433a979/ipython_pygments_lexers-1.2.0-py3-none-any.whl", hash = "sha256:6e3bff09c54a4f39050fcf99b4da5e07442831ba14cd1d1537728adf5222ad1f", size = 8746, upload-time = "2026-12-03T14:19:54.589Z" },
++]
++
++[[package]]
++name = "ipywidgets-anneal-env"
++version = "0.0.0"
++source = { virtual = "." }
++dependencies = [
++    { name = "comm" },
++    { name = "ipykernel" },
++    { name = "ipython" },
++    { name = "jsonschema" },
++    { name = "pytest" },
++    { name = "pytz" },
++    { name = "traitlets" },
++]
++
++[package.metadata]
++requires-dist = [
++    { name = "comm", specifier = ">=0.1.3" },
++    { name = "ipykernel", specifier = ">=6.29" },
++    { name = "ipython", specifier = ">=8.28" },
++    { name = "jsonschema", specifier = ">=4.23" },
++    { name = "pytest", specifier = ">=8.3,<9" },
++    { name = "pytz", specifier = ">=2024.1" },
++    { name = "traitlets", specifier = ">=5.14" },
++]
++
++[[package]]
++name = "jedi"
++version = "0.20.2"
++source = { registry = "https://pypi.org/simple" }
++dependencies = [
++    { name = "parso" },
++]
++sdist = { url = "https://files.pythonhosted.org/packages/b2/3b/16f8642adbb40ed0ee706a59083cb34a7d99b4393ff34de87eea406eda43/jedi-0.20.2.tar.gz", hash = "sha256:51e9459f2384f89b4e5cf3da17f542bfaf83ff33291ff06ef675afdcbf2a8301", size = 3128878, upload-time = "2026-12-08T22:06:12.3Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/23/e3/9128c281649c71379718df4f3bf56ab9963a328a51ced875182047fb3e92/jedi-0.20.2-py2.py3-none-any.whl", hash = "sha256:cd9f187fc3e25f7ebe0f512b436369db1f9d8b7c242a0b23159a7c0fd012fb1b", size = 4886924, upload-time = "2026-12-08T22:06:08.505Z" },
++]
++
++[[package]]
++name = "jsonschema"
++version = "4.26.0"
++source = { registry = "https://pypi.org/simple" }
++dependencies = [
++    { name = "attrs" },
++    { name = "jsonschema-specifications" },
++    { name = "referencing" },
++    { name = "rpds-py" },
++]
++sdist = { url = "https://files.pythonhosted.org/packages/b3/fc/e067678238fa451312d4c62bf6e6cf5ec56375422aee02f9cb5f909b3047/jsonschema-4.26.0.tar.gz", hash = "sha256:0c26707e2efad8aa1bfc5b7ce170f3fccc2e4918ff85989ba9ffa9facb2be326", size = 366583, upload-time = "2026-01-07T13:41:07.246Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/69/90/f63fb5873511e014207a475e2bb4e8b2e570d655b00ac19a9a0ca0a385ee/jsonschema-4.26.0-py3-none-any.whl", hash = "sha256:d489f15263b8d200f8387e64b4c3a75f06629559fb73deb8fdfb525f2dab50ce", size = 90630, upload-time = "2026-01-07T13:41:05.306Z" },
++]
++
++[[package]]
++name = "jsonschema-specifications"
++version = "2025.9.1"
++source = { registry = "https://pypi.org/simple" }
++dependencies = [
++    { name = "referencing" },
++]
++sdist = { url = "https://files.pythonhosted.org/packages/19/74/a633ee74eb36c44aa6d1095e7cc5569bebf04342ee146178e2d36600708b/jsonschema_specifications-2025.9.1.tar.gz", hash = "sha256:b540987f239e745613c7a9176f3edb72b832a4ac465cf02712288397832b5e8d", size = 32855, upload-time = "2025-09-08T01:34:59.186Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/41/45/1a4ed80516f02155c51f51e8cedb3c1902296743db0bbc66608a0db2814f/jsonschema_specifications-2025.9.1-py3-none-any.whl", hash = "sha256:98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe", size = 18437, upload-time = "2025-09-08T01:34:57.871Z" },
++]
++
++[[package]]
++name = "jupyter-client"
++version = "8.10.0"
++source = { registry = "https://pypi.org/simple" }
++dependencies = [
++    { name = "jupyter-core" },
++    { name = "python-dateutil" },
++    { name = "pyzmq" },
++    { name = "tornado" },
++    { name = "traitlets" },
++    { name = "typing-extensions" },
++]
++sdist = { url = "https://files.pythonhosted.org/packages/c5/2a/906772148a06e48885039e0250c340b770a55bbf37b08d6ee0449df369c3/jupyter_client-8.10.0.tar.gz", hash = "sha256:9f7116294dca55f1785be880057d44544db9b1567718d92cb33c58886afb9497", size = 360653, upload-time = "2026-08-28T12:17:10.854Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/0f/88/7c548de1f6c2ade7c931a3282da73f9274fa6a1531091be682f89c85efb9/jupyter_client-8.10.0-py3-none-any.whl", hash = "sha256:5f73f24f22fa25192cfff6b23c051932a2473a797b05734aff495b392103e14e", size = 110184, upload-time = "2026-08-28T12:17:09.028Z" },
++]
++
++[[package]]
++name = "jupyter-core"
++version = "5.9.1"
++source = { registry = "https://pypi.org/simple" }
++dependencies = [
++    { name = "platformdirs" },
++    { name = "traitlets" },
++]
++sdist = { url = "https://files.pythonhosted.org/packages/02/49/9d1284d0dc65e2c757b74c6687b6d319b02f822ad039e5c512df9194d9dd/jupyter_core-5.9.1.tar.gz", hash = "sha256:4d09aaff303b9566c3ce657f580bd089ff5c91f5f89cf7d8846c3cdf465b5508", size = 89814, upload-time = "2025-10-16T19:19:18.444Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/e7/e7/80988e32bf6f73919a113473a604f5a8f09094de312b9d52b79c2df7612b/jupyter_core-5.9.1-py3-none-any.whl", hash = "sha256:ebf87fdc6073d142e114c72c9e29a9d7ca03fad818c5d300ce2adc1fb0743407", size = 29032, upload-time = "2025-10-16T19:19:16.783Z" },
++]
++
++[[package]]
++name = "matplotlib-inline"
++version = "0.2.2"
++source = { registry = "https://pypi.org/simple" }
++dependencies = [
++    { name = "traitlets" },
++]
++sdist = { url = "https://files.pythonhosted.org/packages/bd/c0/9f7c9a46090390368a4d7bcb76bb87a4a36c421e4c0792cdb53486ffac7a/matplotlib_inline-0.2.2.tar.gz", hash = "sha256:72f3fe8fce36b70d4a5b612f899090cd0401deddc4ea90e1572b9f4bfb058c79", size = 8150, upload-time = "2026-05-08T17:33:33.49Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/41/09/5b161152e2d90f7b87f781c2e1267494aef9c32498df793f73ad0a0a494a/matplotlib_inline-0.2.2-py3-none-any.whl", hash = "sha256:3c821cf1c209f59fb2d2d64abbf5b23b67bcb2210d663f9918dd851c6da1fcf6", size = 9534, upload-time = "2026-05-08T17:33:32.055Z" },
++]
++
++[[package]]
++name = "nest-asyncio2"
++version = "1.7.4"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/32/2c/70e3b6bb2189cfd260280b7e1042bd622949a258663f95e887fada4ac1e6/nest_asyncio2-1.7.4.tar.gz", hash = "sha256:995b1409d926ec55e0876ea39a69bffdd8852cf1db3652c177e8c8ffdbcaf3cc", size = 16891, upload-time = "2026-10-07T22:31:50.507Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/09/ed/559d2915dce85794bc0c36064043da170da50cd98746dcbddd85d5932017/nest_asyncio2-1.7.4-py3-none-any.whl", hash = "sha256:86e77b52c3d1496b294af3c944b44213b9b82a12a5ee590c0acc4ca4692ef6c7", size = 8543, upload-time = "2026-10-07T22:31:49.245Z" },
++]
++
++[[package]]
++name = "packaging"
++version = "26.4"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/c3/75/ffb1dc0ed12352139fb4ca0e3fde4325a23e3d0f3f40efe89717bc4f557b/packaging-26.4.tar.gz", hash = "sha256:c4b671c41ddb9bf26e543c37723610d28fb6bf7affc4da17cf048d419d2c062a", size = 355877, upload-time = "2026-11-23T21:44:11.152Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl", hash = "sha256:81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2", size = 140049, upload-time = "2026-11-23T21:44:09.531Z" },
++]
++
++[[package]]
++name = "parso"
++version = "0.8.8"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/ff/1d/073adceefd3968825e8523143076c24a21046414d0079b830ae5474eb7cb/parso-0.8.8.tar.gz", hash = "sha256:8cc31cc3fce25a75343bfa1bbb4037700fb9f695a6c4c3032b3cc4a53d1b996c", size = 402136, upload-time = "2026-12-08T21:38:25.844Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/3f/fc/0a927d03596f10033d4c46170e06428475e2c805dcd374c1ddb605c561cf/parso-0.8.8-py2.py3-none-any.whl", hash = "sha256:240c5454e1bd2bcde472260640c1bd2ca64ca208f9e774296275fe9ee231b98c", size = 107240, upload-time = "2026-12-08T21:38:22.913Z" },
++]
++
++[[package]]
++name = "pexpect"
++version = "4.9.0"
++source = { registry = "https://pypi.org/simple" }
++dependencies = [
++    { name = "ptyprocess" },
++]
++sdist = { url = "https://files.pythonhosted.org/packages/42/92/cc564bf6381ff43ce1f4d06852fc19a2f11d180f23dc32d9588bee2f149d/pexpect-4.9.0.tar.gz", hash = "sha256:ee7d41123f3c9911050ea2c2dac107568dc43b2d3b0c7557a33212c398ead30f", size = 166450, upload-time = "2023-11-25T09:07:26.339Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/9e/c3/059298687310d527a58bb01f3b1965787ee3b40dce76752eda8b44e9a2c5/pexpect-4.9.0-py2.py3-none-any.whl", hash = "sha256:7236d1e080e4936be2dc3e326cec0af72acf9212a7e1d060210e70a47e253523", size = 63772, upload-time = "2023-11-25T06:56:14.81Z" },
++]
++
++[[package]]
++name = "platformdirs"
++version = "4.15.1"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/a2/2d/ee27732f2e2f29a14cbeaebfb5ffd4cd35e1d4336116dfc868c66b8868e6/platformdirs-4.15.1.tar.gz", hash = "sha256:37a065fca59e22cfaa8774a1782e1583323c7675f6c2561f69a015d6669f6251", size = 90190, upload-time = "2026-12-15T00:35:16.39Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/7f/ce/807b8c140698bef8dcd0d878ac05772db37971ba7c31f735aaba62632987/platformdirs-4.15.1-py3-none-any.whl", hash = "sha256:0240841bd188c9faa801d410c660650f3996f9e88c630ac94a3e7d9649f0b630", size = 95574, upload-time = "2026-12-15T00:35:14.959Z" },
++]
++
++[[package]]
++name = "pluggy"
++version = "1.7.0"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/bf/db/7fc19e6f2dc92a966727031389fc2e08b558f0f25eb7403c1119ad4713cd/pluggy-1.7.0.tar.gz", hash = "sha256:d1eaa46ebb595891b860ab086b4d09c8588af65ebd4361b8e8f4bb8920b90ba8", size = 123304, upload-time = "2026-10-15T09:50:58.343Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/40/9e/2b38731e0fc536806f16490e1a12d7f0dc2a1235aa8cc07bcc75416a7daa/pluggy-1.7.0-py3-none-any.whl", hash = "sha256:7dd7b0d8832ba3cb632c306926ded123429211b83641b35dc5c41ad2d34f9bec", size = 27082, upload-time = "2026-10-15T09:50:56.808Z" },
++]
++
++[[package]]
++name = "prompt-toolkit"
++version = "3.0.53"
++source = { registry = "https://pypi.org/simple" }
++dependencies = [
++    { name = "wcwidth" },
++]
++sdist = { url = "https://files.pythonhosted.org/packages/7d/ea/39b988c938f75cb75d7045b5c69f8bfed47ee2152c8837fb403de29d6fb8/prompt_toolkit-3.0.53.tar.gz", hash = "sha256:9ec8a0ad96d5c56148b3f914aa79c1564c3fde5d2e6b876e7bc327e353cf8fa6", size = 435492, upload-time = "2026-07-26T20:56:14.758Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/54/6f/84908cad2d6aa5144abcf7b42709fe4fdb459bc640ec7ac5786e7693dabc/prompt_toolkit-3.0.53-py3-none-any.whl", hash = "sha256:01c0891d7f9237d5e339f7d3e42cdae80b7534abb1c7c0e3352efba6231492f2", size = 392288, upload-time = "2026-07-26T20:56:12.512Z" },
++]
++
++[[package]]
++name = "psutil"
++version = "7.2.2"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/aa/c6/d1ddf4abb55e93cebc4f2ed8b5d6dbad109ecb8d63748dd2b20ab5e57ebe/psutil-7.2.2.tar.gz", hash = "sha256:0746f5f8d406af344fd547f1c8daa5f5c33dbc293bb8d6a16d80b4bb88f59372", size = 493740, upload-time = "2026-01-28T18:14:54.428Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/51/08/510cbdb69c25a96f4ae523f733cdc963ae654904e8db864c07585ef99875/psutil-7.2.2-cp313-cp313t-macosx_10_13_x86_64.whl", hash = "sha256:2edccc433cbfa046b980b0df0171cd25bcaeb3a68fe9022db0979e7aa74a826b", size = 130595, upload-time = "2026-01-28T18:14:57.293Z" },
++    { url = "https://files.pythonhosted.org/packages/d6/f5/97baea3fe7a5a9af7436301f85490905379b1c6f2dd51fe3ecf24b4c5fbf/psutil-7.2.2-cp313-cp313t-macosx_11_0_arm64.whl", hash = "sha256:e78c8603dcd9a04c7364f1a3e670cea95d51ee865e4efb3556a3a63adef958ea", size = 131082, upload-time = "2026-01-28T18:14:59.732Z" },
++    { url = "https://files.pythonhosted.org/packages/37/d6/246513fbf9fa174af531f28412297dd05241d97a75911ac8febefa1a53c6/psutil-7.2.2-cp313-cp313t-manylinux2010_x86_64.manylinux_2_12_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:1a571f2330c966c62aeda00dd24620425d4b0cc86881c89861fbc04549e5dc63", size = 181476, upload-time = "2026-01-28T18:15:01.884Z" },
++    { url = "https://files.pythonhosted.org/packages/b8/b5/9182c9af3836cca61696dabe4fd1304e17bc56cb62f17439e1154f225dd3/psutil-7.2.2-cp313-cp313t-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:917e891983ca3c1887b4ef36447b1e0873e70c933afc831c6b6da078ba474312", size = 184062, upload-time = "2026-01-28T18:15:04.436Z" },
++    { url = "https://files.pythonhosted.org/packages/16/ba/0756dca669f5a9300d0cbcbfae9a4c30e446dfc7440ffe43ded5724bfd93/psutil-7.2.2-cp313-cp313t-win_amd64.whl", hash = "sha256:ab486563df44c17f5173621c7b198955bd6b613fb87c71c161f827d3fb149a9b", size = 139893, upload-time = "2026-01-28T18:15:06.378Z" },
++    { url = "https://files.pythonhosted.org/packages/1c/61/8fa0e26f33623b49949346de05ec1ddaad02ed8ba64af45f40a147dbfa97/psutil-7.2.2-cp313-cp313t-win_arm64.whl", hash = "sha256:ae0aefdd8796a7737eccea863f80f81e468a1e4cf14d926bd9b6f5f2d5f90ca9", size = 135589, upload-time = "2026-01-28T18:15:08.03Z" },
++    { url = "https://files.pythonhosted.org/packages/e7/36/5ee6e05c9bd427237b11b3937ad82bb8ad2752d72c6969314590dd0c2f6e/psutil-7.2.2-cp36-abi3-macosx_10_9_x86_64.whl", hash = "sha256:ed0cace939114f62738d808fdcecd4c869222507e266e574799e9c0faa17d486", size = 129090, upload-time = "2026-01-28T18:15:22.168Z" },
++    { url = "https://files.pythonhosted.org/packages/80/c4/f5af4c1ca8c1eeb2e92ccca14ce8effdeec651d5ab6053c589b074eda6e1/psutil-7.2.2-cp36-abi3-macosx_11_0_arm64.whl", hash = "sha256:1a7b04c10f32cc88ab39cbf606e117fd74721c831c98a27dc04578deb0c16979", size = 129859, upload-time = "2026-01-28T18:15:23.795Z" },
++    { url = "https://files.pythonhosted.org/packages/b5/70/5d8df3b09e25bce090399cf48e452d25c935ab72dad19406c77f4e828045/psutil-7.2.2-cp36-abi3-manylinux2010_x86_64.manylinux_2_12_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:076a2d2f923fd4821644f5ba89f059523da90dc9014e85f8e45a5774ca5bc6f9", size = 155560, upload-time = "2026-01-28T18:15:25.976Z" },
++    { url = "https://files.pythonhosted.org/packages/63/65/37648c0c158dc222aba51c089eb3bdfa238e621674dc42d48706e639204f/psutil-7.2.2-cp36-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:b0726cecd84f9474419d67252add4ac0cd9811b04d61123054b9fb6f57df6e9e", size = 156997, upload-time = "2026-01-28T18:15:27.794Z" },
++    { url = "https://files.pythonhosted.org/packages/8e/13/125093eadae863ce03c6ffdbae9929430d116a246ef69866dad94da3bfbc/psutil-7.2.2-cp36-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:fd04ef36b4a6d599bbdb225dd1d3f51e00105f6d48a28f006da7f9822f2606d8", size = 148972, upload-time = "2026-01-28T18:15:29.342Z" },
++    { url = "https://files.pythonhosted.org/packages/04/78/0acd37ca84ce3ddffaa92ef0f571e073faa6d8ff1f0559ab1272188ea2be/psutil-7.2.2-cp36-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:b58fabe35e80b264a4e3bb23e6b96f9e45a3df7fb7eed419ac0e5947c61e47cc", size = 148266, upload-time = "2026-01-28T18:15:31.597Z" },
++    { url = "https://files.pythonhosted.org/packages/b4/90/e2159492b5426be0c1fef7acba807a03511f97c5f86b3caeda6ad92351a7/psutil-7.2.2-cp37-abi3-win_amd64.whl", hash = "sha256:eb7e81434c8d223ec4a219b5fc1c47d0417b12be7ea866e24fb5ad6e84b3d988", size = 137737, upload-time = "2026-01-28T18:15:33.849Z" },
++    { url = "https://files.pythonhosted.org/packages/8c/c7/7bb2e321574b10df20cbde462a94e2b71d05f9bbda251ef27d104668306a/psutil-7.2.2-cp37-abi3-win_arm64.whl", hash = "sha256:8c233660f575a5a89e6d4cb65d9f938126312bca76d8fe087b947b3a1aaac9ee", size = 134617, upload-time = "2026-01-28T18:15:36.514Z" },
++]
++
++[[package]]
++name = "ptyprocess"
++version = "0.7.0"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/20/e5/16ff212c1e452235a90aeb09066144d0c5a6a8c0834397e03f5224495c4e/ptyprocess-0.7.0.tar.gz", hash = "sha256:5c5d0a3b48ceee0b48485e0c26037c0acd7d29765ca3fbb5cb3831d347423220", size = 70762, upload-time = "2020-12-28T15:15:30.155Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/22/a6/858897256d0deac81a172289110f31629fc4cee19b6f01283303e18c8db3/ptyprocess-0.7.0-py2.py3-none-any.whl", hash = "sha256:4b41f3967fce3af57cc7e94b888626c18bf37a083e3651ca8feeb66d492fef35", size = 13993, upload-time = "2020-12-28T15:15:28.35Z" },
++]
++
++[[package]]
++name = "pure-eval"
++version = "0.2.4"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/da/9f/abfd2959e9261dd5217ca8551d4de211ca6ab26fe9b72cf44731ff6c4442/pure_eval-0.2.4.tar.gz", hash = "sha256:260c2774686e651b79f8b8e7fc9d80b3599ea6a66334b47d5f4abb69fc2c0ea1", size = 20563, upload-time = "2026-09-10T21:41:22.836Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/6d/18/83376915176eb058cb86470eb7396388a13350b09a8f233a79303bbcbc5b/pure_eval-0.2.4-py3-none-any.whl", hash = "sha256:96cae060a313cfaad51bb761278bfb0e62dc0248d9315a81173752dc546cd37a", size = 11893, upload-time = "2026-09-10T21:41:21.532Z" },
++]
++
++[[package]]
++name = "pycparser"
++version = "3.12"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/cb/27/eeb9f307bf07060f3d9f9aa0fb8c15b01bdfded0a941e4b2719c7f94cacd/pycparser-3.12.tar.gz", hash = "sha256:f03387877eab82ce01bbdfd0ba7252ee55a90b1c708d5129e2ce915475cf1db6", size = 158785, upload-time = "2026-10-22T13:40:03.56Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/b6/ae/315bbeee126a769cbde43cf4908acb4b40408d8bf8bbf334dd7368d8dadf/pycparser-3.12-py3-none-any.whl", hash = "sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e", size = 62600, upload-time = "2026-10-22T13:40:02.021Z" },
++]
++
++[[package]]
++name = "pygments"
++version = "2.21.0"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/49/2e/ced460408999b33da6b31b0021b0f37d329e202d4169aeb164493778f25b/pygments-2.21.0.tar.gz", hash = "sha256:610ca751c9bc2492b38eb9a38a7fbc93edbbb2d7182edaf34e66ae493dee5c8c", size = 5005329, upload-time = "2026-08-17T08:02:48.824Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/71/46/17f022dd3e953bf20a04a028a21ec746d942f8d2af30fa0f124fa0e6a684/pygments-2.21.0-py3-none-any.whl", hash = "sha256:2363c69b61c4a97c838da3b130dcd6468f4848992b21a82f2a63ec34377137d9", size = 1250147, upload-time = "2026-08-17T08:02:44.912Z" },
++]
++
++[[package]]
++name = "pytest"
++version = "8.4.2"
++source = { registry = "https://pypi.org/simple" }
++dependencies = [
++    { name = "colorama", marker = "sys_platform == 'win32'" },
++    { name = "iniconfig" },
++    { name = "packaging" },
++    { name = "pluggy" },
++    { name = "pygments" },
++]
++sdist = { url = "https://files.pythonhosted.org/packages/a3/5c/00a0e072241553e1a7496d638deababa67c5058571567b92a7eaa258397c/pytest-8.4.2.tar.gz", hash = "sha256:86c0d0b93306b961d58d62a4db4879f27fe25513d4b969df351abdddb3c30e01", size = 1519618, upload-time = "2025-09-04T14:34:22.711Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/a8/a4/20da314d277121d6534b3a980b29035dcd51e6744bd79075a6ce8fa4eb8d/pytest-8.4.2-py3-none-any.whl", hash = "sha256:872f880de3fc3a5bdc88a11b39c9710c3497a547cfa9320bc3c5e62fbf272e79", size = 365750, upload-time = "2025-09-04T14:34:20.226Z" },
++]
++
++[[package]]
++name = "python-dateutil"
++version = "4.0.0"
++source = { registry = "https://pypi.org/simple" }
++dependencies = [
++    { name = "tzdata" },
++]
++sdist = { url = "https://files.pythonhosted.org/packages/18/39/b3927f3616f6223832f9b760e4208e8a7c7e1dea2b4d9ad7d32a5d214c3a/python_dateutil-4.0.0.tar.gz", hash = "sha256:d7295ff14fdc0f92f662100bfb6c551d160ca090f2939f1ec5b9794265c03f06", size = 250419, upload-time = "2026-11-01T07:02:42.426Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/2f/a9/52b89563d154433d79b51ed1eb4842bf7334cb2696891a7fe135618853d7/python_dateutil-4.0.0-py3-none-any.whl", hash = "sha256:a5e246f79eb80475e691bf93862cead98decd8a498cf53ba0516fcdc0f50dc1c", size = 92853, upload-time = "2026-11-01T07:02:40.797Z" },
++]
++
++[[package]]
++name = "pytz"
++version = "2026.6"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/f5/b0/168030b0bfcc334cf09fa3313afdb888d892c8a0027324683d1de0ec277e/pytz-2026.6.tar.gz", hash = "sha256:3b0fc2727707663d6e517936f444fd8a8b240f1fc32f4bf7ee03274245945284", size = 318520, upload-time = "2026-10-29T09:05:47.011Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/b6/25/564f3fc5b70c1398d706c51f2b1470d0ea0b1b2f96fee67877b6f5bdf3b6/pytz-2026.6-py2.py3-none-any.whl", hash = "sha256:7fed3fee8fd6bd4a2b7b75a8d56021d0624127bf69bd5691f115db929ac570b3", size = 506321, upload-time = "2026-10-29T09:05:45.14Z" },
++]
++
++[[package]]
++name = "pyzmq"
++version = "27.3.0"
++source = { registry = "https://pypi.org/simple" }
++dependencies = [
++    { name = "cffi", marker = "implementation_name == 'pypy'" },
++]
++sdist = { url = "https://files.pythonhosted.org/packages/e2/e1/ea46ab0d707219c098065a37d2add5b53d3b124241aa19429bcd0863e5b4/pyzmq-27.3.0.tar.gz", hash = "sha256:bbedb3d1d99babc625f1dd9d7438acefd442b36b75073fd6bc1ef7c0a4b96d56", size = 293249, upload-time = "2026-11-04T00:31:33.068Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/b5/9e/6663ccc8c1af4e7db85de65921560a8058ad4ad4c40ebc49af4b1164f01a/pyzmq-27.3.0-cp312-abi3-macosx_10_15_universal2.whl", hash = "sha256:15155fd8f308d3bd47f67a8f6cc809f9db90abbf63c514c384a17622e2cf080f", size = 1232964, upload-time = "2026-11-04T00:29:09.922Z" },
++    { url = "https://files.pythonhosted.org/packages/b4/90/4fc65d7a48077f535705ac957c29a3c07fa54a1f8d2595ca2f5f1489b21c/pyzmq-27.3.0-cp312-abi3-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:ad8b828407caee77ff3ab0bdb2984ee8d48922328b226e8fda7c84a71a55dbb4", size = 770405, upload-time = "2026-11-04T00:29:11.487Z" },
++    { url = "https://files.pythonhosted.org/packages/2c/62/e4721d8b8b9de685323717489a408521067a786cabc2b73ccd91aa9b9077/pyzmq-27.3.0-cp312-abi3-manylinux_2_26_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:858fe25231e0fd8612da142efde019faa5ef63fa150a821a27870e791b38c798", size = 855178, upload-time = "2026-11-04T00:29:13.042Z" },
++    { url = "https://files.pythonhosted.org/packages/39/5f/8190ff273beb195d9c9b62a36d0d87bad79019e76ff4407cabe463bc650d/pyzmq-27.3.0-cp312-abi3-manylinux_2_28_i686.whl", hash = "sha256:8b174298b57d5c2397c74fbefd656101d477357035916881970ed5f53b7b904c", size = 919158, upload-time = "2026-11-04T00:29:14.854Z" },
++    { url = "https://files.pythonhosted.org/packages/8f/66/ab116baad852235c82be3d8d83af7098a7165c48995a03f2b6e8d50297dc/pyzmq-27.3.0-cp312-abi3-manylinux_2_38_riscv64.manylinux_2_39_riscv64.whl", hash = "sha256:cffd75359342ef88c86c287c99b16b2b100795dab467fd5398bcedd87d49bce7", size = 813613, upload-time = "2026-11-04T00:29:17.239Z" },
++    { url = "https://files.pythonhosted.org/packages/b3/55/5075ef84055eca159435e65f8d67591bfe06c562cf310792cd50a6aeb0c9/pyzmq-27.3.0-cp312-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:220095b4c11b0542ae5c0d67411331d3819753ee9ec0468e63a4ca6fd4ccf50f", size = 1762126, upload-time = "2026-11-04T00:29:18.994Z" },
++    { url = "https://files.pythonhosted.org/packages/28/6f/e75d5e5aeda920dbcaaedcc413605379287b817578d00e47bfa89a8ea671/pyzmq-27.3.0-cp312-abi3-musllinux_1_2_i686.whl", hash = "sha256:e9e12fe784529e12177937aee8c714b7aed8913a2429ee2567400c904d4d55b5", size = 2067522, upload-time = "2026-11-04T00:29:20.762Z" },
++    { url = "https://files.pythonhosted.org/packages/9c/b4/0d91b1e5ea8d659c1014ef39acfda279f4768fc4043120e98b764a59f1c9/pyzmq-27.3.0-cp312-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:d317685b83663fbd03ca8b5c34add7463e9bed094e3e1a69d2a895130b64ffaf", size = 1893864, upload-time = "2026-11-04T00:29:22.451Z" },
++    { url = "https://files.pythonhosted.org/packages/2a/23/ed213d9dc6e48913a1f77090d1aed85bc4b1e5567ef74a86fd8fd473f423/pyzmq-27.3.0-cp312-abi3-win32.whl", hash = "sha256:07dd778d7cf242a1e131bfad6244f64df59441dda7ea639d037d0fdb22112b6c", size = 567172, upload-time = "2026-11-04T00:29:24.09Z" },
++    { url = "https://files.pythonhosted.org/packages/fa/6d/23a02024011a494fb52bcfb179f10a3b230cff7b6fe0d5b8a3c775ce3b82/pyzmq-27.3.0-cp312-abi3-win_amd64.whl", hash = "sha256:3ea8e8fa5c097e68fef91d70b150fda96f307758103868018fc4deeb9c214122", size = 642389, upload-time = "2026-11-04T00:29:25.739Z" },
++    { url = "https://files.pythonhosted.org/packages/e2/1b/410fc7ec4fc114b46da17ed0df3b88606f0624fbe172e184658d361b1dc1/pyzmq-27.3.0-cp312-abi3-win_arm64.whl", hash = "sha256:2187a5ca80691a5edb30690f02d9fb714e2c32d3dfdeb652e159ff5da2dd4283", size = 570810, upload-time = "2026-11-04T00:29:27.709Z" },
++    { url = "https://files.pythonhosted.org/packages/d1/0f/81652a1066e994000cfec501f16137fa231e921675b63ee54c8cf4e30362/pyzmq-27.3.0-cp313-cp313-android_24_arm64_v8a.whl", hash = "sha256:a418d35be0a0a2693bf1990d831a744ee2f012b8268b3e0c6cb28b06c2769d76", size = 1136520, upload-time = "2026-11-04T00:29:29.58Z" },
++    { url = "https://files.pythonhosted.org/packages/ce/0e/a2e5cb7db327ce85f3c2d11f25be55aba1639f55dad8ea77e03458ec5dbf/pyzmq-27.3.0-cp313-cp313-android_24_x86_64.whl", hash = "sha256:e9012762d869d620dad3c83fb5ff8f4900490decddd98caf6ff80847176c4be0", size = 1181427, upload-time = "2026-11-04T00:29:31.178Z" },
++]
++
++[[package]]
++name = "referencing"
++version = "0.37.0"
++source = { registry = "https://pypi.org/simple" }
++dependencies = [
++    { name = "attrs" },
++    { name = "rpds-py" },
++]
++sdist = { url = "https://files.pythonhosted.org/packages/22/f5/df4e9027acead3ecc63e50fe1e36aca1523e1719559c499951bb4b53188f/referencing-0.37.0.tar.gz", hash = "sha256:44aefc3142c5b842538163acb373e24cce6632bd54bdb01b21ad5863489f50d8", size = 78036, upload-time = "2025-10-13T15:30:48.871Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/2c/58/ca301544e1fa93ed4f80d724bf5b194f6e4b945841c5bfd555878eea9fcb/referencing-0.37.0-py3-none-any.whl", hash = "sha256:381329a9f99628c9069361716891d34ad94af76e461dcb0335825aecc7692231", size = 26766, upload-time = "2025-10-13T15:30:47.625Z" },
++]
++
++[[package]]
++name = "rpds-py"
++version = "2026.9.1"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/42/68/3bd46b8a5e01d3c2ebdf9c5e9497912e3fe0cde02bac21a7130ca866e403/rpds_py-2026.9.1.tar.gz", hash = "sha256:4793ef7f78268b124b73fa933440f01d258bbae01de9fa53e9080c9ab0425a12", size = 63948, upload-time = "2026-10-04T16:32:36.469Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/83/ea/ee88fd9e756ff93fb6b1182a47ec09504a242620e33ce1d20679efefe841/rpds_py-2026.9.1-cp313-cp313-macosx_10_12_x86_64.whl", hash = "sha256:a36b70596407634ca82d4b989a3729074a008537a0522e4c8046a67c729103e9", size = 346229, upload-time = "2026-10-04T16:29:38.82Z" },
++    { url = "https://files.pythonhosted.org/packages/57/71/a097d6552f837500fc36e6b23d09cfb9890c3cc47531f9ca64e149799615/rpds_py-2026.9.1-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:eba5d173f7d5708b22a93815017a4611873ed54db9f268077c0dd1ed99cfc858", size = 340514, upload-time = "2026-10-04T16:29:40.405Z" },
++    { url = "https://files.pythonhosted.org/packages/bd/b7/497e85768bf4e0d8ddbaa096a4cac31d1509251dee2728a8490aa367e0b5/rpds_py-2026.9.1-cp313-cp313-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:457866b85daf5034296666168b84a69e0b2e89dc4f1af102b46f6448a60b9063", size = 372611, upload-time = "2026-10-04T16:29:41.778Z" },
++    { url = "https://files.pythonhosted.org/packages/52/4b/74ab4108916250b6e198e0d3af05bc6835eb046315f22f7a0ceb49667c5a/rpds_py-2026.9.1-cp313-cp313-manylinux_2_17_armv7l.manylinux2014_armv7l.whl", hash = "sha256:a3a52a3ba86436ab3aef510fbe21512abc2ddd1993005dfe50514bd2284ef025", size = 377712, upload-time = "2026-10-04T16:29:43.242Z" },
++    { url = "https://files.pythonhosted.org/packages/0c/8e/067e77d9d7b3cc793c9d909b7e97e7aadbbb1fb094093b6876902cc96d38/rpds_py-2026.9.1-cp313-cp313-manylinux_2_17_ppc64le.manylinux2014_ppc64le.whl", hash = "sha256:d7841166b7fa64c9c56404617ae4341448847482d45933b13135d26c130519e5", size = 488106, upload-time = "2026-10-04T16:29:44.692Z" },
++    { url = "https://files.pythonhosted.org/packages/3c/b4/c5aae6c2dde269bf955f6b7d35065c655a57e47750d9668052ad67e74dda/rpds_py-2026.9.1-cp313-cp313-manylinux_2_17_s390x.manylinux2014_s390x.whl", hash = "sha256:926bdd3e3b5998ddf70cc64bc8cf57209571f9044542913afb673799fec77dd0", size = 390795, upload-time = "2026-10-04T16:29:46.129Z" },
++    { url = "https://files.pythonhosted.org/packages/a0/36/76fab39973ee11e7f9f357c55138197bb01c86f6502cb76487e3b4f42db0/rpds_py-2026.9.1-cp313-cp313-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:7868b85224291c6cb6759f9b5adb9745f486d226f62b16a614dd5a2a5ab2b35b", size = 370794, upload-time = "2026-10-04T16:29:47.603Z" },
++    { url = "https://files.pythonhosted.org/packages/3d/fe/cd2a80e6d7b871937a60e935c5d507aa390d143f4ff3636f640b9733d5df/rpds_py-2026.9.1-cp313-cp313-manylinux_2_31_riscv64.whl", hash = "sha256:3cd182d7291d29b92c521a0069d9c01ba6193628a9a105531d11b40a6d731a33", size = 375673, upload-time = "2026-10-04T16:29:49.223Z" },
++    { url = "https://files.pythonhosted.org/packages/6c/18/7464a9953724e55a3b3206062fa0ffdeaa519584c6aabf65d3956d94f131/rpds_py-2026.9.1-cp313-cp313-manylinux_2_5_i686.manylinux1_i686.whl", hash = "sha256:e6ea1cda8d8c688278430e4268a42f5e5da3bdd74578dfadc0820c3f1766ce83", size = 398758, upload-time = "2026-10-04T16:29:50.601Z" },
++    { url = "https://files.pythonhosted.org/packages/c0/86/1534b436700fd49ff411063b7c4d7e938adfabf90895b6cf1622d5a7d1f6/rpds_py-2026.9.1-cp313-cp313-musllinux_1_2_aarch64.whl", hash = "sha256:5943980471829f6de242a20b109de3111ba6b77e3af0ffc587028ac854b05e6c", size = 550370, upload-time = "2026-10-04T16:29:52.002Z" },
++    { url = "https://files.pythonhosted.org/packages/57/1c/e1fa82a8a01e3c5820f3ba98a8b2673f642128eb368fa88871b01dd2c909/rpds_py-2026.9.1-cp313-cp313-musllinux_1_2_i686.whl", hash = "sha256:76d3af9732d2dab69f28179b40ba2d87e2f1d5824b4a694780aa787d685e8f36", size = 613106, upload-time = "2026-10-04T16:29:53.655Z" },
++    { url = "https://files.pythonhosted.org/packages/29/55/b20b8c4c3dde8755bfcd5b08492a02d0cd2e26929aedf6199ca2a377d42a/rpds_py-2026.9.1-cp313-cp313-musllinux_1_2_x86_64.whl", hash = "sha256:78326f4cb4427a56ba4996c0762b63be45f06b85f086526420d2b3a66e40f84d", size = 578235, upload-time = "2026-10-04T16:29:55.157Z" },
++    { url = "https://files.pythonhosted.org/packages/55/42/df3f7bbc3f7ab37a8a9db8d6c2ff2c985422899f1f7926afbf7ec3c0b8b4/rpds_py-2026.9.1-cp313-cp313-win32.whl", hash = "sha256:172e47169583f46ce118cbec68e6795d0da0f4606b488b6434f8276bca0a058c", size = 205293, upload-time = "2026-10-04T16:29:56.669Z" },
++    { url = "https://files.pythonhosted.org/packages/31/9c/ba5a9569d719bfdd6ce863df4133ac6a1658cf1b07cc3534c31db729fbbc/rpds_py-2026.9.1-cp313-cp313-win_amd64.whl", hash = "sha256:3e93b2cd69a9830be33e03945cd7cda940a0a8bfcfbff41d6144f0cb0d3d8bd9", size = 222409, upload-time = "2026-10-04T16:29:58.049Z" },
++    { url = "https://files.pythonhosted.org/packages/35/72/f28ca566f6c23c35bbf7445f65eb0364577b25a026305995e24f78b83d94/rpds_py-2026.9.1-cp313-cp313-win_arm64.whl", hash = "sha256:d151e148117294133bf8af7eeace085e7e87432db15ab6adf640330298a47f6f", size = 217681, upload-time = "2026-10-04T16:29:59.449Z" },
++]
++
++[[package]]
++name = "stack-data"
++version = "0.6.3"
++source = { registry = "https://pypi.org/simple" }
++dependencies = [
++    { name = "asttokens" },
++    { name = "executing" },
++    { name = "pure-eval" },
++]
++sdist = { url = "https://files.pythonhosted.org/packages/28/e3/55dcc2cfbc3ca9c29519eb6884dd1415ecb53b0e934862d3559ddcb7e20b/stack_data-0.6.3.tar.gz", hash = "sha256:836a778de4fec4dcd1dcd89ed8abff8a221f58308462e1c4aa2a3cf30148f0b9", size = 44707, upload-time = "2023-09-30T13:58:05.479Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/f1/7b/ce1eafaf1a76852e2ec9b22edecf1daa58175c090266e9f6c64afcd81d91/stack_data-0.6.3-py3-none-any.whl", hash = "sha256:d5558e0c25a4cb0853cddad3d77da9891a08cb85dd9f9f91b9f8cd66e511e695", size = 24521, upload-time = "2023-09-30T13:58:03.53Z" },
++]
++
++[[package]]
++name = "tornado"
++version = "6.6.2"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/d9/6b/2d39e2981c79955ae24297126a381653932c737d67fb9344759798a1fe50/tornado-6.6.2.tar.gz", hash = "sha256:1e33a35c0c4add27f741305ba03a8730db5d15d2198c7bb85101843822bd1595", size = 633019, upload-time = "2026-12-02T19:31:21.471Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/6f/c2/0f5e29b1e9c0f99d60d1f1aa8f2451023dd116cd05f33f304074c4a79c58/tornado-6.6.2-cp311-abi3-macosx_10_9_universal2.whl", hash = "sha256:c1df9d6fec69771228f74a597e1d06b54828f6270ab67226c3ccbd27b5d6b86f", size = 541296, upload-time = "2026-12-02T19:30:18.087Z" },
++    { url = "https://files.pythonhosted.org/packages/58/61/b7357f06f1cc45b0505d2fe0d2c227a4a5ee9b48593c8e3f151794fd6b1b/tornado-6.6.2-cp311-abi3-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:5fa3f777a5679422e6147a730cc6fec4eb08affc2683716e6e3a297e18b2c4eb", size = 542515, upload-time = "2026-12-02T19:30:19.925Z" },
++    { url = "https://files.pythonhosted.org/packages/0a/04/9f39029350d4b51abff74c4f7c2260999b298b92f47a817f34094fbe9087/tornado-6.6.2-cp311-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:e8b69793d35ed2a4fae44062ef97a48639c48a58a73bc4d2e5f862ca74345a8f", size = 543492, upload-time = "2026-12-02T19:30:21.624Z" },
++    { url = "https://files.pythonhosted.org/packages/5f/b5/d6533ba22477e5ad3353bc82f7bbdca2bf138f5f80014638930eb9187c2b/tornado-6.6.2-cp311-abi3-manylinux2014_ppc64le.manylinux_2_17_ppc64le.manylinux_2_28_ppc64le.whl", hash = "sha256:bc8dc4242867f03fd9bbe7e195903fb3692c62d62dc80f147f3c347668513fb9", size = 543710, upload-time = "2026-12-02T19:30:23.572Z" },
++    { url = "https://files.pythonhosted.org/packages/fb/47/36913b43cf6495af7fd9d03daf7045059a6587ebdc06d8591e7c251c330e/tornado-6.6.2-cp311-abi3-manylinux2014_s390x.manylinux_2_17_s390x.manylinux_2_28_s390x.whl", hash = "sha256:0595f2ee0ba829904e1cbd190268acfcd7da5e5c23ecc7eccdfc14db60a595c0", size = 542710, upload-time = "2026-12-02T19:30:25.205Z" },
++    { url = "https://files.pythonhosted.org/packages/54/e5/f7e884eb9bfa666c0e8d22fed28a93adce18a1cce02b3e36227e3d8a733b/tornado-6.6.2-cp311-abi3-manylinux_2_31_riscv64.manylinux_2_39_riscv64.whl", hash = "sha256:b448816ae3c5c420305a4fcfd9a8607123fa110e938f92d43cdb523166d54708", size = 540845, upload-time = "2026-12-02T19:30:26.667Z" },
++    { url = "https://files.pythonhosted.org/packages/63/80/59277d8ac7df79136e82d9c374db9946ffa7b106525f729258257e9c3aa5/tornado-6.6.2-cp311-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:98efc7b7a01a940e0089493212e22a8315baad89680956eb09a8c0017d1a4f13", size = 543337, upload-time = "2026-12-02T19:30:28.08Z" },
++    { url = "https://files.pythonhosted.org/packages/c2/66/f1266de5184224edd3f99d4ca641cd3870a7e142bdb25311479f41a8c394/tornado-6.6.2-cp311-abi3-musllinux_1_2_ppc64le.whl", hash = "sha256:c451c89244ec06b4e5981802383944e628e7d5ed0fbe6299e03fc62faea5b1af", size = 543429, upload-time = "2026-12-02T19:30:29.394Z" },
++    { url = "https://files.pythonhosted.org/packages/88/77/c3f81f6a1751324c5cad526c1f14cf12edc0a824848c876f52769e095c6c/tornado-6.6.2-cp311-abi3-musllinux_1_2_riscv64.whl", hash = "sha256:e4c53fad78ae90e690d86b1db9aaf69413112e9bf7d7959284403c9e4817e41f", size = 542582, upload-time = "2026-12-02T19:30:30.71Z" },
++    { url = "https://files.pythonhosted.org/packages/9e/28/7f3866348e98fd489e1bfe60f320b66e121d5f960cf8996c24bbaff76225/tornado-6.6.2-cp311-abi3-musllinux_1_2_s390x.whl", hash = "sha256:124a0aefb2bdead68484b6098ccf77f6841c2feae5c6f170a3067f60f2d3c41c", size = 542775, upload-time = "2026-12-02T19:30:32.277Z" },
++    { url = "https://files.pythonhosted.org/packages/21/e6/fb1672a55738efc665ef07a0e0596a160a4848618726b3019eafd3206ac0/tornado-6.6.2-cp311-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:bc14f0d5dbd6a9ff82227fd453030b88a9845c04e80374609d7a20f93e226519", size = 542727, upload-time = "2026-12-02T19:30:33.996Z" },
++    { url = "https://files.pythonhosted.org/packages/e8/98/a92602f37b8ef1f96d0c386ee9dc149ab24e50a710e69bce18d1f7e029df/tornado-6.6.2-cp311-abi3-win32.whl", hash = "sha256:cb606c1a5707d776c493381543948fd11bcbb6c862b615cb03900b9ab623ea65", size = 543681, upload-time = "2026-12-02T19:30:35.484Z" },
++    { url = "https://files.pythonhosted.org/packages/f7/36/b803e8e9a05eeea529d3f9928c304dce55e11d5cd09f35ee9cea66c15717/tornado-6.6.2-cp311-abi3-win_amd64.whl", hash = "sha256:a45c671e60d7332b5ee722f49b6ae30d343ffb371902b8b56f544676bf2fcaf5", size = 543928, upload-time = "2026-12-02T19:30:36.904Z" },
++    { url = "https://files.pythonhosted.org/packages/8e/8a/aaf2b6d635585a38657c28148fe673ae799cb803a59d0c1742de4332869a/tornado-6.6.2-cp311-abi3-win_arm64.whl", hash = "sha256:be3d8ed2f637466a600f02f0028b81a8ce1311aee6857f7fc04877fe8b58629d", size = 544147, upload-time = "2026-12-02T19:30:38.233Z" },
++]
++
++[[package]]
++name = "traitlets"
++version = "5.16.1"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/2c/2e/a7fbfe268c8a3b32546930c0297c101d65a4a14c304ad5790a9f478f0e4e/traitlets-5.16.1.tar.gz", hash = "sha256:ed900c2b631aa3a112811139fa97b8d2c3bad5e989656bba4b7e52c7852c18c1", size = 166137, upload-time = "2026-08-03T08:32:36.848Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/ad/66/0d785f0bc5e4315a96c989bb476d0fc07ea4f85132550c7b156ca2035d52/traitlets-5.16.1-py3-none-any.whl", hash = "sha256:f775618166caa0396c8e337099240f2bd3e5e917d203b2e6fbe21a58d3cb1f6b", size = 86211, upload-time = "2026-08-03T08:32:34.48Z" },
++]
++
++[[package]]
++name = "typing-extensions"
++version = "4.16.0"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/f6/cc/6253133b5bb138fc3306cebfbda2c520f545d36b5be2c7255cc528bb45d6/typing_extensions-4.16.0.tar.gz", hash = "sha256:dc983d19a509c94dba722ee6abd33940f7c05a89e243c47e907eb4db6f1a43e5", size = 113555, upload-time = "2026-07-02T08:40:05.92Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl", hash = "sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8", size = 45571, upload-time = "2026-07-02T08:40:04.659Z" },
++]
++
++[[package]]
++name = "tzdata"
++version = "2026.6"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/7a/29/6a1391d31cd00ff9e927215a224a880e1e84e826b64ba80a499e51c074d8/tzdata-2026.6.tar.gz", hash = "sha256:85d2cd9c09f81f0bb29db27759fc83af4f1e620efb814f8c5bf8b4cc4feece6d", size = 201017, upload-time = "2026-10-28T09:57:09.137Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/0a/66/9a06c2227fedfd4919f0eaaa8b94377d9730882a7e4f95823c9a331ab5e1/tzdata-2026.6-py2.py3-none-any.whl", hash = "sha256:0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec", size = 348210, upload-time = "2026-10-28T09:57:07.276Z" },
++]
++
++[[package]]
++name = "wcwidth"
++version = "0.9.6"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/26/a7/47de4acf6d05145685a9c8ac9de666af935a1cf491197e8add76d4c4f21d/wcwidth-0.9.6.tar.gz", hash = "sha256:17ed780897b9dcc95eb71324425b2bc0500a6f4d4f2461db6ac4fd212daa3f3c", size = 1029157, upload-time = "2026-12-03T15:41:31.089Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/87/e4/7ae068d2f79d9a9251f1dda5e830aa337a233f80b66fe21f971ca0475e82/wcwidth-0.9.6-cp310-abi3-macosx_10_9_x86_64.whl", hash = "sha256:282021de86c9a0df4e256368e23fb3051e125a796e3e1c23a127a0f7facfe08c", size = 636404, upload-time = "2026-12-03T15:40:49.21Z" },
++    { url = "https://files.pythonhosted.org/packages/68/30/899d780b74db3c81ab3ccf0d9b33e9c0ece66d44ef339d57522a27e73d97/wcwidth-0.9.6-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:588d1eca0332b5032ac36d659a429f6a0ed37e30a9160101d08352568d9f7349", size = 643260, upload-time = "2026-12-03T15:40:50.778Z" },
++    { url = "https://files.pythonhosted.org/packages/5e/6b/2b958541fe586272ce88fcce208b05403746a3df57a9ed93cbb07f83bf9c/wcwidth-0.9.6-cp310-abi3-manylinux1_i686.manylinux2014_i686.manylinux_2_17_i686.manylinux_2_5_i686.whl", hash = "sha256:8851572a108e44d248e2b5c20d071c450056e66170398fac7b129284b30cb13a", size = 819166, upload-time = "2026-12-03T15:40:52.165Z" },
++    { url = "https://files.pythonhosted.org/packages/d0/6d/a603120be0b156ad124850be49c4f6aab6a930b400b75fa2ee2e766a5b04/wcwidth-0.9.6-cp310-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:8250f11f3f4bf48fe4bacb076ebea90ccf68bd01e95fc93bf2899e28536f9d56", size = 830282, upload-time = "2026-12-03T15:40:53.443Z" },
++    { url = "https://files.pythonhosted.org/packages/b8/5e/bdc1d849bea14c735c8a9f467c7b807e6618b63a7dba2e90bee43a122492/wcwidth-0.9.6-cp310-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:d71521ccee1bf117a6cc7d1fed8c8d926e908e5b8cda9bc6f84fef386be7233b", size = 827267, upload-time = "2026-12-03T15:40:55.094Z" },
++    { url = "https://files.pythonhosted.org/packages/47/dd/c7de87459dac47fc536abac2c57f16a4150095c62fc2772b503e20b72c46/wcwidth-0.9.6-cp310-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:e9dd836195f96d88671ca00e6ae1df2023c86017210bf6357daebd3ce7f2ebdc", size = 837971, upload-time = "2026-12-03T15:40:56.727Z" },
++    { url = "https://files.pythonhosted.org/packages/4b/4e/5d3043433bfd8e60f61afc48d1d2929f06a43579f662ec2ecbddb5c5f1fb/wcwidth-0.9.6-cp310-abi3-musllinux_1_2_i686.whl", hash = "sha256:31c16847c5eac31d5d3a50236b01a34a4844173cc32d135733306ec8c832c431", size = 833843, upload-time = "2026-12-03T15:40:58.145Z" },
++    { url = "https://files.pythonhosted.org/packages/36/3f/41be4b96de42e7a289249f8b5746480ab751509b71470c72bca08045dcd2/wcwidth-0.9.6-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:eab8b5b9a702918a4ecfc9461005020a6fc358df583c4be25fb198455624bd65", size = 838922, upload-time = "2026-12-03T15:40:59.529Z" },
++    { url = "https://files.pythonhosted.org/packages/3f/1e/8bb63bfe6260551521d22eca6a9e0e01a5949db19b1c6b59d7201118e795/wcwidth-0.9.6-cp310-abi3-win32.whl", hash = "sha256:184a2d155a4d4a3a751a4313f238fbcade384f8dac318ed3a10ddd8cef65e1de", size = 616302, upload-time = "2026-12-03T15:41:00.923Z" },
++    { url = "https://files.pythonhosted.org/packages/79/81/c60d05fc0430850c8d0c775aca04aec293c021ab072f7261337a64eeff8b/wcwidth-0.9.6-cp310-abi3-win_amd64.whl", hash = "sha256:b5ed974aa361ba250d70d00aa03d6d5ba3badfb3c966c9243cc10c3ef7e0621d", size = 620547, upload-time = "2026-12-03T15:41:02.412Z" },
++    { url = "https://files.pythonhosted.org/packages/e2/3c/438c52131a7c6cd12d5e6491d1984d71376a3fa479e57c8bf63fa43b581a/wcwidth-0.9.6-cp310-abi3-win_arm64.whl", hash = "sha256:651cfec43b0d5ac47a27df78223a669769339e50c2c65611c0372ead38d683d7", size = 620513, upload-time = "2026-12-03T15:41:03.968Z" },
++    { url = "https://files.pythonhosted.org/packages/d0/fa/11b9b721d6e4026b4552b5f344e1c115b08684bfb42824d790c060434799/wcwidth-0.9.6-py3-none-any.whl", hash = "sha256:a1e564ff7fc57c735e8d798048c2be7ccad6f6e8caa5e2e44979ec56b98aa85c", size = 329650, upload-time = "2026-12-03T15:41:29.774Z" },
++]

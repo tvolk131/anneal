@@ -1,0 +1,996 @@
+{
+ "checks": 104,
+ "fixture_targets": 4,
+ "host": "Darwin-arm64",
+ "mismatches": 0,
+ "offline_tests": {
+  "exit": 0,
+  "skipped": 0,
+  "tests": 26
+ },
+ "peak_scratch_mib": 50.6,
+ "pins": {
+  "googleapis_1_56_4": "8eb2cbc91b69feaf23e32452a7ae60e791e09967d81d4fcc7fc388182d1bd394",
+  "googleapis_1_76_0": "59e13344a9f3651aa201a03e2bee815a3bf43a4baf1f9ff8a9b62a840ce25fac",
+  "pg12_conf_sample": "ce0cfae58dd8d21a535ff0cad895337ba0ac708837bf4f27688fe1cceb0d86e5",
+  "protobuf_3_20_3": "a7ca6d488aa8ff7f329d4c545b2dbad8ac31464f1d8b1c87ad1346717731e4db",
+  "protobuf_7_34_1": "bb3812cd53aefea2b028ef42bd780f5b96407247f20c6ef7c679807e9d188f11",
+  "protoc": "2c7e92b8b578916937df132b3032e2e8e6c170862ecf7a8333094a6f3d03650c",
+  "zlib_1_2_11": "c3e5e9fdd5004dcb542feda5ee4f0ff0744628baf8ed2dd5d66f8ca1197cb1a1",
+  "zlib_1_3_1": "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23"
+ },
+ "python": "Python 3.13.13",
+ "real_targets": 9,
+ "scenarios": [
+  "baseline",
+  "rerun",
+  "breaks",
+  "declared",
+  "stale_expectation",
+  "repair",
+  "unsupported",
+  "tampered_pin"
+ ],
+ "scratch_cap_mib": 600,
+ "targets": {
+  "//config/postgres:pg12_to_current": {
+   "release": "real",
+   "scenarios": {
+    "baseline": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    },
+    "breaks": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    },
+    "declared": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    },
+    "repair": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    },
+    "rerun": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    },
+    "stale_expectation": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    },
+    "tampered_pin": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    },
+    "unsupported": {
+     "cache": "none",
+     "codes": [
+      "config.key_removed",
+      "config.unsupported_directive"
+     ],
+     "exit": 1,
+     "ok": true,
+     "status": "unsupported",
+     "test_exit": 2
+    }
+   },
+   "subject": "postgresql.conf of PostgreSQL 12.22 -> pinned PostgreSQL 16"
+  },
+  "//config/relay:compat": {
+   "release": "fixture",
+   "scenarios": {
+    "baseline": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "breaks": {
+     "cache": "none",
+     "codes": [
+      "config.key_removed",
+      "config.key_required",
+      "config.recorded.additional_property_rejected",
+      "config.recorded.missing_required",
+      "config.runtime_rejected"
+     ],
+     "exit": 1,
+     "ok": true,
+     "status": "incompatible",
+     "test_exit": 1
+    },
+    "declared": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    },
+    "repair": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "rerun": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "stale_expectation": {
+     "cache": "none",
+     "codes": [
+      "compat.expected_break_missing"
+     ],
+     "exit": 1,
+     "ok": true,
+     "status": "unexpectedly_compatible",
+     "test_exit": 1
+    },
+    "tampered_pin": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "unsupported": {
+     "cache": "none",
+     "codes": [
+      "config.unsupported_format"
+     ],
+     "exit": 1,
+     "ok": true,
+     "status": "unsupported",
+     "test_exit": 2
+    }
+   },
+   "subject": "relay TOML config"
+  },
+  "//database/ledger:compat": {
+   "release": "fixture",
+   "scenarios": {
+    "baseline": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "breaks": {
+     "cache": "none",
+     "codes": [
+      "migration.column_renamed",
+      "migration.data_changed",
+      "migration.migration_edited",
+      "migration.probe_failed",
+      "migration.schema_drift"
+     ],
+     "exit": 1,
+     "ok": true,
+     "status": "incompatible",
+     "test_exit": 1
+    },
+    "declared": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    },
+    "repair": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "rerun": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "stale_expectation": {
+     "cache": "none",
+     "codes": [
+      "compat.expected_break_missing"
+     ],
+     "exit": 1,
+     "ok": true,
+     "status": "unexpectedly_compatible",
+     "test_exit": 1
+    },
+    "tampered_pin": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "unsupported": {
+     "cache": "none",
+     "codes": [
+      "migration.unsupported_migration"
+     ],
+     "exit": 1,
+     "ok": true,
+     "status": "unsupported",
+     "test_exit": 2
+    }
+   },
+   "subject": "ledger schema (golang-migrate layout)"
+  },
+  "//database/umami:v2_13_to_v2_15": {
+   "release": "real",
+   "scenarios": {
+    "baseline": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "breaks": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "declared": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "repair": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "rerun": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "stale_expectation": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "tampered_pin": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "unsupported": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    }
+   },
+   "subject": "Umami v2.13.0 -> v2.15.0 migrations (PostgreSQL)"
+  },
+  "//database/umami:v2_9_to_v2_13": {
+   "release": "real",
+   "scenarios": {
+    "baseline": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    },
+    "breaks": {
+     "cache": "none",
+     "codes": [
+      "migration.probe_failed"
+     ],
+     "exit": 1,
+     "ok": true,
+     "status": "wrong_cause",
+     "test_exit": 1
+    },
+    "declared": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    },
+    "repair": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    },
+    "rerun": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    },
+    "stale_expectation": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    },
+    "tampered_pin": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    },
+    "unsupported": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    }
+   },
+   "subject": "Umami v2.9.0 -> v2.13.0 migrations (PostgreSQL)"
+  },
+  "//native/meter:compat": {
+   "release": "fixture",
+   "scenarios": {
+    "baseline": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "breaks": {
+     "cache": "none",
+     "codes": [
+      "abi.layout_offset_changed",
+      "abi.runtime.load_failed",
+      "abi.source_incompatible",
+      "abi.symbol_removed"
+     ],
+     "exit": 1,
+     "ok": true,
+     "status": "incompatible",
+     "test_exit": 1
+    },
+    "declared": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    },
+    "repair": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "rerun": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "stale_expectation": {
+     "cache": "none",
+     "codes": [
+      "compat.expected_break_missing"
+     ],
+     "exit": 1,
+     "ok": true,
+     "status": "unexpectedly_compatible",
+     "test_exit": 1
+    },
+    "tampered_pin": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "unsupported": {
+     "cache": "none",
+     "codes": [
+      "abi.unsupported_language"
+     ],
+     "exit": 1,
+     "ok": true,
+     "status": "unsupported",
+     "test_exit": 2
+    }
+   },
+   "subject": "libmeter C library"
+  },
+  "//native/zlib:rollback_1_3_1_to_1_2_11": {
+   "release": "real",
+   "scenarios": {
+    "baseline": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    },
+    "breaks": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    },
+    "declared": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    },
+    "repair": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    },
+    "rerun": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    },
+    "stale_expectation": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    },
+    "tampered_pin": {
+     "cache": null,
+     "codes": [
+      "command_failed"
+     ],
+     "exit": 2,
+     "ok": true,
+     "status": null,
+     "test_exit": null
+    },
+    "unsupported": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    }
+   },
+   "subject": "zlib 1.3.1 -> 1.2.11 rollback (C ABI)"
+  },
+  "//native/zlib:upgrade_1_2_11_to_1_3_1": {
+   "release": "real",
+   "scenarios": {
+    "baseline": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "breaks": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "declared": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "repair": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "rerun": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "stale_expectation": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "tampered_pin": {
+     "cache": null,
+     "codes": [
+      "command_failed"
+     ],
+     "exit": 2,
+     "ok": true,
+     "status": null,
+     "test_exit": null
+    },
+    "unsupported": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    }
+   },
+   "subject": "zlib 1.2.11 -> 1.3.1 (C ABI)"
+  },
+  "//sdk/billing:compat": {
+   "release": "fixture",
+   "scenarios": {
+    "baseline": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "breaks": {
+     "cache": "none",
+     "codes": [
+      "sdk.enum_member_removed",
+      "sdk.field_renumbered",
+      "sdk.runtime.exception",
+      "sdk.runtime.json_value_changed",
+      "sdk.symbol_removed"
+     ],
+     "exit": 1,
+     "ok": true,
+     "status": "incompatible",
+     "test_exit": 1
+    },
+    "declared": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    },
+    "repair": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "rerun": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "stale_expectation": {
+     "cache": "none",
+     "codes": [
+      "compat.expected_break_missing"
+     ],
+     "exit": 1,
+     "ok": true,
+     "status": "unexpectedly_compatible",
+     "test_exit": 1
+    },
+    "tampered_pin": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "unsupported": {
+     "cache": "none",
+     "codes": [
+      "sdk.probe_invalid"
+     ],
+     "exit": 1,
+     "ok": true,
+     "status": "unsupported",
+     "test_exit": 2
+    }
+   },
+   "subject": "billing protobuf SDK"
+  },
+  "//sdk/googleapis:regenerated_on_new_runtime": {
+   "release": "real",
+   "scenarios": {
+    "baseline": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "breaks": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "declared": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "repair": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "rerun": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "stale_expectation": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "tampered_pin": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "unsupported": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    }
+   },
+   "subject": "1.56.4 protos regenerated by protoc 34.1, protobuf 7.34.1"
+  },
+  "//sdk/googleapis:regenerated_on_old_runtime": {
+   "release": "real",
+   "scenarios": {
+    "baseline": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    },
+    "breaks": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    },
+    "declared": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    },
+    "repair": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    },
+    "rerun": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    },
+    "stale_expectation": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    },
+    "tampered_pin": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    },
+    "unsupported": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "expected_break",
+     "test_exit": 0
+    }
+   },
+   "subject": "1.56.4 protos regenerated by protoc 34.1, protobuf 3.20.3"
+  },
+  "//sdk/googleapis:runtime_only_upgrade": {
+   "release": "real",
+   "scenarios": {
+    "baseline": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "breaks": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "declared": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "repair": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "rerun": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "stale_expectation": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "tampered_pin": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "unsupported": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    }
+   },
+   "subject": "googleapis-common-protos 1.56.4 on protobuf 3.20.3 -> 7.34.1"
+  },
+  "//sdk/googleapis:upgrade_1_56_to_1_76": {
+   "release": "real",
+   "scenarios": {
+    "baseline": {
+     "cache": "none",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "breaks": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "declared": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "repair": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "rerun": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "stale_expectation": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "tampered_pin": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    },
+    "unsupported": {
+     "cache": "local",
+     "codes": [],
+     "exit": 0,
+     "ok": true,
+     "status": "compatible",
+     "test_exit": 0
+    }
+   },
+   "subject": "googleapis-common-protos 1.56.4 + protobuf 3.20.3 -> 1.76.0 + 7.34.1"
+  }
+ },
+ "umami_files": 16
+}

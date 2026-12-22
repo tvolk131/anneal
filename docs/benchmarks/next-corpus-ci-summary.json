@@ -1,0 +1,120 @@
+{
+ "ok": true,
+ "profile": "ci",
+ "shard": null,
+ "steps": [
+  {
+   "ok": true,
+   "overlaps": 4,
+   "step": "validate",
+   "tiers": {
+    "core": 10,
+    "examples": 9,
+    "survey": 79,
+    "wave": 22
+   },
+   "wall_ms": 57
+  },
+  {
+   "ok": true,
+   "rc": 0,
+   "step": "unit",
+   "tail": ".error: unknown integration id(s): ['does-not-exist']\n.........................................\n----------------------------------------------------------------------\nRan 42 tests in 4.477s\n\nOK",
+   "wall_ms": 4683
+  },
+  {
+   "ok": true,
+   "rc": 0,
+   "step": "analyze",
+   "tail": "OK: 79 survey pins match the manifest; 2 overlap(s) with reviewed pins recorded. Anneal analyzed all 79 declarations.",
+   "wall_ms": 180
+  },
+  {
+   "cases": [
+    {
+     "detail": "database: db/migrations/0002_invoice_status.sql -> test //:app_fresh, test //:app_upgrade, test //:upgrade_contract",
+     "id": "database",
+     "ok": true,
+     "peak_mib": 0.1,
+     "rc": 0,
+     "wall_ms": 672
+    },
+    {
+     "detail": "deploy: deploy/values.yaml -> test //:env_contract, test //:port_contract, test //:asset_contract",
+     "id": "deploy",
+     "ok": true,
+     "peak_mib": 0.0,
+     "rc": 0,
+     "wall_ms": 434
+    },
+    {
+     "detail": "graphql: schema/src/schema.graphql -> test //web:app, test //admin:app",
+     "id": "graphql",
+     "ok": true,
+     "peak_mib": 0.1,
+     "rc": 0,
+     "wall_ms": 557
+    },
+    {
+     "detail": "mobile: core/src/lib.rs -> test //abi:abi, test //ios:ios, test //android:android",
+     "id": "mobile",
+     "ok": true,
+     "peak_mib": 0.1,
+     "rc": 0,
+     "wall_ms": 919
+    },
+    {
+     "detail": "native: stage_extension.py -> test //py:contract_test",
+     "id": "native",
+     "ok": true,
+     "peak_mib": 0.0,
+     "rc": 0,
+     "wall_ms": 531
+    },
+    {
+     "detail": "openapi: backend/app/models.py -> check //frontend:app",
+     "id": "openapi",
+     "ok": true,
+     "peak_mib": 0.0,
+     "rc": 0,
+     "wall_ms": 355
+    },
+    {
+     "detail": "protobuf: schema/orders.proto -> test //python:wire_compat, test //rust/consumer:consumer",
+     "id": "protobuf",
+     "ok": true,
+     "peak_mib": 0.1,
+     "rc": 0,
+     "wall_ms": 627
+    },
+    {
+     "detail": "tauri: src-tauri/src/contract.rs -> test //src-tauri:backend, check //web:web, test //web:web",
+     "id": "tauri",
+     "ok": true,
+     "peak_mib": 0.0,
+     "rc": 0,
+     "wall_ms": 493
+    },
+    {
+     "detail": "wasm: rust/src/lib.rs -> check //web:typecheck, test //web:runtime_test",
+     "id": "wasm",
+     "ok": true,
+     "peak_mib": 0.1,
+     "rc": 0,
+     "wall_ms": 713
+    }
+   ],
+   "ok": true,
+   "step": "examples",
+   "wall_ms": 5303
+  },
+  {
+   "discovered": 9,
+   "failed": [],
+   "jsonl": "survey.jsonl",
+   "ok": true,
+   "step": "survey",
+   "wall_ms": 60970
+  }
+ ]
+}

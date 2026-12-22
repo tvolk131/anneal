@@ -41,6 +41,12 @@ OPTIONAL_BATCH_NUMBERS: tuple[str, ...] = (
 )
 REQUIRED_ANNEAL_JOB_INTS: tuple[str, ...] = ("executed", "hits", "misses", "stores")
 OPTIONAL_ANNEAL_JOB_INTS: tuple[str, ...] = ("peer_reuses", "shared_artifacts")
+ANNEAL_CACHE_COUNTER_FIELDS: tuple[str, ...] = (
+    "hits",
+    "misses",
+    "stores",
+    *OPTIONAL_ANNEAL_JOB_INTS,
+)
 FLOAT_EPS = 1e-9
 
 
@@ -157,17 +163,36 @@ def _parse_record(raw: dict, location: str) -> tuple[BatchRecord | None, list[st
             times.append(float(seconds))
 
         if anneal:
+            job_ints_valid = True
             for field in REQUIRED_ANNEAL_JOB_INTS:
                 value = job.get(field)
                 if not (_is_int(value) and value >= 0):
                     errors.append(
                         f"{location}: jobs[{idx}] missing or invalid non-negative integer {field!r}"
                     )
+                    job_ints_valid = False
             for field in OPTIONAL_ANNEAL_JOB_INTS:
                 if field in job and not (_is_int(job[field]) and job[field] >= 0):
                     errors.append(
                         f"{location}: jobs[{idx}] invalid non-negative integer {field!r}"
                     )
+                    job_ints_valid = False
+            if job_ints_valid:
+                if job["stores"] > job["misses"]:
+                    errors.append(
+                        f"{location}: jobs[{idx}] stores={job['stores']} exceeds misses={job['misses']}"
+                    )
+                if job["executed"] == 0:
+                    nonzero_cache = [
+                        f"{field}={job[field]}"
+                        for field in ANNEAL_CACHE_COUNTER_FIELDS
+                        if job.get(field, 0) > 0
+                    ]
+                    if nonzero_cache:
+                        errors.append(
+                            f"{location}: jobs[{idx}] has executed=0 with non-zero compiler cache "
+                            f"counter(s) ({', '.join(nonzero_cache)})"
+                        )
             if not errors:
                 hits_total += job["hits"]
                 misses_total += job["misses"]

@@ -1,13 +1,7 @@
-//! A single disposable vendor directory per macOS checkout. Move it into a
-//! fresh sandbox before validating it. A peer gets either exclusive ownership
-//! or a cold materialization, never a path shared with a running test.
-use std::fs;
-use std::io;
+//! Read-only packages for selected tests on macOS. A validated package
+//! set can serve concurrent readers. No test ever owns the template.
+use anneal_action::{Action, ArtifactKind};
 use std::path::Path;
-
-use anneal_action::{Action, ArtifactKind, InputSource};
-use anneal_core::{Digest, DigestHasher};
-use anneal_store::{Recovered, WarmManifest, WorkspaceGuard};
 
 pub(crate) fn enabled(action: &Action) -> bool {
     cfg!(target_os = "macos")
@@ -34,153 +28,38 @@ pub(crate) fn enabled(action: &Action) -> bool {
             })
 }
 
-fn key() -> Digest {
-    Digest::of(b"anneal-mac-test-vendor-v1")
-}
-
-// The signature is taken before launching Cargo, never from a test's output.
-// The workspace lock excludes other processes. Hold the warm mutex only for
-// the move and its commit record, so parallel tests can still run separately.
-pub(crate) fn put_back(guard: &WorkspaceGuard, cwd: &Path, stamp: Digest) -> io::Result<()> {
-    let warm = guard.warm(&key());
-    let txn = warm.lock();
-    let slot = txn.warm_dir();
-    fs::create_dir_all(&slot)?;
-    let dir = cwd.join("vendor");
-    if !slot.symlink_metadata()?.is_dir()
-        || !dir.symlink_metadata()?.is_dir()
-        || slot.join("vendor").try_exists()?
-    {
-        return Ok(());
-    }
-    txn.begin()?;
-    fs::rename(dir, slot.join("vendor"))?;
-    let manifest = WarmManifest::record(
-        "cargo test vendor",
-        &slot,
-        &std::collections::BTreeMap::from([("vendor".into(), stamp)]),
-    )?;
-    txn.commit(&manifest)
-}
-
-pub(crate) fn take(
-    guard: &WorkspaceGuard,
+/// Clone a complete package set in one operation, or let ordinary staging
+/// materialize each input privately if the volume cannot clone it.
+pub(crate) fn stage(
+    guard: &anneal_store::WorkspaceGuard,
     action: &Action,
     cwd: &Path,
-) -> io::Result<Option<Digest>> {
-    let dest = cwd.join("vendor");
-    let previous = {
-        let warm = guard.warm(&key());
-        let txn = warm.lock();
-        let slot = txn.warm_dir();
-        let src = slot.join("vendor");
-        if !slot.symlink_metadata().is_ok_and(|m| m.is_dir())
-            || !src.symlink_metadata().is_ok_and(|m| m.is_dir())
+) -> std::io::Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        use anneal_action::InputSource;
+        let mut packages = std::collections::BTreeMap::new();
+        for input in action
+            .inputs()
+            .values()
+            .filter(|i| i.path.starts_with("vendor"))
         {
-            return Ok(None);
-        }
-        let previous = guard.store().load_warm_manifest(&key());
-        if txn.begin().is_err() || fs::rename(src, &dest).is_err() {
-            return Ok(None);
-        }
-        previous
-    };
-    if let Ok(Recovered::Clean(manifest)) = previous {
-        if let Ok(stamp) = signature(action, &dest) {
-            if manifest
-                .entry(Path::new("vendor"))
-                .is_some_and(|entry| entry.digest == stamp)
-            {
-                return Ok(Some(stamp));
+            let (Some(name), InputSource::Blob(digest)) = (input.path.file_name(), &input.source)
+            else {
+                return Ok(false);
+            };
+            if packages.insert(name.into(), *digest).is_some() {
+                return Ok(false);
             }
         }
+        let Ok(view) = guard.tree_set_mount(&packages) else {
+            return Ok(false);
+        };
+        crate::warm::clone_path(&view, &cwd.join("vendor"))
     }
-    fs::remove_dir_all(dest)?;
-    Ok(None)
-}
-
-// Bind the exact names and immutable tree digests to a sorted filesystem
-// inventory. As in the source digest cache, ctime catches same-size edits
-// even when the original mtime is restored. Never follow links.
-pub(crate) fn signature(action: &Action, dir: &Path) -> io::Result<Digest> {
-    let mut hash = DigestHasher::new();
-    for input in action
-        .inputs()
-        .values()
-        .filter(|i| i.path.starts_with("vendor"))
+    #[cfg(not(target_os = "macos"))]
     {
-        let InputSource::Blob(digest) = input.source else {
-            return Err(io::ErrorKind::InvalidData.into());
-        };
-        hash.update(input.path.as_os_str().as_encoded_bytes());
-        hash.update(&[0]);
-        hash.update(digest.as_bytes());
-    }
-    hash.update(b"\0inventory\0");
-    anneal_store::WarmManifest::hash_tree(dir, &mut hash)?;
-    Ok(hash.finalize())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use anneal_store::Store;
-
-    #[test]
-    fn checkout_is_exclusive_and_rejects_drift_and_incomplete_commits() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = Store::open(tmp.path().join("store")).unwrap();
-        let guard = store.lock().unwrap();
-        let action = |pin| {
-            Action::builder("probe", ["./probe"])
-                .data_tree_input(
-                    "package",
-                    "vendor/pkg",
-                    InputSource::Blob(Digest::of(&[pin])),
-                )
-                .test_action()
-                .build()
-        };
-        let a = tmp.path().join("a");
-        let b = tmp.path().join("b");
-        let vendor = a.join("vendor");
-        let file = vendor.join("pkg/source");
-        fs::create_dir_all(&b).unwrap();
-        let save = || {
-            fs::create_dir_all(file.parent().unwrap()).unwrap();
-            fs::write(&file, "version one").unwrap();
-            let stamp = signature(&action(1), &vendor).unwrap();
-            put_back(&guard, &a, stamp).unwrap();
-        };
-        let checkout = || take(&guard, &action(1), &a).unwrap();
-        save();
-        let stamp = checkout().unwrap();
-        assert!(take(&guard, &action(1), &b).unwrap().is_none());
-        assert!(!b.join("vendor").exists());
-
-        // Even a change before publication cannot become the baseline.
-        fs::write(vendor.join("extra"), "unexpected").unwrap();
-        put_back(&guard, &a, stamp).unwrap();
-        assert!(checkout().is_none());
-        assert!(!vendor.exists());
-
-        let cached = store.warm_dir(&key()).join("vendor/pkg/source");
-        save();
-        fs::remove_file(&cached).unwrap();
-        assert!(checkout().is_none());
-        save();
-        fs::remove_file(&cached).unwrap();
-        let outside = tmp.path().join("outside");
-        fs::write(&outside, "kept").unwrap();
-        std::os::unix::fs::symlink(&outside, &cached).unwrap();
-        assert!(checkout().is_none());
-        assert_eq!(fs::read_to_string(outside).unwrap(), "kept");
-        save();
-        assert!(take(&guard, &action(2), &a).unwrap().is_none());
-        save();
-        fs::remove_file(store.warm_manifest_path(&key())).unwrap();
-        assert!(checkout().is_none());
-        save();
-        assert!(checkout().is_some());
+        let _ = (guard, action, cwd);
+        Ok(false)
     }
 }

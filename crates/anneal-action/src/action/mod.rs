@@ -119,7 +119,8 @@ pub enum StateAccess {
     Read,
     /// Read-write mutator of an interleaved state tree (e.g. Cargo's `target/`): runs
     /// against a private local warm working tree, forbidden under `ExecMode::Hermetic`,
-    /// and capped at `CacheTier::Local`.
+    /// and capped at `CacheTier::Local`. An empty path list keeps only the
+    /// verified staged inputs. No tool-created files survive between commands.
     Mutate,
 }
 
@@ -340,6 +341,33 @@ impl CachePolicy {
     }
 }
 
+/// Scoped local inter-process communication permitted inside a sealed sandbox
+/// without granting host network access (`network = false`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LocalIpc {
+    /// No local IPC sockets or loopback networking (default for all sealed actions).
+    #[default]
+    None,
+    /// Sandbox-private Unix domain sockets only (no IP/TCP/UDP, no host Unix sockets).
+    /// Enforced via private mount+net namespaces on Linux (`bwrap --unshare-net`) and
+    /// path-scoped Seatbelt `unix-socket` rules on macOS.
+    UnixSockets,
+    /// Isolated private loopback (`127.0.0.1` / `::1` / `localhost`) plus sandbox-private
+    /// Unix domain sockets inside a private network namespace (`bwrap --unshare-net`).
+    /// Fails closed on platforms without private network namespace isolation (e.g. macOS).
+    PrivateLoopback,
+}
+
+impl LocalIpc {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            LocalIpc::None => "none",
+            LocalIpc::UnixSockets => "unix_sockets",
+            LocalIpc::PrivateLoopback => "private_loopback",
+        }
+    }
+}
+
 /// A unit of executable work. See the module docs; build with [`Action::builder`].
 #[derive(Debug, Clone)]
 pub struct Action {
@@ -383,6 +411,9 @@ pub struct Action {
     /// executor process, so no sandbox enforcement applies; the flag stays set as the
     /// honest capability declaration.)
     pub(crate) network: bool,
+    /// Scoped local IPC capability for sandboxed service graphs (`None` by default).
+    /// Orthogonal to `network`: never grants host network access.
+    pub(crate) local_ipc: LocalIpc,
     /// For a **native fixed-output fetch** (§FOD): the URL the executor
     /// downloads in-process (pure-Rust TLS, Mozilla roots compiled in) instead
     /// of spawning a sandboxed command. Set via [`ActionBuilder::fetch`];
@@ -406,6 +437,7 @@ pub struct Action {
     /// failing tests are recorded data rather than graph-aborting build errors.
     pub(crate) is_test: bool,
     pub(crate) result_scope: Option<Digest>,
+    pub(crate) execution_profile: Option<Digest>,
     /// Local placement hint. Does not affect the command or action identity.
     pub(crate) local_extraction: bool,
 }
@@ -434,11 +466,13 @@ impl Action {
                 states: Vec::new(),
                 platform_sensitive: true,
                 network: false,
+                local_ipc: LocalIpc::None,
                 fetch_url: None,
                 oci_spec: None,
                 zip_extract_spec: None,
                 is_test: false,
                 result_scope: None,
+                execution_profile: None,
                 local_extraction: false,
             },
             toolchain_order: Vec::new(),
@@ -463,9 +497,60 @@ impl Action {
         &self.command
     }
 
+    /// Optional executor profile used to partition auxiliary caches too.
+    pub fn execution_profile(&self) -> Option<Digest> {
+        self.execution_profile
+    }
+
+    /// Apply a versioned execution policy before computing result, compiler and
+    /// state identities. Producers and readers must transform their keys alike.
+    pub fn with_execution_profile(
+        &self,
+        profile: Digest,
+        environment: BTreeMap<String, String>,
+        wrapper: Option<(Toolchain, Vec<String>)>,
+    ) -> Result<Self, ActionError> {
+        if self.execution_profile.is_some() {
+            return Err(ActionError::new("execution profile already applied"));
+        }
+        let mut action = self.clone();
+        action.execution_profile = Some(profile);
+        action.env = environment;
+        for state in &mut action.states {
+            let mut key = b"anneal-profile-state-v1".to_vec();
+            key.extend_from_slice(profile.as_bytes());
+            key.extend_from_slice(state.key.as_bytes());
+            state.key = Digest::of(&key);
+        }
+        if let Some((tool, argv)) = wrapper {
+            if action
+                .toolchains
+                .insert(tool.name().to_owned(), tool)
+                .is_some()
+            {
+                return Err(ActionError::new(
+                    "execution wrapper toolchain name collision",
+                ));
+            }
+            action.command = argv;
+            action.cache_policy = CachePolicy::NonCacheable;
+        }
+        action.validate()?;
+        Ok(action)
+    }
+
     /// Add literal argv entries before computing the action identity.
     pub fn append_arguments(&mut self, args: &[&str]) {
         self.command.extend(args.iter().map(|s| (*s).to_owned()));
+    }
+
+    /// Derive an uncached diagnostic probe. Keep the original action’s input,
+    /// toolchain, sandbox and capability declarations unchanged.
+    pub fn observation_probe(&self, command: Vec<String>) -> Self {
+        let mut probe = self.clone();
+        probe.command = command;
+        probe.cache_policy = CachePolicy::NonCacheable;
+        probe
     }
 
     /// Derive a compile-only command, dropping arguments for the child
@@ -565,6 +650,32 @@ impl Action {
         &self.toolchains
     }
 
+    /// Linux Nix closures have no FHS interpreter paths. A Node script
+    /// action can use the env and sh binaries already in its declared
+    /// POSIX runtime. Never alias an ambient host executable.
+    pub fn node_shebang_runtime(&self) -> Option<&Toolchain> {
+        self.toolchains.get("node")?;
+        self.nix_shell_runtime()
+    }
+
+    /// Both Node and PostgreSQL initdb (via libc popen) require /bin/sh.
+    /// Only expose a shell from the declared POSIX closure on Linux.
+    pub fn nix_shell_runtime(&self) -> Option<&Toolchain> {
+        if !cfg!(target_os = "linux")
+            || !(self.toolchains.contains_key("node") || self.toolchains.contains_key("postgres"))
+            || !self.toolchains.values().all(|tool| {
+                !tool.is_host_probed()
+                    && tool
+                        .read_only_roots()
+                        .iter()
+                        .all(|r| r.starts_with("/nix/store"))
+            })
+        {
+            return None;
+        }
+        self.toolchains.get("posix-runtime")
+    }
+
     /// Declared outputs, keyed by logical output name.
     pub fn outputs(&self) -> &BTreeMap<String, PathBuf> {
         &self.outputs
@@ -580,6 +691,11 @@ impl Action {
     /// hardening.
     pub fn allows_network(&self) -> bool {
         self.network
+    }
+
+    /// Scoped local IPC capability inside the sealed sandbox (`LocalIpc::None` by default).
+    pub fn local_ipc(&self) -> LocalIpc {
+        self.local_ipc
     }
 
     /// The URL of a native fixed-output fetch, if this action is one.
@@ -699,8 +815,7 @@ impl Action {
 
         let mut input_paths = BTreeSet::new();
         for (name, input) in &self.inputs {
-            validate_logical_name("input name", name)?;
-            validate_relative_path("input path", &input.path, false)?;
+            validate::validate_input(name, input)?;
             if !input_paths.insert(input.path.clone()) {
                 return Err(ActionError::new(format!(
                     "action {:?} declares duplicate input path `{}`",
@@ -742,7 +857,14 @@ impl Action {
                     )));
                 }
             }
-            if state.paths.is_empty() {
+            // An input-only warm tree has no snapshot paths. Restrict this
+            // mode to one root and no other snapshots so its whole contents
+            // can be reconciled with the declared inputs before reuse.
+            if state.paths.is_empty()
+                && (state.access != StateAccess::Mutate
+                    || self.states.len() != 1
+                    || self.working_directory() != Path::new("."))
+            {
                 return Err(ActionError::new(format!(
                     "action {:?} attaches a persistent state with no paths",
                     self.name
@@ -870,8 +992,7 @@ impl Action {
             }
         }
         for (name, input) in &self.inputs {
-            validate_logical_name("input name", name)?;
-            validate_relative_path("input path", &input.path, false)?;
+            validate::validate_input(name, input)?;
         }
         for (name, path) in &self.outputs {
             validate_logical_name("output name", name)?;
@@ -921,8 +1042,7 @@ impl Action {
             validate_relative_path("zip_extract strip_prefix", Path::new(prefix), false)?;
         }
         for (name, input) in &self.inputs {
-            validate_logical_name("input name", name)?;
-            validate_relative_path("input path", &input.path, false)?;
+            validate::validate_input(name, input)?;
         }
         for (name, path) in &self.outputs {
             validate_logical_name("output name", name)?;

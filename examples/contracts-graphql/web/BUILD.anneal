@@ -1,0 +1,15 @@
+npm_workspace(
+    name = "client",
+    node_modules = "//tooling:env[env]",
+    data = {"//schema:contract": "contract.graphql", "//tooling:codegen": "codegen.mjs"},
+    scripts = {
+        "generate": {"kind": "build", "output_dirs": ["client"], "deterministic": True},
+    },
+)
+
+npm_workspace(
+    name = "app",
+    node_modules = "//tooling:env[env]",
+    data = {"//web:client": "client"},
+    scripts = {"test": {"kind": "test", "deterministic": True}},
+)

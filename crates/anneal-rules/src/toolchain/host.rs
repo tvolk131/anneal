@@ -73,7 +73,10 @@ pub(super) fn probe_host_toolchain(
         if let Some(rustup) = host_rustup_home() {
             push_unique(&mut roots, rustup);
         }
-        if let Some(dev_dir) = host_developer_dir() {
+        let dev_dir = host_developer_dir();
+        // `cc` links with the host SDK and linker; record their builds.
+        identity_parts.extend(super::fingerprint::rust_linker(dev_dir.as_deref(), None));
+        if let Some(dev_dir) = dev_dir {
             push_unique(&mut roots, dev_dir);
         }
     }
@@ -248,7 +251,7 @@ fn find_on_host_path(tool: &str, include_std_bins: bool) -> Option<PathBuf> {
 fn tool_fingerprint(tool: &str, path: &Path) -> String {
     if matches!(
         tool,
-        "rustc" | "cargo" | "node" | "pnpm" | "nickel" | "go" | "python3" | "uv"
+        "rustc" | "cargo" | "node" | "npm" | "pnpm" | "nickel" | "go" | "python3" | "uv"
     ) {
         if let Ok(out) = Command::new(path).arg("--version").output() {
             if out.status.success() {

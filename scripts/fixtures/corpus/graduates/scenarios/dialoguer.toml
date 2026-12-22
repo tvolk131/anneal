@@ -1,0 +1,85 @@
+# Graduate #1: console-rs/dialoguer (Rust cargo_workspace, committed upstream Cargo.lock).
+# Reuses pinned survey target //:survey_dialoguer without duplicating pins.
+
+version = 1
+name = "graduate-dialoguer"
+description = "console-rs/dialoguer Rust CLI prompting library with unit+doc suite, last-line width fault, recovery, and clean-vs-warm parity."
+initial_source = "pinned"
+
+[sources.pinned]
+workspace = "scripts/fixtures/corpus/survey/sources"
+target = "//:survey_dialoguer"
+
+[setup]
+
+[[setup.edits]]
+path = "anneal.toml"
+content = "# Anneal workspace configuration for console-rs/dialoguer (graduated from survey).\n"
+
+[[setup.edits]]
+path = "BUILD.anneal"
+content = '''
+cargo_workspace(
+    name = "dialoguer",
+    env = {
+        "CARGO_PROFILE_DEV_DEBUG": "0",
+        "CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG": "0",
+        "CARGO_PROFILE_DEV_STRIP": "symbols",
+        "CARGO_PROFILE_TEST_DEBUG": "0",
+        "CARGO_PROFILE_TEST_BUILD_OVERRIDE_DEBUG": "0",
+        "CARGO_PROFILE_TEST_STRIP": "symbols",
+    },
+)
+'''
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:dialoguer"]
+min_total_cases = 41
+failed_cases_count = 0
+allow_zero_case_actions = true
+
+[[steps]]
+name = "inject-last-line-width-fault"
+kind = "edit"
+path = "src/theme/render.rs"
+replace = "            buf.rsplit('\\n').next().unwrap_or_default(),"
+with = "            buf.split('\\n').next().unwrap_or_default(),"
+expected_matches = 1
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+targets_contain = ["//:dialoguer"]
+min_failed_cases = 1
+allow_zero_case_actions = true
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:dialoguer"]
+min_total_cases = 41
+failed_cases_count = 0
+allow_zero_case_actions = true

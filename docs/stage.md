@@ -1,4 +1,4 @@
-# Stage Cargo and pnpm manifests
+# Stage Cargo, npm and pnpm manifests
 
 Use `anneal stage` when a generated file determines what a workspace contains or
 which dependencies its native tool must resolve. Run the producer first, then
@@ -66,7 +66,7 @@ anneal build //web:web
 Paths are relative to the producer's package. A producer can also export
 `pnpm-workspace.yaml` and member manifests such as `packages/ui/package.json`.
 Use a dedicated producer whose selected outputs are all generated regular
-files named `Cargo.toml`, `Cargo.lock`, `package.json`, `pnpm-workspace.yaml` or
+files named `Cargo.toml`, `Cargo.lock`, `package.json`, `package-lock.json`, `pnpm-workspace.yaml` or
 `pnpm-lock.yaml`.
 
 ## Keeping the files current

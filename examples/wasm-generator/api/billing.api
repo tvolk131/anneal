@@ -1,0 +1,21 @@
+# Billing and invoicing service
+service billing 2 /api/v2/billing
+
+enum Currency USD EUR GBP JPY
+enum InvoiceState DRAFT OPEN PAID VOID
+
+type Money
+  field amount_cents i64 required
+  field currency Currency required
+
+type Invoice
+  field id u64 required
+  field user_id u64 required
+  field total Money required
+  field state InvoiceState required
+  field memo string optional
+
+route GET /invoices list_invoices none Invoice bearer 120
+route POST /invoices create_invoice Invoice Invoice admin 30
+route GET /invoices/:invoice_id get_invoice none Invoice bearer 240
+route POST /invoices/:invoice_id/void void_invoice none Invoice admin 30

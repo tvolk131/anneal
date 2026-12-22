@@ -1,0 +1,5 @@
+# Consumer-owned compatibility tests against real published releases and
+# labelled fixture simulations. Copy stdlib/compatibility/ to compat/ before
+# running (see README.md). Toolchains come from the repository's Nix shell
+# (`nix develop .#services` provides postgres, python and the rust C toolchain).
+[toolchains]

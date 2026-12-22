@@ -1,0 +1,43 @@
+diff --git a/package-lock.json b/package-lock.json
+index b121edc..e8f1697 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -15,7 +15,7 @@
+         "extend": "^3.0.0",
+         "is-plain-obj": "^4.0.0",
+         "trough": "^2.0.0",
+-        "vfile": "6.0.1"
++        "vfile": "^6.0.3"
+       },
+       "devDependencies": {
+         "@types/extend": "^3.0.0",
+@@ -167,13 +167,12 @@
+       }
+     },
+     "node_modules/vfile": {
+-      "version": "6.0.1",
+-      "resolved": "https://registry.npmjs.org/vfile/-/vfile-6.0.1.tgz",
+-      "integrity": "sha512-1bYqc7pt6NIADBJ98UiG0Bn/CHIVOoZ/IyEkqIruLg0mE1BKzkOXY2D6CSqQIcKqgadppE5lrxgWXJmXd7zZJw==",
++      "version": "6.0.3",
++      "resolved": "https://registry.npmjs.org/vfile/-/vfile-6.0.3.tgz",
++      "integrity": "sha512-KzIbH/9tXat2u30jf+smMwFCsno4wHVdNmzFyL+T/L3UGqqk6JKfVqOFOZEpZSHADH1k40ab6NUIXZq422ov3Q==",
+       "license": "MIT",
+       "dependencies": {
+         "@types/unist": "^3.0.0",
+-        "unist-util-stringify-position": "^4.0.0",
+         "vfile-message": "^4.0.0"
+       },
+       "funding": {
+diff --git a/package.json b/package.json
+index 38881ed..5239031 100644
+--- a/package.json
++++ b/package.json
+@@ -16,7 +16,7 @@
+     "extend": "^3.0.0",
+     "is-plain-obj": "^4.0.0",
+     "trough": "^2.0.0",
+-    "vfile": "6.0.1"
++    "vfile": "^6.0.3"
+   },
+   "description": "parse, inspect, transform, and serialize content through syntax trees",
+   "devDependencies": {

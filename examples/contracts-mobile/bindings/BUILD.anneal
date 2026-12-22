@@ -1,0 +1,51 @@
+genrule(
+    name = "swift",
+    deps = {
+        "//core:core[lib:wallet-core]": "core_lib",
+        "//bindgen:bindgen[bin:uniffi-bindgen]": "bin/uniffi-bindgen",
+    },
+    out_dirs = ["swift"],
+    cmd = """set -eu
+LIB=""
+for candidate in core_lib/libwallet_core.dylib core_lib/libwallet_core.so; do
+    if [ -f "$candidate" ]; then
+        LIB="$candidate"
+        break
+    fi
+done
+if [ -z "$LIB" ]; then
+    echo "missing compiled libwallet_core cdylib in core_lib/" >&2
+    ls -la core_lib >&2 || true
+    exit 1
+fi
+mkdir -p swift
+./bin/uniffi-bindgen generate --library "$LIB" --crate wallet_core --language swift --no-format --out-dir swift
+""",
+    deterministic = True,
+)
+
+genrule(
+    name = "kotlin",
+    deps = {
+        "//core:core[lib:wallet-core]": "core_lib",
+        "//bindgen:bindgen[bin:uniffi-bindgen]": "bin/uniffi-bindgen",
+    },
+    out_dirs = ["kotlin"],
+    cmd = """set -eu
+LIB=""
+for candidate in core_lib/libwallet_core.dylib core_lib/libwallet_core.so; do
+    if [ -f "$candidate" ]; then
+        LIB="$candidate"
+        break
+    fi
+done
+if [ -z "$LIB" ]; then
+    echo "missing compiled libwallet_core cdylib in core_lib/" >&2
+    ls -la core_lib >&2 || true
+    exit 1
+fi
+mkdir -p kotlin
+./bin/uniffi-bindgen generate --library "$LIB" --crate wallet_core --language kotlin --no-format --out-dir kotlin
+""",
+    deterministic = True,
+)

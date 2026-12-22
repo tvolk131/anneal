@@ -64,12 +64,9 @@ def clean_env() -> dict[str, str]:
         if not k.startswith(("ANNEAL_", "GIT_", "CARGO_", "RUSTC_"))
         and k not in ("RUSTFLAGS", "RUSTDOCFLAGS", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "CI")
     }
-    env.update(
-        GIT_CONFIG_GLOBAL=os.devnull,
-        GIT_CONFIG_NOSYSTEM="1",
-        RUSTC_WRAPPER="",
-        RUSTC_WORKSPACE_WRAPPER="",
-    )
+    # Leave wrapper variables absent. Cargo 1.95 tries to fingerprint an
+    # empty path if they are set to "", disabling its compiler probe cache.
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
     if manifest:
         env["ANNEAL_TOOLCHAIN_MANIFEST"] = manifest
     return env
@@ -563,6 +560,7 @@ def aggregate_cache_telemetry(tool: str, jobs: list[dict]) -> dict:
         "rustc_misses": misses,
         "rustc_hit_rate": round(hits / lookups, 4) if lookups > 0 else None,
         "rustc_vendor_test_hits": sum(int(j.get("vendor_test_hits", 0)) for j in jobs),
+        "rustc_workspace_test_hits": sum(int(j.get("workspace_test_hits", 0)) for j in jobs),
         "rustc_remote_hits": sum(int(j.get("remote_hits", 0)) for j in jobs),
         "rustc_stores": sum(int(j.get("stores", 0)) for j in jobs),
         "rustc_peer_reuses": sum(int(j.get("peer_reuses", 0)) for j in jobs),

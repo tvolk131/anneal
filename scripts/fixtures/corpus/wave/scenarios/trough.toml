@@ -1,0 +1,84 @@
+# Wave Corpus: wooorm/trough 2.2.0 (javascript)
+# wooorm/trough async/sync middleware pipeline packaged via tar_pkg and running 32 upstream node:test TAP cases with error-swallowing fault.
+
+version = 1
+name = "wave-trough"
+description = "wooorm/trough async/sync middleware pipeline packaged via tar_pkg and running 32 upstream node:test TAP cases with error-swallowing fault."
+initial_source = "pinned"
+
+[sources.pinned]
+workspace = "scripts/fixtures/corpus/wave/sources"
+target = "//:wave_trough"
+
+[setup]
+
+[[setup.edits]]
+path = "anneal.toml"
+content = "# Anneal workspace configuration for wooorm/trough 2.2.0.\n"
+
+[[setup.edits]]
+path = "BUILD.anneal"
+content = '''
+tar_pkg(
+    name = "trough_pkg",
+    srcs = ["package.json", "index.js", "lib/index.js"],
+    out = "trough.tar",
+)
+
+command_test(
+    name = "trough_node_tests",
+    srcs = ["package.json", "index.js", "lib/index.js", "test.js"],
+    toolchains = ["node", "posix-runtime"],
+    cmd = "node --test --test-reporter=tap test.js",
+)
+'''
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:trough_pkg", "//:trough_node_tests"]
+min_total_cases = 1
+failed_cases_count = 0
+
+[[steps]]
+name = "inject-trough-error-swallow-fault"
+kind = "edit"
+path = "lib/index.js"
+replace = "      if (error) {\n        callback(error)\n        return\n      }"
+with = "      if (error) {\n        callback(null)\n        return\n      }"
+expected_matches = 1
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+targets_contain = ["//:trough_node_tests"]
+min_failed_cases = 1
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+compare_outputs = ["tar_pkg //:trough_pkg"]
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:trough_pkg", "//:trough_node_tests"]
+min_total_cases = 1
+failed_cases_count = 0

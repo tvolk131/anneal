@@ -1,0 +1,416 @@
+# Anneal Graduated Survey Cohort Catalog (v1).
+#
+# Seven substantial, digest-pinned repositories graduated from the 79-repo
+# discovery-only survey (`scripts/fixtures/corpus/survey/catalog.toml`) into
+# genuine executable Anneal adoption with isolated native parity verification.
+#
+# - Zero overlap with the existing 32 executable integrations (`core` + `wave`).
+# - Reuses the exact `github_repository` pins in
+#   `scripts/fixtures/corpus/survey/sources/BUILD.anneal` (`//:survey_*`).
+# - Exercises locked real-world Rust (`cargo_workspace`), Python/uv
+#   (`python_workspace`), and Node/npm (`npm_workspace`) suites.
+
+version = 1
+cohort = "graduates"
+
+[[integrations]]
+id = "dialoguer"
+origin = "new"
+cohort = "graduates"
+graduated_from = "survey"
+upstream = "console-rs/dialoguer"
+ref = "37ad35d0a40e"
+source_targets = ["//:survey_dialoguer"]
+scenario = "scripts/fixtures/corpus/graduates/scenarios/dialoguer.toml"
+languages = ["rust"]
+rules = ["cargo_workspace"]
+capabilities = [
+    "fresh_adoption",
+    "real_tests",
+    "native_parity",
+    "semantic_fault",
+    "recovery",
+    "clean_vs_warm_parity",
+]
+patches = []
+description = "Rust CLI prompting library with upstream Cargo.lock, 41 unit+doc tests, last-line width fault, and isolated native parity."
+scope_notes = "Runs default features (editor, password) unit and doc tests on stable rustc 1.95; omits optional fuzzy-select/history/completion feature matrix and examples."
+
+[integrations.seeded_edit]
+path = "src/theme/render.rs"
+comment_prefix = "//"
+
+[integrations.native_parity]
+ecosystem = "rust"
+parser = "cargo"
+setup_commands = [["cargo", "fetch", "--locked"]]
+test_command = ["cargo", "test", "--locked", "--offline"]
+
+[integrations.native_parity.env]
+CARGO_PROFILE_DEV_DEBUG = "0"
+CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG = "0"
+CARGO_PROFILE_DEV_STRIP = "symbols"
+CARGO_PROFILE_TEST_DEBUG = "0"
+CARGO_PROFILE_TEST_BUILD_OVERRIDE_DEBUG = "0"
+CARGO_PROFILE_TEST_STRIP = "symbols"
+
+[integrations.native_parity.fault_edit]
+path = "src/theme/render.rs"
+replace = "            buf.rsplit('\\n').next().unwrap_or_default(),"
+with = "            buf.split('\\n').next().unwrap_or_default(),"
+
+[[integrations.ci_gaps]]
+category = "ci_parity"
+ci_command = "cargo test --all-features / --no-default-features"
+reason = "Single default cargo_workspace target does not generate multi-feature matrix jobs automatically."
+
+[[integrations.ci_gaps]]
+category = "ci_parity"
+ci_command = "cargo check --examples --all-features"
+reason = "Optional feature-gated interactive examples require separate feature-configured targets."
+
+[[integrations.ci_gaps]]
+category = "ci_environment"
+ci_command = "GitHub Actions matrix (ubuntu/macos/windows)"
+reason = "Local graduation measures macOS arm64 only; cross-OS CI matrix requires multi-platform runners."
+
+[[integrations]]
+id = "anyhow"
+origin = "new"
+cohort = "graduates"
+graduated_from = "survey"
+upstream = "dtolnay/anyhow"
+ref = "d31ea48146d7"
+source_targets = ["//:survey_anyhow"]
+scenario = "scripts/fixtures/corpus/graduates/scenarios/anyhow.toml"
+languages = ["rust"]
+rules = ["cargo_workspace"]
+capabilities = [
+    "fresh_adoption",
+    "real_tests",
+    "native_parity",
+    "semantic_fault",
+    "recovery",
+    "clean_vs_warm_parity",
+]
+patches = ["scripts/fixtures/corpus/graduates/patches/anyhow-lock.patch"]
+description = "Rust ergonomic error-handling crate with reviewed Cargo.lock patch, 100 unit+integration+doc tests (excluding 1 nightly-only compiletest UI case), Error::is inversion fault, and isolated native parity."
+scope_notes = "Adds a reviewed Cargo.lock (omitted and gitignored upstream) and excludes anyhow:compiletest (1 nightly-only trybuild UI test always ignored on stable rustc 1.95) via cargo_workspace exclude_integration_tests; runs 100 default std unit, integration, and doc tests (99 passed, 1 ignored; native cargo test reports 99 passed + 2 ignored = 101)."
+
+[integrations.seeded_edit]
+path = "src/error.rs"
+comment_prefix = "//"
+
+[integrations.native_parity]
+ecosystem = "rust"
+parser = "cargo"
+expected_case_delta = -1
+setup_patches = ["scripts/fixtures/corpus/graduates/patches/anyhow-lock.patch"]
+setup_commands = [["cargo", "fetch", "--locked"]]
+test_command = ["cargo", "test", "--locked", "--offline"]
+
+[integrations.native_parity.env]
+CARGO_PROFILE_DEV_DEBUG = "0"
+CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG = "0"
+CARGO_PROFILE_DEV_STRIP = "symbols"
+CARGO_PROFILE_TEST_DEBUG = "0"
+CARGO_PROFILE_TEST_BUILD_OVERRIDE_DEBUG = "0"
+CARGO_PROFILE_TEST_STRIP = "symbols"
+
+[integrations.native_parity.fault_edit]
+path = "src/error.rs"
+replace = "        self.downcast_ref::<E>().is_some()"
+with = "        self.downcast_ref::<E>().is_none()"
+
+[[integrations.ci_gaps]]
+category = "cargo_lock"
+ci_command = "cargo test (upstream library without Cargo.lock)"
+reason = "Upstream Rust library omits and .gitignores Cargo.lock; offline cargo_workspace requires a committed lockfile."
+
+[[integrations.ci_gaps]]
+category = "ci_parity"
+ci_command = "cargo test --no-default-features (no_std)"
+reason = "Alternative no_std and backtrace feature targets are not auto-scaffolded."
+
+[[integrations.ci_gaps]]
+category = "toolchain"
+ci_command = "nightly rustc + MSRV 1.39 matrix + trybuild UI tests"
+reason = "Nix manifest supplies stable rustc 1.95.0 only; nightly-only trybuild UI assertions are skipped by rustversion."
+
+[[integrations]]
+id = "bytes"
+origin = "new"
+cohort = "graduates"
+graduated_from = "survey"
+upstream = "tokio-rs/bytes"
+ref = "67edc2b999d6"
+source_targets = ["//:survey_bytes"]
+scenario = "scripts/fixtures/corpus/graduates/scenarios/bytes.toml"
+languages = ["rust"]
+rules = ["cargo_workspace"]
+capabilities = [
+    "fresh_adoption",
+    "real_tests",
+    "native_parity",
+    "semantic_fault",
+    "recovery",
+    "clean_vs_warm_parity",
+]
+patches = ["scripts/fixtures/corpus/graduates/patches/bytes-lock.patch"]
+description = "Tokio byte-buffer library with reviewed Cargo.lock patch, 1,328 unit+integration+doc tests, Bytes::slice truncation fault, and isolated native parity."
+scope_notes = "Adds a reviewed Cargo.lock and excludes benches/ (#![feature(test)] nightly benchmarks) via cargo_workspace exclude; runs all 1,328 default-feature unit, integration, and doc tests."
+
+[integrations.seeded_edit]
+path = "src/bytes.rs"
+comment_prefix = "//"
+
+[integrations.native_parity]
+ecosystem = "rust"
+parser = "cargo"
+setup_patches = ["scripts/fixtures/corpus/graduates/patches/bytes-lock.patch"]
+setup_commands = [["cargo", "fetch", "--locked"]]
+test_command = ["cargo", "test", "--locked", "--offline"]
+
+[integrations.native_parity.env]
+CARGO_PROFILE_DEV_DEBUG = "0"
+CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG = "0"
+CARGO_PROFILE_DEV_STRIP = "symbols"
+CARGO_PROFILE_TEST_DEBUG = "0"
+CARGO_PROFILE_TEST_BUILD_OVERRIDE_DEBUG = "0"
+CARGO_PROFILE_TEST_STRIP = "symbols"
+
+[integrations.native_parity.fault_edit]
+path = "src/bytes.rs"
+replace = "        ret.len = end - begin;"
+with = "        ret.len = (end - begin).saturating_sub(1);"
+
+[[integrations.ci_gaps]]
+category = "cargo_lock"
+ci_command = "cargo test (upstream library without Cargo.lock)"
+reason = "Upstream library omits and .gitignores Cargo.lock; offline cargo_workspace requires a committed lockfile."
+
+[[integrations.ci_gaps]]
+category = "toolchain"
+ci_command = "cargo bench / cargo check --all-targets on benches/"
+reason = "benches/*.rs uses nightly #![feature(test)] and fails stable `cargo check --all-targets` unless excluded."
+
+[[integrations.ci_gaps]]
+category = "ci_parity"
+ci_command = "RUSTFLAGS='--cfg loom' cargo test / cargo miri test"
+reason = "Loom concurrency model checking, Miri, and no_std feature matrices require custom toolchains/RUSTFLAGS."
+
+[[integrations]]
+id = "pluggy"
+origin = "new"
+cohort = "graduates"
+graduated_from = "survey"
+upstream = "pytest-dev/pluggy"
+ref = "b282bc0d92e1"
+source_targets = ["//:survey_pluggy"]
+scenario = "scripts/fixtures/corpus/graduates/scenarios/pluggy.toml"
+languages = ["python"]
+rules = ["python_workspace"]
+capabilities = [
+    "fresh_adoption",
+    "real_tests",
+    "native_parity",
+    "semantic_fault",
+    "recovery",
+    "clean_vs_warm_parity",
+]
+patches = []
+description = "Pytest core plugin engine using unmodified upstream uv.lock, 212 pytest cases, TagTracer tag-separator fault, and isolated native parity."
+scope_notes = "Runs 212 upstream pytest cases against unmodified uv.lock; ignores testing/test_details.py (17 cases, including 5 importlib.metadata tests failing with PackageNotFoundError) because python_workspace uses uv sync --no-install-project without local .dist-info."
+
+[integrations.seeded_edit]
+path = "src/pluggy/_tracing.py"
+comment_prefix = "#"
+
+[integrations.native_parity]
+ecosystem = "python-uv"
+parser = "pytest"
+setup_commands = [["uv", "sync", "--frozen", "--no-build", "--no-install-project"]]
+test_command = [".venv/bin/python", "-m", "pytest", "-q", "--ignore=testing/test_details.py"]
+
+[integrations.native_parity.env]
+PYTHONPATH = "src:."
+
+[integrations.native_parity.fault_edit]
+path = "src/pluggy/_tracing.py"
+replace = "        lines = [f\"{indent}{content} [{':'.join(tags)}]\\n\"]"
+with = "        lines = [f\"{indent}{content} [{','.join(tags)}]\\n\"]"
+
+[[integrations.ci_gaps]]
+category = "python_dist_info"
+ci_command = "pytest testing/test_details.py (5 importlib.metadata cases)"
+reason = "Anneal python_workspace runs `uv sync --no-install-project`, omitting local package .dist-info metadata."
+
+[[integrations.ci_gaps]]
+category = "ci_parity"
+ci_command = "tox run --installpkg dist/*.whl / downstream/run_downstream.py"
+reason = "Multi-Python tox wheel testing, mypy/ruff pre-commit checks, and downstream pytest/tox integration require external matrices."
+
+[[integrations]]
+id = "attrs"
+origin = "new"
+cohort = "graduates"
+graduated_from = "survey"
+upstream = "python-attrs/attrs"
+ref = "89350d09c375"
+source_targets = ["//:survey_attrs"]
+scenario = "scripts/fixtures/corpus/graduates/scenarios/attrs.toml"
+languages = ["python"]
+rules = ["python_workspace"]
+capabilities = [
+    "fresh_adoption",
+    "real_tests",
+    "native_parity",
+    "semantic_fault",
+    "recovery",
+    "clean_vs_warm_parity",
+]
+patches = []
+description = "Python attrs/dataclass library using unmodified upstream uv.lock, 1,414 pytest cases, instance_of validator inversion fault, and isolated native parity."
+scope_notes = "Runs 1,414 upstream pytest cases (1,407 passed, 7 skipped/xfailed) against unmodified uv.lock; ignores tests/test_packaging.py (5 importlib.metadata cases) due to --no-install-project."
+
+[integrations.seeded_edit]
+path = "src/attr/validators.py"
+comment_prefix = "#"
+
+[integrations.native_parity]
+ecosystem = "python-uv"
+parser = "pytest"
+setup_commands = [["uv", "sync", "--frozen", "--no-build", "--no-install-project"]]
+test_command = [".venv/bin/python", "-m", "pytest", "-q", "--ignore=tests/test_packaging.py"]
+
+[integrations.native_parity.env]
+PYTHONPATH = "src:."
+
+[integrations.native_parity.fault_edit]
+path = "src/attr/validators.py"
+replace = "        if not isinstance(value, self.type):"
+with = "        if isinstance(value, self.type):"
+
+[[integrations.ci_gaps]]
+category = "python_dist_info"
+ci_command = "pytest tests/test_packaging.py (5 importlib.metadata cases)"
+reason = "Anneal python_workspace runs `uv sync --no-install-project`, causing PackageNotFoundError for attrs metadata lookups."
+
+[[integrations.ci_gaps]]
+category = "ci_parity"
+ci_command = "pyright / mypy / ty / pyrefly typing_tests + codspeed benchmarks"
+reason = "External Node pyright binary, additional type-checkers, sdist unpack tests, and codspeed benchmarks are outside starter python_workspace."
+
+[[integrations]]
+id = "flask"
+origin = "new"
+cohort = "graduates"
+graduated_from = "survey"
+upstream = "pallets/flask"
+ref = "49943b5a9441"
+source_targets = ["//:survey_flask"]
+scenario = "scripts/fixtures/corpus/graduates/scenarios/flask.toml"
+languages = ["python"]
+rules = ["python_workspace"]
+capabilities = [
+    "fresh_adoption",
+    "real_tests",
+    "native_parity",
+    "semantic_fault",
+    "recovery",
+    "clean_vs_warm_parity",
+]
+patches = []
+description = "Pallets Flask WSGI web framework using unmodified upstream uv.lock, 493 pytest cases (with 20 non-.py test fixtures), get_debug_flag fault, and isolated native parity."
+scope_notes = "Adds 20 non-.py template/static/dotenv test fixtures omitted by `anneal init` and filters out tests/test_cli.py::test_get_version (1 importlib.metadata case) to run 493 upstream pytest cases."
+
+[integrations.seeded_edit]
+path = "src/flask/helpers.py"
+comment_prefix = "#"
+
+[integrations.native_parity]
+ecosystem = "python-uv"
+parser = "pytest"
+setup_commands = [["uv", "sync", "--frozen", "--no-build", "--no-install-project"]]
+test_command = [".venv/bin/python", "-m", "pytest", "-q", "-k", "not test_get_version"]
+
+[integrations.native_parity.env]
+PYTHONPATH = "src:."
+
+[integrations.native_parity.fault_edit]
+path = "src/flask/helpers.py"
+replace = '    return bool(val and val.lower() not in {"0", "false", "no"})'
+with = '    return not bool(val and val.lower() not in {"0", "false", "no"})'
+
+[[integrations.ci_gaps]]
+category = "init_fixture_discovery"
+ci_command = "pytest tests/ (templates, static, .flaskenv fixtures)"
+reason = "`anneal init` scans only .py files into python_workspace.srcs, omitting 20 non-.py test fixtures (47 failures before manual srcs addition)."
+
+[[integrations.ci_gaps]]
+category = "python_dist_info"
+ci_command = "pytest tests/test_cli.py::test_get_version"
+reason = "Anneal python_workspace uses `uv sync --no-install-project`, omitting local flask .dist-info metadata."
+
+[[integrations.ci_gaps]]
+category = "ci_parity"
+ci_command = "tox run -e typing / pre-commit / uv build"
+reason = "Typing tox env (mypy/pyright), pre-commit ruff hooks, and release wheel publishing are not auto-wired."
+
+[[integrations]]
+id = "commander"
+origin = "new"
+cohort = "graduates"
+graduated_from = "survey"
+upstream = "tj/commander.js"
+ref = "6d7d1143f1a6"
+source_targets = ["//:survey_commander"]
+scenario = "scripts/fixtures/corpus/graduates/scenarios/commander.toml"
+languages = ["javascript", "typescript"]
+rules = ["npm_workspace"]
+capabilities = [
+    "fresh_adoption",
+    "real_tests",
+    "native_parity",
+    "semantic_fault",
+    "recovery",
+    "clean_vs_warm_parity",
+]
+patches = []
+description = "Node.js/TypeScript CLI library using unmodified upstream package-lock.json, full check (tsc/tsd/eslint/prettier) + 1,414 node:test cases, Option.is fault, and isolated native parity."
+scope_notes = "Runs full upstream `npm run check` (tsc JS+TS, tsd, eslint, prettier) and 1,414 node:test cases; skips 15 executable-fixture cases affected by baseline archive materialization stripping +x bits on tests/fixtures/pm* and 2 symlink lookup cases still blocked by local source sweeps skipping symlinks (tests/fixtures/pmlink*)."
+
+[integrations.seeded_edit]
+path = "lib/option.js"
+comment_prefix = "//"
+
+[integrations.native_parity]
+ecosystem = "node-npm"
+parser = "node_test"
+setup_commands = [["npm", "ci", "--ignore-scripts"]]
+test_command = [
+    "node",
+    "--test",
+    "--test-reporter=tap",
+    "--test-skip-pattern=(default executable command|has no suffix then lookup succeeds|is (?:double )?symlink then lookup succeeds|executable subcommand signals|when executableSubcommand succeeds then call exitOverride)",
+]
+
+[integrations.native_parity.fault_edit]
+path = "lib/option.js"
+replace = "    return this.short === arg || this.long === arg;"
+with = "    return this.short === arg && this.long === arg;"
+
+[[integrations.ci_gaps]]
+category = "source_permissions_baseline"
+ci_command = "node --test tests/command.executableSubcommand*.test.js (15 executable fixture cases)"
+reason = "Baseline `target/outcomes/before/anneal` github_repository materialization stripped +x executable bits on extensionless tests/fixtures/pm* scripts, causing EACCES/not-executable failures across 15 tests (default executable command [3], no-suffix lookup [3], signals [8], exitOverride [1])."
+
+[[integrations.ci_gaps]]
+category = "local_sweep_symlinks"
+ci_command = "node --test tests/command.executableSubcommand.lookup.test.js (2 symlink subcommand cases)"
+reason = "Even after fixing archive materialization, Anneal local source sweeps still skip symlinks (tests/fixtures/pmlink and double-symlink fixtures), leaving the 2 symlink subcommand lookup tests unsupported."
+
+[[integrations.ci_gaps]]
+category = "ci_environment"
+ci_command = "GitHub Actions Node 18/20/22/24 matrix"
+reason = "Nix manifest supplies Node 22.22.3 only; multi-Node LTS compatibility matrix requires additional Node toolchains."

@@ -5,6 +5,7 @@ edition.workspace = true
 description = "The .anneal/ store: layout, capability-guarded writes, warm commit records, and crash-safe persistence for the action cache and snapshot index."
 
 [dependencies]
+rustix = { version = "1", features = ["fs"] }
 anneal-core = { path = "../anneal-core" }
 anneal-cas = { path = "../anneal-cas" }
 anneal-snapshot = { path = "../anneal-snapshot" }

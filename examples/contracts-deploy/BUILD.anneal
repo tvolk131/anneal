@@ -1,0 +1,69 @@
+# stefanprodan/podinfo 6.7.1 (peeled tag commit and codeload archive bytes).
+# Only charts/podinfo is used; nothing from it is executed except as Helm
+# template input.
+github_repository(
+    name = "upstream",
+    repo = "stefanprodan/podinfo",
+    rev = "6b7aab8a10d6ee8b895b0a5048f4ab0966ed29ff",
+    sha256 = "e3caaabe999062b25b3628d72519df0df46d2e92bbb9a35a4264ed20295591ad",
+)
+
+# PyYAML 6.0.2 sdist; only its pure-Python lib/yaml package is imported.
+http_archive(
+    name = "pyyaml",
+    url = "https://files.pythonhosted.org/packages/54/ed/79a089b6be93607fa5cdaedf301d7dfb23af5f25c398d5ead2525b063e17/pyyaml-6.0.2.tar.gz",
+    sha256 = "d584d9ec91ad65861cc08d42e834324ef890a082e591037abe114850ff7bbc3e",
+    strip_prefix = "pyyaml-6.0.2",
+)
+
+# Real `helm template` of the upstream chart with our reviewed values overlay.
+# Offline: no repositories, no cluster, no credentials.
+genrule(
+    name = "rendered",
+    deps = ["//:upstream"],
+    srcs = ["deploy/values.yaml"],
+    toolchains = ["helm"],
+    outs = ["rendered.yaml"],
+    cmd = """
+        set -eu
+        export HELM_CACHE_HOME="$PWD/.helm/cache" HELM_CONFIG_HOME="$PWD/.helm/config" HELM_DATA_HOME="$PWD/.helm/data"
+        chart=
+        for candidate in charts/podinfo */charts/podinfo */*/charts/podinfo; do
+            if [ -f "$candidate/Chart.yaml" ]; then chart="$candidate"; break; fi
+        done
+        if [ -z "$chart" ]; then echo "upstream charts/podinfo not staged:" * >&2; exit 1; fi
+        helm template orders "$chart" --namespace orders -f deploy/values.yaml > $(OUTS)
+    """,
+    deterministic = True,
+)
+
+# Parse every rendered document with a real YAML parser and keep only the
+# deployment-facing contract. Unrelated chart changes stop here.
+genrule(
+    name = "deploy_contract",
+    deps = ["//:rendered", "//:pyyaml"],
+    srcs = ["checks/summarize.py"],
+    toolchains = ["python"],
+    outs = ["deploy-contract.json"],
+    cmd = "python3 -I checks/summarize.py rendered.yaml $(OUTS)",
+    deterministic = True,
+)
+
+# The release archive the image would be built from.
+tar_pkg(
+    name = "release",
+    srcs = [
+        "release/ui/index.html",
+        "release/config/features.yaml",
+    ],
+    out = "release.tar",
+)
+
+[command_test(
+    name = check + "_contract",
+    deps = ["//:deploy_contract", "//:release"],
+    srcs = ["app/requirements.json", "checks/contract.py"],
+    toolchains = ["python"],
+    cmd = "python3 -I checks/contract.py " + check + " app/requirements.json deploy-contract.json release.tar",
+    deterministic = True,
+) for check in ["env", "port", "asset"]]

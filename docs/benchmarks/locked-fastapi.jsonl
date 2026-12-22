@@ -1,0 +1,3 @@
+{"phase": "clean", "ok": true, "summary": {"executed": 398, "local_hits": 0, "remote_hits": 0, "skipped": 0}, "pytest": {"failed": 0, "skipped": 0, "total": 11}, "node": {"failed": 0, "skipped": 0, "total": 3}, "types": "ok"}
+{"phase": "removed_field", "ok": false, "summary": {"executed": 6, "local_hits": 391, "remote_hits": 0, "skipped": 0}, "pytest": {"failed": 11, "skipped": 0, "total": 11}, "node": {"failed": 1, "skipped": 0, "total": 3}, "types": "action_failed"}
+{"phase": "restored", "ok": true, "summary": {"executed": 3, "local_hits": 395, "remote_hits": 0, "skipped": 0}, "pytest": {"failed": 0, "skipped": 0, "total": 11}, "node": {"failed": 0, "skipped": 0, "total": 3}, "types": "ok"}

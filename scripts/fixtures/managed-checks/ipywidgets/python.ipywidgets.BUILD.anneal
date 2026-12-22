@@ -1,0 +1,151 @@
+load("//tools/anneal:macros.bzl", "generated_version_file", "python_syntax_test")
+
+IPYWIDGETS_PY_SRCS = [
+    "setup.py",
+    "ipywidgets/__init__.py",
+    "ipywidgets/comm.py",
+    "ipywidgets/embed.py",
+    "ipywidgets/tests/__init__.py",
+    "ipywidgets/tests/test_embed.py",
+    "ipywidgets/widgets/__init__.py",
+    "ipywidgets/widgets/docutils.py",
+    "ipywidgets/widgets/domwidget.py",
+    "ipywidgets/widgets/interaction.py",
+    "ipywidgets/widgets/trait_types.py",
+    "ipywidgets/widgets/utils.py",
+    "ipywidgets/widgets/valuewidget.py",
+    "ipywidgets/widgets/widget.py",
+    "ipywidgets/widgets/widget_bool.py",
+    "ipywidgets/widgets/widget_box.py",
+    "ipywidgets/widgets/widget_button.py",
+    "ipywidgets/widgets/widget_color.py",
+    "ipywidgets/widgets/widget_controller.py",
+    "ipywidgets/widgets/widget_core.py",
+    "ipywidgets/widgets/widget_date.py",
+    "ipywidgets/widgets/widget_datetime.py",
+    "ipywidgets/widgets/widget_description.py",
+    "ipywidgets/widgets/widget_float.py",
+    "ipywidgets/widgets/widget_int.py",
+    "ipywidgets/widgets/widget_layout.py",
+    "ipywidgets/widgets/widget_link.py",
+    "ipywidgets/widgets/widget_media.py",
+    "ipywidgets/widgets/widget_output.py",
+    "ipywidgets/widgets/widget_selection.py",
+    "ipywidgets/widgets/widget_selectioncontainer.py",
+    "ipywidgets/widgets/widget_string.py",
+    "ipywidgets/widgets/widget_style.py",
+    "ipywidgets/widgets/widget_tagsinput.py",
+    "ipywidgets/widgets/widget_templates.py",
+    "ipywidgets/widgets/widget_time.py",
+    "ipywidgets/widgets/widget_upload.py",
+    "ipywidgets/widgets/tests/__init__.py",
+    "ipywidgets/widgets/tests/test_datetime_serializers.py",
+    "ipywidgets/widgets/tests/test_docutils.py",
+    "ipywidgets/widgets/tests/test_interaction.py",
+    "ipywidgets/widgets/tests/test_link.py",
+    "ipywidgets/widgets/tests/test_protocol_version.py",
+    "ipywidgets/widgets/tests/test_selectioncontainer.py",
+    "ipywidgets/widgets/tests/test_send_state.py",
+    "ipywidgets/widgets/tests/test_set_state.py",
+    "ipywidgets/widgets/tests/test_traits.py",
+    "ipywidgets/widgets/tests/test_utils.py",
+    "ipywidgets/widgets/tests/test_widget.py",
+    "ipywidgets/widgets/tests/test_widget_box.py",
+    "ipywidgets/widgets/tests/test_widget_button.py",
+    "ipywidgets/widgets/tests/test_widget_datetime.py",
+    "ipywidgets/widgets/tests/test_widget_float.py",
+    "ipywidgets/widgets/tests/test_widget_image.py",
+    "ipywidgets/widgets/tests/test_widget_naive_datetime.py",
+    "ipywidgets/widgets/tests/test_widget_output.py",
+    "ipywidgets/widgets/tests/test_widget_selection.py",
+    "ipywidgets/widgets/tests/test_widget_string.py",
+    "ipywidgets/widgets/tests/test_widget_templates.py",
+    "ipywidgets/widgets/tests/test_widget_time.py",
+    "ipywidgets/widgets/tests/test_widget_upload.py",
+    "ipywidgets/widgets/tests/utils.py",
+]
+
+IPYWIDGETS_DATA_SRCS = [
+    "pyproject.toml",
+    "setup.cfg",
+    "ipywidgets/state.schema.json",
+    "ipywidgets/view.schema.json",
+    "ipywidgets/widgets/tests/data/jupyter-logo-transparent.png",
+]
+
+generated_version_file(
+    name = "generated_version",
+    pkg = "python/ipywidgets",
+    kind = "ipywidgets_py",
+    out = "_version.py",
+)
+
+filegroup(
+    name = "sources",
+    srcs = IPYWIDGETS_PY_SRCS + IPYWIDGETS_DATA_SRCS,
+)
+
+python_syntax_test(
+    name = "syntax_test",
+    srcs = IPYWIDGETS_PY_SRCS,
+    generated_deps = {
+        "//python/ipywidgets:generated_version": "ipywidgets/_version.py",
+    },
+)
+
+command_test(
+    name = "metadata_test",
+    srcs = [
+        "setup.cfg",
+        "pyproject.toml",
+        "ipywidgets/state.schema.json",
+        "ipywidgets/view.schema.json",
+    ],
+    deps = {"//spec:versions": "_anneal/versions.json"},
+    toolchains = ["python"],
+    cmd = """python3 -c '
+import configparser, json, tomllib
+
+spec = json.load(open("_anneal/versions.json", encoding="utf-8"))
+py = spec["python"]
+
+pyproject = tomllib.load(open("pyproject.toml", "rb"))
+assert "build-system" in pyproject
+
+cfg = configparser.ConfigParser()
+cfg.read("setup.cfg", encoding="utf-8")
+requires = [line.strip() for line in cfg["options"]["install_requires"].splitlines() if line.strip()]
+expected_nb = f"widgetsnbextension~={py[\"widgetsnbextension\"]}"
+expected_lab = f"jupyterlab_widgets~={py[\"jupyterlab_widgets\"]}"
+assert expected_nb in requires, f"setup.cfg missing {expected_nb}; got {requires}"
+assert expected_lab in requires, f"setup.cfg missing {expected_lab}; got {requires}"
+
+for schema_path in ("ipywidgets/state.schema.json", "ipywidgets/view.schema.json"):
+    doc = json.load(open(schema_path, encoding="utf-8"))
+    assert "$schema" in doc and "properties" in doc, f"invalid schema: {schema_path}"
+
+print("OK: ipywidgets setup.cfg pins and embedded JSON schemas verified")
+'""",
+    deterministic = True,
+)
+
+command_test(
+    name = "protocol_pytest",
+    srcs = IPYWIDGETS_PY_SRCS + IPYWIDGETS_DATA_SRCS,
+    deps = {
+        "//python/ipywidgets:generated_version": "ipywidgets/_version.py",
+    },
+    toolchains = ["python", "ipywidgets_py"],
+    env = {
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONHASHSEED": "0",
+    },
+    cmd = """set -eu
+export IPYTHONDIR="$TMPDIR/ipython"
+export JUPYTER_CONFIG_DIR="$TMPDIR/jupyter"
+export JUPYTER_DATA_DIR="$TMPDIR/jupyter_data"
+export JUPYTER_RUNTIME_DIR="$TMPDIR/jupyter_runtime"
+PYTHONPATH=. "$IPYWIDGETS_PYTHON" -m pytest -q -o cache_dir="$TMPDIR/pytest-cache"
+""",
+    deterministic = True,
+)

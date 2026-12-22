@@ -7,7 +7,9 @@
 //!
 //! * One coarse **`build`** action (`cargo build --workspace`), declaring each
 //!   member library (`.rlib`, `cdylib`, `dylib`, `staticlib`) and each member
-//!   binary executable as outputs and providers.
+//!   binary executable under `target/<profile>/` as outputs and providers.
+//!   The executor copies each from the file Cargo's JSON messages report for
+//!   that target, so the contract never depends on Cargo uplifting it.
 //! * The **`[check]`** group runs `cargo check --workspace --all-targets`
 //!   and exposes a success stamp. Default build and test skip this action.
 //! * Explicit **`[test:…]`** selections run a single Cargo test target by
@@ -54,7 +56,7 @@ mod lockfile;
 mod metadata;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anneal_action::{Action, ActionBuilder, Toolchain};
 use anneal_core::{Axis, Coverage, DebugInfo, ExecMode, Lto, OptLevel, Sanitizer, ALL_AXES};
@@ -64,6 +66,7 @@ use self::metadata::workspace_crates;
 use crate::axis::{configure_axis_action, AxisFlagMap, FlagSink};
 use crate::context::RuleContext;
 use crate::diagnostics;
+use crate::http::shell_single_quote;
 use crate::providers::{
     resolve_routed_deps, route_data_inputs, Artifact, ArtifactSource, FileSet, ProviderSet,
 };
@@ -76,13 +79,16 @@ use crate::toolchain::{
 
 /// Directories never treated as build inputs.
 const IGNORED_DIRS: &[&str] = &["target", ".git", ".anneal"];
-// Retire warm trees and cached results that may contain writes from test runs.
-const CARGO_BUILD_EPOCH: u32 = 4;
+// Retire results and warm trees built before tracking custom compilers
+// and workspace wrappers as full-input consumers.
+const CARGO_BUILD_EPOCH: u32 = 5;
 
 /// Fetch mode stages a single merged config alongside the package trees.
 const FETCH_IGNORED_DIRS: &[&str] = &["target", ".git", ".anneal", ".cargo"];
 
 const SCHEMA: &[AttrSchema] = &[
+    AttrSchema::optional("src", AttrType::Label),
+    AttrSchema::optional("subdir", AttrType::String),
     AttrSchema::optional("warm_tests", AttrType::Bool),
     AttrSchema::optional("incremental_tests", AttrType::Bool),
     AttrSchema::optional("reuse_test_dependencies", AttrType::Bool),
@@ -91,10 +97,18 @@ const SCHEMA: &[AttrSchema] = &[
     AttrSchema::optional("proc_macro_inputs", AttrType::StringList),
     AttrSchema::optional("vendor_proc_macro_inputs", AttrType::StringList),
     AttrSchema::optional("native_libs", AttrType::StringList),
+    AttrSchema::optional("test_toolchains", AttrType::StringList),
+    AttrSchema::optional("exclude", AttrType::StringList),
+    AttrSchema::optional("clippy", AttrType::Bool),
+    AttrSchema::optional("clippy_args", AttrType::StringList),
+    AttrSchema::optional("rustfmt", AttrType::Bool),
+    AttrSchema::optional("doctests", AttrType::Bool),
+    AttrSchema::optional("exclude_integration_tests", AttrType::StringList),
     AttrSchema::optional("features", AttrType::StringList),
     AttrSchema::optional("all_features", AttrType::Bool),
     AttrSchema::optional("no_default_features", AttrType::Bool),
     AttrSchema::optional("env", AttrType::Dict),
+    AttrSchema::optional("services", AttrType::LabelList),
 ];
 
 pub struct CargoWorkspace;
@@ -141,11 +155,26 @@ impl Rule for CargoWorkspace {
     }
 
     fn analyze(&self, ctx: &RuleContext) -> Result<Analysis, RuleError> {
+        if ctx.attrs().get("src").is_some() && !ctx.package_file_exists(Path::new("Cargo.lock")) {
+            return Err(RuleError::Message(
+                "external cargo_workspace requires Cargo.lock in the selected tree. Supply a reviewed lockfile with overlay_tree if upstream omits it.".into(),
+            ));
+        }
         let toolchain =
             diagnostics::time("cargo_workspace.toolchain.rust", || rust_toolchain(ctx))?;
         let runtime = diagnostics::time("cargo_workspace.toolchain.runtime", || {
             resolve_base_runtime(ctx)
         })?;
+
+        let exclude_paths = parse_exclude_paths(ctx.attrs().string_list_opt("exclude")?)?;
+        let clippy = ctx.attrs().bool_opt("clippy")?.unwrap_or(false);
+        let clippy_args = ctx.attrs().string_list_opt("clippy_args")?;
+        if !clippy && !clippy_args.is_empty() {
+            return Err(RuleError::Message(
+                "cargo_workspace: `clippy_args` requires `clippy = True`".to_owned(),
+            ));
+        }
+        let rustfmt = ctx.attrs().bool_opt("rustfmt")?.unwrap_or(false);
 
         // Fetch mode (§FOD) assembles the locked dependencies from pinned archives.
         let fetch_deps = diagnostics::time("cargo_workspace.fetch_plan", || fetch_plan(ctx))?;
@@ -155,7 +184,9 @@ impl Rule for CargoWorkspace {
             IGNORED_DIRS
         };
         let sources = diagnostics::time("cargo_workspace.source_tree", || {
-            ctx.source_tree(Path::new("."), ignored)
+            ctx.source_tree_filtered(Path::new("."), ignored, |rel| {
+                !is_excluded_path(rel, &exclude_paths)
+            })
         })?;
         if sources.is_empty() {
             return Err(RuleError::Message(
@@ -182,12 +213,43 @@ impl Rule for CargoWorkspace {
             merge_toolchain_env(&mut env, lib_env, name)?;
         }
 
+        // Extra named toolchains mounted only on test execution actions (e.g. `git`).
+        let test_toolchain_names = ctx.attrs().string_list_opt("test_toolchains")?;
+        let mut test_toolchains: Vec<Toolchain> = Vec::with_capacity(test_toolchain_names.len());
+        let mut test_toolchain_env: BTreeMap<String, String> = BTreeMap::new();
+        let mut combined_test_env = env.clone();
+        for name in test_toolchain_names {
+            let (tc, tc_env) = resolve_named_toolchain(ctx, name)?;
+            test_toolchains.push(tc);
+            merge_toolchain_env(&mut combined_test_env, tc_env.clone(), name)?;
+            merge_toolchain_env(&mut test_toolchain_env, tc_env, name)?;
+        }
+        let clippy_toolchain = if clippy {
+            Some(resolve_toolchain(
+                ctx,
+                "clippy",
+                &["cargo-clippy", "clippy-driver"],
+            )?)
+        } else {
+            None
+        };
+        let rustfmt_toolchain = if rustfmt {
+            Some(resolve_toolchain(
+                ctx,
+                "rustfmt",
+                &["cargo-fmt", "rustfmt"],
+            )?)
+        } else {
+            None
+        };
+
         let user_env = ctx.attrs().string_map_opt("env")?;
         crate::rules::validate_user_env("cargo_workspace", &user_env)?;
         for reserved in [
             "CARGO_INCREMENTAL",
             "RUSTFLAGS",
             "ANNEAL_CARGO_BUILD_EPOCH",
+            "ANNEAL_CARGO_REMAP_BUILD_ROOT",
             "ANNEAL_TEST_VENDOR",
             "ANNEAL_TEST_VENDOR_LIBS",
             "ANNEAL_TEST_DEPENDENCIES",
@@ -195,6 +257,7 @@ impl Rule for CargoWorkspace {
             "ANNEAL_INCREMENTAL_TEST",
             "ANNEAL_TEST_LAUNCH_VERSION",
             "ANNEAL_SHARED_TEST_ARTIFACTS",
+            "ANNEAL_COMPILER_CONTEXT",
             "ANNEAL_MACRO_CONTEXT",
             "ANNEAL_VENDOR_MACRO_CONTEXT",
             "ANNEAL_VENDOR_MACRO_INPUTS",
@@ -226,16 +289,25 @@ impl Rule for CargoWorkspace {
         let crates = diagnostics::time("cargo_workspace.workspace_crates", || {
             workspace_crates(ctx, &toolchain, &env, &sources)
         })?;
+        let excluded_integration_tests = parse_excluded_integration_tests(
+            ctx.attrs().string_list_opt("exclude_integration_tests")?,
+            &crates,
+        )?;
 
         let merged_config = fetch_deps
             .as_ref()
             .map(|deps| merged_cargo_config_digest(ctx, deps))
             .transpose()?;
         let incremental = ctx.config().axes().exec_mode == ExecMode::Incremental;
-        let target_state = if !incremental {
-            None
+        // The wrapper remaps only portable builds. Cargo cannot see flags
+        // added outside its process, so those builds must never pick up a
+        // library compiled by an unremapped test or check in the same target.
+        let portable_build =
+            cfg!(target_os = "macos") && ctx.config().axes().debug_info == DebugInfo::None;
+        let (target_state, build_state) = if !incremental {
+            (None, None)
         } else {
-            Some(ctx.declare_state(PersistentStateDecl {
+            let mut decl = PersistentStateDecl {
                 namespace: "cargo-target",
                 shard: diagnostics::time("cargo_workspace.state_shard", || {
                     let mut shard = target_state_shard(
@@ -263,13 +335,40 @@ impl Rule for CargoWorkspace {
                     },
                 },
                 paths: vec![PathBuf::from("target")],
-            })?)
+            };
+            let shared = ctx.declare_state(decl.clone())?;
+            let build = if portable_build {
+                decl.shard.push("remap-build-root-v1".into());
+                ctx.declare_state(decl)?
+            } else {
+                shared.clone()
+            };
+            (Some(shared), Some(build))
         };
         let label = ctx.label().clone();
 
         let data: Vec<Artifact> = diagnostics::time("cargo_workspace.data_deps", || {
             resolve_routed_deps(ctx, "data", "cargo_workspace")
         })?;
+
+        let service_graph =
+            crate::service::resolve_service_graph(ctx, "services", "cargo_workspace")?;
+        let service_supervisor = if service_graph.is_some() {
+            if let Some(conflict) = sources
+                .iter()
+                .chain(&data)
+                .find(|a| a.path.starts_with(".anneal-services"))
+            {
+                return Err(RuleError::Message(format!(
+                    "cargo_workspace: input path `{}` uses reserved `.anneal-services` directory \
+                     when `services` are declared",
+                    conflict.path.display()
+                )));
+            }
+            Some(crate::service::prepare_supervisor(ctx)?)
+        } else {
+            None
+        };
 
         let policy = match (ctx.attrs().get("vendor_proc_macro_inputs"), ctx.attrs().get("proc_macro_inputs")) {
             (Some(_), Some(_)) => return Err(RuleError::Message(
@@ -304,6 +403,7 @@ impl Rule for CargoWorkspace {
         }
         // Dependencies have separate graph edges and cache keys. The merged
         // config belongs to this workspace and never enters an unpack key.
+        let fmt_sources = if rustfmt { Some(sources.clone()) } else { None };
         let mut actions = Vec::new();
         let mut vendor = Vec::new();
         let mut sources = sources;
@@ -344,6 +444,8 @@ impl Rule for CargoWorkspace {
             toolchain: &toolchain,
             runtime: &runtime,
             native_libs: &native_libs,
+            test_toolchains: &test_toolchains,
+            test_toolchain_env: &test_toolchain_env,
             env: &env,
         };
 
@@ -359,7 +461,8 @@ impl Rule for CargoWorkspace {
         // tests the executor treats this grant as a private seed only.
         let warm_tests = ctx.attrs().bool_opt("warm_tests")?.unwrap_or(false);
         let options = ctx.cargo_tests;
-        let incremental_test = incremental
+        let incremental_test = service_graph.is_none()
+            && incremental
             && !release
             && options
                 .incremental_tests
@@ -370,7 +473,8 @@ impl Rule for CargoWorkspace {
                 .is_some_and(|s| s.starts_with("test:"));
         // Selected incremental tests own a separate compiler cache. Never
         // import the build target or grant these tests access to its state.
-        let seed_tests = incremental
+        let seed_tests = service_graph.is_none()
+            && incremental
             && options.seed_test_target.unwrap_or(warm_tests)
             && cfg!(target_os = "linux")
             && !incremental_test;
@@ -380,47 +484,79 @@ impl Rule for CargoWorkspace {
             && !vendor.is_empty();
         let reuse_dependencies = reuse_dependencies
             && (!vendor.is_empty() || sources.iter().any(|a| a.path.starts_with("vendor")));
-        let test_action = |name, command| {
-            workspace_action(name, command)
-                .mutate_state_opt(target_state.as_ref().filter(|_| seed_tests))
-                .map(|builder| {
-                    // Mutate-state grants are excluded from action identity.
-                    // A private target can be visible to a test, so partition
-                    // verdicts from tests requiring an empty starting target.
-                    let builder = if seed_tests {
-                        builder.env("ANNEAL_TEST_SEED", "1")
-                    } else if reuse_vendor {
-                        builder.env("ANNEAL_TEST_VENDOR", "1")
-                    } else {
-                        builder
-                    };
-                    // Version the changed macro environment and separate
-                    // these verdicts and checkpoints from pre-reuse runs.
-                    let builder =
-                        if incremental_test && env.contains_key("ANNEAL_VENDOR_MACRO_INPUTS") {
-                            builder.env("ANNEAL_TEST_VENDOR_LIBS", "1")
-                        } else {
-                            builder
-                        };
-                    let builder = if incremental_test {
-                        let mut builder = builder
-                            .env("CARGO_INCREMENTAL", "1")
-                            .env("ANNEAL_INCREMENTAL_TEST", "1")
-                            .env("ANNEAL_TEST_LAUNCH_VERSION", "1");
-                        if reuse_dependencies {
-                            builder = builder.env("ANNEAL_TEST_DEPENDENCIES", "1");
-                        }
-                        if cfg!(target_os = "linux") && options.shared_test_artifacts {
-                            builder.env("ANNEAL_SHARED_TEST_ARTIFACTS", "1")
-                        } else {
-                            builder
-                        }
-                    } else {
-                        builder
-                    };
-                    builder.test_action()
-                })
+        let test_action = |name, command: Vec<String>| -> Result<ActionBuilder, RuleError> {
+            let outer_command = service_supervisor
+                .as_ref()
+                .map(|(_, sup_cmd)| sup_cmd.clone())
+                .unwrap_or_else(|| command.clone());
+            let mut builder = workspace_action(name, outer_command)
+                .mutate_state_opt(target_state.as_ref().filter(|_| seed_tests))?;
+            for tc in setup.test_toolchains {
+                builder = builder.toolchain(tc.clone());
+            }
+            for (key, value) in setup.test_toolchain_env {
+                builder = builder.env(key, value);
+            }
+            // Mutate-state grants are excluded from action identity.
+            // A private target can be visible to a test, so partition
+            // verdicts from tests requiring an empty starting target.
+            builder = if seed_tests {
+                builder.env("ANNEAL_TEST_SEED", "1")
+            } else if reuse_vendor && service_graph.is_none() {
+                builder.env("ANNEAL_TEST_VENDOR", "1")
+            } else {
+                builder
+            };
+            // Version the changed macro environment and separate
+            // these verdicts and checkpoints from pre-reuse runs.
+            if incremental_test && env.contains_key("ANNEAL_VENDOR_MACRO_INPUTS") {
+                builder = builder.env("ANNEAL_TEST_VENDOR_LIBS", "1");
+            }
+            if incremental_test {
+                builder = builder
+                    .env("CARGO_INCREMENTAL", "1")
+                    .env("ANNEAL_INCREMENTAL_TEST", "1")
+                    .env("ANNEAL_TEST_LAUNCH_VERSION", "1");
+                if reuse_dependencies {
+                    builder = builder.env("ANNEAL_TEST_DEPENDENCIES", "2");
+                }
+                if cfg!(target_os = "linux") && options.shared_test_artifacts {
+                    builder = builder.env("ANNEAL_SHARED_TEST_ARTIFACTS", "1");
+                }
+            }
+            builder = builder.test_action();
+            if let (Some(graph), Some((sup_python, _))) =
+                (service_graph.as_ref(), service_supervisor.as_ref())
+            {
+                builder = crate::service::attach_services(
+                    ctx,
+                    builder,
+                    sup_python.clone(),
+                    graph,
+                    command,
+                    &user_env,
+                    "cargo_workspace",
+                )?;
+            }
+            Ok(builder)
         };
+        // Darwin debug libraries and test executables embed object paths.
+        // A commit switches the same sources from a warm directory to a
+        // transient sandbox. Comparing those bytes under one key would
+        // quarantine legitimate results, even within the same checkout.
+        let debug_scope =
+            if cfg!(target_os = "macos") && ctx.config().axes().debug_info != DebugInfo::None {
+                let root = ctx.workspace_root().canonicalize().map_err(|error| {
+                    RuleError::Message(format!("cannot resolve Cargo workspace root: {error}"))
+                })?;
+                let mut scope = anneal_core::DigestHasher::new();
+                scope.update(b"darwin-cargo-debug-v2\0");
+                scope.update(&[u8::from(incremental)]);
+                scope.update(root.as_os_str().as_encoded_bytes());
+                Some(scope.finalize())
+            } else {
+                None
+            };
         let compile_action =
             |name, command| workspace_action(name, command).mutate_state_opt(target_state.as_ref());
 
@@ -433,54 +569,71 @@ impl Rule for CargoWorkspace {
                 let build_id = format!("cargo_workspace build {label}");
 
                 let mut declared_outputs: Vec<(PathBuf, anneal_action::ArtifactKind)> = Vec::new();
+                // Cargo reports where it wrote each artifact; the executor copies
+                // it to the declared output (see `workspace_artifacts_cmd`).
+                let mut request: Vec<ArtifactRequest> = Vec::new();
                 let mut bin_artifacts: Vec<Artifact> = Vec::new();
                 let mut lib_artifacts: Vec<Artifact> = Vec::new();
+                let output = |file: &str| -> (String, Artifact) {
+                    let out_rel = format!("target/{profile_dir}/{file}");
+                    let artifact = Artifact {
+                        path: PathBuf::from(file),
+                        source: ArtifactSource::Output {
+                            action: build_id.clone(),
+                            name: out_rel.clone(),
+                        },
+                        kind: anneal_action::ArtifactKind::File,
+                    };
+                    (out_rel, artifact)
+                };
                 for c in &crates {
+                    let lib_files: Vec<String> = c
+                        .rlib_name
+                        .iter()
+                        .map(|stem| format!("lib{stem}.rlib"))
+                        .chain(c.extra_lib_files.iter().cloned())
+                        .collect();
                     let mut crate_libs: Vec<Artifact> = Vec::new();
-                    if let Some(lib_name) = &c.rlib_name {
-                        let out_rel = format!("target/{profile_dir}/lib{lib_name}.rlib");
-                        declared_outputs
-                            .push((PathBuf::from(&out_rel), anneal_action::ArtifactKind::File));
-                        crate_libs.push(Artifact {
-                            path: PathBuf::from(format!("lib{lib_name}.rlib")),
-                            source: ArtifactSource::Output {
-                                action: build_id.clone(),
-                                name: out_rel,
-                            },
-                            kind: anneal_action::ArtifactKind::File,
+                    for file in &lib_files {
+                        let (Some(target), Some(src)) = (&c.lib_target_name, &c.lib_src_rel) else {
+                            return Err(RuleError::Message(format!(
+                                "cargo_workspace: package {:?} declares library file {file} \
+                                 without a library target",
+                                c.name
+                            )));
+                        };
+                        let (out_rel, artifact) = output(file);
+                        request.push(ArtifactRequest {
+                            package: c.name.clone(),
+                            target: target.clone(),
+                            is_bin: false,
+                            src: src.clone(),
+                            output: out_rel.clone(),
+                            test: false,
                         });
-                    }
-                    for extra in &c.extra_lib_files {
-                        let out_rel = format!("target/{profile_dir}/{extra}");
                         declared_outputs
-                            .push((PathBuf::from(&out_rel), anneal_action::ArtifactKind::File));
-                        crate_libs.push(Artifact {
-                            path: PathBuf::from(extra),
-                            source: ArtifactSource::Output {
-                                action: build_id.clone(),
-                                name: out_rel,
-                            },
-                            kind: anneal_action::ArtifactKind::File,
-                        });
+                            .push((PathBuf::from(out_rel), anneal_action::ArtifactKind::File));
+                        crate_libs.push(artifact);
                     }
                     if !crate_libs.is_empty() {
                         lib_artifacts.extend(crate_libs.iter().cloned());
                         groups.insert(format!("lib:{}", c.name), FileSet { files: crate_libs });
                     }
                     for bin in &c.bins {
-                        let out_rel = format!("target/{profile_dir}/{}", bin.name);
+                        let (out_rel, mut bin_art) = output(&bin.name);
+                        bin_art.kind = anneal_action::ArtifactKind::Executable;
+                        request.push(ArtifactRequest {
+                            package: c.name.clone(),
+                            target: bin.name.clone(),
+                            is_bin: true,
+                            src: bin.src_rel.clone(),
+                            output: out_rel.clone(),
+                            test: false,
+                        });
                         declared_outputs.push((
-                            PathBuf::from(&out_rel),
+                            PathBuf::from(out_rel),
                             anneal_action::ArtifactKind::Executable,
                         ));
-                        let bin_art = Artifact {
-                            path: PathBuf::from(&bin.name),
-                            source: ArtifactSource::Output {
-                                action: build_id.clone(),
-                                name: out_rel,
-                            },
-                            kind: anneal_action::ArtifactKind::Executable,
-                        };
                         groups.insert(
                             format!("bin:{}", bin.name),
                             FileSet {
@@ -520,22 +673,25 @@ impl Rule for CargoWorkspace {
                         stamp.display()
                     ))
                 } else {
-                    cargo_args("build", None, None, release_flag, &feature_cfg)
+                    // Two packages may name the same file; Cargo reports an output
+                    // collision and the first declaration wins, as below.
+                    let mut seen = BTreeSet::new();
+                    request.retain(|r| seen.insert(r.output.clone()));
+                    let mut cargo = cargo_args("build", None, None, release_flag, &feature_cfg);
+                    cargo.splice(2..2, EMBED_METADATA.map(str::to_owned));
+                    workspace_artifacts_cmd(cargo, &request)
                 };
 
-                let mut build = compile_action(build_id.clone(), build_cmd)?;
-                // Darwin's linker embeds absolute object paths in Mach-O debug maps,
-                // even when rustc remaps source paths. Keep those results local to
-                // the checkout. Stamps and portable compiler inputs can still share.
-                if cfg!(target_os = "macos")
-                    && ctx.config().axes().debug_info != DebugInfo::None
-                    && !groups.is_empty()
-                {
-                    let root = ctx.workspace_root().canonicalize().map_err(|error| {
-                        RuleError::Message(format!("cannot resolve Cargo workspace root: {error}"))
-                    })?;
-                    build = build
-                        .result_scope(anneal_core::Digest::of(root.as_os_str().as_encoded_bytes()));
+                let mut build = workspace_action(build_id.clone(), build_cmd)
+                    .mutate_state_opt(build_state.as_ref())?;
+                // Even a no-debug rlib embeds the compiler working directory
+                // and source locations. Key this change on the build itself.
+                // Keep test invocations live-sandbox scoped.
+                if portable_build {
+                    build = build.env("ANNEAL_CARGO_REMAP_BUILD_ROOT", "1");
+                }
+                if let Some(scope) = debug_scope.filter(|_| !groups.is_empty()) {
+                    build = build.result_scope(scope);
                 }
                 let mut seen_outputs = BTreeSet::new();
                 for (out, kind) in declared_outputs {
@@ -576,19 +732,96 @@ impl Rule for CargoWorkspace {
                 .output(stamp, stamp)
                 .try_build()?,
         );
-        groups.insert(
-            "check".to_owned(),
-            FileSet {
-                files: vec![Artifact {
-                    path: stamp.into(),
-                    source: ArtifactSource::Output {
-                        action: check_id,
-                        name: stamp.into(),
-                    },
-                    kind: anneal_action::ArtifactKind::File,
-                }],
+        let mut check_files = vec![Artifact {
+            path: stamp.into(),
+            source: ArtifactSource::Output {
+                action: check_id,
+                name: stamp.into(),
             },
-        );
+            kind: anneal_action::ArtifactKind::File,
+        }];
+        if let Some(clippy_tc) = clippy_toolchain {
+            let clippy_id = format!("cargo_workspace clippy {label}");
+            let clippy_stamp = "target/.anneal-clippy.ok";
+            let clippy_args_shell = if clippy_args.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " -- {}",
+                    clippy_args
+                        .iter()
+                        .map(|arg| shell_single_quote(arg))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )
+            };
+            let clippy_cmd = shell_cmd(&format!(
+                "cargo clippy --offline --locked --workspace --all-targets{release_flag}{feature_shell_flags}{clippy_args_shell}\n\
+                 mkdir -p target\n\
+                 printf 'ok\\n' > {clippy_stamp}\n"
+            ));
+            actions.push(
+                // Clippy uses its own driver and a fresh target directory.
+                workspace_action(clippy_id.clone(), clippy_cmd)
+                    .toolchain(clippy_tc)
+                    .output(clippy_stamp, clippy_stamp)
+                    .try_build()?,
+            );
+            let clippy_artifact = Artifact {
+                path: clippy_stamp.into(),
+                source: ArtifactSource::Output {
+                    action: clippy_id,
+                    name: clippy_stamp.into(),
+                },
+                kind: anneal_action::ArtifactKind::File,
+            };
+            groups.insert(
+                "clippy".to_owned(),
+                FileSet {
+                    files: vec![clippy_artifact.clone()],
+                },
+            );
+            check_files.push(clippy_artifact);
+        }
+        if let Some(rustfmt_tc) = rustfmt_toolchain {
+            let fmt_id = format!("cargo_workspace fmt {label}");
+            let fmt_stamp = "target/.anneal-fmt.ok";
+            let fmt_cmd = shell_cmd(&format!(
+                "cargo fmt --all --check\n\
+                 mkdir -p target\n\
+                 printf 'ok\\n' > {fmt_stamp}\n"
+            ));
+            let fmt_builder = route_data_inputs(
+                with_sources(
+                    Action::builder(fmt_id.clone(), fmt_cmd)
+                        .toolchain(toolchain.clone())
+                        .toolchain(runtime.clone())
+                        .toolchain(rustfmt_tc)
+                        .env("CARGO_TERM_COLOR", "never"),
+                    fmt_sources.as_deref().unwrap_or(&sources),
+                ),
+                &data,
+            )
+            .output(fmt_stamp, fmt_stamp)
+            .configured(ctx.config().clone(), Vec::new());
+            actions.push(fmt_builder.try_build()?);
+            let fmt_artifact = Artifact {
+                path: fmt_stamp.into(),
+                source: ArtifactSource::Output {
+                    action: fmt_id,
+                    name: fmt_stamp.into(),
+                },
+                kind: anneal_action::ArtifactKind::File,
+            };
+            groups.insert(
+                "fmt".to_owned(),
+                FileSet {
+                    files: vec![fmt_artifact.clone()],
+                },
+            );
+            check_files.push(fmt_artifact);
+        }
+        groups.insert("check".to_owned(), FileSet { files: check_files });
 
         diagnostics::time(
             "cargo_workspace.test_actions",
@@ -634,7 +867,7 @@ impl Rule for CargoWorkspace {
                     actions.push(test_action(name, args)?.try_build()?);
                     return Ok(());
                 }
-                if ctx.requested_subtarget() == Some("check") {
+                if matches!(ctx.requested_subtarget(), Some("check" | "clippy" | "fmt")) {
                     return Ok(());
                 }
 
@@ -644,10 +877,11 @@ impl Rule for CargoWorkspace {
                 // once, preserving workspace feature unification and target cfgs.
                 let tests = || crates.iter().flat_map(|c| &c.integration_tests);
                 let names: BTreeSet<_> = tests().filter(|t| t.testable).map(|t| &t.name).collect();
-                let combined = tests().any(|t| {
-                    (t.testable && !t.required_features.is_empty())
-                        || (!t.testable && names.contains(&t.name))
-                });
+                let combined = excluded_integration_tests.is_empty()
+                    && tests().any(|t| {
+                        (t.testable && !t.required_features.is_empty())
+                            || (!t.testable && names.contains(&t.name))
+                    });
 
                 // Collect unit and binary tests for the normal split path.
                 let mut unit_targets = Vec::new();
@@ -660,6 +894,7 @@ impl Rule for CargoWorkspace {
                         unit_targets.push(UnitTestTarget {
                             pkg: c.name.clone(),
                             is_bin: false,
+                            is_proc_macro: c.is_proc_macro,
                             target_name,
                             src_rel: c.lib_src_rel.clone().unwrap_or_default(),
                             out_name: format!("unit:{}", c.name),
@@ -674,6 +909,7 @@ impl Rule for CargoWorkspace {
                         unit_targets.push(UnitTestTarget {
                             pkg: c.name.clone(),
                             is_bin: true,
+                            is_proc_macro: false,
                             target_name: bin.name.clone(),
                             src_rel: bin.src_rel.clone(),
                             out_name: format!("bin:{}:{}", c.name, bin.name),
@@ -693,24 +929,34 @@ impl Rule for CargoWorkspace {
                 // actions (1x dependency compilation in Hermetic mode + binary early-cutoff).
                 if !combined && !unit_targets.is_empty() {
                     let compile_id = format!("cargo_workspace test-compile {label} unit");
-                    let body = workspace_unit_compile_body(
-                        &unit_targets,
-                        release_flag,
-                        &feature_shell_flags,
-                    );
-                    let mut compile = compile_action(compile_id.clone(), shell_cmd(&body))?;
+                    let command =
+                        workspace_unit_compile_cmd(&unit_targets, release_flag, &feature_cfg);
+                    let mut compile = compile_action(compile_id.clone(), command)?;
+                    if let Some(scope) = debug_scope {
+                        compile = compile.result_scope(scope);
+                    }
                     for t in &unit_targets {
                         compile = compile.output_executable(t.out_name.clone(), t.bin_path.clone());
                     }
                     actions.push(compile.try_build()?);
 
                     for t in &unit_targets {
-                        actions.push(build_unit_test_run(&compile_id, t, &setup, ctx.config())?);
+                        actions.push(build_unit_test_run(
+                            ctx,
+                            &compile_id,
+                            t,
+                            &setup,
+                            service_graph.as_ref(),
+                            service_supervisor.as_ref(),
+                            &user_env,
+                        )?);
                     }
                 }
 
                 // Doc tests: one coarse workspace action when any crate has doctests.
-                if crates.iter().any(|c| c.has_lib_doctests) {
+                if ctx.attrs().bool_opt("doctests")?.unwrap_or(true)
+                    && crates.iter().any(|c| c.has_lib_doctests)
+                {
                     let doc = test_action(
                         format!("cargo_workspace test {label} doc"),
                         cargo_args("test", None, Some("--doc"), release_flag, &feature_cfg),
@@ -718,7 +964,48 @@ impl Rule for CargoWorkspace {
                     actions.push(doc?.try_build()?);
                 }
 
-                if !names.is_empty() {
+                if !excluded_integration_tests.is_empty() {
+                    // Run remaining integration tests per package so same-named tests
+                    // in excluded packages (e.g. `crash`) cannot leak in via `--workspace`.
+                    for c in &crates {
+                        let included: Vec<&metadata::IntegrationTestTarget> = c
+                            .integration_tests
+                            .iter()
+                            .filter(|t| {
+                                t.testable
+                                    && !excluded_integration_tests
+                                        .contains(&(c.name.clone(), t.name.clone()))
+                            })
+                            .collect();
+                        if included.is_empty() {
+                            continue;
+                        }
+                        if included.iter().any(|t| !t.required_features.is_empty()) {
+                            return Err(RuleError::Message(format!(
+                                "cargo_workspace: package {:?} has non-excluded integration tests \
+                                 with required-features; cannot combine with exclude_integration_tests",
+                                c.name
+                            )));
+                        }
+                        let mut cmd = cargo_args(
+                            "test",
+                            Some(&c.name),
+                            Some("--no-fail-fast"),
+                            release_flag,
+                            &feature_cfg,
+                        );
+                        for test in included {
+                            cmd.extend(["--test".to_owned(), test.name.clone()]);
+                        }
+                        actions.push(
+                            test_action(
+                                format!("cargo_workspace test {label} integration {}", c.name),
+                                cmd,
+                            )?
+                            .try_build()?,
+                        );
+                    }
+                } else if !names.is_empty() {
                     let mut cmd = cargo_args(
                         "test",
                         None,
@@ -750,6 +1037,7 @@ impl Rule for CargoWorkspace {
             ProviderSet {
                 files: (!provided.is_empty()).then_some(FileSet { files: provided }),
                 groups,
+                service: None,
             }
         };
         Ok(Analysis { actions, providers })
@@ -771,6 +1059,7 @@ fn rust_toolchain(ctx: &RuleContext) -> Result<Toolchain, RuleError> {
 struct UnitTestTarget {
     pkg: String,
     is_bin: bool,
+    is_proc_macro: bool,
     target_name: String,
     src_rel: String,
     out_name: String,
@@ -780,12 +1069,40 @@ struct UnitTestTarget {
 
 /// Build the per-binary `test-run` action for one unit/bin-unit test executable.
 fn build_unit_test_run(
+    ctx: &RuleContext,
     compile_id: &str,
     target: &UnitTestTarget,
     setup: &CargoActionEnv<'_>,
-    config: &anneal_core::Configuration,
+    service_graph: Option<&crate::service::ResolvedServiceGraph>,
+    service_supervisor: Option<&(Toolchain, Vec<String>)>,
+    user_env: &BTreeMap<String, String>,
 ) -> Result<Action, RuleError> {
-    let mut run = Action::builder(target.run_id.clone(), vec!["./test-bin".to_owned()])
+    // Cargo normally supplies the compiler's dynamic stdlib search path.
+    // Split proc-macro unit tests run outside Cargo. Resolve it using the
+    // declared compiler inside the sandbox and preserve literal test arguments.
+    let inner_cmd = if target.is_proc_macro {
+        let key = if cfg!(target_os = "macos") {
+            "DYLD_FALLBACK_LIBRARY_PATH"
+        } else {
+            "LD_LIBRARY_PATH"
+        };
+        vec![
+            "sh".into(),
+            "-ec".into(),
+            format!(
+                r#"libdir=$(rustc --print target-libdir)
+export {key}="$libdir"
+exec ./test-bin "$@""#
+            ),
+            "test-bin".into(),
+        ]
+    } else {
+        vec!["./test-bin".to_owned()]
+    };
+    let outer_cmd = service_supervisor
+        .map(|(_, sup_cmd)| sup_cmd.clone())
+        .unwrap_or_else(|| inner_cmd.clone());
+    let mut run = Action::builder(target.run_id.clone(), outer_cmd)
         .dependency_executable_input(
             "test-bin",
             "test-bin",
@@ -798,91 +1115,115 @@ fn build_unit_test_run(
     for lib in setup.native_libs {
         run = run.toolchain(lib.clone());
     }
-    Ok(run.configured(config.clone(), Vec::new()).try_build()?)
+    for tc in setup.test_toolchains {
+        run = run.toolchain(tc.clone());
+    }
+    for (key, value) in setup.test_toolchain_env {
+        run = run.env(key, value);
+    }
+    run = run.configured(ctx.config().clone(), Vec::new());
+    if let (Some(graph), Some((sup_python, _))) = (service_graph, service_supervisor) {
+        run = crate::service::attach_services(
+            ctx,
+            run,
+            sup_python.clone(),
+            graph,
+            inner_cmd,
+            user_env,
+            "cargo_workspace",
+        )?;
+    }
+    Ok(run.try_build()?)
 }
 
-/// Shell body for the single coarse workspace unit `test-compile` action:
-/// compiles all workspace `--lib` and/or `--bins` test targets in one Cargo
-/// invocation and extracts each target's exact executable from
-/// `--message-format=json` using package ID, target name, kind, and relative
-/// `src_path`.
-fn workspace_unit_compile_body(
+/// Marker naming the executor's structured Cargo artifact collector
+/// (`anneal-exec`'s `cargo_artifacts`). Keep in sync with
+/// `anneal_exec::CARGO_UNIT_ARTIFACTS_MARKER`; bump both together.
+const ARTIFACTS_MARKER: &str = "anneal-cargo-artifacts-v3";
+
+/// Declared `.rlib` outputs must stand alone. Nightly Cargo passes rustc
+/// `-Z embed-metadata=no`, which leaves only a metadata stub in each rlib and
+/// the metadata in a sibling `.rmeta` that the build contract does not
+/// include. Ask Cargo to embed it. Stable Cargo ignores the `[unstable]`
+/// table (1.88 through 1.100 checked), and the executor still verifies each
+/// delivered rlib against the `.rmeta` Cargo reports. Passed on the command
+/// line, not in the environment, so rustc cache keys are unaffected.
+const EMBED_METADATA: [&str; 2] = ["--config", "unstable.embed-metadata=true"];
+
+/// One workspace target whose Cargo artifact the executor copies to a
+/// declared output: the unit-test harness (`test`) or the build artifact.
+struct ArtifactRequest {
+    package: String,
+    target: String,
+    is_bin: bool,
+    src: String,
+    output: String,
+    test: bool,
+}
+
+/// Run `cargo` with JSON messages on stdout, which stay with the executor.
+/// It resolves each requested target to exactly one artifact by member
+/// package, target name, kind, profile and source path, and copies it to
+/// the declared output, wherever Cargo's layout put it (see `anneal-exec`'s
+/// `cargo_artifacts`). The request rides as positional arguments the script
+/// drops, so it is part of the action's identity without entering Cargo's
+/// or rustc's environment.
+fn workspace_artifacts_cmd(cargo: Vec<String>, request: &[ArtifactRequest]) -> Vec<String> {
+    let request: Vec<serde_json::Value> = request
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "package": r.package,
+                "target": r.target,
+                "kind": if r.is_bin { "bin" } else { "lib" },
+                "src": r.src,
+                "output": r.output,
+                "test": r.test,
+            })
+        })
+        .collect();
+    let mut cmd = vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        "set -eu\nshift\nexec \"$@\" --message-format=json\n".to_owned(),
+        ARTIFACTS_MARKER.to_owned(),
+        serde_json::Value::Array(request).to_string(),
+    ];
+    cmd.extend(cargo);
+    cmd
+}
+
+/// Command for the single coarse workspace unit `test-compile` action: one
+/// Cargo invocation compiles all workspace `--lib` and/or `--bins` test
+/// targets, and the executor extracts each test executable.
+fn workspace_unit_compile_cmd(
     targets: &[UnitTestTarget],
     release_flag: &str,
-    feature_shell_flags: &str,
-) -> String {
+    features: &FeatureConfig,
+) -> Vec<String> {
     let any_lib = targets.iter().any(|t| !t.is_bin);
     let any_bin = targets.iter().any(|t| t.is_bin);
     let selectors = match (any_lib, any_bin) {
-        (true, true) => "--lib --bins",
-        (true, false) => "--lib",
-        (false, true) => "--bins",
+        (true, true) => "--lib --bins --no-run",
+        (true, false) => "--lib --no-run",
+        (false, true) => "--bins --no-run",
         (false, false) => unreachable!("targets is non-empty"),
     };
-
-    let mut body = format!(
-        "cargo test --workspace {selectors} --no-run --offline --locked{release_flag}{feature_shell_flags} --message-format=json > artifacts.json\n"
-    );
-    for t in targets {
-        let pkg_re = regex_escape_ere(&t.pkg);
-        let kind_filter = if t.is_bin {
-            "grep -F '\"kind\":[\"bin\"]'"
-        } else {
-            "grep -E '\"kind\":\\[[^]]*\"(lib|rlib|cdylib|dylib|staticlib|proc-macro)\"'"
-        };
-        let src_filter = if t.src_rel.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " | grep -F {}",
-                shell_single_quote(&format!("/{}\"", t.src_rel))
-            )
-        };
-        let name_filter = shell_single_quote(&format!("\"name\":\"{}\"", t.target_name));
-        let pkg_filter =
-            shell_single_quote(&format!("\"package_id\":\"[^\"]*(#|/|\"){pkg_re}(#|@| )"));
-        let parent = t
-            .bin_path
-            .parent()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| ".".to_owned());
-
-        body.push_str(&format!(
-            "bin=$(grep -F '\"reason\":\"compiler-artifact\"' artifacts.json \
-             | grep -F '\"test\":true' \
-             | grep -F '\"executable\":\"/' \
-             | grep -E {pkg_filter} \
-             | grep -F {name_filter} \
-             | {kind_filter}{src_filter} \
-             | grep -o '\"executable\":\"[^\"]*\"' | head -1 \
-             | sed 's/^\"executable\":\"//; s/\"$//')\n\
-             test -n \"$bin\"\n\
-             mkdir -p {parent}\n\
-             cp \"$bin\" {}\n",
-            t.bin_path.display()
-        ));
-    }
-    body
-}
-
-/// Escape characters that are special in POSIX Extended Regular Expressions (`grep -E`).
-fn regex_escape_ere(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        if matches!(
-            ch,
-            '.' | '[' | ']' | '{' | '}' | '(' | ')' | '*' | '+' | '?' | '|' | '^' | '$' | '\\'
-        ) {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
-}
-
-/// Safely wrap a literal string in POSIX single quotes (`'` → `'\''`).
-fn shell_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
+    let request: Vec<ArtifactRequest> = targets
+        .iter()
+        .map(|t| ArtifactRequest {
+            package: t.pkg.clone(),
+            target: t.target_name.clone(),
+            is_bin: t.is_bin,
+            src: t.src_rel.clone(),
+            output: t.out_name.clone(),
+            test: true,
+        })
+        .collect();
+    workspace_artifacts_cmd(
+        cargo_args("test", None, Some(selectors), release_flag, features),
+        &request,
+    )
 }
 
 struct CargoActionEnv<'a> {
@@ -890,6 +1231,8 @@ struct CargoActionEnv<'a> {
     toolchain: &'a Toolchain,
     runtime: &'a Toolchain,
     native_libs: &'a [Toolchain],
+    test_toolchains: &'a [Toolchain],
+    test_toolchain_env: &'a BTreeMap<String, String>,
     env: &'a BTreeMap<String, String>,
 }
 
@@ -1096,9 +1439,105 @@ fn target_state_shard(
     shard
 }
 
+fn parse_exclude_paths(raw: &[String]) -> Result<Vec<PathBuf>, RuleError> {
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let trimmed = entry.strip_suffix('/').unwrap_or(entry);
+        if trimmed.is_empty() || trimmed.contains('\\') {
+            return Err(RuleError::Message(format!(
+                "cargo_workspace: invalid exclude path {entry:?}"
+            )));
+        }
+        let path = Path::new(trimmed);
+        if path.is_absolute() {
+            return Err(RuleError::Message(format!(
+                "cargo_workspace: exclude path {entry:?} must be package-relative"
+            )));
+        }
+        let mut normalized = PathBuf::new();
+        for comp in path.components() {
+            match comp {
+                Component::Normal(seg) => normalized.push(seg),
+                Component::CurDir
+                | Component::ParentDir
+                | Component::RootDir
+                | Component::Prefix(_) => {
+                    return Err(RuleError::Message(format!(
+                        "cargo_workspace: exclude path {entry:?} contains invalid path component"
+                    )));
+                }
+            }
+        }
+        if normalized == Path::new("Cargo.toml") || normalized == Path::new("Cargo.lock") {
+            return Err(RuleError::Message(format!(
+                "cargo_workspace: exclude may not omit root manifest {entry:?}"
+            )));
+        }
+        out.push(normalized);
+    }
+    Ok(out)
+}
+
+fn is_excluded_path(rel: &Path, excludes: &[PathBuf]) -> bool {
+    excludes
+        .iter()
+        .any(|prefix| rel == prefix || rel.starts_with(prefix))
+}
+
+fn parse_excluded_integration_tests(
+    raw: &[String],
+    crates: &[metadata::CrateInfo],
+) -> Result<BTreeSet<(String, String)>, RuleError> {
+    let mut excluded = BTreeSet::new();
+    for entry in raw {
+        let Some((pkg, test_name)) = entry.split_once(':') else {
+            return Err(RuleError::Message(format!(
+                "cargo_workspace: exclude_integration_tests entry {entry:?} must be `<package>:<test>` or `<package>:*`"
+            )));
+        };
+        if pkg.is_empty() || test_name.is_empty() || test_name.contains(':') {
+            return Err(RuleError::Message(format!(
+                "cargo_workspace: invalid exclude_integration_tests entry {entry:?}"
+            )));
+        }
+        let Some(krate) = crates.iter().find(|c| c.name == pkg) else {
+            return Err(RuleError::Message(format!(
+                "cargo_workspace: exclude_integration_tests entry {entry:?} references unknown workspace package {pkg:?}"
+            )));
+        };
+        if test_name == "*" {
+            let mut matched = false;
+            for t in krate.integration_tests.iter().filter(|t| t.testable) {
+                excluded.insert((pkg.to_owned(), t.name.clone()));
+                matched = true;
+            }
+            if !matched {
+                return Err(RuleError::Message(format!(
+                    "cargo_workspace: exclude_integration_tests entry {entry:?} matches no testable integration tests in package {pkg:?}"
+                )));
+            }
+        } else {
+            let found = krate
+                .integration_tests
+                .iter()
+                .any(|t| t.testable && t.name == test_name);
+            if !found {
+                return Err(RuleError::Message(format!(
+                    "cargo_workspace: exclude_integration_tests entry {entry:?} matches no testable integration test {test_name:?} in package {pkg:?}"
+                )));
+            }
+            excluded.insert((pkg.to_owned(), test_name.to_owned()));
+        }
+    }
+    Ok(excluded)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{merge_toolchain_env, CargoWorkspace};
+    use super::{
+        merge_toolchain_env, workspace_unit_compile_cmd, CargoWorkspace, FeatureConfig,
+        UnitTestTarget, ARTIFACTS_MARKER,
+    };
     use crate::{AttrValue, Attrs, CargoTestOptions, Rule, TestContext};
     use anneal_action::action_digest;
     use anneal_cas::Cas;
@@ -1159,6 +1598,77 @@ mod tests {
         assert_eq!(base["PKG_CONFIG_PATH"], "/zlib/pc");
     }
 
+    fn unit_target(pkg: &str, name: &str, is_bin: bool, src: &str) -> UnitTestTarget {
+        UnitTestTarget {
+            pkg: pkg.into(),
+            is_bin,
+            is_proc_macro: false,
+            target_name: name.into(),
+            src_rel: src.into(),
+            out_name: format!("{}:{pkg}:{name}", if is_bin { "bin" } else { "unit" }),
+            bin_path: format!("target/anneal-tests/{pkg}/{name}/test-bin").into(),
+            run_id: String::new(),
+        }
+    }
+
+    #[test]
+    fn unit_compile_carries_a_structured_artifact_request() {
+        assert_eq!(ARTIFACTS_MARKER, anneal_exec::CARGO_UNIT_ARTIFACTS_MARKER);
+        let targets = [
+            unit_target("foo", "foo", false, "foo/src/lib.rs"),
+            unit_target("foo", "foo", true, "foo/src/we'ird \"bin\".rs"),
+        ];
+        let features = FeatureConfig {
+            features: vec!["a".into(), "b".into()],
+            all_features: false,
+            no_default_features: false,
+        };
+        let cmd = workspace_unit_compile_cmd(&targets, "", &features);
+        assert_eq!(cmd[..2], ["sh", "-c"]);
+        assert_eq!(
+            cmd[2],
+            "set -eu\nshift\nexec \"$@\" --message-format=json\n"
+        );
+        assert_eq!(cmd[3], ARTIFACTS_MARKER);
+        // Cargo's arguments are literal argv entries, never shell text.
+        assert_eq!(
+            cmd[5..],
+            [
+                "cargo",
+                "test",
+                "--offline",
+                "--locked",
+                "--workspace",
+                "--lib",
+                "--bins",
+                "--no-run",
+                "--features",
+                "a,b"
+            ]
+        );
+        let request: serde_json::Value = serde_json::from_str(&cmd[4]).unwrap();
+        assert_eq!(
+            request,
+            serde_json::json!([
+                {"package":"foo","target":"foo","kind":"lib","src":"foo/src/lib.rs",
+                 "output":"unit:foo:foo","test":true},
+                {"package":"foo","target":"foo","kind":"bin",
+                 "src":"foo/src/we'ird \"bin\".rs","output":"bin:foo:foo","test":true},
+            ])
+        );
+        // The request is part of the command and therefore the action identity.
+        let fewer = workspace_unit_compile_cmd(&targets[..1], "", &features);
+        assert_ne!(fewer, cmd);
+        assert_eq!(fewer[5..8], ["cargo", "test", "--offline"]);
+        assert!(fewer.iter().any(|arg| arg == "--lib"));
+        assert!(!fewer.iter().any(|arg| arg == "--bins"));
+        let renamed = [
+            unit_target("foo", "foo", false, "foo/src/lib.rs"),
+            unit_target("foo", "foo", true, "foo/src/main.rs"),
+        ];
+        assert_ne!(workspace_unit_compile_cmd(&renamed, "", &features), cmd);
+    }
+
     #[test]
     fn env_merge_conflict_on_different_value_is_a_hard_error() {
         let mut base = BTreeMap::from([("PKG_CONFIG_PATH".to_owned(), "/openssl/pc".to_owned())]);
@@ -1207,10 +1717,98 @@ mod tests {
     }
 
     #[test]
+    fn only_remapped_builds_need_a_separate_warm_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        crate::toolchain::seed_analysis_tools(&ws);
+        std::fs::create_dir_all(ws.join("tests")).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("src/lib.rs"), "#[test]\nfn ok() {}\n").unwrap();
+        std::fs::write(ws.join("tests/it.rs"), "#[test]\nfn it() {}\n").unwrap();
+
+        let cas = Cas::open(tmp.path().join("cas")).unwrap();
+        let label = Label::parse("//:ws").unwrap();
+
+        let attrs = Attrs::builder().build();
+        for debug_info in [DebugInfo::Full, DebugInfo::None] {
+            let config = Configuration::new(
+                Platform::new("host", "host"),
+                AxisValues {
+                    exec_mode: ExecMode::Incremental,
+                    debug_info,
+                    ..Default::default()
+                },
+            );
+            let tc = TestContext::new().host_toolchains(true);
+            let ctx = tc.context(label.clone(), &attrs, &config, &ws, &cas, &[]);
+            let plan = CargoWorkspace.analyze(&ctx).unwrap();
+            let state = |prefix: &str| {
+                plan.actions
+                    .iter()
+                    .find(|a| a.name().starts_with(prefix))
+                    .unwrap()
+                    .state_owner()
+                    .unwrap()
+                    .key
+            };
+            assert_eq!(
+                state("cargo_workspace build ") != state("cargo_workspace check "),
+                cfg!(target_os = "macos") && debug_info == DebugInfo::None
+            );
+        }
+    }
+
+    /// Only the build action delivers rlibs, so only it asks Cargo to embed
+    /// metadata, as a Cargo argument rather than environment that rustc and
+    /// the compiler cache would see.
+    #[test]
+    fn only_the_build_requests_embedded_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        crate::toolchain::seed_analysis_tools(&ws);
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("src/lib.rs"), "#[test]\nfn ok() {}\n").unwrap();
+        let cas = Cas::open(tmp.path().join("cas")).unwrap();
+        let label = Label::parse("//:ws").unwrap();
+        let attrs = Attrs::builder().build();
+        let config = Configuration::new(Platform::new("host", "host"), AxisValues::default());
+        let tc = TestContext::new().host_toolchains(true);
+        let ctx = tc.context(label, &attrs, &config, &ws, &cas, &[]);
+        let plan = CargoWorkspace.analyze(&ctx).unwrap();
+        for action in &plan.actions {
+            let command = action.command();
+            let flagged = command
+                .windows(2)
+                .any(|w| w[0] == "--config" && w[1].starts_with("unstable.embed-metadata"));
+            let build = action.name().starts_with("cargo_workspace build ");
+            assert_eq!(flagged, build, "{}: {command:?}", action.name());
+            if build {
+                assert_eq!(command[3], ARTIFACTS_MARKER);
+                assert_eq!(
+                    command[5..9],
+                    ["cargo", "build", "--config", "unstable.embed-metadata=true"]
+                );
+            }
+            assert!(!action.env().keys().any(|k| k.starts_with("CARGO_UNSTABLE")));
+        }
+    }
+
+    #[test]
     fn shared_test_artifacts_env_and_action_key_follow_eligibility_and_platform() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = tmp.path().join("ws");
         std::fs::create_dir_all(ws.join("src")).unwrap();
+        crate::toolchain::seed_analysis_tools(&ws);
         std::fs::create_dir_all(ws.join("tests")).unwrap();
         std::fs::write(
             ws.join("Cargo.toml"),
@@ -1320,5 +1918,257 @@ mod tests {
             err.to_string().contains("ANNEAL_SHARED_TEST_ARTIFACTS"),
             "expected reserved env error, got: {err}"
         );
+    }
+
+    #[test]
+    fn exclude_omits_nested_workspaces_and_validates_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        crate::toolchain::seed_analysis_tools(&ws);
+        std::fs::create_dir_all(ws.join("spikes/sub/src")).unwrap();
+        std::fs::create_dir_all(ws.join("docs/benchmarks")).unwrap();
+        std::fs::create_dir_all(ws.join("docs/guide")).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::write(
+            ws.join("spikes/Cargo.toml"),
+            "[workspace]\nmembers = [\"sub\"]\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("spikes/sub/src/lib.rs"), "pub fn spike() {}\n").unwrap();
+        std::fs::write(ws.join("docs/benchmarks/data.jsonl"), "{}\n").unwrap();
+        std::fs::write(ws.join("docs/guide/intro.md"), "# Guide\n").unwrap();
+
+        let cas = Cas::open(tmp.path().join("cas")).unwrap();
+        let label = Label::parse("//:ws").unwrap();
+        let config = Configuration::new(Platform::new("host", "host"), AxisValues::default());
+
+        let attrs = Attrs::builder()
+            .strings("exclude", ["spikes", "docs/benchmarks/"])
+            .build();
+        let tc = TestContext::new().host_toolchains(true);
+        let ctx = tc.context(label.clone(), &attrs, &config, &ws, &cas, &[]);
+        let analysis = CargoWorkspace.analyze(&ctx).unwrap();
+        let build = analysis
+            .actions
+            .iter()
+            .find(|a| a.name() == "cargo_workspace build //:ws")
+            .unwrap();
+        let inputs: std::collections::BTreeSet<&str> =
+            build.inputs().keys().map(String::as_str).collect();
+        assert!(inputs.contains("Cargo.toml"));
+        assert!(inputs.contains("src/lib.rs"));
+        assert!(inputs.contains("docs/guide/intro.md"));
+        assert!(!inputs.contains("spikes/Cargo.toml"));
+        assert!(!inputs.contains("spikes/sub/src/lib.rs"));
+        assert!(!inputs.contains("docs/benchmarks/data.jsonl"));
+
+        for bad in ["", "../outside", "/abs", "Cargo.toml", "Cargo.lock"] {
+            let bad_attrs = Attrs::builder().strings("exclude", [bad]).build();
+            let tc = TestContext::new().host_toolchains(true);
+            let ctx = tc.context(label.clone(), &bad_attrs, &config, &ws, &cas, &[]);
+            assert!(
+                CargoWorkspace.analyze(&ctx).is_err(),
+                "expected invalid exclude {bad:?} to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn clippy_and_rustfmt_extend_check_group_and_validate_args() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        crate::toolchain::seed_analysis_tools(&ws);
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+        let cas = Cas::open(tmp.path().join("cas")).unwrap();
+        let label = Label::parse("//:ws").unwrap();
+        let config = Configuration::new(Platform::new("host", "host"), AxisValues::default());
+
+        // clippy_args without clippy = True is rejected.
+        let bad_attrs = Attrs::builder()
+            .strings("clippy_args", ["-D", "warnings"])
+            .build();
+        let tc = TestContext::new().host_toolchains(true);
+        let ctx = tc.context(label.clone(), &bad_attrs, &config, &ws, &cas, &[]);
+        let err = CargoWorkspace.analyze(&ctx).unwrap_err();
+        assert!(err.to_string().contains("clippy_args"), "{err}");
+
+        // With clippy and rustfmt enabled, [check] includes check, clippy, and fmt stamps.
+        let attrs = Attrs::builder()
+            .value("clippy", AttrValue::Bool(true))
+            .strings("clippy_args", ["-D", "warnings"])
+            .value("rustfmt", AttrValue::Bool(true))
+            .build();
+        let tc = TestContext::new().host_toolchains(true);
+        let ctx = tc
+            .context(label.clone(), &attrs, &config, &ws, &cas, &[])
+            .with_requested_subtarget(Some("check"));
+        let analysis = CargoWorkspace.analyze(&ctx).unwrap();
+
+        let check_group = analysis.providers.groups.get("check").unwrap();
+        let check_paths: std::collections::BTreeSet<_> = check_group
+            .files
+            .iter()
+            .map(|f| f.path.to_string_lossy().into_owned())
+            .collect();
+        assert!(check_paths.contains("target/.anneal-check.ok"));
+        assert!(check_paths.contains("target/.anneal-clippy.ok"));
+        assert!(check_paths.contains("target/.anneal-fmt.ok"));
+        assert!(analysis.providers.groups.contains_key("clippy"));
+        assert!(analysis.providers.groups.contains_key("fmt"));
+
+        let clippy = analysis
+            .actions
+            .iter()
+            .find(|a| a.name() == "cargo_workspace clippy //:ws")
+            .unwrap();
+        assert!(clippy.command()[2].contains(
+            "cargo clippy --offline --locked --workspace --all-targets -- '-D' 'warnings'"
+        ));
+        assert!(clippy.toolchains().contains_key("clippy"));
+
+        let fmt = analysis
+            .actions
+            .iter()
+            .find(|a| a.name() == "cargo_workspace fmt //:ws")
+            .unwrap();
+        assert!(fmt.command()[2].contains("cargo fmt --all --check"));
+        assert!(fmt.toolchains().contains_key("rustfmt"));
+        assert!(!fmt.has_interleaved_mutation());
+    }
+
+    #[test]
+    fn exclude_integration_tests_scopes_per_package_and_validates_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join("a/src")).unwrap();
+        crate::toolchain::seed_analysis_tools(&ws);
+        std::fs::create_dir_all(ws.join("a/tests")).unwrap();
+        std::fs::create_dir_all(ws.join("b/src")).unwrap();
+        std::fs::create_dir_all(ws.join("b/tests")).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"a\", \"b\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("a/Cargo.toml"),
+            "[package]\nname = \"pkg-a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("a/src/lib.rs"), "#[test]\nfn unit_a() {}\n").unwrap();
+        std::fs::write(ws.join("a/tests/crash.rs"), "#[test]\nfn crash_a() {}\n").unwrap();
+        std::fs::write(ws.join("a/tests/sandbox.rs"), "#[test]\nfn sb_a() {}\n").unwrap();
+        std::fs::write(
+            ws.join("b/Cargo.toml"),
+            "[package]\nname = \"pkg-b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("b/src/lib.rs"), "#[test]\nfn unit_b() {}\n").unwrap();
+        std::fs::write(ws.join("b/tests/crash.rs"), "#[test]\nfn crash_b() {}\n").unwrap();
+
+        let cas = Cas::open(tmp.path().join("cas")).unwrap();
+        let label = Label::parse("//:ws").unwrap();
+        let config = Configuration::new(Platform::new("host", "host"), AxisValues::default());
+
+        // Exclude `pkg-a:sandbox` and all of `pkg-b:*`; `pkg-a:crash` remains
+        // and runs with `--package pkg-a --test crash` so `pkg-b:crash` never leaks in.
+        let attrs = Attrs::builder()
+            .strings("exclude_integration_tests", ["pkg-a:sandbox", "pkg-b:*"])
+            .build();
+        let tc = TestContext::new().host_toolchains(true);
+        let ctx = tc.context(label.clone(), &attrs, &config, &ws, &cas, &[]);
+        let analysis = CargoWorkspace.analyze(&ctx).unwrap();
+
+        let integ: Vec<_> = analysis
+            .actions
+            .iter()
+            .filter(|a| a.name().contains("integration"))
+            .collect();
+        assert_eq!(integ.len(), 1);
+        assert_eq!(
+            integ[0].name(),
+            "cargo_workspace test //:ws integration pkg-a"
+        );
+        assert!(integ[0]
+            .command()
+            .windows(2)
+            .any(|w| w == ["--package", "pkg-a"]));
+        assert!(integ[0]
+            .command()
+            .windows(2)
+            .any(|w| w == ["--test", "crash"]));
+        assert!(!integ[0].command().iter().any(|arg| arg == "sandbox"));
+        // Explicit subtargets remain addressable even when excluded from whole-workspace test.
+        assert!(analysis
+            .providers
+            .groups
+            .contains_key("test:integration:pkg-b:crash"));
+
+        // Invalid entries fail loudly.
+        for bad in [
+            "no-colon",
+            "missing-pkg:*",
+            "pkg-a:nonexistent",
+            "pkg-a:a:b",
+        ] {
+            let bad_attrs = Attrs::builder()
+                .strings("exclude_integration_tests", [bad])
+                .build();
+            let tc = TestContext::new().host_toolchains(true);
+            let ctx = tc.context(label.clone(), &bad_attrs, &config, &ws, &cas, &[]);
+            assert!(
+                CargoWorkspace.analyze(&ctx).is_err(),
+                "expected invalid exclude_integration_tests {bad:?} to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn test_toolchains_attach_only_to_test_execution_actions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        crate::toolchain::seed_analysis_tools(&ws);
+        std::fs::create_dir_all(ws.join("tests")).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("src/lib.rs"), "#[test]\nfn ok() {}\n").unwrap();
+        std::fs::write(ws.join("tests/it.rs"), "#[test]\nfn it() {}\n").unwrap();
+
+        let cas = Cas::open(tmp.path().join("cas")).unwrap();
+        let label = Label::parse("//:ws").unwrap();
+        let config = Configuration::new(Platform::new("host", "host"), AxisValues::default());
+        let attrs = Attrs::builder().strings("test_toolchains", ["git"]).build();
+        let tc = TestContext::new().host_toolchains(true);
+        let ctx = tc.context(label, &attrs, &config, &ws, &cas, &[]);
+        let analysis = CargoWorkspace.analyze(&ctx).unwrap();
+
+        for action in &analysis.actions {
+            let has_git = action.toolchains().contains_key("git");
+            assert_eq!(
+                has_git,
+                action.is_test(),
+                "action {} test={} should match has_git={}",
+                action.name(),
+                action.is_test(),
+                has_git
+            );
+        }
     }
 }

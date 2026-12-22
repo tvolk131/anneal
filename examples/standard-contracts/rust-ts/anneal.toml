@@ -1,0 +1,9 @@
+# Rust -> TypeScript contract example built from the vendored anneal contract
+# library (third_party/anneal_contracts). Toolchains come from the Nix shell.
+[toolchains]
+
+[[materialize]]
+target = "//web:typecheck"
+
+[[materialize]]
+target = "//desktop:typecheck"

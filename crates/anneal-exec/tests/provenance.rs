@@ -116,3 +116,64 @@ fn enforcement_floor_applies_to_queries_too() {
         ));
     }
 }
+
+#[test]
+fn policy_covers_queries_and_retains_sandbox_grade() {
+    use anneal_exec::ExecutionPolicy;
+    let dir = tempfile::tempdir().unwrap();
+    let spec = QuerySpec::builder(
+        "epoch",
+        support::shell_argv("echo ${SOURCE_DATE_EPOCH-unset}"),
+    )
+    .toolchain(support::system_runtime())
+    .env("PATH", support::system_path_env())
+    .build()
+    .unwrap();
+    let action = support::shell_action("epoch", "echo ${SOURCE_DATE_EPOCH-unset} > out")
+        .output("out", "out")
+        .build();
+    for (policy, expected, hit) in [
+        (ExecutionPolicy::Standard, "unset\n", false),
+        (ExecutionPolicy::Normalized, "946684800\n", false),
+        (ExecutionPolicy::Normalized, "946684800\n", true),
+        (ExecutionPolicy::Standard, "unset\n", true),
+    ] {
+        let exec = LocalExecutor::new(dir.path())
+            .unwrap()
+            .execution_policy(policy);
+        let query = exec.run_query(&spec).unwrap();
+        assert_eq!(query.cache_hit, hit);
+        assert_eq!(query.stdout, expected.as_bytes());
+        let result = exec.execute(&action).unwrap();
+        assert_eq!(result.cache_hit, hit);
+        assert_eq!(result.provenance.unwrap().grade, expected_grade());
+        assert_eq!(
+            exec.cas().get(&result.outputs["out"]).unwrap().unwrap(),
+            expected.as_bytes()
+        );
+    }
+}
+
+#[test]
+fn normalized_state_cannot_seed_a_standard_build() {
+    use anneal_exec::ExecutionPolicy;
+    let dir = tempfile::tempdir().unwrap();
+    let action = support::shell_action("state", "mkdir -p state; if [ ! -e state/epoch ]; then echo ${SOURCE_DATE_EPOCH-unset} > state/epoch; fi; cat state/epoch > out")
+        .state_mutate(anneal_core::Digest::of(b"state"), vec!["state".into()])
+        .output("out", "out")
+        .build();
+    for (policy, expected) in [
+        (ExecutionPolicy::Normalized, "946684800\n"),
+        (ExecutionPolicy::Standard, "unset\n"),
+    ] {
+        let exec = LocalExecutor::new(dir.path())
+            .unwrap()
+            .execution_policy(policy);
+        let result = exec.execute(&action).unwrap();
+        assert!(result.success() && !result.cache_hit, "{result:?}");
+        assert_eq!(
+            exec.cas().get(&result.outputs["out"]).unwrap().unwrap(),
+            expected.as_bytes()
+        );
+    }
+}

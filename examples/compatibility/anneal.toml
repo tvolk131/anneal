@@ -1,0 +1,4 @@
+# Consumer-owned compatibility tests. Copy stdlib/compatibility/ to compat/
+# before running (see README.md). Toolchains come from the repository's Nix
+# shell; protoc and the Python protobuf runtime are hash-pinned in tools/BUILD.
+[toolchains]

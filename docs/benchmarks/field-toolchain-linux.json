@@ -1,0 +1,31 @@
+{
+  "anneal_sha256": "d363268aa81f7ffd7acab0aa0b6921bb8ac2a14e707dbd450b0ae89a5bca9b93",
+  "platform": "linux-aarch64",
+  "version": "22.14.0",
+  "url": "https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-arm64.tar.xz",
+  "sha256": "08bfbf538bad0e8cbb0269f0173cca28d705874a67a22f60b57d99dc99e30050",
+  "before": [
+    "toolchain_missing"
+  ],
+  "after": [],
+  "verify": [
+    {
+      "non_skipped_cases": 1,
+      "summary": {
+        "executed": 1,
+        "local_hits": 0,
+        "remote_hits": 0,
+        "skipped": 0
+      }
+    },
+    {
+      "non_skipped_cases": 1,
+      "summary": {
+        "executed": 1,
+        "local_hits": 0,
+        "remote_hits": 0,
+        "skipped": 0
+      }
+    }
+  ]
+}

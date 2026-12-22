@@ -1,0 +1,54 @@
+# Anneal contract library. Vendored by scripts/next-stdlib/vendor.py; do not
+# edit a vendored copy by hand (the `vendored` test below reports edits).
+
+# Helper scripts, one per filegroup so a change to one helper reruns only the
+# macros that stage it. Macros route them under `_anneal_contracts/`.
+filegroup(name = "graphql_contract", srcs = ["tools/graphql_contract.mjs"])
+
+filegroup(name = "json_contract", srcs = ["tools/json_contract.py"])
+
+filegroup(name = "k8s_contract", srcs = ["tools/k8s_contract.py"])
+
+filegroup(name = "openapi_diff", srcs = ["tools/openapi_diff.py"])
+
+filegroup(name = "openapi_export", srcs = ["tools/openapi_export.py"])
+
+filegroup(name = "pg_contract", srcs = ["tools/pg_contract.py"])
+
+filegroup(name = "pg_migrate", srcs = ["tools/pg_migrate.sh"])
+
+filegroup(name = "stage_extension", srcs = ["tools/stage_extension.py"])
+
+# Cached self-check: every vendored file still matches VENDOR.json. It also
+# consumes every helper, so `anneal verify --full` counts unused helpers as
+# covered inputs instead of unverifiable targets.
+command_test(
+    name = "vendored",
+    srcs = [
+        "BUILD.anneal",
+        "README.md",
+        "VENDOR.json",
+        "core.bzl",
+        "deploy.bzl",
+        "graphql.bzl",
+        "location.bzl",
+        "openapi.bzl",
+        "postgres.bzl",
+        "protobuf.bzl",
+        "rust.bzl",
+        "tools/verify_vendor.py",
+    ],
+    deps = {
+        "//third_party/anneal_contracts:graphql_contract": "tools/graphql_contract.mjs",
+        "//third_party/anneal_contracts:json_contract": "tools/json_contract.py",
+        "//third_party/anneal_contracts:k8s_contract": "tools/k8s_contract.py",
+        "//third_party/anneal_contracts:openapi_diff": "tools/openapi_diff.py",
+        "//third_party/anneal_contracts:openapi_export": "tools/openapi_export.py",
+        "//third_party/anneal_contracts:pg_contract": "tools/pg_contract.py",
+        "//third_party/anneal_contracts:pg_migrate": "tools/pg_migrate.sh",
+        "//third_party/anneal_contracts:stage_extension": "tools/stage_extension.py",
+    },
+    toolchains = ["python"],
+    cmd = "python3 -I tools/verify_vendor.py .",
+    deterministic = True,
+)

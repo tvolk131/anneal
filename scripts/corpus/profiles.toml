@@ -1,0 +1,42 @@
+# Repository corpus tiers and run profiles for scripts/corpus/corpus.py.
+#
+# Tiers:
+#   core      10 reviewed executable `anneal scenario` integrations
+#   wave      22 reviewed executable `anneal scenario` integrations
+#   survey    79 pinned survey repositories, discovery only (never executed)
+#   examples   9 contract examples checked offline by scripts/contracts/check.py
+#
+# Changing a tier's size requires updating `expected` here, so growth or loss
+# is always an explicit, reviewed edit.
+
+version = 1
+
+[tiers]
+expected = { core = 10, wave = 22, survey = 79, examples = 9 }
+
+# Pull requests without network or an Anneal binary.
+[profiles.offline]
+description = "Validate every tier, generated survey fixtures and the inventory snapshot; run unit tests."
+steps = ["validate", "unit"]
+
+# Regular CI: needs a built Anneal binary, nix develop and a few MiB of public downloads.
+[profiles.ci]
+description = "Offline gate plus native analysis, the nine example contracts and a bounded survey smoke sample."
+steps = ["validate", "unit", "analyze", "examples", "survey"]
+survey_selection = "smoke"
+max_scratch_mib = 450
+timeout_s = 300
+
+# Full scheduled run. Shard with --shard K/N across jobs; validate runs in every shard.
+[profiles.scheduled]
+description = "Every survey repository plus all 32 reviewed executable scenarios and the examples."
+steps = ["validate", "unit", "analyze", "examples", "survey", "scenarios"]
+survey_selection = "all"
+scenario_cohort = "all"
+scenario_edit_seed = 20261216
+max_scratch_mib = 450
+# Logical size includes Linux debug artifacts and private copies.
+scenario_max_scratch_mib = 4096
+# Materializing Prettier writes more than 13,000 files.
+timeout_s = 1200
+scenario_timeout_s = 1800

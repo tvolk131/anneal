@@ -1,16 +1,14 @@
 //! Standalone explanation and inline build reporting through the real CLI.
 
+mod common;
+
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
 fn anneal(root: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_anneal"))
-        .env("ANNEAL_STORE_DIR", "local")
+    common::anneal_local(root, args)
         .env_remove("ANNEAL_REMOTE_CACHE")
-        .arg("--workspace-root")
-        .arg(root)
-        .args(args)
         .output()
         .unwrap()
 }

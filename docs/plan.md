@@ -16,6 +16,19 @@ does not run rule analysis, invoke native tools, open or create `.anneal/`,
 acquire workspace locks, or write any files. It can read Cargo manifests to
 suggest a focused test. It does not estimate cache hits or execution time.
 
+Matching [verification requirements](verify.md#require-a-graph-action)
+appear in the `required` field separately from affected targets. These
+additional graph steps run automatically during ordinary verification.
+
+## Preview an inferred graph
+
+Run `anneal --infer plan --json` for a read-only preview of supported
+manifests. Explicit packages win. The report includes the proposed BUILD
+source and any gaps in `inference`. Without a comparison ref, this mode
+plans all targets, including on a clean checkout or outside Git. Use
+`anneal --infer verify` to run them. Review the [inference limits](manifest-inference.md)
+before using partial mode.
+
 ## Repositories without targets
 
 When no targets are declared, [native test discovery](onboarding.md#before-you-add-build-files)
@@ -136,22 +149,29 @@ The declared graph, verification scope and cache keys are unaffected.
 - **`--since REF`:** diffs literally against `REF`, plus untracked non-ignored
   files.
 
-`--base` and `--since` are mutually exclusive. If there are no changed files,
-`anneal plan` exits 0 with no affected targets. In an unconfigured project
-it can still show native suite commands.
+`--base` and `--since` are mutually exclusive. Git cannot establish whether
+an ignored input changed or whether a symlink still points at the same
+contents. Anneal keeps the consumers of explicitly declared ignored paths
+and symlinks in scope even on a clean checkout. Such paths can appear in
+the reasons for selection while `changed_files` still reports only Git
+changes. For additional checks against full analysis, use
+[`verify --audit-scope`](verify.md#audit-the-selected-scope).
 
 ## Ownership, chains, and workspace-wide fallback
 
 Anneal maps each changed path to its nearest enclosing directory containing a
-[`BUILD` or `BUILD.anneal` file](onboarding.md#choose-a-package-file) and walks reverse dependencies across the
-loaded `TargetGraph`.
+[`BUILD` or `BUILD.anneal` file](onboarding.md#choose-a-package-file).
+It also selects enclosing rules that explicitly list the file or could
+discover it during analysis. For example, adding a BUILD file for docs
+inside a Cargo member leaves that member’s sources visible to the parent
+workspace. Anneal follows reverse dependencies from all of these roots.
 
-- **`direct`:** the target belongs to a package with changed files.
+- **`direct`:** the target belongs to a changed package or can read an affected input.
 - **`dependency`:** the target depends transitively on a directly changed
   target. Anneal prints the shortest deterministic dependency chain
   (`target → … → seed`) using sorted-label tie breaking.
-- **`workspace_wide`:** one or more changed files sit outside every package (for
-  example, a root-level `flake.nix` when the workspace has no root package file).
+- **`workspace_wide`:** an edit sits outside every package or affects workspace
+  policy, such as the root `anneal.toml`, `flake.nix` or `flake.lock`.
   Anneal conservatively treats every target in the workspace as affected and
   lists the triggering `unowned` paths.
 

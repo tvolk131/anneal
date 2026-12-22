@@ -1,0 +1,16 @@
+# macOS cdylib extension-module link flags matching what maturin passes when
+# building PyO3 extension modules on Darwin, plus a reproducible @rpath install
+# name so sandbox paths are not embedded in LC_ID_DYLIB.
+[target.aarch64-apple-darwin]
+rustflags = [
+    "-C", "link-arg=-undefined",
+    "-C", "link-arg=dynamic_lookup",
+    "-C", "link-arg=-Wl,-install_name,@rpath/pyo3_mixed.so",
+]
+
+[target.x86_64-apple-darwin]
+rustflags = [
+    "-C", "link-arg=-undefined",
+    "-C", "link-arg=dynamic_lookup",
+    "-C", "link-arg=-Wl,-install_name,@rpath/pyo3_mixed.so",
+]

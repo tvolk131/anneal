@@ -50,9 +50,15 @@
 //! The `ANNEAL_CRASH_AFTER` hook in `anneal-core` pins all of it by test.
 
 mod action_cache;
+pub mod assurance;
+#[cfg(target_os = "macos")]
+mod cargo_writers;
+pub mod challenge;
 mod claims;
 mod gc;
 mod maintenance;
+pub mod progress;
+mod records;
 mod trees;
 mod trust;
 mod warm;
@@ -70,10 +76,18 @@ use anneal_cas::Cas;
 use anneal_core::Digest;
 use anneal_snapshot::SnapshotStore;
 
-pub use action_cache::{parse_entry, serialize_entry, ActionCache, ActionEntryMeta, StoredResult};
+pub use action_cache::{
+    detect_conflict, is_quarantine_error, parse_entry, parse_quarantine, quarantine_error,
+    serialize_entry, serialize_quarantine, ActionCache, ActionEntryMeta, CacheConflictError,
+    QuarantineRecord, StoredResult,
+};
 pub use claims::ProducerClaim;
-pub use gc::{GcPolicy, GcReport, StoreStats};
-pub use maintenance::MaintenancePolicy;
+pub use gc::{DedupStats, GcPolicy, GcReport, StoreAccounting, StoreStats};
+pub use maintenance::{
+    low_space_advisory, pressure_target, statvfs, DiskProbe, DiskSpace, FreeSpaceFloor, HostDisk,
+    MaintenanceOutcome, MaintenancePolicy, PressureOptions, PressureReport, TierOutcome,
+    WarmDecision, ADVISORY_FREE_BYTES, MAX_FLOOR_PERCENT, PRESSURE_COOLDOWN, PRESSURE_WARM_GRACE,
+};
 pub use trust::{CacheTier, EnforcementGrade, Provenance};
 pub use warm::{WarmEntry, WarmManifest};
 
@@ -82,12 +96,48 @@ pub use warm::{WarmEntry, WarmManifest};
 /// checks both, and they bump independently.
 pub const STORE_FORMAT: &str = "anneal-store-v1";
 
+fn ensure_store_format(root: &Path) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let marker = root.join("format");
+    let found = match fs::read_to_string(&marker) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // Threads opening the same store share a PID. Stage each write in
+            // its own inode and validate the winner if another opener publishes first.
+            let mut tmp = tempfile::Builder::new()
+                .prefix(".format.tmp.")
+                .permissions(fs::Permissions::from_mode(0o666))
+                .tempfile_in(root)?;
+            tmp.write_all(STORE_FORMAT.as_bytes())?;
+            match tmp.persist_noclobber(&marker) {
+                Ok(_) => return Ok(()),
+                Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
+                    fs::read_to_string(&marker)?
+                }
+                Err(e) => return Err(e.error),
+            }
+        }
+        result => result?,
+    };
+    if found.trim() != STORE_FORMAT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "store format mismatch at {}: found {:?}, this binary expects {STORE_FORMAT:?}",
+                marker.display(),
+                found.trim()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// The trust tier of a verification boundary.
 ///
-/// - [`Verify::Stats`] — stat-level checking: cheap, catches absence (the
-///   action-cache hit check, the warm drift check).
-/// - [`Verify::Hash`] — re-hash bytes against their name: the paranoid tier
-///   (import admission; catches power-loss "lying names").
+/// - [`Verify::Stats`] checks presence only, for metadata inspection.
+/// - [`Verify::Hash`] rehashes bytes against their name for use as outputs.
+///   Callers with a tree contract must also verify its children.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verify {
     Stats,
@@ -205,35 +255,7 @@ impl Store {
         ] {
             fs::create_dir_all(dir)?;
         }
-        // The format marker: written atomically once; a mismatched marker is a hard error
-        // (the store was written by a layout this binary does not know).
-        let format_path = store_root.join("format");
-        match fs::read_to_string(&format_path) {
-            Ok(found) if found.trim() == STORE_FORMAT => {}
-            Ok(found) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "store format mismatch at {}: found {:?}, this binary expects \
-                         {STORE_FORMAT:?}",
-                        format_path.display(),
-                        found.trim()
-                    ),
-                ));
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let tmp = store_root.join(format!(".format.tmp.{}", std::process::id()));
-                fs::write(&tmp, STORE_FORMAT)?;
-                if let Err(rename_err) = fs::rename(&tmp, &format_path) {
-                    let _ = fs::remove_file(&tmp);
-                    match fs::read_to_string(&format_path) {
-                        Ok(found) if found.trim() == STORE_FORMAT => {}
-                        _ => return Err(rename_err),
-                    }
-                }
-            }
-            Err(e) => return Err(e),
-        }
+        ensure_store_format(&store_root)?;
 
         let cas = Cas::open_split(store_root.join("objects"), local_root.join("digest-cache"))?;
         let actions = ActionCache::open(store_root.join("actions"))?;
@@ -386,6 +408,8 @@ impl Store {
             }
             locks.push((self.local_root().join("lock"), libc::LOCK_EX));
             let files = acquire_flocks(&locks, wait)?;
+            #[cfg(target_os = "macos")]
+            self.wait_for_cargo_writers(wait)?;
             if wait {
                 self.recover()?;
             }
@@ -413,16 +437,82 @@ impl Store {
             self.queries_root(),
             self.inner.local_root.join("tmp"),
         ] {
-            let Ok(children) = fs::read_dir(&dir) else {
+            // Never treat a substituted scratch root as a directory to sweep.
+            let Some(children) = gc::sweep_entries(&dir)? else {
                 continue;
             };
             for child in children.flatten() {
-                #[cfg(target_os = "linux")]
-                remove_legacy_accounts(&child.path());
-                let _ = fs::remove_dir_all(child.path());
+                if child.file_type().is_ok_and(|t| t.is_dir()) {
+                    #[cfg(target_os = "linux")]
+                    remove_legacy_accounts(&child.path());
+                    let _ = remove_dir_all_resilient(&child.path());
+                } else {
+                    let _ = fs::remove_file(child.path());
+                }
             }
         }
         Ok(())
+    }
+}
+
+/// Remove a real managed directory tree, retrying once after relaxing mode bits
+/// on read-only real subdirectories if an interrupted build left `0555`/`0500`
+/// directories behind. On macOS also clear user immutability on private
+/// files and directories. Never follow symlinks or change a shared file.
+pub fn remove_dir_all_resilient(root: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(root) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            relax_real_dir_permissions(root);
+            fs::remove_dir_all(root)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn clear_private_immutable(path: &Path, meta: &fs::Metadata) {
+    use std::os::macos::fs::MetadataExt as _;
+    if !(meta.is_dir() || (meta.is_file() && meta.nlink() == 1)) {
+        return;
+    }
+    let flags = meta.st_flags();
+    if flags & libc::UF_IMMUTABLE != 0 {
+        // The pinned libc lacks Darwin's lchflags binding.
+        unsafe extern "C" {
+            fn lchflags(path: *const libc::c_char, flags: libc::c_uint) -> libc::c_int;
+        }
+        if let Ok(name) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) {
+            // SAFETY: name is NUL-terminated. lchflags does not follow a final link.
+            unsafe { lchflags(name.as_ptr(), flags & !libc::UF_IMMUTABLE) };
+        }
+    }
+}
+
+fn relax_real_dir_permissions(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        #[cfg(target_os = "macos")]
+        clear_private_immutable(&dir, &meta);
+        if !meta.is_dir() {
+            continue;
+        }
+        let mode = meta.permissions().mode();
+        if mode & 0o700 != 0o700 {
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(mode | 0o700));
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if cfg!(target_os = "macos") || entry.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push(entry.path());
+            }
+        }
     }
 }
 
@@ -811,6 +901,30 @@ mod tests {
     }
 
     #[test]
+    fn simultaneous_openers_never_share_a_staged_format_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        // Model a paused writer with the old PID-only name. Its open handle
+        // must never become a handle to the published marker.
+        let pending =
+            fs::File::create(root.join(format!(".format.tmp.{}", std::process::id()))).unwrap();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    ensure_store_format(root).unwrap();
+                });
+            }
+        });
+        pending.set_len(0).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("format")).unwrap(),
+            STORE_FORMAT
+        );
+    }
+
+    #[test]
     fn mismatched_format_marker_is_rejected() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join(".anneal");
@@ -855,6 +969,35 @@ mod tests {
         assert!(s.lock().is_ok(), "a detached guard must not hold the flock");
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn recovery_clears_private_immutable_files_and_preserves_external_links() {
+        use std::os::macos::fs::MetadataExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path().join("local")).unwrap();
+        let retired = store.sandboxes_root().join(".retired-interrupted");
+        fs::create_dir(&retired).unwrap();
+        let private = retired.join("immutable");
+        let external = tmp.path().join("external");
+        for path in [&private, &external] {
+            let file = fs::File::create(path).unwrap();
+            // SAFETY: file owns the open descriptor.
+            assert_eq!(
+                unsafe { libc::fchflags(file.as_raw_fd(), libc::UF_IMMUTABLE) },
+                0
+            );
+        }
+        std::os::unix::fs::symlink(&external, retired.join("link")).unwrap();
+        let result = store.lock();
+        let file = fs::File::open(external).unwrap();
+        let flags = file.metadata().unwrap().st_flags();
+        // SAFETY: file owns the open descriptor.
+        assert_eq!(unsafe { libc::fchflags(file.as_raw_fd(), 0) }, 0);
+        assert_ne!(flags & libc::UF_IMMUTABLE, 0);
+        assert!(result.is_ok());
+        assert!(!retired.exists());
+    }
+
     #[test]
     fn recovery_sweeps_crash_orphaned_scratch() {
         let tmp = tempfile::tempdir().unwrap();
@@ -865,7 +1008,19 @@ mod tests {
         let query_orphan = s.queries_root().join("abc");
         fs::create_dir_all(&query_orphan).unwrap();
 
+        let loose_file = s.queries_root().join("interrupted");
+        fs::write(&loose_file, b"partial").unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(outside.join("keep")).unwrap();
+        let scratch = s.local_root().join("tmp");
+        if scratch.exists() {
+            fs::remove_dir(&scratch).unwrap();
+        }
+        std::os::unix::fs::symlink(&outside, &scratch).unwrap();
+        std::os::unix::fs::symlink(&outside, s.sandboxes_root().join("link")).unwrap();
         let _guard = s.lock().unwrap();
+        assert!(outside.join("keep").is_dir());
+        assert!(!loose_file.exists());
         assert!(!orphan.exists(), "recovery must sweep sandbox debris");
         assert!(!query_orphan.exists(), "recovery must sweep query roots");
     }

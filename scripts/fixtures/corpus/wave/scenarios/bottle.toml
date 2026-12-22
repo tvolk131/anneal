@@ -1,0 +1,171 @@
+# Wave Corpus: bottlepy/bottle 0.13.5 (python)
+# bottlepy/bottle micro WSGI web framework packaged via tar_pkg and running all 359 upstream unittest cases with html_escape fault.
+
+version = 1
+name = "wave-bottle"
+description = "bottlepy/bottle micro WSGI web framework packaged via tar_pkg and running all 359 upstream unittest cases with html_escape fault."
+initial_source = "pinned"
+
+[sources.pinned]
+workspace = "scripts/fixtures/corpus/wave/sources"
+target = "//:wave_bottle"
+
+[setup]
+
+[[setup.edits]]
+path = "anneal.toml"
+content = "# Anneal workspace configuration for bottlepy/bottle 0.13.5.\n"
+
+[[setup.edits]]
+path = "BUILD.anneal"
+content = '''
+BOTTLE_TESTS = [
+    "test/.coveragerc",
+    "test/__init__.py",
+    "test/build_python.sh",
+    "test/example_settings.py",
+    "test/test_app.py",
+    "test/test_auth.py",
+    "test/test_config.py",
+    "test/test_contextlocals.py",
+    "test/test_environ.py",
+    "test/test_exc.py",
+    "test/test_fileupload.py",
+    "test/test_formsdict.py",
+    "test/test_html_helper.py",
+    "test/test_importhook.py",
+    "test/test_jinja2.py",
+    "test/test_mako.py",
+    "test/test_mdict.py",
+    "test/test_mount.py",
+    "test/test_multipart.py",
+    "test/test_oorouting.py",
+    "test/test_outputfilter.py",
+    "test/test_plugins.py",
+    "test/test_resources.py",
+    "test/test_route.py",
+    "test/test_router.py",
+    "test/test_securecookies.py",
+    "test/test_sendfile.py",
+    "test/test_stpl.py",
+    "test/test_wsgi.py",
+    "test/tools.py",
+    "test/views/jinja2_base.tpl",
+    "test/views/jinja2_inherit.tpl",
+    "test/views/jinja2_simple.tpl",
+    "test/views/mako_base.tpl",
+    "test/views/mako_inherit.tpl",
+    "test/views/mako_simple.tpl",
+    "test/views/stpl_include.tpl",
+    "test/views/stpl_no_vars.tpl",
+    "test/views/stpl_simple.tpl",
+    "test/views/stpl_t2base.tpl",
+    "test/views/stpl_t2inc.tpl",
+    "test/views/stpl_t2main.tpl",
+    "test/views/stpl_unicode.tpl"
+]
+
+tar_pkg(
+    name = "bottle_src_tar",
+    srcs = ["bottle.py"],
+    out = "bottle-src.tar",
+)
+
+command_test(
+    name = "bottle_unittest",
+    srcs = ["bottle.py"] + BOTTLE_TESTS,
+    toolchains = ["python", "posix-runtime"],
+    cmd = """python3 - << 'PYEOF'
+import sys, unittest
+sys.path.insert(0, ".")
+import os, sys, unittest
+
+class TapResult(unittest.TestResult):
+    def __init__(self):
+        super().__init__()
+        self.events = []
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        self.events.append(("ok", test.id(), ""))
+    def addFailure(self, test, err):
+        super().addFailure(test, err)
+        self.events.append(("not ok", test.id(), str(err[1]).splitlines()[0] if err[1] else "failure"))
+    def addError(self, test, err):
+        super().addError(test, err)
+        self.events.append(("not ok", test.id(), str(err[1]).splitlines()[0] if err[1] else "error"))
+    def addSkip(self, test, reason):
+        super().addSkip(test, reason)
+        self.events.append(("ok", test.id(), f"# SKIP {reason}"))
+    def addExpectedFailure(self, test, err):
+        super().addExpectedFailure(test, err)
+        self.events.append(("ok", test.id(), "# TODO expected failure"))
+    def addUnexpectedSuccess(self, test):
+        super().addUnexpectedSuccess(test)
+        self.events.append(("not ok", test.id(), "unexpected success"))
+
+def run_suite(suite):
+    res = TapResult()
+    suite.run(res)
+    print("TAP version 13")
+    print(f"1..{len(res.events)}")
+    for idx, (status, name, note) in enumerate(res.events, 1):
+        suffix = f" {note}" if note else ""
+        print(f"{status} {idx} - {name}{suffix}")
+    sys.exit(0 if res.wasSuccessful() else 1)
+
+suite = unittest.defaultTestLoader.discover(start_dir="test", pattern="test_*.py", top_level_dir=".")
+run_suite(suite)
+PYEOF
+""",
+)
+'''
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:bottle_src_tar", "//:bottle_unittest"]
+min_total_cases = 1
+failed_cases_count = 0
+
+[[steps]]
+name = "inject-bottle-html-escape-fault"
+kind = "edit"
+path = "bottle.py"
+replace = "    return string.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')\\"
+with = "    return string.replace('&', '&amp;').replace('<', '&gt;').replace('>', '&gt;')\\"
+expected_matches = 1
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+targets_contain = ["//:bottle_unittest"]
+min_failed_cases = 1
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+compare_outputs = ["tar_pkg //:bottle_src_tar"]
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:bottle_src_tar", "//:bottle_unittest"]
+min_total_cases = 1
+failed_cases_count = 0

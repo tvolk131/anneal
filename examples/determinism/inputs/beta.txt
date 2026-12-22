@@ -1,0 +1,2 @@
+beta fixture payload v1
+line two: deterministic input beta

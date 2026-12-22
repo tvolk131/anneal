@@ -1,0 +1,97 @@
+# Self-contained Rule Assurance manifest for the offline stock-rules workspace.
+#
+# Run:
+#   python3 ../../../scripts/rule-assurance/validate.py --manifest assurance.toml
+
+manifest_version = 1
+name = "rule-assurance-offline-stock-rules"
+description = "Offline first-party stock rule reproducibility checks covering filegroup, nickel_eval, alias, patch_tree, overlay_tree, subtree, tar_pkg, and oci_image."
+
+[defaults]
+replicates = 2
+execution_policy = "standard"
+timeout_seconds = 180
+
+[[checks]]
+id = "stock-nickel-json"
+title = "Stock nickel_eval JSON export"
+suite = "offline"
+rule_origin = "stock"
+rule_kind = "nickel_eval"
+workspace = "."
+target = "//:service_config_json"
+expected = "match"
+requires_network = false
+tags = ["stock", "nickel"]
+
+[[checks]]
+id = "stock-alias-nickel"
+title = "Stock alias forwarding nickel_eval provider"
+suite = "offline"
+rule_origin = "stock"
+rule_kind = "alias+nickel_eval"
+workspace = "."
+target = "//:service_config"
+expected = "match"
+requires_network = false
+tags = ["stock", "alias", "nickel"]
+
+[[checks]]
+id = "stock-patch-tree"
+title = "Stock patch_tree over deterministic tree"
+suite = "offline"
+rule_origin = "stock"
+rule_kind = "patch_tree"
+workspace = "."
+target = "//:patched_tree"
+expected = "match"
+requires_network = false
+tags = ["stock", "source-tree", "patch_tree"]
+
+[[checks]]
+id = "stock-overlay-tree"
+title = "Stock overlay_tree composing local file over patched tree"
+suite = "offline"
+rule_origin = "stock"
+rule_kind = "overlay_tree"
+workspace = "."
+target = "//:overlaid_tree"
+expected = "match"
+requires_network = false
+tags = ["stock", "source-tree", "overlay_tree"]
+
+[[checks]]
+id = "stock-subtree"
+title = "Stock subtree extracting clean subdirectory"
+suite = "offline"
+rule_origin = "stock"
+rule_kind = "subtree"
+workspace = "."
+target = "//:banner_subtree"
+expected = "match"
+requires_network = false
+tags = ["stock", "source-tree", "subtree"]
+
+[[checks]]
+id = "stock-composed-tar"
+title = "Stock tar_pkg composing filegroup, nickel_eval, alias, patch_tree, overlay_tree, subtree"
+suite = "offline"
+rule_origin = "stock"
+rule_kind = "tar_pkg"
+workspace = "."
+target = "//:stock_composed_tar"
+expected = "match"
+requires_network = false
+tags = ["stock", "packaging", "tar", "composed"]
+
+[[checks]]
+id = "stock-composed-oci"
+title = "Stock oci_image composing nickel_eval, alias, patch_tree, overlay_tree, subtree"
+suite = "offline"
+rule_origin = "stock"
+rule_kind = "oci_image"
+workspace = "."
+target = "//:stock_composed_oci"
+expected = "match"
+requires_network = false
+tags = ["stock", "packaging", "oci", "composed"]

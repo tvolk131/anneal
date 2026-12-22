@@ -1,0 +1,4 @@
+# Run with the optional Nix service toolchain manifest.
+[[verify.required]]
+target = "//:round_trip"
+kind = "test"

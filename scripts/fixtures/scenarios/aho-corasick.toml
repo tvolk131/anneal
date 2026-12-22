@@ -1,0 +1,130 @@
+# Real pinned upstream acceptance scenario for BurntSushi/aho-corasick 1.1.3.
+#
+# Both scenarios share the same checked-in GitHub commit and archive checksum.
+# Run inside `nix develop` with the CLI and its wrapper built.
+#   target/debug/anneal scenario scripts/fixtures/scenarios/aho-corasick.toml --json
+
+version = 1
+name = "aho-corasick-1.1.3-acceptance"
+description = "Pinned BurntSushi/aho-corasick 1.1.3 full baseline, semantic fault injection, revert, and clean-vs-warm parity."
+initial_source = "v1_1_3"
+
+[sources.v1_1_3]
+workspace = "scripts/fixtures/scenarios/aho-revisions"
+target = "//:v113"
+
+[setup]
+patches = ["scripts/fixtures/fresh-adoption/aho.patch"]
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:aho-corasick", "//:aho-corasick-all-features"]
+total_cases = 514
+failed_cases_count = 0
+
+[[steps.expect.actions]]
+action = "cargo_workspace test-run //:aho-corasick aho-corasick unit"
+code = "ok"
+cases_total = 150
+cases_failed = 0
+cases_skipped = 0
+
+[[steps.expect.actions]]
+action = "cargo_workspace test-run //:aho-corasick-all-features aho-corasick unit"
+code = "ok"
+cases_total = 150
+cases_failed = 0
+cases_skipped = 0
+
+[[steps.expect.actions]]
+action = "cargo_workspace test //:aho-corasick doc"
+code = "ok"
+cases_total = 107
+cases_failed = 0
+cases_skipped = 5
+
+[[steps.expect.actions]]
+action = "cargo_workspace test //:aho-corasick-all-features doc"
+code = "ok"
+cases_total = 107
+cases_failed = 0
+cases_skipped = 5
+
+[[steps]]
+name = "inject-is-match-fault"
+kind = "apply_patch"
+patch = "scripts/fixtures/scenarios/aho-is-match-fault.patch"
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+targets = ["//:aho-corasick", "//:aho-corasick-all-features"]
+total_cases = 514
+failed_cases_count = 4
+failed_actions = [
+    "cargo_workspace test //:aho-corasick doc",
+    "cargo_workspace test //:aho-corasick-all-features doc",
+    "cargo_workspace test-run //:aho-corasick aho-corasick unit",
+    "cargo_workspace test-run //:aho-corasick-all-features aho-corasick unit",
+]
+failed_cases = [
+    "src/ahocorasick.rs - ahocorasick::AhoCorasick::is_match (line 302)",
+    "tests::regression_rare_byte_prefilter",
+]
+
+[[steps.expect.actions]]
+action = "cargo_workspace test-run //:aho-corasick aho-corasick unit"
+code = "test_failed"
+cases_total = 150
+cases_failed = 1
+failed_cases = ["tests::regression_rare_byte_prefilter"]
+
+[[steps.expect.actions]]
+action = "cargo_workspace test-run //:aho-corasick-all-features aho-corasick unit"
+code = "test_failed"
+cases_total = 150
+cases_failed = 1
+failed_cases = ["tests::regression_rare_byte_prefilter"]
+
+[[steps.expect.actions]]
+action = "cargo_workspace test //:aho-corasick doc"
+code = "test_failed"
+cases_total = 107
+cases_failed = 1
+failed_cases = ["src/ahocorasick.rs - ahocorasick::AhoCorasick::is_match (line 302)"]
+
+[[steps.expect.actions]]
+action = "cargo_workspace test //:aho-corasick-all-features doc"
+code = "test_failed"
+cases_total = 107
+cases_failed = 1
+failed_cases = ["src/ahocorasick.rs - ahocorasick::AhoCorasick::is_match (line 302)"]
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:aho-corasick", "//:aho-corasick-all-features"]
+total_cases = 514
+failed_cases_count = 0

@@ -3,6 +3,9 @@
 //! a plain genrule exercises `build`, and a genrule that writes the rule-agnostic
 //! `ANNEAL_TEST_EXIT` marker into `results.txt` exercises the `test` summary path.
 
+mod common;
+use common::package_workspace as workspace;
+
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -14,15 +17,6 @@ fn anneal(root: &Path, args: &[&str]) -> Output {
         .arg(root)
         .output()
         .expect("run anneal")
-}
-
-/// A workspace with a single package `pkg` containing the given `BUILD` contents.
-fn workspace(build: &str) -> tempfile::TempDir {
-    let tmp = tempfile::tempdir().unwrap();
-    let pkg = tmp.path().join("pkg");
-    std::fs::create_dir_all(&pkg).unwrap();
-    std::fs::write(pkg.join("BUILD"), build).unwrap();
-    tmp
 }
 
 #[test]
@@ -107,6 +101,36 @@ fn test_reports_a_failing_result_with_nonzero_exit() {
     let out = anneal(ws.path(), &["test", "//pkg:t"]);
     assert_eq!(out.status.code(), Some(1), "a failing test exits 1");
     assert!(String::from_utf8_lossy(&out.stdout).contains("0 passed, 1 failed"));
+}
+
+#[test]
+fn dispatch_only_loads_the_configuration_each_command_needs() {
+    let ws = tempfile::tempdir().unwrap();
+    common::write_file(ws.path(), "anneal.toml", "invalid = [");
+    let run = |args: &[&str], code| {
+        let mut cmd = common::anneal_local(ws.path(), args);
+        cmd.env("ANNEAL_EXECUTION_POLICY", "bad-policy");
+        common::run_json(&mut cmd, code)
+    };
+
+    // Reading paths or the journal needs neither valid settings nor an executor.
+    assert!(run(&["config", "paths"], 0)["files"].is_array());
+    assert!(run(&["status"], 0)["run"].is_null());
+    for args in [&["config", "show"][..], &["doctor"], &["verify", "--full"]] {
+        let error = run(args, 2);
+        assert_eq!(error["error"]["code"], "command_failed");
+        assert!(error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("anneal.toml"));
+    }
+    // Cache commands use execution options without parsing workspace settings.
+    let cache = run(&["cache", "stats"], 2);
+    assert!(cache["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("bad-policy"));
+    assert!(!ws.path().join(".anneal").exists());
 }
 
 #[test]

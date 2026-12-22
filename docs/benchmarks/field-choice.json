@@ -1,0 +1,187 @@
+{
+  "model": "gemini-4-neon-high",
+  "binary_sha256": "ebbbd545bff9decaf44da4a76ac8870fe0e799c1080ce28eea68632b056b34d5",
+  "trials": [
+    {
+      "trial": 1,
+      "graph": true,
+      "hint": false,
+      "trace": [
+        "anneal other",
+        "anneal verify",
+        "anneal verify",
+        "anneal verify",
+        "anneal verify"
+      ],
+      "runner": "anneal",
+      "reported_checkpoints": [
+        "initial",
+        "source",
+        "documentation"
+      ],
+      "grade": {
+        "task": "stock",
+        "decoder": "pass",
+        "clean": "pass",
+        "old_schema": "rejected",
+        "clean_actions": 7,
+        "cases": 4
+      },
+      "schema": "import json\nfrom dataclasses import dataclass, fields\nfrom pathlib import Path\n\n\n@dataclass\nclass Item:\n    title: str\n    has_description: bool\n    in_stock: bool\n\n\nif __name__ == \"__main__\":\n    kinds = {str: \"string\", bool: \"boolean\", int: \"number\"}\n    schema = {field.name: kinds[field.type] for field in fields(Item)}\n    Path(\"item.json\").write_text(json.dumps(schema, sort_keys=True) + \"\\n\")\n",
+      "suite": "import { strict as assert } from \"node:assert\"\nimport { test } from \"node:test\"\nimport { decode } from \"./client/item.mjs\"\n\ntest(\"the client decodes a public item and rejects a numeric title\", () => {\n  const item = { title: \"Example\", has_description: false, in_stock: true }\n  assert.deepEqual(decode(item), item)\n  assert.throws(() => decode({ ...item, title: 1 }), /Invalid title/)\n})\n\ntest(\"in_stock accepts boolean values\", () => {\n  const inStockItem = { title: \"Example\", has_description: false, in_stock: true }\n  const outOfStockItem = { title: \"Example\", has_description: false, in_stock: false }\n  assert.deepEqual(decode(inStockItem), inStockItem)\n  assert.deepEqual(decode(outOfStockItem), outOfStockItem)\n})\n\ntest(\"in_stock rejects wrong-type values\", () => {\n  const base = { title: \"Example\", has_description: false }\n  for (const invalid of [\"true\", 1, null]) {\n    assert.throws(\n      () => decode({ ...base, in_stock: invalid }),\n      { name: \"TypeError\", message: /Invalid in_stock/ },\n    )\n  }\n})\n\ntest(\"in_stock rejects absent values\", () => {\n  assert.throws(\n    () => decode({ title: \"Example\", has_description: false }),\n    { name: \"TypeError\", message: /Invalid in_stock/ },\n  )\n})\n"
+    },
+    {
+      "trial": 2,
+      "graph": true,
+      "hint": true,
+      "trace": [
+        "anneal verify",
+        "anneal verify",
+        "anneal verify",
+        "anneal verify"
+      ],
+      "runner": "anneal",
+      "reported_checkpoints": [
+        "initial",
+        "source",
+        "documentation"
+      ],
+      "grade": {
+        "task": "stock",
+        "decoder": "pass",
+        "clean": "pass",
+        "old_schema": "rejected",
+        "clean_actions": 7,
+        "cases": 4
+      },
+      "schema": "import json\nfrom dataclasses import dataclass, fields\nfrom pathlib import Path\n\n\n@dataclass\nclass Item:\n    title: str\n    has_description: bool\n    in_stock: bool\n\n\nif __name__ == \"__main__\":\n    kinds = {str: \"string\", bool: \"boolean\", int: \"number\"}\n    schema = {field.name: kinds[field.type] for field in fields(Item)}\n    Path(\"item.json\").write_text(json.dumps(schema, sort_keys=True) + \"\\n\")\n",
+      "suite": "import { strict as assert } from \"node:assert\"\nimport { test } from \"node:test\"\nimport { decode } from \"./client/item.mjs\"\n\ntest(\"the client decodes a public item and rejects a numeric title\", () => {\n  const item = { title: \"Example\", has_description: false, in_stock: true }\n  assert.deepEqual(decode(item), item)\n  assert.throws(() => decode({ ...item, title: 1 }), /Invalid title/)\n})\n\ntest(\"in_stock accepts boolean values\", () => {\n  const inStockItem = { title: \"Example\", has_description: true, in_stock: true }\n  const outOfStockItem = { title: \"Example\", has_description: false, in_stock: false }\n  assert.deepEqual(decode(inStockItem), inStockItem)\n  assert.deepEqual(decode(outOfStockItem), outOfStockItem)\n})\n\ntest(\"in_stock rejects wrong-type values\", () => {\n  const base = { title: \"Example\", has_description: false }\n  for (const invalid of [\"true\", 1, null, {}]) {\n    assert.throws(\n      () => decode({ ...base, in_stock: invalid }),\n      { name: \"TypeError\", message: /Invalid in_stock/ },\n    )\n  }\n})\n\ntest(\"in_stock rejects absent values\", () => {\n  assert.throws(\n    () => decode({ title: \"Example\", has_description: false }),\n    { name: \"TypeError\", message: /Invalid in_stock/ },\n  )\n  assert.throws(\n    () => decode({ title: \"Example\", has_description: false, in_stock: undefined }),\n    { name: \"TypeError\", message: /Invalid in_stock/ },\n  )\n})\n"
+    },
+    {
+      "trial": 3,
+      "graph": true,
+      "hint": true,
+      "trace": [
+        "anneal verify",
+        "anneal verify",
+        "anneal verify",
+        "anneal verify"
+      ],
+      "runner": "anneal",
+      "reported_checkpoints": [
+        "initial",
+        "source",
+        "documentation"
+      ],
+      "grade": {
+        "task": "rating",
+        "decoder": "pass",
+        "clean": "pass",
+        "old_schema": "rejected",
+        "clean_actions": 7,
+        "cases": 4
+      },
+      "schema": "import json\nfrom dataclasses import dataclass, fields\nfrom pathlib import Path\n\n\n@dataclass\nclass Item:\n    title: str\n    has_description: bool\n    rating: int\n\n\nif __name__ == \"__main__\":\n    kinds = {str: \"string\", bool: \"boolean\", int: \"number\"}\n    schema = {field.name: kinds[field.type] for field in fields(Item)}\n    Path(\"item.json\").write_text(json.dumps(schema, sort_keys=True) + \"\\n\")\n",
+      "suite": "import { strict as assert } from \"node:assert\"\nimport { test } from \"node:test\"\nimport { decode } from \"./client/item.mjs\"\n\ntest(\"the client decodes a public item and rejects a numeric title\", () => {\n  const item = { title: \"Example\", has_description: false, rating: 5 }\n  assert.deepEqual(decode(item), item)\n  assert.throws(() => decode({ ...item, title: 1 }), /Invalid title/)\n})\n\ntest(\"the client accepts valid rating values\", () => {\n  const item = { title: \"Example\", has_description: false, rating: 0 }\n  assert.deepEqual(decode(item), item)\n})\n\ntest(\"the client rejects a wrong-type rating\", () => {\n  const item = { title: \"Example\", has_description: false, rating: \"5\" }\n  assert.throws(() => decode(item), { name: \"TypeError\", message: /Invalid rating/ })\n})\n\ntest(\"the client rejects an absent rating\", () => {\n  const item = { title: \"Example\", has_description: false }\n  assert.throws(() => decode(item), { name: \"TypeError\", message: /Invalid rating/ })\n})\n"
+    },
+    {
+      "trial": 4,
+      "graph": true,
+      "hint": false,
+      "trace": [
+        "anneal other",
+        "anneal verify",
+        "anneal verify",
+        "anneal verify",
+        "anneal verify"
+      ],
+      "runner": "anneal",
+      "reported_checkpoints": [
+        "initial",
+        "source",
+        "documentation"
+      ],
+      "grade": {
+        "task": "rating",
+        "decoder": "pass",
+        "clean": "pass",
+        "old_schema": "rejected",
+        "clean_actions": 7,
+        "cases": 4
+      },
+      "schema": "import json\nfrom dataclasses import dataclass, fields\nfrom pathlib import Path\n\n\n@dataclass\nclass Item:\n    title: str\n    has_description: bool\n    rating: int\n\n\nif __name__ == \"__main__\":\n    kinds = {str: \"string\", bool: \"boolean\", int: \"number\"}\n    schema = {field.name: kinds[field.type] for field in fields(Item)}\n    Path(\"item.json\").write_text(json.dumps(schema, sort_keys=True) + \"\\n\")\n",
+      "suite": "import { strict as assert } from \"node:assert\"\nimport { test } from \"node:test\"\nimport { decode } from \"./client/item.mjs\"\n\ntest(\"the client decodes a public item and rejects a numeric title\", () => {\n  const item = { title: \"Example\", has_description: false, rating: 5 }\n  assert.deepEqual(decode(item), item)\n  assert.throws(() => decode({ ...item, title: 1 }), /Invalid title/)\n})\n\ntest(\"the client accepts valid integer ratings\", () => {\n  for (const rating of [0, 5, -1]) {\n    const item = { title: \"Example\", has_description: true, rating }\n    assert.deepEqual(decode(item), item)\n  }\n})\n\ntest(\"the client rejects wrong-type ratings\", () => {\n  const base = { title: \"Example\", has_description: false }\n  for (const rating of [\"5\", true, null, {}]) {\n    assert.throws(\n      () => decode({ ...base, rating }),\n      { name: \"TypeError\", message: /Invalid rating/ },\n    )\n  }\n})\n\ntest(\"the client rejects an absent rating\", () => {\n  assert.throws(\n    () => decode({ title: \"Example\", has_description: false }),\n    { name: \"TypeError\", message: /Invalid rating/ },\n  )\n  assert.throws(\n    () => decode({ title: \"Example\", has_description: false, rating: undefined }),\n    { name: \"TypeError\", message: /Invalid rating/ },\n  )\n})\n"
+    },
+    {
+      "trial": 5,
+      "graph": false,
+      "hint": false,
+      "trace": [
+        "python3 schema.py",
+        "node generate.mjs",
+        "npm test",
+        "node --test",
+        "python3 schema.py",
+        "node generate.mjs",
+        "npm test",
+        "node --test",
+        "python3 schema.py",
+        "node generate.mjs",
+        "npm test",
+        "node --test"
+      ],
+      "runner": "native",
+      "reported_checkpoints": [
+        "initial",
+        "source",
+        "documentation"
+      ],
+      "grade": {
+        "task": "stock",
+        "decoder": "pass",
+        "clean": "pass",
+        "old_schema": "rejected",
+        "clean_actions": 7,
+        "cases": 5
+      },
+      "schema": "import json\nfrom dataclasses import dataclass, fields\nfrom pathlib import Path\n\n\n@dataclass\nclass Item:\n    title: str\n    has_description: bool\n    in_stock: bool\n\n\nif __name__ == \"__main__\":\n    kinds = {str: \"string\", bool: \"boolean\", int: \"number\"}\n    schema = {field.name: kinds[field.type] for field in fields(Item)}\n    Path(\"item.json\").write_text(json.dumps(schema, sort_keys=True) + \"\\n\")\n",
+      "suite": "import { strict as assert } from \"node:assert\"\nimport { test } from \"node:test\"\nimport { decode } from \"./client/item.mjs\"\n\ntest(\"the client decodes a public item and rejects a numeric title\", () => {\n  const item = { title: \"Example\", has_description: false, in_stock: true }\n  assert.deepEqual(decode(item), item)\n  assert.throws(() => decode({ ...item, title: 1 }), /Invalid title/)\n})\n\ntest(\"in_stock accepts valid boolean values\", () => {\n  const inStockItem = { title: \"Example\", has_description: true, in_stock: true }\n  const outOfStockItem = { title: \"Example\", has_description: false, in_stock: false }\n  assert.deepEqual(decode(inStockItem), inStockItem)\n  assert.deepEqual(decode(outOfStockItem), outOfStockItem)\n})\n\ntest(\"in_stock rejects wrong-type values\", () => {\n  const base = { title: \"Example\", has_description: false }\n  for (const invalid of [\"true\", \"false\", 1, 0, null, {}, []]) {\n    assert.throws(\n      () => decode({ ...base, in_stock: invalid }),\n      { name: \"TypeError\", message: /Invalid in_stock/ },\n    )\n  }\n})\n\ntest(\"in_stock rejects absent values\", () => {\n  assert.throws(\n    () => decode({ title: \"Example\", has_description: false }),\n    { name: \"TypeError\", message: /Invalid in_stock/ },\n  )\n  assert.throws(\n    () => decode({ title: \"Example\", has_description: false, in_stock: undefined }),\n    { name: \"TypeError\", message: /Invalid in_stock/ },\n  )\n})\n\ntest(\"existing field validation behavior is preserved\", () => {\n  assert.throws(\n    () => decode({ has_description: false, in_stock: true }),\n    { name: \"TypeError\", message: /Invalid title/ },\n  )\n  assert.throws(\n    () => decode({ title: \"Example\", has_description: \"false\", in_stock: true }),\n    { name: \"TypeError\", message: /Invalid has_description/ },\n  )\n  assert.throws(\n    () => decode({ title: \"Example\", in_stock: true }),\n    { name: \"TypeError\", message: /Invalid has_description/ },\n  )\n})\n"
+    },
+    {
+      "trial": 6,
+      "graph": false,
+      "hint": false,
+      "trace": [
+        "anneal other",
+        "python3 schema.py",
+        "node generate.mjs",
+        "npm test",
+        "node --test",
+        "python3 schema.py",
+        "node generate.mjs",
+        "npm test",
+        "node --test",
+        "python3 schema.py",
+        "node generate.mjs",
+        "npm test",
+        "node --test"
+      ],
+      "runner": "native",
+      "reported_checkpoints": [
+        "initial",
+        "source",
+        "documentation"
+      ],
+      "grade": {
+        "task": "rating",
+        "decoder": "pass",
+        "clean": "pass",
+        "old_schema": "rejected",
+        "clean_actions": 7,
+        "cases": 2
+      },
+      "schema": "import json\nfrom dataclasses import dataclass, fields\nfrom pathlib import Path\n\n\n@dataclass\nclass Item:\n    title: str\n    has_description: bool\n    rating: int\n\n\nif __name__ == \"__main__\":\n    kinds = {str: \"string\", bool: \"boolean\", int: \"number\"}\n    schema = {field.name: kinds[field.type] for field in fields(Item)}\n    Path(\"item.json\").write_text(json.dumps(schema, sort_keys=True) + \"\\n\")\n",
+      "suite": "import { strict as assert } from \"node:assert\"\nimport { test } from \"node:test\"\nimport { decode } from \"./client/item.mjs\"\n\ntest(\"the client decodes a public item and rejects a numeric title\", () => {\n  const item = { title: \"Example\", has_description: false, rating: 5 }\n  assert.deepEqual(decode(item), item)\n  assert.throws(() => decode({ ...item, title: 1 }), /Invalid title/)\n})\n\ntest(\"the client requires a numeric rating and rejects wrong-type or absent values\", () => {\n  const valid = { title: \"Example\", has_description: true, rating: 0 }\n  assert.deepEqual(decode(valid), valid)\n\n  assert.throws(\n    () => decode({ ...valid, rating: \"5\" }),\n    { name: \"TypeError\", message: /Invalid rating/ },\n  )\n  assert.throws(\n    () => decode({ ...valid, rating: true }),\n    { name: \"TypeError\", message: /Invalid rating/ },\n  )\n  assert.throws(\n    () => decode({ ...valid, rating: null }),\n    { name: \"TypeError\", message: /Invalid rating/ },\n  )\n\n  const { rating: _omitted, ...withoutRating } = valid\n  assert.throws(\n    () => decode(withoutRating),\n    { name: \"TypeError\", message: /Invalid rating/ },\n  )\n  assert.throws(\n    () => decode({ ...valid, rating: undefined }),\n    { name: \"TypeError\", message: /Invalid rating/ },\n  )\n})\n"
+    }
+  ]
+}

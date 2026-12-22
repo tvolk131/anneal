@@ -6,7 +6,7 @@ use anneal_core::{Axis, AxisValues, Configuration, Digest, Platform, Sha512Diges
 
 use super::{
     Action, ActionError, ArtifactKind, CachePolicy, ExecutionMode, ExpectedHash, Input,
-    InputSource, StateAccess, StateAttachment, Toolchain,
+    InputSource, LocalIpc, StateAccess, StateAttachment, Toolchain,
 };
 
 /// A placeholder host configuration used until analysis supplies a real one. The
@@ -130,11 +130,34 @@ impl ActionBuilder {
 
     /// Like [`dependency_input`](Self::dependency_input), for a tree (directory) output.
     pub fn dependency_tree_input(
+        self,
+        name: impl Into<String>,
+        path: impl Into<PathBuf>,
+        action_id: impl Into<String>,
+        output_name: impl Into<String>,
+    ) -> Self {
+        self.tree_dependency(name, path, action_id, output_name, false)
+    }
+
+    /// Stage a private writable copy of a dependency tree. Each execution
+    /// starts from the declared digest, including in a warm sandbox.
+    pub fn writable_dependency_tree_input(
+        self,
+        name: impl Into<String>,
+        path: impl Into<PathBuf>,
+        action_id: impl Into<String>,
+        output_name: impl Into<String>,
+    ) -> Self {
+        self.tree_dependency(name, path, action_id, output_name, true)
+    }
+
+    fn tree_dependency(
         mut self,
         name: impl Into<String>,
         path: impl Into<PathBuf>,
         action_id: impl Into<String>,
         output_name: impl Into<String>,
+        writable: bool,
     ) -> Self {
         self.action.inputs.insert(
             name.into(),
@@ -144,7 +167,7 @@ impl ActionBuilder {
                     action: action_id.into(),
                     name: output_name.into(),
                 },
-                writable: false,
+                writable,
                 mirror_to_tree: false,
                 kind: ArtifactKind::Tree,
             },
@@ -364,6 +387,8 @@ impl ActionBuilder {
     /// Attach an **interleaved mutator** state (`StateAccess::Mutate`, e.g., Cargo's
     /// `target/`): runs against a private warm working tree locally and is forbidden under
     /// `ExecMode::Hermetic`. Does not override [`CachePolicy`].
+    /// An empty path list requests input-only reuse. The action must run at
+    /// the sandbox root with no other state and retain no mutable outputs.
     pub fn state_mutate(mut self, key: Digest, paths: Vec<PathBuf>) -> Self {
         self.action.states.push(StateAttachment {
             key,
@@ -378,6 +403,13 @@ impl ActionBuilder {
     /// [`ActionBuilder::fixed_output`] turns on.
     pub fn network(mut self, enabled: bool) -> Self {
         self.action.network = enabled;
+        self
+    }
+
+    /// Declare a scoped local IPC capability (`UnixSockets` or `PrivateLoopback`)
+    /// inside a sealed sandbox without enabling host network access.
+    pub fn local_ipc(mut self, ipc: LocalIpc) -> Self {
+        self.action.local_ipc = ipc;
         self
     }
 

@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# Compare warm npm_workspace build-script latency between anneal binaries.
+#
+#   nix develop --command scripts/architecture-npm OUT_DIR EDITS BIN...
+#
+# For each binary, builds a fresh vite + react + typescript package (two
+# build scripts: `vite build` with `output_dirs`, `tsc --noEmit` writing an
+# undeclared tsbuildinfo), runs a hermetic `verify --full`, one incremental
+# warm-up, then EDITS source edits under `verify`. Prints one TSV row per
+# run: binary, step, wall ms, exit, cache outcome of each script, the number
+# of warm trees, how many were reused in place (same package.json inode),
+# and their combined size. The lockfile is resolved once with
+# `npm install --package-lock-only` (needs the npm registry) and reused.
+set -euo pipefail
+
+out=${1:?OUT_DIR}
+edits=${2:?EDITS}
+shift 2
+[ $# -gt 0 ] || { echo "usage: $0 OUT_DIR EDITS BIN..." >&2; exit 2; }
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+
+tmpl="$out/template"
+if [ ! -f "$tmpl/fe/package-lock.json" ]; then
+  mkdir -p "$tmpl/fe/src"
+  cd "$tmpl"
+  printf '.anneal/\n' >.gitignore
+  cat >fe/package.json <<'EOF'
+{"name":"fe","version":"1.0.0","private":true,"type":"module",
+ "scripts":{"build":"vite build --logLevel warn","typecheck":"tsc --noEmit -p ."},
+ "dependencies":{"react":"18.3.1","react-dom":"18.3.1"},
+ "devDependencies":{"vite":"5.4.11","@vitejs/plugin-react":"4.3.4","typescript":"5.6.3","@types/react":"18.3.12","@types/react-dom":"18.3.1"}}
+EOF
+  cat >fe/tsconfig.json <<'EOF'
+{"compilerOptions":{"target":"ES2020","module":"ESNext","moduleResolution":"bundler","jsx":"react-jsx","strict":true,"skipLibCheck":true,"incremental":true,"tsBuildInfoFile":"tsconfig.tsbuildinfo"},"include":["src"]}
+EOF
+  cat >fe/vite.config.js <<'EOF'
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+export default defineConfig({ plugins: [react()] });
+EOF
+  cat >fe/index.html <<'EOF'
+<!doctype html><html><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>
+EOF
+  cat >fe/src/main.tsx <<'EOF'
+import { createRoot } from 'react-dom/client';
+import { App } from './App';
+createRoot(document.getElementById('root')!).render(<App />);
+EOF
+  printf "export const TAG = 'v0';\nexport function App() { return <h1>{TAG}</h1>; }\n" >fe/src/App.tsx
+  cat >fe/BUILD <<'EOF'
+npm_workspace(
+    name = "app",
+    scripts = {
+        "build": {"kind": "build", "output_dirs": ["dist"], "deterministic": True},
+        "typecheck": {"kind": "build", "deterministic": True},
+    },
+)
+EOF
+  (cd fe && npm install --package-lock-only --ignore-scripts --no-audit --no-fund >/dev/null)
+fi
+
+ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time*1000'; }
+
+inodes() { find .anneal/local/warm -mindepth 2 -maxdepth 2 -name package.json 2>/dev/null |
+  perl -nle 'print((lstat)[1])' | sort || true; }
+
+printf 'binary\tstep\tms\texit\tbuild\ttypecheck\twarm_trees\treused\twarm_kib\n'
+for bin in "$@"; do
+  name=$(basename "$(dirname "$bin")")/$(basename "$bin")
+  ws="$out/ws-$(printf %s "$name" | tr '/' '-')"
+  rm -rf "$ws"
+  cp -R "$tmpl" "$ws"
+  cd "$ws"
+  git init -q -b main && git add . && git -c user.name=b -c user.email=b@example.invalid commit -qm init
+  run() {
+    local step=$1; shift
+    local t0 t1 rc=0 json before
+    before=$(inodes)
+    t0=$(ms)
+    json=$(ANNEAL_STORE_DIR=local ANNEAL_HOST_TOOLCHAINS=1 XDG_CONFIG_HOME="$ws/.anneal/user" \
+      "$bin" "$@" --json 2>"$ws/.anneal-bench-$step.err") || rc=$?
+    t1=$(ms)
+    local b t
+    b=$(printf %s "$json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const a=JSON.parse(s).actions.find(a=>/ build$/.test(a.action));console.log(a?a.cache:"-")}catch{console.log("?")}})')
+    t=$(printf %s "$json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const a=JSON.parse(s).actions.find(a=>/ typecheck$/.test(a.action));console.log(a?a.cache:"-")}catch{console.log("?")}})')
+    local n=0 kib=0 reused
+    reused=$(comm -12 <(printf '%s\n' "$before") <(inodes) | grep -c . || true)
+    if [ -d .anneal/local/warm ]; then
+      n=$(find .anneal/local/warm -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')
+      kib=$(du -sk .anneal/local/warm | cut -f1)
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$step" $((t1 - t0)) "$rc" "$b" "$t" "$n" "$reused" "$kib"
+  }
+  run hermetic verify --full
+  printf "export const TAG = 'w';\nexport function App() { return <h1>{TAG}</h1>; }\n" >fe/src/App.tsx
+  run warmup verify
+  for i in $(seq 1 "$edits"); do
+    printf "export const TAG = 'e%s';\nexport function App() { return <h1>{TAG}</h1>; }\n" "$i" >fe/src/App.tsx
+    run "edit$i" verify
+  done
+  cd "$out"
+  chmod -R u+w "$ws" && rm -rf "$ws"
+done

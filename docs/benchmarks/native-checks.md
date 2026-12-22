@@ -6,6 +6,10 @@ project. We replayed four such faults against the same code. The
 [combined command](../verify.md#run-declared-native-checks) caught all four.
 **Each repaired checkout returned both `ok: true` and `complete: true`.**
 
+The saved evidence predates strict verification. Current releases report
+`managed_ok: true` and `ok: false` when the graph passes and required host
+checks are pending. The historical results below describe the measured binary.
+
 ## Faults and controls
 
 Each trial changed one file. Both affected and full managed verification

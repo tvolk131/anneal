@@ -1,0 +1,103 @@
+# Corpus #4 (NEW): BurntSushi/ripgrep 14.1.1 (9-crate Rust CLI workspace + Cargo.lock dependency update).
+# Exercises: fresh adoption, multi-crate workspace + rg binary + integration tests,
+# real Cargo.lock dependency update (memchr 2.7.4 -> 2.8.4),
+# cross-crate semantic fault in crates/globset, recovery, and clean-vs-warm parity.
+
+version = 1
+name = "corpus-ripgrep"
+description = "BurntSushi/ripgrep 14.1.1 9-crate Rust CLI workspace, memchr Cargo.lock upgrade, cross-crate globset fault, recovery, and clean-vs-warm parity."
+initial_source = "v14_1_1"
+
+[sources.v14_1_1]
+workspace = "scripts/fixtures/corpus/sources"
+target = "//:ripgrep_14_1_1"
+
+[setup]
+patches = ["scripts/fixtures/corpus/patches/ripgrep-adopt.patch"]
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:ripgrep"]
+total_cases = 1106
+failed_cases_count = 0
+skipped_cases = 3
+allow_zero_case_actions = true
+
+[[steps]]
+name = "update-memchr-dep"
+kind = "apply_patch"
+patch = "scripts/fixtures/corpus/patches/ripgrep-dep-update.patch"
+
+[[steps]]
+name = "affected-after-dep-update"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:ripgrep"]
+total_cases = 1106
+failed_cases_count = 0
+skipped_cases = 3
+allow_zero_case_actions = true
+
+[[steps]]
+name = "commit-dep-update"
+kind = "commit"
+message = "Update memchr in Cargo.lock to 2.8.4"
+
+[[steps]]
+name = "inject-globset-fault"
+kind = "edit"
+path = "crates/globset/src/lib.rs"
+replace = "self.is_match_candidate(&Candidate::new(path.as_ref()))"
+with = "!self.is_match_candidate(&Candidate::new(path.as_ref()))"
+expected_matches = 1
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+targets = ["//:ripgrep"]
+total_cases = 1106
+failed_cases_count = 128
+failed_actions = [
+    "cargo_workspace test //:ripgrep integration",
+    "cargo_workspace test-run //:ripgrep globset unit",
+]
+failed_cases_contain = [
+    "misc::compressed_gzip",
+    "glob::tests::match1",
+]
+allow_zero_case_actions = true
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:ripgrep"]
+total_cases = 1106
+failed_cases_count = 0
+skipped_cases = 3
+allow_zero_case_actions = true

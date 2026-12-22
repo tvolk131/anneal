@@ -210,6 +210,7 @@ class EnvIoAndTelemetryTests(unittest.TestCase):
             "ANNEAL_TOOLCHAIN_MANIFEST": "/nix/store/manifest.json",
             "CARGO_TARGET_DIR": "/bad/target",
             "RUSTC_WRAPPER": "sccache",
+            "RUSTC_WORKSPACE_WRAPPER": "other",
             "RUSTFLAGS": "-C target-cpu=native",
             "GIT_DIR": "/bad/git",
             "XDG_CACHE_HOME": "/bad/cache",
@@ -219,7 +220,8 @@ class EnvIoAndTelemetryTests(unittest.TestCase):
             cleaned = bench.clean_env()
         self.assertEqual(cleaned["PATH"], "/usr/bin")
         self.assertEqual(cleaned["ANNEAL_TOOLCHAIN_MANIFEST"], "/nix/store/manifest.json")
-        self.assertEqual(cleaned["RUSTC_WRAPPER"], "")
+        self.assertNotIn("RUSTC_WRAPPER", cleaned)
+        self.assertNotIn("RUSTC_WORKSPACE_WRAPPER", cleaned)
         self.assertEqual(cleaned["GIT_CONFIG_GLOBAL"], os.devnull)
         for scrubbed in ("ANNEAL_STORE_DIR", "CARGO_TARGET_DIR", "RUSTFLAGS", "GIT_DIR", "XDG_CACHE_HOME", "CI"):
             self.assertNotIn(scrubbed, cleaned)
@@ -245,7 +247,7 @@ class EnvIoAndTelemetryTests(unittest.TestCase):
         anneal = bench.aggregate_cache_telemetry(
             "anneal",
             [
-                {"hits": 40, "misses": 1, "vendor_test_hits": 5, "action_local_hits": 68, "executed": 1, "stores": 1, "copied_bytes": 10, "shared_bytes": 20, "reused_bytes": 30},
+                {"hits": 40, "misses": 1, "vendor_test_hits": 5, "workspace_test_hits": 2, "action_local_hits": 68, "executed": 1, "stores": 1, "copied_bytes": 10, "shared_bytes": 20, "reused_bytes": 30},
                 {"hits": 44, "misses": 1, "vendor_test_hits": 5, "action_local_hits": 68, "executed": 1, "stores": 1, "copied_bytes": 15, "shared_bytes": 25, "reused_bytes": 35},
             ],
         )
@@ -254,6 +256,7 @@ class EnvIoAndTelemetryTests(unittest.TestCase):
         self.assertEqual(anneal["rustc_misses"], 2)
         self.assertAlmostEqual(anneal["rustc_hit_rate"], 84 / 86, places=4)
         self.assertEqual(anneal["rustc_vendor_test_hits"], 10)
+        self.assertEqual(anneal["rustc_workspace_test_hits"], 2)
         self.assertEqual(anneal["action_local_hits"], 136)
         self.assertEqual(anneal["reused_bytes"], 65)
 
@@ -632,9 +635,15 @@ class CliCompatibilityTests(unittest.TestCase):
 
 class SavedConcurrentEditsJsonlTests(unittest.TestCase):
     def test_saved_warm_edits_executed_and_flipped_each_test(self):
-        path = ROOT / "docs" / "benchmarks" / "warm-edits.jsonl"
+        self.check_edits("warm-edits.jsonl", batches=70, agents=65)
+
+    def test_workspace_compiler_reuse_preserves_uncached_verdicts(self):
+        self.check_edits("workspace-cache.jsonl", batches=21, agents=30)
+
+    def check_edits(self, filename, *, batches, agents):
+        path = ROOT / "docs" / "benchmarks" / filename
         rows = [json.loads(line) for line in path.read_text().splitlines()]
-        self.assertEqual(len(rows), 70)
+        self.assertEqual(len(rows), batches)
         flips = {}
         for row in rows:
             self.assertEqual(len(row["jobs"]), row["agents"])
@@ -647,12 +656,15 @@ class SavedConcurrentEditsJsonlTests(unittest.TestCase):
                         self.assertEqual(len(job["verified_tokens"]), 2)
                 if row["tool"] == "anneal":
                     self.assertEqual(job["executed"], 1)
-                    if row["variant"] == "registry":
+                    if row["variant"] in ("registry", "baseline", "final"):
                         self.assertEqual(job["cargo_test"]["state"], "dependencies")
-                        self.assertEqual((row["rustc_hits"], row["rustc_misses"]), (0, 0))
+                        hits = int(row["variant"] == "final")
+                        self.assertEqual(job.get("workspace_test_hits", 0), hits)
+                        self.assertEqual(row["rustc_hits"], hits * row["agents"])
+                        self.assertEqual(row["rustc_misses"], 0)
                     else:
                         self.assertGreater(job["vendor_test_hits"], 0)
-        self.assertEqual(len(flips), 65)
+        self.assertEqual(len(flips), agents)
         for outcomes in flips.values():
             self.assertEqual(sorted(outcomes), ["fail", "pass"])
 

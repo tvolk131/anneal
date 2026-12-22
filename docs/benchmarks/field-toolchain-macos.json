@@ -1,0 +1,31 @@
+{
+  "anneal_sha256": "775f632ec18b5a3962a26732fe183f485b4c3d7b4cb8821f27a239dc88472e14",
+  "platform": "macos-aarch64",
+  "version": "22.14.0",
+  "url": "https://nodejs.org/dist/v22.14.0/node-v22.14.0-darwin-arm64.tar.gz",
+  "sha256": "e9404633bc02a5162c5c573b1e2490f5fb44648345d64a958b17e325729a5e42",
+  "before": [
+    "toolchain_missing"
+  ],
+  "after": [],
+  "verify": [
+    {
+      "non_skipped_cases": 1,
+      "summary": {
+        "executed": 1,
+        "local_hits": 0,
+        "remote_hits": 0,
+        "skipped": 0
+      }
+    },
+    {
+      "non_skipped_cases": 1,
+      "summary": {
+        "executed": 1,
+        "local_hits": 0,
+        "remote_hits": 0,
+        "skipped": 0
+      }
+    }
+  ]
+}

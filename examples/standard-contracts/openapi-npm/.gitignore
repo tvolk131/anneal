@@ -1,0 +1,5 @@
+.anneal/
+web/src/generated/
+admin/lib/api.ts
+pyclient/spec/
+__pycache__/

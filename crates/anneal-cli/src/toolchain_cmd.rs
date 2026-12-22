@@ -1,22 +1,52 @@
-//! `anneal toolchain pin` / `anneal toolchain add`: pin SHA-256 verified
-//! toolchains into workspace `anneal.toml`.
+//! `anneal toolchain`: discover, plan, pin, and provision SHA-256 verified
+//! toolchains in workspace `anneal.toml`.
 //!
-//! - `pin`: downloads a single archive/binary URL, computes (or verifies) its
-//!   SHA-256, and writes `[toolchains.<name>]`.
+//! Subcommands:
+//! - `status`: read-only discovery of required toolchains, repository version
+//!   hints, and active provider coverage across Nix (`ANNEAL_TOOLCHAIN_MANIFEST`),
+//!   `anneal.toml`, and explicit host opt-in.
+//! - `sync`: planning default (`--dry-run`) that produces a non-destructive
+//!   pinning plan from exact repository version pins; pass `--apply` (and
+//!   optionally `--provision`) to resolve official upstream checksum manifests
+//!   and write `anneal.toml`.
+//! - `provision`: planning default (`--dry-run`) that checks local toolchain
+//!   cache readiness; pass `--apply` to download, SHA-256-verify, and unpack
+//!   pinned toolchains via Anneal's existing trusted rule resolver.
 //! - `add`: resolves official upstream release checksum manifests (`rust`,
 //!   `node`, `pnpm`, `go`, `uv`, `nickel`) across target platforms and writes
 //!   complete per-platform SHA-256 pins into `anneal.toml`.
+//! - `doctor`: read-only first-use diagnostics with stable codes and ordered,
+//!   effect-labelled next steps from a broken/missing provider to `anneal verify`.
+//! - `pin`: downloads a single archive/binary URL, computes (or verifies) its
+//!   SHA-256, and writes `[toolchains.<name>]`.
 
-use std::collections::BTreeMap;
+#[path = "toolchain_cmd/discover.rs"]
+mod discover;
+
+#[path = "toolchain_cmd/provider.rs"]
+mod provider;
+
+#[path = "toolchain_cmd/plan.rs"]
+mod plan;
+
+#[path = "toolchain_cmd/diagnose.rs"]
+pub mod diagnose;
+
+use std::borrow::Borrow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anneal_core::{Digest, DigestHasher};
+use serde::Serialize;
 
 const MAX_TOOLCHAIN_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
+
+static TMP_WRITE_NONCE: AtomicU64 = AtomicU64::new(0);
 
 pub const DEFAULT_PLATFORMS: &[&str] = &[
     "macos-aarch64",
@@ -24,6 +54,129 @@ pub const DEFAULT_PLATFORMS: &[&str] = &[
     "linux-x86_64",
     "linux-aarch64",
 ];
+
+/// CLI arguments for `anneal toolchain`.
+#[derive(Clone, Debug, clap::Args)]
+#[command(
+    about = "Discover, plan, pin, and provision SHA-256 verified toolchains in `anneal.toml`.",
+    after_help = "Workflow:\n  anneal toolchain doctor                 Diagnose first-use problems and print safe next steps\n  anneal toolchain status                 Inspect required toolchains and active providers\n  anneal toolchain sync                   Plan non-destructive SHA-256 pins (dry-run default)\n  anneal toolchain sync --apply           Resolve official checksum manifests into anneal.toml\n  anneal toolchain provision --apply      Pre-fetch and verify pinned toolchains into local cache\n\nSee `docs/toolchains.md` for provider tiers, supported presets, and safety rules."
+)]
+pub struct Args {
+    #[command(subcommand)]
+    pub command: ToolchainCommand,
+}
+
+#[derive(Clone, Debug, clap::Subcommand)]
+pub enum ToolchainCommand {
+    /// Diagnose missing, broken, or mismatched toolchains and print ordered safe next steps (read-only).
+    #[command(
+        after_help = "Read-only: no network, no file writes, no tool execution. Exits 1 while an error-level diagnostic would make `anneal verify` fail. JSON lists stable `code`s and steps tagged with their `effect` (read_only, nix_shell, writes_anneal_toml, downloads_verified, shell_env, manual_edit, verify, local_only_host_trust)."
+    )]
+    Doctor {
+        /// Emit machine-readable version 1 JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect discovered repository toolchain requirements, version hints, and active providers.
+    Status {
+        /// Emit machine-readable version 1 JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Plan (default) or apply non-destructive SHA-256 toolchain pins from discovered repo hints.
+    #[command(
+        after_help = "Default mode is read-only planning (zero network calls, zero file writes). Pass --apply to resolve official upstream checksum manifests and update anneal.toml without overwriting existing pins (use --update to refresh existing entries)."
+    )]
+    Sync {
+        /// Resolve official checksum manifests and write SHA-256 pins into `anneal.toml`.
+        #[arg(long, conflicts_with = "dry_run")]
+        apply: bool,
+        /// Plan changes without making network requests or writing `anneal.toml` (default).
+        #[arg(long)]
+        dry_run: bool,
+        /// Also re-pin toolchains that already have an entry in `anneal.toml`.
+        #[arg(long)]
+        update: bool,
+        /// Plan/pin into `anneal.toml` even for toolchains currently supplied by `ANNEAL_TOOLCHAIN_MANIFEST`.
+        #[arg(long)]
+        ignore_nix: bool,
+        /// After pinning with `--apply`, also download and verify pinned toolchains into the local cache.
+        #[arg(long, requires = "apply")]
+        provision: bool,
+        /// Comma-separated platforms to pin (default: `macos-aarch64,macos-x86_64,linux-x86_64,linux-aarch64`).
+        #[arg(long, value_delimiter = ',', value_name = "OS-ARCH")]
+        platforms: Vec<String>,
+        /// Limit planning/syncing to specific toolchain names (comma-separated or repeatable).
+        #[arg(long, value_delimiter = ',', value_name = "NAME")]
+        only: Vec<String>,
+        /// Emit machine-readable version 1 JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect (default) or pre-fetch and SHA-256-verify pinned toolchains into the local cache.
+    #[command(
+        after_help = "Default mode inspects local cache readiness without network calls or writes. Pass --apply to download, verify, and unpack pinned toolchains using Anneal's trusted toolchain resolver."
+    )]
+    Provision {
+        /// Optional toolchain names to provision (defaults to all entries configured in `anneal.toml`).
+        #[arg(value_name = "NAME")]
+        names: Vec<String>,
+        /// Download, SHA-256-verify, and unpack pinned toolchains into the local toolchain cache.
+        #[arg(long, conflicts_with = "dry_run")]
+        apply: bool,
+        /// Inspect cache readiness without downloading or unpacking (default).
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit machine-readable version 1 JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Resolve an official upstream release manifest (`rust`, `node`, `pnpm`,
+    /// `go`, `uv`, `nickel`) and write per-platform SHA-256 pins into `anneal.toml`.
+    Add {
+        /// Preset name: `rust`, `node`, `pnpm`, `go`, `uv`, or `nickel`.
+        preset: String,
+        /// Version string (e.g. `1.85.0`, `22.14.0`, `10.6.0`, `1.24.1`, `0.6.6`).
+        version: String,
+        /// Comma-separated platforms to pin (default: `macos-aarch64,macos-x86_64,linux-x86_64,linux-aarch64`).
+        #[arg(long, value_delimiter = ',', value_name = "OS-ARCH")]
+        platforms: Vec<String>,
+        /// Resolve manifest and preview the pin without writing `anneal.toml`.
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit machine-readable version 1 JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Download a toolchain archive/binary, compute its SHA-256, and pin it in `anneal.toml`.
+    Pin {
+        /// Logical toolchain name (e.g. `mytool`, `rust`, `node`, `nickel`).
+        name: String,
+        /// Download URL for the toolchain archive or binary.
+        url: String,
+        /// Optional expected SHA-256 hex digest to verify before writing.
+        #[arg(long, value_name = "HEX")]
+        sha256: Option<String>,
+        /// Optional platform key (e.g. `macos-aarch64`, `linux-x86_64`) to write under `platforms.<KEY>`.
+        #[arg(long, value_name = "OS-ARCH")]
+        platform: Option<String>,
+        /// Archive format: `tar` (default) or `binary`.
+        #[arg(long, value_name = "FMT")]
+        format: Option<String>,
+        /// Optional top-level directory prefix to strip when unpacking a tar archive.
+        #[arg(long, value_name = "DIR")]
+        strip_prefix: Option<String>,
+        /// Logical tool mapping `NAME=RELATIVE_PATH` (repeatable, e.g. `--tool mytool=bin/mytool`).
+        #[arg(long = "tool", value_name = "NAME=PATH")]
+        tools: Vec<String>,
+        /// Download and hash/verify the URL without writing `anneal.toml`.
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit machine-readable version 1 JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
 
 pub struct PinOptions {
     pub name: String,
@@ -65,31 +218,337 @@ struct ResolvedPreset {
     platforms: BTreeMap<String, ResolvedPlatform>,
 }
 
-pub fn add(root: &Path, opts: AddOptions) -> Result<i32, String> {
-    let platforms: Vec<String> = if opts.platforms.is_empty() {
-        DEFAULT_PLATFORMS.iter().map(|s| (*s).to_owned()).collect()
+#[derive(Debug, Serialize)]
+struct AddReport {
+    version: u32,
+    ok: bool,
+    command: &'static str,
+    dry_run: bool,
+    written: bool,
+    name: String,
+    preset: String,
+    toolchain_version: String,
+    platforms: Vec<String>,
+    config_path: String,
+}
+
+#[derive(Debug, Serialize)]
+struct PinReport {
+    version: u32,
+    ok: bool,
+    command: &'static str,
+    dry_run: bool,
+    written: bool,
+    name: String,
+    url: String,
+    sha256: String,
+    bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    platform: Option<String>,
+    config_path: String,
+}
+
+/// Primary CLI entrypoint for `anneal toolchain ...`.
+pub fn run(root: &Path, args: impl Borrow<Args>) -> Result<i32, String> {
+    let (code, output) = render_run(root, args)?;
+    print!("{output}");
+    Ok(code)
+}
+
+/// Execute `anneal toolchain ...` and return `(exit_code, rendered_stdout)`.
+pub fn render_run(root: &Path, args: impl Borrow<Args>) -> Result<(i32, String), String> {
+    match &args.borrow().command {
+        ToolchainCommand::Status { json } => run_status(root, *json),
+        ToolchainCommand::Doctor { json } => run_doctor(root, *json),
+        ToolchainCommand::Sync {
+            apply,
+            dry_run: _,
+            update,
+            ignore_nix,
+            provision,
+            platforms,
+            only,
+            json,
+        } => run_sync(
+            root,
+            *apply,
+            *update,
+            *ignore_nix,
+            *provision,
+            platforms,
+            only,
+            *json,
+        ),
+        ToolchainCommand::Provision {
+            names,
+            apply,
+            dry_run: _,
+            json,
+        } => run_provision(root, names, *apply, *json),
+        ToolchainCommand::Add {
+            preset,
+            version,
+            platforms,
+            dry_run,
+            json,
+        } => run_add(
+            root,
+            AddOptions {
+                preset: preset.clone(),
+                version: version.clone(),
+                platforms: platforms.clone(),
+            },
+            *dry_run,
+            *json,
+        ),
+        ToolchainCommand::Pin {
+            name,
+            url,
+            sha256,
+            platform,
+            format,
+            strip_prefix,
+            tools,
+            dry_run,
+            json,
+        } => run_pin(
+            root,
+            PinOptions {
+                name: name.clone(),
+                url: url.clone(),
+                sha256: sha256.clone(),
+                platform: platform.clone(),
+                format: format.clone(),
+                strip_prefix: strip_prefix.clone(),
+                tools: tools.clone(),
+            },
+            *dry_run,
+            *json,
+        ),
+    }
+}
+
+fn run_status(root: &Path, json: bool) -> Result<(i32, String), String> {
+    let discovery = discover::discover_repository(root)?;
+    let env = provider::inspect_environment(root);
+    let report = plan::build_status_report(&discovery, &env);
+    let output = if json {
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&report)
+                .map_err(|e| format!("serializing toolchain status JSON: {e}"))?
+        )
     } else {
-        opts.platforms.clone()
+        plan::format_status_human(&report)
     };
-    let version = opts.version.trim();
-    if version.is_empty() {
-        return Err("toolchain version must not be empty".to_owned());
+    Ok((0, output))
+}
+
+/// Read-only toolchain diagnostics for `anneal doctor` and `anneal toolchain doctor`.
+pub fn doctor_report(root: &Path) -> Result<diagnose::DoctorReport, String> {
+    let discovery = discover::discover_repository(root)?;
+    let env = provider::inspect_environment(root);
+    Ok(diagnose::diagnose(root, &discovery, &env))
+}
+
+fn run_doctor(root: &Path, json: bool) -> Result<(i32, String), String> {
+    let report = doctor_report(root)?;
+    let code = i32::from(!report.ready);
+    let output = if json {
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&report)
+                .map_err(|e| format!("serializing toolchain doctor JSON: {e}"))?
+        )
+    } else {
+        diagnose::format_doctor_human(&report)
+    };
+    Ok((code, output))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_sync(
+    root: &Path,
+    apply: bool,
+    update: bool,
+    ignore_nix: bool,
+    provision: bool,
+    platforms: &[String],
+    only: &[String],
+    json: bool,
+) -> Result<(i32, String), String> {
+    let platforms = normalize_platforms(platforms)?;
+    let discovery = discover::discover_repository(root)?;
+    let env = provider::inspect_environment(root);
+    let mut report = plan::build_sync_plan(
+        &discovery,
+        &env,
+        &plan::SyncPlanOptions {
+            platforms: &platforms,
+            only,
+            update,
+            ignore_nix,
+        },
+    )?;
+
+    if apply {
+        if let Some(err) = &env.anneal_toml_error {
+            return Err(err.clone());
+        }
+        ensure_writable_anneal_toml(root)?;
+
+        // Resolve all planned presets before writing anything so a network or
+        // checksum error never leaves anneal.toml partially updated.
+        let mut resolved_presets: Vec<(String, String, ResolvedPreset)> =
+            Vec::with_capacity(report.plan.len());
+        for item in &report.plan {
+            let resolved = resolve_preset(&item.preset, &item.version, &item.platforms)?;
+            if resolved.platforms.is_empty() {
+                return Err(format!(
+                    "preset `{}` version `{}` matched none of the requested platforms ({})",
+                    resolved.name,
+                    item.version,
+                    item.platforms.join(", ")
+                ));
+            }
+            resolved_presets.push((item.preset.clone(), item.version.clone(), resolved));
+        }
+
+        if !resolved_presets.is_empty() {
+            let presets: Vec<&ResolvedPreset> =
+                resolved_presets.iter().map(|(_, _, p)| p).collect();
+            write_presets_to_anneal_toml(root, &presets)?;
+            for (preset, version, resolved) in &resolved_presets {
+                report.pinned.push(plan::AppliedPin {
+                    name: resolved.name.clone(),
+                    preset: preset.clone(),
+                    version: version.clone(),
+                    platforms: resolved.platforms.keys().cloned().collect(),
+                });
+            }
+        }
+
+        // Refresh provider environment after writing.
+        let post_env = provider::inspect_environment(root);
+        report.providers = plan::ProviderSummary::from_env(&post_env);
+
+        if provision {
+            // Provision every newly pinned toolchain whose platforms cover the host.
+            let mut to_provision: BTreeSet<String> =
+                report.pinned.iter().map(|p| p.name.clone()).collect();
+            // Also provision any skipped pinned toolchains explicitly requested via --only.
+            for name in only {
+                let norm = match name.trim().to_ascii_lowercase().as_str() {
+                    "nodejs" => "node".to_owned(),
+                    "golang" => "go".to_owned(),
+                    other => other.to_owned(),
+                };
+                if post_env.toml_entries.contains_key(&norm) {
+                    to_provision.insert(norm);
+                }
+            }
+            for name in to_provision {
+                let Some(entry) = post_env.toml_entries.get(&name) else {
+                    continue;
+                };
+                if !entry.current_platform_covered {
+                    report.notes.push(format!(
+                        "skipped provisioning `{name}` because requested platforms do not cover host platform `{}`",
+                        post_env.host_platform
+                    ));
+                    continue;
+                }
+                let provisioned = provider::provision_via_trusted_resolver(root, &post_env, &name)?;
+                report.provisioned.push(provisioned);
+            }
+        }
+
+        report.mode = "apply";
+        report.applied = true;
     }
 
-    let resolved = match opts.preset.to_ascii_lowercase().as_str() {
-        "rust" => resolve_rust_preset(version, &platforms)?,
-        "node" | "nodejs" => resolve_node_preset(version, &platforms)?,
-        "pnpm" => resolve_pnpm_preset(version, &platforms)?,
-        "go" | "golang" => resolve_go_preset(version, &platforms)?,
-        "uv" => resolve_uv_preset(version, &platforms)?,
-        "nickel" => resolve_nickel_preset(version, &platforms)?,
-        other => {
-            return Err(format!(
-                "unknown toolchain preset {other:?}; supported presets: rust, node, pnpm, go, uv, nickel"
-            ));
-        }
+    let output = if json {
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&report)
+                .map_err(|e| format!("serializing toolchain sync JSON: {e}"))?
+        )
+    } else {
+        plan::format_sync_human(&report)
     };
+    Ok((0, output))
+}
 
+fn run_provision(
+    root: &Path,
+    names: &[String],
+    apply: bool,
+    json: bool,
+) -> Result<(i32, String), String> {
+    if !root.is_dir() {
+        return Err(format!("missing workspace directory {}", root.display()));
+    }
+    let env = provider::inspect_environment(root);
+    let mut report = plan::build_provision_plan(&env, names)?;
+
+    if apply {
+        for item in &report.items {
+            match item.status {
+                plan::ProvisionItemStatus::NotConfigured
+                | plan::ProvisionItemStatus::Invalid
+                | plan::ProvisionItemStatus::UnsupportedPlatform
+                | plan::ProvisionItemStatus::LocalMissing => {
+                    return Err(format!("cannot provision `{}`: {}", item.name, item.detail));
+                }
+                plan::ProvisionItemStatus::NixReady
+                | plan::ProvisionItemStatus::LocalReady
+                | plan::ProvisionItemStatus::Cached
+                | plan::ProvisionItemStatus::NeedsDownload => {}
+            }
+        }
+
+        for item in &report.items {
+            let provisioned = provider::provision_via_trusted_resolver(root, &env, &item.name)?;
+            report.provisioned.push(provisioned);
+        }
+        report.mode = "apply";
+        report.applied = true;
+    }
+
+    let output = if json {
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&report)
+                .map_err(|e| format!("serializing toolchain provision JSON: {e}"))?
+        )
+    } else {
+        plan::format_provision_human(&report)
+    };
+    Ok((0, output))
+}
+
+pub fn add(root: &Path, opts: AddOptions) -> Result<i32, String> {
+    let (code, output) = run_add(root, opts, false, false)?;
+    print!("{output}");
+    Ok(code)
+}
+
+fn run_add(
+    root: &Path,
+    opts: AddOptions,
+    dry_run: bool,
+    json: bool,
+) -> Result<(i32, String), String> {
+    if !root.is_dir() {
+        return Err(format!("missing workspace directory {}", root.display()));
+    }
+    let platforms = normalize_platforms(&opts.platforms)?;
+    let version = validate_preset_version(&opts.version)?;
+    if !dry_run {
+        ensure_writable_anneal_toml(root)?;
+    }
+
+    let resolved = resolve_preset(&opts.preset, version, &platforms)?;
     if resolved.platforms.is_empty() {
         return Err(format!(
             "preset `{}` version `{version}` matched none of the requested platforms ({})",
@@ -98,19 +557,165 @@ pub fn add(root: &Path, opts: AddOptions) -> Result<i32, String> {
         ));
     }
 
-    write_preset_to_anneal_toml(root, &resolved)?;
+    if !dry_run {
+        write_presets_to_anneal_toml(root, &[&resolved])?;
+    }
 
-    let plat_list: Vec<&str> = resolved.platforms.keys().map(String::as_str).collect();
-    println!(
-        "pinned toolchain `{}` ({version}) for [{}] in {}",
-        resolved.name,
-        plat_list.join(", "),
-        root.join("anneal.toml").display()
-    );
-    Ok(0)
+    let plat_list: Vec<String> = resolved.platforms.keys().cloned().collect();
+    let config_path = root.join("anneal.toml");
+    let output = if json {
+        let report = AddReport {
+            version: 1,
+            ok: true,
+            command: "toolchain add",
+            dry_run,
+            written: !dry_run,
+            name: resolved.name,
+            preset: opts.preset.to_ascii_lowercase(),
+            toolchain_version: version.to_owned(),
+            platforms: plat_list,
+            config_path: config_path.display().to_string(),
+        };
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&report)
+                .map_err(|e| format!("serializing toolchain add JSON: {e}"))?
+        )
+    } else if dry_run {
+        format!(
+            "would pin toolchain `{}` ({version}) for [{}] in {} (dry-run)\n",
+            resolved.name,
+            plat_list.join(", "),
+            config_path.display()
+        )
+    } else {
+        format!(
+            "pinned toolchain `{}` ({version}) for [{}] in {}\n",
+            resolved.name,
+            plat_list.join(", "),
+            config_path.display()
+        )
+    };
+    Ok((0, output))
 }
 
+fn resolve_preset(
+    preset: &str,
+    version: &str,
+    platforms: &[String],
+) -> Result<ResolvedPreset, String> {
+    match preset.to_ascii_lowercase().as_str() {
+        "rust" => resolve_rust_preset(version, platforms),
+        "node" | "nodejs" => resolve_node_preset(version, platforms),
+        "pnpm" => resolve_pnpm_preset(version, platforms),
+        "go" | "golang" => resolve_go_preset(version, platforms),
+        "uv" => resolve_uv_preset(version, platforms),
+        "nickel" => resolve_nickel_preset(version, platforms),
+        other => Err(format!(
+            "unknown toolchain preset {other:?}; supported presets: rust, node, pnpm, go, uv, nickel"
+        )),
+    }
+}
+
+fn normalize_platforms(platforms: &[String]) -> Result<Vec<String>, String> {
+    if platforms.is_empty() {
+        return Ok(DEFAULT_PLATFORMS.iter().map(|s| (*s).to_owned()).collect());
+    }
+    let mut out = Vec::with_capacity(platforms.len());
+    for raw in platforms {
+        let p = raw.trim();
+        if !DEFAULT_PLATFORMS.contains(&p) {
+            return Err(format!(
+                "unsupported platform {p:?}; supported platforms: {}",
+                DEFAULT_PLATFORMS.join(", ")
+            ));
+        }
+        if !out.iter().any(|existing| existing == p) {
+            out.push(p.to_owned());
+        }
+    }
+    Ok(out)
+}
+
+fn validate_preset_version(raw: &str) -> Result<&str, String> {
+    let version = raw.trim();
+    if version.is_empty() {
+        return Err("toolchain version must not be empty".to_owned());
+    }
+    if version.contains("..")
+        || !version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+    {
+        return Err(format!(
+            "invalid toolchain version {version:?}; expected characters from [A-Za-z0-9._+-] without `..`"
+        ));
+    }
+    Ok(version)
+}
+
+fn validate_toolchain_name(raw: &str) -> Result<&str, String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("toolchain name must not be empty".to_owned());
+    }
+    let mut chars = name.chars();
+    let first_ok = chars.next().is_some_and(|c| c.is_ascii_alphanumeric());
+    let rest_ok = chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    if !first_ok || !rest_ok {
+        return Err(format!(
+            "invalid toolchain name {name:?}; must start with an ASCII alphanumeric character and contain only [A-Za-z0-9._-]"
+        ));
+    }
+    Ok(name)
+}
+
+fn validate_http_url(url: &str, context: &str) -> Result<(), String> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err(format!("refusing non-HTTP(S) URL {url:?} for {context}"));
+    }
+    Ok(())
+}
+
+fn ensure_writable_anneal_toml(root: &Path) -> Result<(), String> {
+    let config_path = root.join("anneal.toml");
+    match fs::symlink_metadata(&config_path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => Err(format!(
+            "cannot write toolchains through a symlink or non-file `{}`",
+            config_path.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("checking `{}`: {e}", config_path.display())),
+    }
+}
+
+fn atomic_write_anneal_toml(
+    root: &Path,
+    doc: &toml::map::Map<String, toml::Value>,
+) -> Result<(), String> {
+    ensure_writable_anneal_toml(root)?;
+    let config_path = root.join("anneal.toml");
+    let rendered = toml::to_string_pretty(&toml::Value::Table(doc.clone()))
+        .map_err(|e| format!("serializing anneal.toml: {e}"))?;
+    let nonce = TMP_WRITE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = root.join(format!(".anneal.toml.tmp.{}.{nonce}", std::process::id()));
+    fs::write(&tmp_path, &rendered)
+        .map_err(|e| format!("writing temporary `{}`: {e}", tmp_path.display()))?;
+    if let Err(e) = fs::rename(&tmp_path, &config_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("updating `{}`: {e}", config_path.display()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn write_preset_to_anneal_toml(root: &Path, preset: &ResolvedPreset) -> Result<(), String> {
+    write_presets_to_anneal_toml(root, &[preset])
+}
+
+fn write_presets_to_anneal_toml(root: &Path, presets: &[&ResolvedPreset]) -> Result<(), String> {
+    ensure_writable_anneal_toml(root)?;
     let config_path = root.join("anneal.toml");
     let mut doc = load_or_init_toml(&config_path)?;
 
@@ -120,62 +725,61 @@ fn write_preset_to_anneal_toml(root: &Path, preset: &ResolvedPreset) -> Result<(
         .as_table_mut()
         .ok_or_else(|| "anneal.toml `[toolchains]` must be a TOML table".to_owned())?;
 
-    let mut entry_tbl = toml::map::Map::new();
-    if let Some(fmt) = &preset.format {
-        entry_tbl.insert("format".to_owned(), toml::Value::String(fmt.clone()));
-    }
-    if let Some(abi) = &preset.host_abi {
-        entry_tbl.insert("host_abi".to_owned(), toml::Value::String(abi.clone()));
-    }
-    if !preset.tools.is_empty() {
-        let mut tools_tbl = toml::map::Map::new();
-        for (k, v) in &preset.tools {
-            tools_tbl.insert(k.clone(), toml::Value::String(v.clone()));
+    for preset in presets {
+        let mut entry_tbl = toml::map::Map::new();
+        if let Some(fmt) = &preset.format {
+            entry_tbl.insert("format".to_owned(), toml::Value::String(fmt.clone()));
         }
-        entry_tbl.insert("tools".to_owned(), toml::Value::Table(tools_tbl));
-    }
-
-    let mut plats_tbl = toml::map::Map::new();
-    for (plat, spec) in &preset.platforms {
-        let mut p = toml::map::Map::new();
-        if let Some(url) = &spec.url {
-            p.insert("url".to_owned(), toml::Value::String(url.clone()));
+        if let Some(abi) = &preset.host_abi {
+            entry_tbl.insert("host_abi".to_owned(), toml::Value::String(abi.clone()));
         }
-        if let Some(sha256) = &spec.sha256 {
-            p.insert("sha256".to_owned(), toml::Value::String(sha256.clone()));
-        }
-        if let Some(prefix) = &spec.strip_prefix {
-            p.insert(
-                "strip_prefix".to_owned(),
-                toml::Value::String(prefix.clone()),
-            );
-        }
-        if !spec.components.is_empty() {
-            let mut arr = Vec::with_capacity(spec.components.len());
-            for comp in &spec.components {
-                let mut c = toml::map::Map::new();
-                c.insert("url".to_owned(), toml::Value::String(comp.url.clone()));
-                c.insert(
-                    "sha256".to_owned(),
-                    toml::Value::String(comp.sha256.clone()),
-                );
-                if let Some(sub) = &comp.subdir {
-                    c.insert("subdir".to_owned(), toml::Value::String(sub.clone()));
-                }
-                arr.push(toml::Value::Table(c));
+        if !preset.tools.is_empty() {
+            let mut tools_tbl = toml::map::Map::new();
+            for (k, v) in &preset.tools {
+                tools_tbl.insert(k.clone(), toml::Value::String(v.clone()));
             }
-            p.insert("components".to_owned(), toml::Value::Array(arr));
+            entry_tbl.insert("tools".to_owned(), toml::Value::Table(tools_tbl));
         }
-        plats_tbl.insert(plat.clone(), toml::Value::Table(p));
+
+        let mut plats_tbl = toml::map::Map::new();
+        for (plat, spec) in &preset.platforms {
+            let mut p = toml::map::Map::new();
+            if let Some(url) = &spec.url {
+                p.insert("url".to_owned(), toml::Value::String(url.clone()));
+            }
+            if let Some(sha256) = &spec.sha256 {
+                p.insert("sha256".to_owned(), toml::Value::String(sha256.clone()));
+            }
+            if let Some(prefix) = &spec.strip_prefix {
+                p.insert(
+                    "strip_prefix".to_owned(),
+                    toml::Value::String(prefix.clone()),
+                );
+            }
+            if !spec.components.is_empty() {
+                let mut arr = Vec::with_capacity(spec.components.len());
+                for comp in &spec.components {
+                    let mut c = toml::map::Map::new();
+                    c.insert("url".to_owned(), toml::Value::String(comp.url.clone()));
+                    c.insert(
+                        "sha256".to_owned(),
+                        toml::Value::String(comp.sha256.clone()),
+                    );
+                    if let Some(sub) = &comp.subdir {
+                        c.insert("subdir".to_owned(), toml::Value::String(sub.clone()));
+                    }
+                    arr.push(toml::Value::Table(c));
+                }
+                p.insert("components".to_owned(), toml::Value::Array(arr));
+            }
+            plats_tbl.insert(plat.clone(), toml::Value::Table(p));
+        }
+        entry_tbl.insert("platforms".to_owned(), toml::Value::Table(plats_tbl));
+
+        toolchains_tbl.insert(preset.name.clone(), toml::Value::Table(entry_tbl));
     }
-    entry_tbl.insert("platforms".to_owned(), toml::Value::Table(plats_tbl));
 
-    toolchains_tbl.insert(preset.name.clone(), toml::Value::Table(entry_tbl));
-
-    let rendered = toml::to_string_pretty(&toml::Value::Table(doc))
-        .map_err(|e| format!("serializing anneal.toml: {e}"))?;
-    fs::write(&config_path, &rendered)
-        .map_err(|e| format!("writing `{}`: {e}", config_path.display()))
+    atomic_write_anneal_toml(root, &doc)
 }
 
 fn load_or_init_toml(config_path: &Path) -> Result<toml::map::Map<String, toml::Value>, String> {
@@ -208,6 +812,7 @@ fn resolve_rust_preset(version: &str, platforms: &[String]) -> Result<ResolvedPr
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "https://static.rust-lang.org/dist".to_owned());
     let manifest_url = format!("{}/channel-rust-{version}.toml", base.trim_end_matches('/'));
+    validate_http_url(&manifest_url, "rust channel manifest")?;
     let text = fetch_text(&manifest_url)?;
     parse_rust_channel_manifest(&text, platforms)
 }
@@ -269,12 +874,15 @@ fn parse_rust_channel_manifest(
                     }
                 },
             };
-            Digest::from_hex(&sha256).map_err(|e| {
-                format!("invalid sha256 in Rust manifest for {pkg_name}/{triple}: {e}")
-            })?;
+            validate_http_url(&url, &format!("rust component {pkg_name}/{triple}"))?;
+            let normalized_sha = Digest::from_hex(&sha256)
+                .map_err(|e| {
+                    format!("invalid sha256 in Rust manifest for {pkg_name}/{triple}: {e}")
+                })?
+                .to_hex();
             components.push(ResolvedComponent {
                 url,
-                sha256,
+                sha256: normalized_sha,
                 subdir: Some(subdir),
             });
         }
@@ -311,6 +919,7 @@ fn resolve_node_preset(version: &str, platforms: &[String]) -> Result<ResolvedPr
         .unwrap_or_else(|| "https://nodejs.org/dist".to_owned());
     let base_trimmed = base.trim_end_matches('/');
     let sums_url = format!("{base_trimmed}/v{ver}/SHASUMS256.txt");
+    validate_http_url(&sums_url, "node SHASUMS256.txt")?;
     let text = fetch_text(&sums_url)?;
     parse_node_shasums(base_trimmed, ver, &text, platforms)
 }
@@ -343,10 +952,12 @@ fn parse_node_shasums(
         } else {
             continue;
         };
+        let url = format!("{base_url}/v{ver}/{chosen_file}");
+        validate_http_url(&url, "node archive")?;
         out_plats.insert(
             plat.clone(),
             ResolvedPlatform {
-                url: Some(format!("{base_url}/v{ver}/{chosen_file}")),
+                url: Some(url),
                 sha256: Some(sha),
                 strip_prefix: Some(prefix),
                 components: Vec::new(),
@@ -373,6 +984,7 @@ fn resolve_go_preset(version: &str, platforms: &[String]) -> Result<ResolvedPres
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "https://go.dev/dl/?mode=json&include=all".to_owned());
+    validate_http_url(&url, "go releases manifest")?;
     let text = fetch_text(&url)?;
     parse_go_releases_json(ver, &text, platforms)
 }
@@ -419,13 +1031,14 @@ fn parse_go_releases_json(
         if let Some(f) = found {
             let filename = f["filename"].as_str().unwrap_or_default();
             let sha = f["sha256"].as_str().unwrap_or_default();
-            Digest::from_hex(sha)
-                .map_err(|e| format!("invalid sha256 in Go manifest for {filename}: {e}"))?;
+            let norm_sha = Digest::from_hex(sha)
+                .map_err(|e| format!("invalid sha256 in Go manifest for {filename}: {e}"))?
+                .to_hex();
             out_plats.insert(
                 plat.clone(),
                 ResolvedPlatform {
                     url: Some(format!("https://go.dev/dl/{filename}")),
-                    sha256: Some(sha.to_owned()),
+                    sha256: Some(norm_sha),
                     strip_prefix: Some("go".to_owned()),
                     components: Vec::new(),
                 },
@@ -452,10 +1065,14 @@ fn resolve_pnpm_preset(version: &str, platforms: &[String]) -> Result<ResolvedPr
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("https://github.com/pnpm/pnpm/releases/download/v{ver}"));
     let base_trimmed = base.trim_end_matches('/');
-    let sums = fetch_text(&format!("{base_trimmed}/SHASUMS256.txt"))
-        .ok()
-        .map(|t| parse_shasums_text(&t))
-        .unwrap_or_default();
+    let sums_url = format!("{base_trimmed}/SHASUMS256.txt");
+    validate_http_url(&sums_url, "pnpm SHASUMS256.txt")?;
+    let sums_text = fetch_text(&sums_url).map_err(|e| {
+        format!(
+            "pnpm release v{ver} checksum manifest unavailable ({e}); refusing unverified binary download — verify SHA-256 out-of-band and use `anneal toolchain pin pnpm <url> --sha256 <HEX> --platform <OS-ARCH> --format binary --tool pnpm=bin/pnpm`"
+        )
+    })?;
+    let sums = parse_shasums_text(&sums_text);
 
     let mut out_plats = BTreeMap::new();
     for plat in platforms {
@@ -468,12 +1085,11 @@ fn resolve_pnpm_preset(version: &str, platforms: &[String]) -> Result<ResolvedPr
         }) else {
             continue;
         };
-        let url = format!("{base_trimmed}/{asset}");
-        let sha256 = if let Some(h) = sums.get(asset) {
-            h.clone()
-        } else {
-            fetch_and_hash(&url)?.0.to_hex()
+        let Some(sha256) = sums.get(asset).cloned() else {
+            continue;
         };
+        let url = format!("{base_trimmed}/{asset}");
+        validate_http_url(&url, "pnpm binary")?;
         out_plats.insert(
             plat.clone(),
             ResolvedPlatform {
@@ -511,12 +1127,14 @@ fn resolve_uv_preset(version: &str, platforms: &[String]) -> Result<ResolvedPres
         let archive = format!("{prefix}.tar.gz");
         let url = format!("{base_trimmed}/{archive}");
         let sha_url = format!("{url}.sha256");
-        let sha256 = if let Ok(text) = fetch_text(&sha_url) {
-            first_hex_token(&text)
-                .ok_or_else(|| format!("could not parse sha256 from {sha_url}"))?
-        } else {
-            fetch_and_hash(&url)?.0.to_hex()
-        };
+        validate_http_url(&sha_url, "uv checksum sidecar")?;
+        let text = fetch_text(&sha_url).map_err(|e| {
+            format!(
+                "uv release {ver} checksum sidecar unavailable for `{plat}` ({e}); refusing unverified archive download — verify SHA-256 out-of-band and use `anneal toolchain pin uv <url> --sha256 <HEX> --platform {plat} --strip-prefix {prefix} --tool uv=uv`"
+            )
+        })?;
+        let sha256 = first_hex_token(&text)
+            .ok_or_else(|| format!("could not parse sha256 from {sha_url}"))?;
         out_plats.insert(
             plat.clone(),
             ResolvedPlatform {
@@ -560,12 +1178,14 @@ fn resolve_nickel_preset(version: &str, platforms: &[String]) -> Result<Resolved
         };
         let url = format!("{base_trimmed}/{asset}");
         let sha_url = format!("{url}.sha256");
-        let sha256 = if let Ok(text) = fetch_text(&sha_url) {
-            first_hex_token(&text)
-                .ok_or_else(|| format!("could not parse sha256 from {sha_url}"))?
-        } else {
-            fetch_and_hash(&url)?.0.to_hex()
-        };
+        validate_http_url(&sha_url, "nickel checksum sidecar")?;
+        let text = fetch_text(&sha_url).map_err(|e| {
+            format!(
+                "nickel release {ver} checksum sidecar unavailable for `{plat}` ({e}); refusing unverified binary download — verify SHA-256 out-of-band and use `anneal toolchain pin nickel <url> --sha256 <HEX> --platform {plat} --format binary --tool nickel=bin/nickel`"
+            )
+        })?;
+        let sha256 = first_hex_token(&text)
+            .ok_or_else(|| format!("could not parse sha256 from {sha_url}"))?;
         out_plats.insert(
             plat.clone(),
             ResolvedPlatform {
@@ -627,10 +1247,17 @@ fn fetch_text(url: &str) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|e| format!("non-UTF-8 manifest from {url}: {e}"))
 }
 
-pub fn pin(root: &Path, opts: PinOptions) -> Result<i32, String> {
-    if opts.name.trim().is_empty() {
-        return Err("toolchain name must not be empty".to_owned());
+fn run_pin(
+    root: &Path,
+    opts: PinOptions,
+    dry_run: bool,
+    json: bool,
+) -> Result<(i32, String), String> {
+    if !root.is_dir() {
+        return Err(format!("missing workspace directory {}", root.display()));
     }
+    let name = validate_toolchain_name(&opts.name)?.to_owned();
+    validate_http_url(&opts.url, &format!("toolchain `{name}`"))?;
     if let Some(fmt) = &opts.format {
         if fmt != "tar" && fmt != "binary" {
             return Err(format!(
@@ -652,6 +1279,10 @@ pub fn pin(root: &Path, opts: PinOptions) -> Result<i32, String> {
         parsed_tools.insert(tool.trim().to_owned(), rel_path.trim().to_owned());
     }
 
+    if !dry_run {
+        ensure_writable_anneal_toml(root)?;
+    }
+
     // Stream-download the URL and compute its SHA-256 without buffering in RAM.
     let (digest, bytes_read) = fetch_and_hash(&opts.url)?;
     let hex = digest.to_hex();
@@ -668,98 +1299,110 @@ pub fn pin(root: &Path, opts: PinOptions) -> Result<i32, String> {
         }
     }
 
-    // Load or initialize `<root>/anneal.toml`.
     let config_path = root.join("anneal.toml");
-    let mut doc = if config_path.is_file() {
-        let text = fs::read_to_string(&config_path)
-            .map_err(|e| format!("reading `{}`: {e}", config_path.display()))?;
-        match text.parse::<toml::Value>() {
-            Ok(toml::Value::Table(t)) => t,
-            Ok(_) => return Err("anneal.toml root must be a TOML table".to_owned()),
-            Err(e) => return Err(format!("parsing `{}`: {e}", config_path.display())),
-        }
-    } else {
-        toml::map::Map::new()
-    };
+    if !dry_run {
+        let mut doc = load_or_init_toml(&config_path)?;
 
-    let toolchains_tbl = doc
-        .entry("toolchains".to_owned())
-        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
-        .as_table_mut()
-        .ok_or_else(|| "anneal.toml `[toolchains]` must be a TOML table".to_owned())?;
-
-    let entry_tbl = toolchains_tbl
-        .entry(opts.name.clone())
-        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
-        .as_table_mut()
-        .ok_or_else(|| {
-            format!(
-                "anneal.toml `[toolchains.{}]` must be a TOML table",
-                opts.name
-            )
-        })?;
-
-    let target_tbl = if let Some(plat) = &opts.platform {
-        let plats = entry_tbl
-            .entry("platforms".to_owned())
+        let toolchains_tbl = doc
+            .entry("toolchains".to_owned())
             .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
             .as_table_mut()
-            .ok_or_else(|| {
-                format!(
-                    "anneal.toml `[toolchains.{}.platforms]` must be a TOML table",
-                    opts.name
-                )
-            })?;
-        plats
-            .entry(plat.clone())
+            .ok_or_else(|| "anneal.toml `[toolchains]` must be a TOML table".to_owned())?;
+
+        let entry_tbl = toolchains_tbl
+            .entry(name.clone())
             .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
             .as_table_mut()
-            .ok_or_else(|| {
-                format!(
-                    "anneal.toml `[toolchains.{}.platforms.{plat}]` must be a TOML table",
-                    opts.name
-                )
-            })?
-    } else {
-        entry_tbl
-    };
+            .ok_or_else(|| format!("anneal.toml `[toolchains.{name}]` must be a TOML table"))?;
 
-    target_tbl.insert("url".to_owned(), toml::Value::String(opts.url.clone()));
-    target_tbl.insert("sha256".to_owned(), toml::Value::String(hex.clone()));
-    if let Some(prefix) = &opts.strip_prefix {
-        target_tbl.insert(
-            "strip_prefix".to_owned(),
-            toml::Value::String(prefix.clone()),
-        );
-    }
-    if let Some(fmt) = &opts.format {
-        target_tbl.insert("format".to_owned(), toml::Value::String(fmt.clone()));
-    }
-    if !parsed_tools.is_empty() {
-        let mut tools_tbl = toml::map::Map::new();
-        for (k, v) in parsed_tools {
-            tools_tbl.insert(k, toml::Value::String(v));
+        let target_tbl = if let Some(plat) = &opts.platform {
+            let plats = entry_tbl
+                .entry("platforms".to_owned())
+                .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
+                .as_table_mut()
+                .ok_or_else(|| {
+                    format!("anneal.toml `[toolchains.{name}.platforms]` must be a TOML table")
+                })?;
+            plats
+                .entry(plat.clone())
+                .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
+                .as_table_mut()
+                .ok_or_else(|| {
+                    format!(
+                        "anneal.toml `[toolchains.{name}.platforms.{plat}]` must be a TOML table"
+                    )
+                })?
+        } else {
+            entry_tbl
+        };
+
+        target_tbl.insert("url".to_owned(), toml::Value::String(opts.url.clone()));
+        target_tbl.insert("sha256".to_owned(), toml::Value::String(hex.clone()));
+        if let Some(prefix) = &opts.strip_prefix {
+            target_tbl.insert(
+                "strip_prefix".to_owned(),
+                toml::Value::String(prefix.clone()),
+            );
         }
-        target_tbl.insert("tools".to_owned(), toml::Value::Table(tools_tbl));
+        if let Some(fmt) = &opts.format {
+            target_tbl.insert("format".to_owned(), toml::Value::String(fmt.clone()));
+        }
+        if !parsed_tools.is_empty() {
+            let mut tools_tbl = toml::map::Map::new();
+            for (k, v) in parsed_tools {
+                tools_tbl.insert(k, toml::Value::String(v));
+            }
+            target_tbl.insert("tools".to_owned(), toml::Value::Table(tools_tbl));
+        }
+
+        atomic_write_anneal_toml(root, &doc)?;
     }
 
-    let rendered = toml::to_string_pretty(&toml::Value::Table(doc))
-        .map_err(|e| format!("serializing anneal.toml: {e}"))?;
-    fs::write(&config_path, &rendered)
-        .map_err(|e| format!("writing `{}`: {e}", config_path.display()))?;
-
-    println!(
-        "pinned toolchain `{}`{} ({} bytes, sha256 = {}) in {}",
-        opts.name,
-        opts.platform
-            .as_deref()
-            .map(|p| format!(" [{p}]"))
-            .unwrap_or_default(),
-        bytes_read,
-        hex,
-        config_path.display()
-    );
-    Ok(0)
+    let output = if json {
+        let report = PinReport {
+            version: 1,
+            ok: true,
+            command: "toolchain pin",
+            dry_run,
+            written: !dry_run,
+            name,
+            url: opts.url,
+            sha256: hex,
+            bytes: bytes_read,
+            platform: opts.platform,
+            config_path: config_path.display().to_string(),
+        };
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&report)
+                .map_err(|e| format!("serializing toolchain pin JSON: {e}"))?
+        )
+    } else if dry_run {
+        format!(
+            "would pin toolchain `{}`{} ({} bytes, sha256 = {}) in {} (dry-run)\n",
+            name,
+            opts.platform
+                .as_deref()
+                .map(|p| format!(" [{p}]"))
+                .unwrap_or_default(),
+            bytes_read,
+            hex,
+            config_path.display()
+        )
+    } else {
+        format!(
+            "pinned toolchain `{}`{} ({} bytes, sha256 = {}) in {}\n",
+            name,
+            opts.platform
+                .as_deref()
+                .map(|p| format!(" [{p}]"))
+                .unwrap_or_default(),
+            bytes_read,
+            hex,
+            config_path.display()
+        )
+    };
+    Ok((0, output))
 }
 
 fn fetch_and_hash(url: &str) -> Result<(Digest, u64), String> {

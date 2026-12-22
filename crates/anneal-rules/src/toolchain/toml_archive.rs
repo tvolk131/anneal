@@ -16,6 +16,7 @@ use serde::Deserialize;
 
 use crate::rule::RuleError;
 
+use super::fingerprint;
 use super::host::{host_developer_dir, linux_system_lib_roots};
 use super::{push_unique, ResolvedToolchain};
 
@@ -308,21 +309,24 @@ pub(super) fn materialize_toml_toolchain(
         identity_parts.push(format!("platform={}", host_platform_key()));
     }
 
+    // Local prefixes whose library directories enter the identity. The root,
+    // when configured, was resolved first.
+    let mut local_prefixes: Vec<PathBuf> = Vec::new();
+    if base_root.is_some() {
+        local_prefixes.extend(roots.first().cloned());
+    }
     for tool in &tool_names {
         let declared_storage: PathBuf;
+        let mut from_abi = false;
         let declared = match entry.tools.get(tool) {
             Some(p) => p,
-            None if host_abi == Some("rust-linker") && tool == "cc" => {
-                // `host_abi = "rust-linker"` supplies the platform C linker (`cc`)
-                // from `/usr/bin/cc` so pinned Rust tarballs (`cargo`, `rustc`) work
-                // out of the box without manually declaring `cc`.
-                let sys_cc = PathBuf::from("/usr/bin/cc");
-                if !sys_cc.is_file() {
-                    return Err(RuleError::Message(format!(
-                        "`[toolchains.{name}]` uses `host_abi = \"rust-linker\"` but `/usr/bin/cc` was not found"
-                    )));
-                }
-                declared_storage = sys_cc;
+            None if host_abi == Some("rust-linker")
+                && (tool == "cc" || (cfg!(target_os = "macos") && tool == "xcrun")) =>
+            {
+                // A portable Rust preset supplies the platform linker and SDK
+                // locator through its ABI, including for older generated presets.
+                declared_storage = Path::new("/usr/bin").join(tool);
+                from_abi = true;
                 &declared_storage
             }
             None => {
@@ -373,7 +377,38 @@ pub(super) fn materialize_toml_toolchain(
             let rel_display = declared.to_string_lossy().replace('\\', "/");
             identity_parts.push(format!("{tool}={rel_display}"));
         } else {
+            // A tool outside `root` (an absolute declaration) still loads its
+            // libraries from its own prefix, e.g. `<prefix>/bin/rustc`.
+            if let Some(prefix) = canon_tool
+                .parent()
+                .filter(|bin| !from_abi && bin.file_name().is_some_and(|n| n == "bin"))
+                .and_then(Path::parent)
+                .filter(|prefix| !matches!(prefix.to_str(), Some("/" | "/usr")))
+            {
+                push_unique(&mut local_prefixes, prefix.to_owned());
+            }
             identity_parts.push(format!("{tool}={}", canon_tool.display()));
+            // Local roots are required to be immutable. Detect common in-place
+            // upgrades without running workspace-supplied programs at analysis
+            // time or scanning a multi-gigabyte sysroot on every resolution.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let meta = fs::metadata(&canon_tool).map_err(|e| {
+                    RuleError::Message(format!(
+                        "cannot stat tool `{tool}` at {}: {e}",
+                        canon_tool.display()
+                    ))
+                })?;
+                identity_parts.push(format!(
+                    "stat={}:{}:{}:{}:{}",
+                    meta.dev(),
+                    meta.ino(),
+                    meta.len(),
+                    meta.ctime(),
+                    meta.ctime_nsec()
+                ));
+            }
         }
     }
 
@@ -389,6 +424,13 @@ pub(super) fn materialize_toml_toolchain(
                     env.entry("DEVELOPER_DIR".to_owned())
                         .or_insert_with(|| dev_dir.to_string_lossy().into_owned());
                 }
+                // The linker and SDK come from the host, not the archive. An
+                // Xcode or Command Line Tools update must not reuse outputs
+                // linked against the previous SDK.
+                identity_parts.extend(fingerprint::rust_linker(
+                    env.get("DEVELOPER_DIR").map(Path::new),
+                    env.get("SDKROOT").map(Path::new),
+                ));
                 // Ensure `cc` / `ld` are discoverable after the pinned Rust `bin/` dir.
                 let usr_bin = PathBuf::from("/usr/bin");
                 if usr_bin.is_dir() {
@@ -412,6 +454,12 @@ pub(super) fn materialize_toml_toolchain(
         for p in linux_system_lib_roots() {
             push_unique(&mut roots, p);
         }
+    }
+
+    if !is_pinned_archive {
+        // Local roots are mutable: a library-only replacement keeps every
+        // tool's metadata but changes what the compiler loads.
+        identity_parts.push(fingerprint::local_tree(&local_prefixes));
     }
 
     roots.sort();
@@ -800,5 +848,115 @@ fn provision_archive(
                 )))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn replacing_a_local_compiler_invalidates_its_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = TomlToolchainEntry {
+            root: Some(dir.path().into()),
+            tools: BTreeMap::from([("rustc".into(), "rustc".into())]),
+            ..Default::default()
+        };
+        let identity = || {
+            materialize_toml_toolchain(dir.path(), "rust", &entry, Some(&["rustc"]))
+                .unwrap()
+                .toolchain
+                .identity()
+                .to_owned()
+        };
+        let tool = dir.path().join("rustc");
+        fs::write(&tool, b"first").unwrap();
+        let before = identity();
+        assert_eq!(before, identity());
+        let replacement = dir.path().join("replacement");
+        fs::write(&replacement, b"other").unwrap();
+        fs::rename(replacement, tool).unwrap();
+        assert_ne!(before, identity());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn library_only_replacement_in_a_local_root_invalidates_its_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sysroot");
+        let std_dir = root.join("lib/rustlib/host/lib");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::create_dir_all(&std_dir).unwrap();
+        fs::write(root.join("bin/rustc"), b"launcher").unwrap();
+        fs::write(root.join("lib/librustc_driver-0123.so"), b"driver one").unwrap();
+        fs::write(std_dir.join("libstd-0123.rlib"), b"std one").unwrap();
+        let identity = |entry: &TomlToolchainEntry| {
+            materialize_toml_toolchain(dir.path(), "rust", entry, Some(&["rustc"]))
+                .unwrap()
+                .toolchain
+                .identity()
+                .to_owned()
+        };
+        let rooted = TomlToolchainEntry {
+            root: Some(root.clone()),
+            tools: BTreeMap::from([("rustc".into(), "bin/rustc".into())]),
+            ..Default::default()
+        };
+        // The same sysroot declared through an absolute tool path.
+        let absolute = TomlToolchainEntry {
+            tools: BTreeMap::from([("rustc".into(), root.join("bin/rustc"))]),
+            ..Default::default()
+        };
+        let before = (identity(&rooted), identity(&absolute));
+        assert_eq!(before, (identity(&rooted), identity(&absolute)));
+
+        let staged = root.join("staged");
+        fs::write(&staged, b"std two").unwrap();
+        fs::rename(&staged, std_dir.join("libstd-0123.rlib")).unwrap();
+        let after = (identity(&rooted), identity(&absolute));
+        assert_ne!(before.0, after.0, "std rlib replaced under `root`");
+        assert_ne!(
+            before.1, after.1,
+            "std rlib replaced beside an absolute tool"
+        );
+        assert!(fs::metadata(root.join("bin/rustc")).is_ok());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rust_linker_identity_records_sdk_and_linker() {
+        let Some(dev) = host_developer_dir() else {
+            return;
+        };
+        let entry = TomlToolchainEntry {
+            host_abi: Some("rust-linker".into()),
+            ..Default::default()
+        };
+        let tc = materialize_toml_toolchain(Path::new("."), "rust", &entry, Some(&["cc"])).unwrap();
+        let identity = tc.toolchain.identity();
+        assert!(identity.contains(";abi_sdk="), "{identity}");
+        assert!(identity.contains(";abi_ld="), "{identity}");
+        // Another developer directory is another linker identity.
+        let other = TomlToolchainEntry {
+            env: BTreeMap::from([("DEVELOPER_DIR".into(), "/nonexistent".into())]),
+            ..entry
+        };
+        let moved =
+            materialize_toml_toolchain(Path::new("."), "rust", &other, Some(&["cc"])).unwrap();
+        assert_ne!(moved.toolchain.identity(), identity, "{}", dev.display());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rust_linker_provides_macos_sdk_locator() {
+        let entry = TomlToolchainEntry {
+            host_abi: Some("rust-linker".into()),
+            ..Default::default()
+        };
+        let tc =
+            materialize_toml_toolchain(Path::new("."), "rust", &entry, Some(&["xcrun"])).unwrap();
+        assert_eq!(tc.executables["xcrun"], Path::new("/usr/bin/xcrun"));
     }
 }

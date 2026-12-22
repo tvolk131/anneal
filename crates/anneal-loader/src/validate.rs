@@ -13,12 +13,12 @@ use crate::graph::TargetDecl;
 
 pub(crate) fn build_target(
     package: &str,
-    raw: RawTarget,
+    raw: &RawTarget,
     registry: &RuleRegistry,
 ) -> Result<TargetDecl, LoadError> {
     let location = raw.location.clone();
 
-    let rule = registry.get(raw.kind).ok_or_else(|| {
+    let rule = registry.get(&raw.kind).ok_or_else(|| {
         LoadError::schema(
             format!("unknown rule kind `{}`", raw.kind),
             location.clone(),
@@ -42,12 +42,12 @@ pub(crate) fn build_target(
         ));
     }
 
-    // Reject unknown attributes.
-    let known: BTreeSet<&str> = schema.iter().map(|a| a.name).collect();
+    // Reject unknown attributes without allocating a set on the happy path.
     for key in raw.attrs.keys() {
-        if !known.contains(key.as_str()) {
+        if !schema.iter().any(|a| a.name == key.as_str()) {
+            let known: BTreeSet<&str> = schema.iter().map(|a| a.name).collect();
             return Err(LoadError::schema(
-                format!("{label}: unknown attribute `{key}` for rule `{}`. Supported attributes include {}. See anneal rules {} --examples", raw.kind, known.iter().copied().collect::<Vec<_>>().join(", "),raw.kind),
+                format!("{label}: unknown attribute `{key}` for rule `{}`. Supported attributes include {}. See anneal rules {} --examples", raw.kind, known.iter().copied().collect::<Vec<_>>().join(", "), raw.kind),
                 location,
             ));
         }
@@ -86,7 +86,7 @@ pub(crate) fn build_target(
 
     Ok(TargetDecl {
         label,
-        kind: raw.kind.to_owned(),
+        kind: raw.kind.clone(),
         attrs: builder.build(),
         deps,
         location,

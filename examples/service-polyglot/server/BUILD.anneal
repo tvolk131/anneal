@@ -1,0 +1,19 @@
+cargo_workspace(name = "ws")
+
+service(
+    name = "kv",
+    executable = "//server:ws[bin:kv-server]",
+    args = ["--sock", "${ANNEAL_SERVICE_SOCK}"],
+    srcs = ["seed.py"],
+    toolchains = ["python"],
+    readiness = {
+        "kind": "http",
+        "path": "/healthz",
+        "status": 200,
+        "expect_body": "ok",
+    },
+    init_cmd = "python3 seed.py",
+    export_env = {
+        "KV_SOCKET": "${ANNEAL_SERVICE_SOCK}",
+    },
+)

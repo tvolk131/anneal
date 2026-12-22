@@ -1,0 +1,37 @@
+
+python_workspace(
+    name = "security_auth_tests",
+    venv = "//backend:openapi[env]",
+    srcs = BACKEND_SOURCES + ["app/tests/test_security_auth.py"],
+    deps = {
+        "//spec:py_constants": "app/core/generated_constants.py",
+    },
+    test = ["-m", "pytest", "-v", "--tb=short", "app/tests/test_security_auth.py"],
+    env = SYNTHETIC_APP_ENV,
+)
+
+python_workspace(
+    name = "lint_mypy",
+    venv = "//tools/backend_lint:env[env]",
+    srcs = BACKEND_SOURCES + [
+        "app/tests/test_security_auth.py",
+        "mypy_config.toml",
+    ],
+    deps = {
+        "//spec:py_constants": "app/core/generated_constants.py",
+    },
+    test = ["-m", "mypy", "--config-file", "mypy_config.toml", "--cache-dir=/dev/null", "app"],
+)
+
+python_workspace(
+    name = "lint_ruff",
+    venv = "//tools/backend_lint:env[env]",
+    srcs = BACKEND_SOURCES + [
+        "app/tests/test_security_auth.py",
+        "ruff_config.toml",
+    ],
+    deps = {
+        "//spec:py_constants": "app/core/generated_constants.py",
+    },
+    test = ["-m", "ruff", "check", "--config", "ruff_config.toml", "--no-cache", "app"],
+)

@@ -1,0 +1,7 @@
+{"probes": [
+  {"name": "open invoices", "sql": "SELECT id, account_id, total_cents FROM open_invoices ORDER BY id"},
+  {"name": "account by email", "sql": "SELECT id, email, display_name FROM account WHERE email = $1", "params": ["ops@example.com"]},
+  {"name": "invoice totals", "sql": "SELECT account_id, sum(total_cents) AS total FROM invoice GROUP BY account_id ORDER BY account_id"},
+  {"name": "issue invoice", "sql": "INSERT INTO invoice (account_id, total_cents, issued_on) VALUES (2, 2500, '2025-04-01') RETURNING total_cents, status"},
+  {"name": "void invoice", "sql": "UPDATE invoice SET status = 'void' WHERE id = 2 RETURNING id, status"}
+]}

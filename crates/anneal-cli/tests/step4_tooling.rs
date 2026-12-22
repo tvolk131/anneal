@@ -4,32 +4,21 @@
 //! - `anneal toolchain pin` (download, hash, write `anneal.toml`, then execute `genrule` with pinned toolchain)
 //! - `tar_pkg` (packages files + trees with `prefix` into reproducible `.tar` / `.tar.gz`)
 
+mod common;
+
+use common::anneal;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use anneal_core::Digest;
-
-fn anneal(root: &Path, args: &[&str]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_anneal"));
-    cmd.env("ANNEAL_STORE_DIR", "local");
-    if std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none() {
-        cmd.env("ANNEAL_HOST_TOOLCHAINS", "1");
-    }
-    cmd.arg("--workspace-root")
-        .arg(root)
-        .args(args)
-        .output()
-        .expect("run anneal")
-}
 
 struct FileServer {
     base_url: String,
@@ -277,7 +266,9 @@ fn init_scaffolds_polyglot_repo_non_destructively() {
         String::from_utf8_lossy(&real.stderr)
     );
     let root_build = fs::read_to_string(ws.path().join("BUILD")).unwrap();
-    assert!(root_build.contains("cargo_workspace(name = \"my-app\")"));
+    assert!(root_build.contains("cargo_workspace("));
+    assert!(root_build.contains("name = \"my-app\""));
+    assert!(root_build.contains("exclude = [\n        \"config\",\n        \"web\","));
     let web_build = fs::read_to_string(ws.path().join("web/BUILD")).unwrap();
     assert!(web_build.contains("pnpm_workspace("));
     assert!(web_build.contains("\"test\": {\"kind\": \"test\"}"));

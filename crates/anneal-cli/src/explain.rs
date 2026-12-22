@@ -7,8 +7,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::cache::FamilyEvidence;
 use anneal_action::{
-    action_digest, Action, ArtifactKind, CachePolicy, ExecutionMode, InputSource, StateAccess,
+    action_digest, action_family_digest, Action, ArtifactKind, CachePolicy, ExecutionMode,
+    InputSource, StateAccess,
 };
 use anneal_core::{Digest, Label};
 use anneal_exec::ActionResult;
@@ -72,12 +74,33 @@ enum ChangeKind {
 
 #[derive(Serialize, Deserialize)]
 struct Trust {
+    #[serde(default)]
+    assurance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    family_evidence: Option<FamilyEvidence>,
+    #[serde(default)]
+    local_assurance: Option<String>,
+    #[serde(default)]
+    remote_assurance: Option<String>,
+    #[serde(default)]
+    execution_policy: Option<String>,
     exec_mode: String,
     isolation: String,
     state_owner: Option<String>,
     host_toolchain: bool,
     network: bool,
     provenance: Option<Provenance>,
+}
+
+fn family_evidence(exec: &anneal_exec::LocalExecutor, action: &Action) -> Option<FamilyEvidence> {
+    if action.cache_policy() != CachePolicy::Deterministic
+        || action.execution_mode() != ExecutionMode::Sealed
+    {
+        return None;
+    }
+    let family = action_family_digest(action);
+    let p = exec.store().actions().progress(&family).ok()?;
+    Some(FamilyEvidence::new(family, p))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -123,6 +146,9 @@ fn inputs(action: &Action) -> BTreeMap<String, String> {
             };
             fields.insert(format!("{kind} {path}"), digest.to_hex());
         }
+    }
+    if let Some(profile) = action.execution_profile() {
+        fields.insert("execution policy".into(), profile.to_hex());
     }
     if !action.command().is_empty() {
         fields.insert("command".into(), fingerprint(action.command()));
@@ -183,6 +209,7 @@ fn changes(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) -> Ve
 }
 
 fn compare(
+    exec: Option<&anneal_exec::LocalExecutor>,
     target: String,
     actions: &[Action],
     results: &[ActionResult],
@@ -216,16 +243,22 @@ fn compare(
                 .ok()?;
         }
         let name = identifier(action.name());
-        let action_key = action_digest(&resolved).to_hex();
+        let effective = exec
+            .map(|e| e.effective_action(&resolved))
+            .transpose()
+            .ok()?;
+        let resolved = effective.as_deref().unwrap_or(&resolved);
+        let key = action_digest(resolved);
+        let action_key = key.to_hex();
         let (comparison, changes, current) = match old.remove(&name) {
-            None if !has_baseline => (Comparison::NoBaseline, vec![], inputs(&resolved)),
-            None => (Comparison::Added, vec![], inputs(&resolved)),
+            None if !has_baseline => (Comparison::NoBaseline, vec![], inputs(resolved)),
+            None => (Comparison::Added, vec![], inputs(resolved)),
             // Don't re-encode every path, environment and command on a warm build.
             Some(row) if row.action_key == action_key => {
                 (Comparison::Unchanged, vec![], row.inputs?)
             }
             Some(row) => {
-                let current = inputs(&resolved);
+                let current = inputs(resolved);
                 (
                     Comparison::Changed,
                     changes(&row.inputs?, &current),
@@ -240,7 +273,7 @@ fn compare(
         } else {
             Outcome::Executed
         };
-        let policy = match action.cache_policy() {
+        let policy = match resolved.cache_policy() {
             CachePolicy::Deterministic => "deterministic",
             CachePolicy::FixedOutput { .. } => "fixed_output",
             CachePolicy::NonCacheable => "non_cacheable",
@@ -259,6 +292,13 @@ fn compare(
             comparison,
             changes,
             trust: Some(Trust {
+                assurance: exec
+                    .and_then(|e| e.assurance(resolved, &key, &result.stored()).ok())
+                    .map(|a| a.as_str().into()),
+                family_evidence: exec.and_then(|e| family_evidence(e, resolved)),
+                local_assurance: exec.map(|e| e.admission_policy().local.as_str().into()),
+                remote_assurance: exec.map(|e| e.admission_policy().remote.as_str().into()),
+                execution_policy: exec.map(|e| e.policy().name().to_owned()),
                 exec_mode: action.config().axes().exec_mode.as_str().into(),
                 isolation: match action.execution_mode() {
                     ExecutionMode::Sealed => "sealed",
@@ -317,7 +357,7 @@ fn decode(bytes: &[u8], target: &str) -> io::Result<Report> {
 }
 
 pub fn record(
-    local_root: &Path,
+    exec: &anneal_exec::LocalExecutor,
     target: &str,
     actions: &[Action],
     results: &[ActionResult],
@@ -327,10 +367,10 @@ pub fn record(
         return;
     };
     let target = label.to_string();
-    let path = report_path(local_root, &target);
+    let path = report_path(exec.store().local_root(), &target);
     let bytes = fs::read(&path).ok();
     let previous = bytes.as_deref().and_then(|b| decode(b, &target).ok());
-    let Some(report) = compare(target, actions, results, previous) else {
+    let Some(report) = compare(Some(exec), target, actions, results, previous) else {
         eprintln!("warning: incomplete build results, explanation unavailable");
         return;
     };
@@ -459,13 +499,23 @@ fn print_report(report: &Report, trust: bool) {
         }
         if let Some(t) = row.trust.as_ref().filter(|_| trust) {
             println!(
-                "    exec_mode={} isolation={} state_owner={} host_toolchain={} network={}",
+                "    execution_policy={} exec_mode={} isolation={} state_owner={} host_toolchain={} network={}",
+                t.execution_policy.as_deref().unwrap_or("standard"),
                 t.exec_mode,
                 t.isolation,
                 t.state_owner.as_deref().unwrap_or("none"),
                 t.host_toolchain,
                 t.network
             );
+            println!(
+                "    assurance={} local_minimum={} remote_minimum={}",
+                t.assurance.as_deref().unwrap_or("unknown"),
+                t.local_assurance.as_deref().unwrap_or("unknown"),
+                t.remote_assurance.as_deref().unwrap_or("unknown")
+            );
+            if let Some(f) = &t.family_evidence {
+                f.print();
+            }
             if let Some(p) = &t.provenance {
                 println!(
                     "    tier={} grade={} platform={} warm_state={}",
@@ -511,7 +561,7 @@ mod tests {
         let mut results = [success(), success()];
         results[0].outputs.insert("out".into(), Digest::of(b"A"));
         let run = |results: &[ActionResult], old| {
-            compare("//:app".into(), &actions, results, old).unwrap()
+            compare(None, "//:app".into(), &actions, results, old).unwrap()
         };
         let first = run(&results, None);
         assert!(matches!(
@@ -535,7 +585,8 @@ mod tests {
     #[test]
     fn private_values_never_reach_disk_and_bad_history_can_be_replaced() {
         let root = tempfile::tempdir().unwrap();
-        let path = report_path(root.path(), "//:app");
+        let exec = anneal_exec::LocalExecutor::new(root.path()).unwrap();
+        let path = report_path(exec.store().local_root(), "//:app");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, b"{").unwrap();
         let actions = [
@@ -547,13 +598,7 @@ mod tests {
                 .fetch("https://host/file?token=url-secret", Digest::of(b"content"))
                 .build(),
         ];
-        record(
-            root.path(),
-            "//:app",
-            &actions,
-            &[success(), success()],
-            false,
-        );
+        record(&exec, "//:app", &actions, &[success(), success()], false);
         let saved = fs::read_to_string(&path).unwrap();
         assert!(!saved.contains("secret"));
         assert!(!saved.contains("https://"));
@@ -562,7 +607,7 @@ mod tests {
             exit_code: 1,
             ..success()
         };
-        record(root.path(), "//:app", &actions, &[failed, success()], false);
+        record(&exec, "//:app", &actions, &[failed, success()], false);
         assert_eq!(saved, fs::read_to_string(&path).unwrap());
     }
 }

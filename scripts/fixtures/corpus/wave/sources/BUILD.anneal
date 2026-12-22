@@ -1,0 +1,158 @@
+# Pinned upstream repository sources for the Anneal expanded wave acceptance corpus.
+#
+# Every entry pins both the full 40-character Git commit SHA (`rev`) and the
+# SHA-256 digest of the compressed GitHub commit archive (`sha256`).
+
+github_repository(
+    name = "wave_rust_shlex",
+    repo = "comex/rust-shlex",
+    rev = "4a0724b0b62ef715467875b040a890ce75a8a829",
+    sha256 = "6078165f89f3c518844fda09e3cd2bfb0f0d3eb867dce988b2018e7dd51001c2",
+)
+
+github_repository(
+    name = "wave_rust_fnv",
+    repo = "servo/rust-fnv",
+    rev = "4b4784ebfd3332dc61f0640764d6f1140e03a9ab",
+    sha256 = "a04f6a43f6a3fca689c870adfb741ff97286c3181b9434918922688c8e6d8cc9",
+)
+
+github_repository(
+    name = "wave_rustc_hash",
+    repo = "rust-lang/rustc-hash",
+    rev = "10a4c073f35fa1d18d7b9d7b4389ecd92d4a9225",
+    sha256 = "f2382d9ee9f22a1685879e1b816a87d5113d238a61b2d2adaf8b93a6a1a9c093",
+)
+
+github_repository(
+    name = "wave_semver",
+    repo = "dtolnay/semver",
+    rev = "7625c7aa3f0e8ba21e099d1765bcebcb72aa8816",
+    sha256 = "071246867adb1eafe6b47d072d9c74b36516e7474269a45fe448633d41bb735a",
+)
+
+github_repository(
+    name = "wave_itoa",
+    repo = "dtolnay/itoa",
+    rev = "9339ca99a43c550b5ee36e2afe524d1c90413461",
+    sha256 = "4c7fa3bec34f3d13057336c0e628ce040061dbcc534fe659b6003f89a2a32cce",
+)
+
+github_repository(
+    name = "wave_cjson",
+    repo = "DaveGamble/cJSON",
+    rev = "c859b25da02955fef659d658b8f324b5cde87be3",
+    sha256 = "880a86445ad5cf38f877bac31198268d8fac5d2ce996ebf55d3066a4109ddd8d",
+)
+
+github_repository(
+    name = "wave_xxhash",
+    repo = "Cyan4973/xxHash",
+    rev = "c87183a77d67f7d37e3d2d1b7eaac5e7c695e4f0",
+    sha256 = "ed9fa05b338a5b308eca0c25e93fe4ba8e3adfaa6f94bedf1f39b0a0d1010751",
+)
+
+github_repository(
+    name = "wave_inih",
+    repo = "benhoyt/inih",
+    rev = "523093ea012a3591550a676f9d811557a1243ee0",
+    sha256 = "6d0ba0ff0e4e2c466fdb9147749cc8e03c773fe74283f3936eafdb9d22da2e37",
+)
+
+github_repository(
+    name = "wave_tiny_aes_c",
+    repo = "kokke/tiny-AES-c",
+    rev = "e72b6eff0884673997d0ca6385169bbd9b31936d",
+    sha256 = "ed9099a1e25880eaaaba1da98ff2ff68b21498f0bf35b38ef0ebf7223448d265",
+)
+
+github_repository(
+    name = "wave_tiny_regex_c",
+    repo = "kokke/tiny-regex-c",
+    rev = "f2632c6d9ed25272987471cdb8b70395c2460bdb",
+    sha256 = "a79fe8748a56023c800a8e7356d30fee503f3e1ba4a69aca9d892b4a8bb18fa3",
+)
+
+github_repository(
+    name = "wave_parson",
+    repo = "kgabis/parson",
+    rev = "ec53fb6528b45811df9db0db22cab96a94a96a11",
+    sha256 = "9ca55b19539a019dd86234543a965be4533be600a8d2539d0046322888df4a41",
+)
+
+github_repository(
+    name = "wave_jsmn",
+    repo = "zserge/jsmn",
+    rev = "fdcef3ebf886fa210d14956d3c068a653e76a24e",
+    sha256 = "7ac0d49baf12cf338e63c12a303a352b81dd024b4f0ed705af67ef37138b0b9f",
+)
+
+github_repository(
+    name = "wave_sds",
+    repo = "antirez/sds",
+    rev = "f74b9b785b63c6d8ea312d7e7864df5267149c85",
+    sha256 = "b7083bb54872a8678d84c7272c33605c9a107fb63cb69438044011d781e70a02",
+)
+
+github_repository(
+    name = "wave_tomli",
+    repo = "hukkin/tomli",
+    rev = "a2a578949199336ebc3884eeba4aede87da41ef2",
+    sha256 = "c6ca7f274322ebf8ebce465c4f4e4ae4b46a755fe198667b1bc863ccef474042",
+)
+
+github_repository(
+    name = "wave_colorama",
+    repo = "tartley/colorama",
+    rev = "3de9f013df4b470069d03d250224062e8cf15c49",
+    sha256 = "6a13fc364f7b15a5a517816411b3cd21f263ddf3f8cf38314d89050e8ec1932f",
+)
+
+github_repository(
+    name = "wave_bottle",
+    repo = "bottlepy/bottle",
+    rev = "e76044bced5e3926f7584668bbee092ef319a4a3",
+    sha256 = "0230374be380368d60657479d018bd37af00c02da2726de6ffec75cb704f470f",
+)
+
+github_repository(
+    name = "wave_jmespath",
+    repo = "jmespath/jmespath.py",
+    rev = "6ff419a8b171d055a9bfc6904605bceb8b7a80ef",
+    sha256 = "31fe620543249d142fc2ad977dc445661b45b3c49d5e8b640f83b3ad3a878213",
+)
+
+github_repository(
+    name = "wave_trough",
+    repo = "wooorm/trough",
+    rev = "f5b7dbf722a7df379d0247a6ab07bd41d0db376d",
+    sha256 = "ab137a5498a1b7cbc0e1a6fddf7d0fc9316d4bb305aabb141ba37ea59ca0e2ab",
+)
+
+github_repository(
+    name = "wave_comma_separated_tokens",
+    repo = "wooorm/comma-separated-tokens",
+    rev = "1c089f821008a95b4c001b5c288fa705506ea784",
+    sha256 = "5175deb48facd8c0c191fd41cd3529f27fe86d2fda185197287848e228600e85",
+)
+
+github_repository(
+    name = "wave_space_separated_tokens",
+    repo = "wooorm/space-separated-tokens",
+    rev = "faaabb2a4d24bf5c61cc7125484ca805ad0aae67",
+    sha256 = "94e9150c96f1dcc43e285f47f8c34a204512966ffce03a9bc64b4f57e132367c",
+)
+
+github_repository(
+    name = "wave_zwitch",
+    repo = "wooorm/zwitch",
+    rev = "7a4992d2fd34772bf7caf3f755ba9a767cf79771",
+    sha256 = "5301afbc20c7f330def477e03e86f1e7e8237925f1579e3094bb97587c4318b8",
+)
+
+github_repository(
+    name = "wave_longest_streak",
+    repo = "wooorm/longest-streak",
+    rev = "fe3a930de34ad4a792d343fe6d1bcf390627881f",
+    sha256 = "55b72279fc8393bd982f92ba476fab29aa8d92300bf041a2f8606638a4ccb128",
+)

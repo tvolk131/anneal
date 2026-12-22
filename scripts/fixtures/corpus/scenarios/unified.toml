@@ -1,0 +1,101 @@
+# Corpus #7 (NEW): unifiedjs/unified 11.0.5 (TypeScript/ESM single-package npm_workspace).
+# Exercises: fresh adoption, npm_workspace with package-lock.json v3, tsc typecheck + node --test TAP,
+# real package-lock.json dependency update (vfile 6.0.1 -> 6.0.3),
+# type-preserving semantic fault in lib/index.js (tsc passes while node --test fails),
+# recovery, and clean-vs-warm parity.
+
+version = 1
+name = "corpus-unified"
+description = "unifiedjs/unified 11.0.5 npm_workspace with tsc + node --test, vfile dependency upgrade, semantic fault, recovery, and clean-vs-warm parity."
+initial_source = "v11_0_5"
+
+[sources.v11_0_5]
+workspace = "scripts/fixtures/corpus/sources"
+target = "//:unified_11_0_5"
+
+[setup]
+patches = ["scripts/fixtures/corpus/patches/unified-adopt.patch"]
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:unified"]
+total_cases = 195
+failed_cases_count = 0
+
+[[steps.expect.actions]]
+action = "npm_workspace build //:unified typecheck"
+code = "ok"
+
+[[steps]]
+name = "upgrade-vfile-dep"
+kind = "apply_patch"
+patch = "scripts/fixtures/corpus/patches/unified-dep-update.patch"
+
+[[steps]]
+name = "affected-after-dep-update"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:unified"]
+total_cases = 195
+failed_cases_count = 0
+
+[[steps]]
+name = "commit-dep-update"
+kind = "commit"
+message = "Upgrade vfile 6.0.1 -> 6.0.3 in package-lock.json"
+
+[[steps]]
+name = "inject-parse-input-fault"
+kind = "edit"
+path = "lib/index.js"
+replace = "    return parser(String(realFile), realFile)"
+with = "    return parser('', realFile)"
+expected_matches = 1
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+targets = ["//:unified"]
+failed_cases_count = 2
+failed_actions = ["npm_workspace test //:unified test-tap"]
+failed_cases = [
+    "should support `process` w/o `done` (promise)",
+    "should support `processSync`",
+]
+
+[[steps.expect.actions]]
+action = "npm_workspace build //:unified typecheck"
+code = "ok"
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:unified"]
+total_cases = 195
+failed_cases_count = 0

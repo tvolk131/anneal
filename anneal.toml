@@ -1,0 +1,144 @@
+# Root Anneal workspace configuration for self-hosting.
+#
+# Toolchains resolve from `ANNEAL_TOOLCHAIN_MANIFEST` inside `nix develop` or CI
+# (including `rust`, `clippy`, `rustfmt`, `git`, `python`, and `posix-runtime`).
+# Outside Nix, pass `--host-toolchains` for local development.
+#
+# Nested-sandbox and network-gated suites are intentionally NOT wrapped in
+# blanket `[[verify.native]]` host commands; they remain in `.github/workflows/ci.yml`
+# with documented scope in `docs/self-hosting.md`.
+[toolchains]
+
+# Every root export is already a workspace, a test or a required check.
+[audit]
+entrypoints = []
+unused_intermediates = "deny"
+
+[[verify.required]]
+target = "//:anneal"
+kind = "check"
+
+[[verify.required]]
+target = "//:anneal"
+kind = "test"
+min_cases = 350
+
+[[verify.required]]
+target = "//:compatibility_tests"
+kind = "test"
+# Live replays additionally supply Protobuf, a C toolchain and PostgreSQL.
+min_cases = 65
+
+[[verify.required]]
+target = "//:history_contract"
+kind = "test"
+min_cases = 4
+
+[[verify.required]]
+target = "//:cow_core_check"
+kind = "test"
+
+[[verify.required]]
+target = "//:benchmark_evidence"
+kind = "test"
+
+[[verify.required]]
+target = "//:agents_gate_check"
+kind = "test"
+
+[[verify.required]]
+target = "//:scripts_tests"
+kind = "test"
+# macOS excludes one process-inspection smoke test inside Seatbelt.
+min_cases = 77
+
+[[verify.required]]
+target = "//:corpus_validation"
+kind = "test"
+
+[[verify.required]]
+target = "//:corpus_tests"
+kind = "test"
+min_cases = 49
+
+[[verify.required]]
+target = "//:dist_tests"
+kind = "test"
+min_cases = 9
+
+[[verify.required]]
+target = "//:dist_preflight"
+kind = "test"
+min_cases = 6
+
+[[verify.required]]
+target = "//:rule_assurance_tests"
+kind = "test"
+min_cases = 21
+
+[[verify.required]]
+target = "//:differential_tests"
+kind = "test"
+min_cases = 11
+
+[[verify.required]]
+target = "//:determinism_tests"
+kind = "test"
+min_cases = 23
+
+[[verify.required]]
+target = "//:wasm_research_tests"
+kind = "test"
+min_cases = 39
+
+[[verify.required]]
+target = "//:hermit_scripts_check"
+kind = "test"
+min_cases = 3
+
+[[verify.required]]
+target = "//:bench_preflight_tests"
+kind = "test"
+# Skips one Linux-only Hermit probe on macOS or host-capability-gated case.
+min_cases = 37
+
+[[verify.required]]
+target = "//:bench_harness_tests"
+kind = "test"
+min_cases = 31
+
+[[verify.required]]
+target = "//:stdlib_contracts_tests"
+kind = "test"
+# Live PostgreSQL schema extraction is skipped outside `nix develop .#services`.
+min_cases = 33
+
+[[verify.required]]
+target = "//:contracts_scripts_tests"
+kind = "test"
+min_cases = 112
+
+[[verify.required]]
+target = "//:field_scripts_tests"
+kind = "test"
+min_cases = 72
+
+[[verify.required]]
+target = "//:next_scripts_tests"
+kind = "test"
+min_cases = 39
+
+[[verify.required]]
+target = "//scripts/outcome-selfhost:unit_tests"
+kind = "test"
+min_cases = 11
+
+[[verify.required]]
+target = "//:selfhost_graph_contract"
+kind = "test"
+min_cases = 2
+
+[[verify.required]]
+target = "//:workflow_evidence"
+kind = "test"
+min_cases = 15

@@ -1,0 +1,9 @@
+load("//third_party/anneal_contracts:core.bzl", "ts_typecheck")
+
+# The consumer owns the route: which producer output, and where it lands.
+ts_typecheck(
+    name = "typecheck",
+    srcs = ["tsconfig.json", "src/orders.ts"],
+    node_modules = "//tools:npm[env]",
+    inputs = {"//api:ts": "src/generated/orders-api.ts"},
+)

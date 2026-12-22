@@ -1,0 +1,15 @@
+# User directory service
+service users 1 /api/v1/users
+
+enum UserRole MEMBER OPERATOR ADMIN
+
+type User
+  field id u64 required
+  field email string required
+  field role UserRole required
+  field active bool required
+  field display_name string optional
+
+route GET / list_users none User admin 120
+route GET /:user_id get_user none User bearer 300
+route PATCH /:user_id update_user User User bearer 60

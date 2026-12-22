@@ -657,6 +657,181 @@ fn declared_inputs_are_read_only_and_do_not_corrupt_the_cas() {
 }
 
 #[test]
+fn large_input_subtrees_fit_bubblewrap_without_covering_writes() {
+    let Some((runtime, shell)) = declared_system_runtime().filter(|_| bwrap_available()) else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let exec = LocalExecutor::new(tmp.path().join(".anneal")).unwrap();
+    let digest = exec.cas().put(b"original").unwrap();
+    let mut builder = Action::builder(
+        "many-inputs",
+        [
+            shell.file_name().unwrap().to_str().unwrap(),
+            "-ec",
+            "test -f src/data/file3199
+         if (echo edited > src/data/file0) 2>/dev/null; then exit 1; fi
+         if rm src/data/file1 2>/dev/null; then exit 1; fi
+         printf changed > src/private
+         cat src/private src/data/file0 > src/result",
+        ],
+    )
+    .env("PATH", path_env(&runtime))
+    .toolchain(runtime)
+    .writable_source_input("private", "src/private", digest)
+    .output("out", "src/result");
+    for index in 0..3200 {
+        builder =
+            builder.source_input(format!("f{index}"), format!("src/data/file{index}"), digest);
+    }
+    let result = exec.execute(&builder.build()).unwrap();
+    assert!(result.success(), "{result:?}");
+    assert_eq!(output_text(&exec, &result, "out"), "changedoriginal");
+    assert_eq!(exec.cas().get(&digest).unwrap().unwrap(), b"original");
+}
+
+fn many_inputs_action(
+    name: &str,
+    script: &str,
+    prefix: &str,
+    count: usize,
+    digest: Digest,
+) -> Option<anneal_action::ActionBuilder> {
+    let (runtime, shell) = declared_system_runtime().filter(|_| bwrap_available())?;
+    let mut builder = Action::builder(
+        name,
+        [shell.file_name().unwrap().to_str().unwrap(), "-ec", script],
+    )
+    .env("PATH", path_env(&runtime))
+    .toolchain(runtime);
+    for index in 0..count {
+        builder = builder.source_input(format!("f{index}"), format!("{prefix}file{index}"), digest);
+    }
+    Some(builder)
+}
+
+/// Past bwrap's argument cap, flat inputs in the working directory itself
+/// become one immutable view. Declared writes stay fully writable, including
+/// rename into an output; inputs stay read-only and the CAS intact.
+#[test]
+fn flat_inputs_past_the_cap_become_an_immutable_view_with_writable_outputs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let exec = LocalExecutor::new(tmp.path().join(".anneal")).unwrap();
+    let digest = exec.cas().put(b"original").unwrap();
+    let Some(builder) = many_inputs_action(
+        "flat-view",
+        r#"test -f file3199
+        read -r v < file0 || true; test "$v" = original
+        if (echo edited > file0) 2>/dev/null; then exit 2; fi
+        if rm file1 2>/dev/null; then exit 3; fi
+        if mv file2 moved 2>/dev/null; then exit 4; fi
+        # Documented limit: undeclared scratch directly in the view fails.
+        if (: > scratch) 2>/dev/null; then exit 5; fi
+        # Declared writes: scratch, rename and replace inside the output dir.
+        printf changed > gen/private
+        printf partial > out/result.tmp
+        mv out/result.tmp out/result
+        mkdir out/tree.tmp; printf x > out/tree.tmp/a; mv out/tree.tmp out/tree
+        cat gen/private file0 >> out/result
+        printf scratch > "$TMPDIR/s"; printf home > "$HOME/h""#,
+        "",
+        3200,
+        digest,
+    ) else {
+        return;
+    };
+    let action = builder
+        .writable_source_input("private", "gen/private", digest)
+        .output("out", "out/result")
+        .output_tree("tree", "out/tree")
+        .build();
+    let result = exec.execute(&action).unwrap();
+    assert!(result.success(), "{result:?}");
+    assert_eq!(output_text(&exec, &result, "out"), "partialchangedoriginal");
+    assert_eq!(exec.cas().get(&digest).unwrap().unwrap(), b"original");
+}
+
+/// A directory that directly holds a declared write must stay writable, so
+/// past the cap its inputs cannot be sealed. Fail before launch, clearly.
+#[test]
+fn flat_inputs_next_to_a_declared_write_past_the_cap_fail_before_launch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let exec = LocalExecutor::new(tmp.path().join(".anneal")).unwrap();
+    let digest = exec.cas().put(b"original").unwrap();
+    let Some(builder) =
+        many_inputs_action("flat-write", "printf ok > src/result", "src/", 3200, digest)
+    else {
+        return;
+    };
+    let action = builder.output("out", "src/result").build();
+    let message = match exec.execute(&action) {
+        Ok(result) => {
+            assert!(!result.success(), "{result:?}");
+            format!("{result:?}")
+        }
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        message.contains("cannot seal 3200 read-only inputs under `src`"),
+        "{message}"
+    );
+}
+
+/// Below the cap every directory stays writable: tools may create undeclared
+/// scratch next to their inputs, which stay read-only.
+#[test]
+fn below_the_cap_undeclared_scratch_next_to_inputs_still_works() {
+    let tmp = tempfile::tempdir().unwrap();
+    let exec = LocalExecutor::new(tmp.path().join(".anneal")).unwrap();
+    let digest = exec.cas().put(b"original").unwrap();
+    let Some(builder) = many_inputs_action(
+        "scratch",
+        r#"if (echo edited > src/data/file0) 2>/dev/null; then exit 2; fi
+        mkdir src/data/__pycache__; printf x > src/data/__pycache__/m.pyc
+        printf x > scratch
+        printf ok > out/result"#,
+        "src/data/",
+        200,
+        digest,
+    ) else {
+        return;
+    };
+    let result = exec
+        .execute(&builder.output("out", "out/result").build())
+        .unwrap();
+    assert!(result.success(), "{result:?}");
+}
+
+/// The keyed opt-in groups input-only directories at any size. Scratch in
+/// them then fails; the working directory itself is never grouped.
+#[test]
+fn keyed_opt_in_groups_input_only_directories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let exec = LocalExecutor::new(tmp.path().join(".anneal")).unwrap();
+    let digest = exec.cas().put(b"original").unwrap();
+    let Some(builder) = many_inputs_action(
+        "grouped",
+        r#"read -r v < src/data/file199 || true; test "$v" = original
+        if (echo edited > src/data/file0) 2>/dev/null; then exit 2; fi
+        if (: > src/data/scratch) 2>/dev/null; then exit 3; fi
+        printf x > scratch
+        printf ok > out/result"#,
+        "src/data/",
+        200,
+        digest,
+    ) else {
+        return;
+    };
+    let action = builder
+        .env("ANNEAL_LINUX_GROUP_READ_ONLY_INPUTS", "1")
+        .output("out", "out/result")
+        .build();
+    let result = exec.execute(&action).unwrap();
+    assert!(result.success(), "{result:?}");
+    assert_eq!(exec.cas().get(&digest).unwrap().unwrap(), b"original");
+}
+
+#[test]
 fn writable_inputs_are_private_copies_and_do_not_corrupt_the_cas() {
     if !bwrap_available() {
         eprintln!("skipping: bwrap is not installed");
@@ -903,4 +1078,138 @@ fn account_files_never_leave_read_only_directories_in_reusable_sandboxes() {
         assert!(result.success(), "{result:?}");
         assert!(output_text(&exec, &result, "out").starts_with("anneal:x:"));
     }
+}
+
+#[test]
+fn private_loopback_isolates_from_host_while_providing_synthetic_hosts_and_sock_dir() {
+    if !bwrap_available() {
+        return;
+    }
+    let Some((runtime, bash)) = declared_bash_runtime() else {
+        return;
+    };
+    let host_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host_port = host_listener.local_addr().unwrap().port();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let exec = LocalExecutor::new(tmp.path().join(".anneal")).unwrap();
+    let script = format!(
+        r#"
+set -eu
+grep -q '127.0.0.1 localhost' /etc/hosts
+test -d "$ANNEAL_SERVICE_SOCK_DIR"
+if exec 3<>/dev/tcp/127.0.0.1/{host_port} 2>/dev/null; then
+  printf 'leaked\n' > out
+else
+  printf 'isolated\n' > out
+fi
+"#
+    );
+    let action = Action::builder(
+        "private-loopback-isolation",
+        [bash.to_str().unwrap(), "-c", &script],
+    )
+    .toolchain(runtime)
+    .env("PATH", "/usr/bin:/bin")
+    .local_ipc(anneal_action::LocalIpc::PrivateLoopback)
+    .output("out", "out")
+    .build();
+
+    let result = exec.execute(&action).unwrap();
+    assert!(result.success(), "{result:?}");
+    assert_eq!(output_text(&exec, &result, "out"), "isolated\n");
+    drop(host_listener);
+}
+
+/// Launch cost of sealed actions with many read-only file inputs, measured
+/// through the real executor. Run explicitly, for example with
+/// `scripts/virtualization-linux/bind-bench.sh`. Each record is one fresh
+/// (uncached) action: staging + bwrap setup + guest + capture.
+#[test]
+#[ignore = "benchmark"]
+fn bench_read_only_input_binds() {
+    use std::io::Write;
+    use std::time::Instant;
+
+    let Some((runtime, shell)) = declared_system_runtime().filter(|_| bwrap_available()) else {
+        return;
+    };
+    let sizes: Vec<usize> = std::env::var("ANNEAL_BIND_BENCH_SIZES")
+        .unwrap_or_else(|_| "0 250 1000 2000 3200".into())
+        .split_whitespace()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    let reps: usize = std::env::var("ANNEAL_BIND_BENCH_REPS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3);
+    let label = std::env::var("ANNEAL_BIND_BENCH_LABEL").unwrap_or_else(|_| "current".into());
+    let mut sink: Box<dyn Write> = match std::env::var_os("ANNEAL_BIND_BENCH_OUT") {
+        Some(path) => Box::new(
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .unwrap(),
+        ),
+        None => Box::new(std::io::stderr()),
+    };
+    // nested: inputs under src/data, output elsewhere (groupable).
+    // flat-root: inputs directly in the working directory, output nested.
+    // flat-output: inputs and a file output directly in one directory.
+    // nested-opt-in: nested, with the keyed grouping opt-in.
+    let wanted = std::env::var("ANNEAL_BIND_BENCH_LAYOUTS")
+        .unwrap_or_else(|_| "nested flat-root flat-output".into());
+    let layouts: Vec<(&str, &str, &str)> = [
+        ("nested", "src/data/", "out/result"),
+        ("flat-root", "", "out/result"),
+        ("flat-output", "src/", "src/result"),
+        ("nested-opt-in", "src/data/", "out/result"),
+    ]
+    .into_iter()
+    .filter(|(name, _, _)| wanted.split_whitespace().any(|w| w == *name))
+    .collect();
+    let tmp = tempfile::tempdir().unwrap();
+    let exec = LocalExecutor::new(tmp.path().join(".anneal")).unwrap();
+    let digest = exec.cas().put(b"original").unwrap();
+    for &files in &sizes {
+        for rep in 0..reps {
+            for &(layout, prefix, output) in &layouts {
+                let script = format!(
+                    "if [ {files} -gt 0 ]; then read -r v < {prefix}file0 || true; test \"$v\" = original; \
+                     if (echo x > {prefix}file0) 2>/dev/null; then exit 9; fi; fi; \
+                     printf ok > {output}"
+                );
+                let mut builder = Action::builder(
+                    format!("bench-{layout}-{files}"),
+                    [shell.file_name().unwrap().to_str().unwrap(), "-ec", &script],
+                )
+                .env("PATH", path_env(&runtime))
+                .env("BENCH_REP", format!("{label}-{rep}"))
+                .toolchain(runtime.clone())
+                .output("out", output);
+                if layout == "nested-opt-in" {
+                    builder = builder.env("ANNEAL_LINUX_GROUP_READ_ONLY_INPUTS", "1");
+                }
+                for index in 0..files {
+                    builder = builder.source_input(
+                        format!("f{index}"),
+                        format!("{prefix}file{index}"),
+                        digest,
+                    );
+                }
+                let action = builder.build();
+                let start = Instant::now();
+                let result = exec.execute(&action);
+                let ms = start.elapsed().as_secs_f64() * 1000.0;
+                let ok = result.as_ref().is_ok_and(|r| r.success() && !r.cache_hit);
+                writeln!(
+                    sink,
+                    "{{\"label\":\"{label}\",\"layout\":\"{layout}\",\"files\":{files},\"rep\":{rep},\"ms\":{ms:.1},\"ok\":{ok}}}"
+                )
+                .unwrap();
+            }
+        }
+    }
+    assert_eq!(exec.cas().get(&digest).unwrap().unwrap(), b"original");
 }

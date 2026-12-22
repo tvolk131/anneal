@@ -24,7 +24,9 @@
 
 use anneal_core::Digest;
 
-use crate::action::{Action, CachePolicy, ExpectedHash, InputSource, OciImageSpec, StateAccess};
+use crate::action::{
+    Action, CachePolicy, ExpectedHash, InputSource, LocalIpc, OciImageSpec, StateAccess,
+};
 
 /// The version tag of the identity encoding itself. Bumped when the *meaning*
 /// of an identity changes (v2 added the output map and network flag; v3 added
@@ -46,6 +48,7 @@ pub const EXECUTION_CONTRACT_VERSION: &str = "anneal-sandbox-8";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ActionIdentity {
     command: Vec<String>,
+    nix_interpreters: Option<&'static str>,
     /// The native fetch URL, when this action is one (§FOD). Written only when
     /// present so ordinary actions are unaffected by the field (the discipline
     /// that lets the tag encode *kind*, not just version).
@@ -89,9 +92,12 @@ pub(crate) struct ActionIdentity {
     consumed_axes: Vec<(String, String)>,
     /// The network capability: a different sandbox contract is different work.
     network: bool,
+    /// Scoped local IPC capability inside the sealed sandbox.
+    local_ipc: LocalIpc,
     /// Whether this action runs with first-class test output/exit capture.
     is_test: bool,
     result_scope: Option<Digest>,
+    execution_profile: Option<Digest>,
 }
 
 /// An input's content source, tagged by shape.
@@ -108,6 +114,13 @@ impl ActionIdentity {
     pub(crate) fn from_action(action: &Action) -> Self {
         ActionIdentity {
             command: action.command.clone(),
+            nix_interpreters: action.nix_shell_runtime().map(|_| {
+                if action.node_shebang_runtime().is_some() {
+                    "nix-node-env-and-shell-v2"
+                } else {
+                    "nix-postgres-shell-v1"
+                }
+            }),
             fetch_url: action.fetch_url.clone(),
             oci_spec: action.oci_spec.clone(),
             zip_extract_spec: action.zip_extract_spec.clone(),
@@ -202,8 +215,10 @@ impl ActionIdentity {
                 .map(|(axis, value)| (axis.to_owned(), value.to_owned()))
                 .collect(),
             network: action.network,
+            local_ipc: action.local_ipc,
             is_test: action.is_test,
             result_scope: action.result_scope,
+            execution_profile: action.execution_profile,
         }
     }
 
@@ -372,8 +387,19 @@ impl ActionIdentity {
         }
 
         buf.push(u8::from(self.network));
+        if self.local_ipc != LocalIpc::None {
+            write_str(&mut buf, "local-ipc");
+            write_str(&mut buf, self.local_ipc.as_str());
+        }
         if self.is_test {
             write_str(&mut buf, "test-action");
+        }
+        if let Some(tag) = self.nix_interpreters {
+            write_str(&mut buf, tag);
+        }
+        if let Some(profile) = self.execution_profile {
+            write_str(&mut buf, "execution-profile-v1");
+            write_bytes(&mut buf, profile.as_bytes());
         }
         if let Some(scope) = self.result_scope {
             write_str(&mut buf, "result-scope");
@@ -388,6 +414,20 @@ impl ActionIdentity {
 /// every identity-relevant field, length-prefixed.
 pub fn action_digest(action: &Action) -> Digest {
     Digest::of(&ActionIdentity::from_action(action).canonical_bytes())
+}
+
+/// Conservative quarantine scope for the same computation over changed input
+/// bytes. Never a cache key. Retain input paths, kinds, tools and execution policy.
+pub fn action_family_digest(action: &Action) -> Digest {
+    let mut identity = ActionIdentity::from_action(action);
+    for (_, _, _, _, source) in &mut identity.inputs {
+        if let InputId::Blob(digest) = source {
+            *digest = Digest::of(b"");
+        }
+    }
+    let mut bytes = b"anneal-action-family-v1\n".to_vec();
+    bytes.extend(identity.canonical_bytes());
+    Digest::of(&bytes)
 }
 
 pub fn tool_input_digest(action: &Action, include: impl Fn(&std::path::Path) -> bool) -> Digest {
@@ -433,6 +473,35 @@ mod tests {
     }
 
     // --- Included fields: every variation must change the digest -----------------
+
+    #[test]
+    fn execution_profile_partitions_products_compiler_and_shared_state() {
+        let key = Digest::of(b"state");
+        let producer = Action::builder("a", ["./tool"])
+            .state_produce(key, vec!["target".into()])
+            .build();
+        let reader = Action::builder("b", ["./tool"])
+            .state_read(key, vec!["target".into()])
+            .build();
+        let apply = |a: &Action| {
+            a.with_execution_profile(Digest::of(b"profile"), a.env().clone(), None)
+                .unwrap()
+        };
+        let changed = apply(&producer);
+        assert_ne!(action_digest(&producer), action_digest(&changed));
+        assert_ne!(
+            tool_input_digest(&producer, |_| true),
+            tool_input_digest(&changed, |_| true)
+        );
+        assert_ne!(changed.states()[0].key, key);
+        assert_eq!(changed.states()[0].key, apply(&reader).states()[0].key);
+        let no_state = Action::builder("c", ["./tool"]).build();
+        assert_ne!(action_digest(&no_state), action_digest(&apply(&no_state)));
+        assert_ne!(
+            tool_input_digest(&no_state, |_| true),
+            tool_input_digest(&apply(&no_state), |_| true)
+        );
+    }
 
     #[test]
     fn result_scope_partitions_only_the_action_cache() {
@@ -542,6 +611,20 @@ mod tests {
     }
 
     #[test]
+    fn local_ipc_capability_changes_the_key() {
+        let base = Action::builder("a", ["./t"]).build();
+        let unix = Action::builder("a", ["./t"])
+            .local_ipc(LocalIpc::UnixSockets)
+            .build();
+        let loopback = Action::builder("a", ["./t"])
+            .local_ipc(LocalIpc::PrivateLoopback)
+            .build();
+        assert_ne!(action_digest(&base), action_digest(&unix));
+        assert_ne!(action_digest(&base), action_digest(&loopback));
+        assert_ne!(action_digest(&unix), action_digest(&loopback));
+    }
+
+    #[test]
     fn mode_and_policy_change_the_key() {
         let base = Action::builder("a", ["./true"]).build();
         let permeable = Action::builder("a", ["/bin/true"])
@@ -552,6 +635,47 @@ mod tests {
             .build();
         assert_ne!(action_digest(&base), action_digest(&permeable));
         assert_ne!(action_digest(&base), action_digest(&noncache));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn postgres_gets_only_the_declared_shell_and_partitions_the_cache() {
+        let tool = |name: &str| {
+            Toolchain::new(
+                name,
+                "pinned",
+                vec!["/nix/store/tools/bin".into()],
+                vec!["/nix/store/tools".into()],
+            )
+            .unwrap()
+        };
+        let base = Action::builder("test", ["./run"])
+            .toolchain(tool("posix-runtime"))
+            .build();
+        assert!(base.nix_shell_runtime().is_none());
+        let pg = Action::builder("test", ["./run"])
+            .toolchain(tool("posix-runtime"))
+            .toolchain(tool("postgres"))
+            .build();
+        assert!(pg.nix_shell_runtime().is_some());
+        assert!(pg.node_shebang_runtime().is_none());
+        let id = ActionIdentity::from_action(&pg);
+        let mut old = id.clone();
+        old.nix_interpreters = None;
+        assert_ne!(id.canonical_bytes(), old.canonical_bytes());
+        let mixed = Action::builder("test", ["./run"])
+            .toolchain(tool("postgres"))
+            .toolchain(
+                Toolchain::new(
+                    "posix-runtime",
+                    "host:local",
+                    vec!["/bin".into()],
+                    vec!["/bin".into()],
+                )
+                .unwrap(),
+            )
+            .build();
+        assert!(mixed.nix_shell_runtime().is_none());
     }
 
     #[test]
@@ -624,6 +748,10 @@ mod tests {
             .dependency_tree_input("d", "dist", "p", "d")
             .build();
         assert_ne!(action_digest(&in_file), action_digest(&in_tree));
+        let writable = Action::builder("a", ["./t"])
+            .writable_dependency_tree_input("d", "dist", "p", "d")
+            .build();
+        assert_ne!(action_digest(&in_tree), action_digest(&writable));
     }
 
     #[test]

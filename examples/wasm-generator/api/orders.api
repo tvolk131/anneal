@@ -1,0 +1,23 @@
+# Order lifecycle service (references billing.Money and catalog.Product)
+service orders 2 /api/v2/orders
+
+enum OrderStatus PENDING PAID SHIPPED CANCELLED
+
+type OrderLine
+  field sku string required
+  field quantity u32 required
+  field unit_price billing.Money required
+
+type Order
+  field id u64 required
+  field user_id u64 required
+  field status OrderStatus required
+  field total billing.Money required
+  field line OrderLine required
+  field note string optional
+
+route GET / list_orders none Order bearer 120
+route POST / create_order Order Order bearer 60
+route GET /:order_id get_order none Order bearer 240
+route PATCH /:order_id/status update_order_status Order Order admin 60
+route POST /:order_id/cancel cancel_order none Order bearer 60

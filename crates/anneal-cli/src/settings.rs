@@ -14,6 +14,18 @@ use crate::config::ConfigArgs;
 
 #[derive(Args)]
 pub struct Flags {
+    /// Minimum assurance for local action reuse and publication.
+    #[arg(long, global = true, value_parser=["declared","validated","controlled","pinned"])]
+    local_assurance: Option<String>,
+    /// Additional minimum assurance for remote action reads and writes.
+    #[arg(long, global = true, value_parser=["declared","validated","controlled","pinned"])]
+    remote_assurance: Option<String>,
+    /// Percentage of eligible hits to rebuild cold and compare (0 to 100).
+    #[arg(long, global = true, value_parser=clap::value_parser!(u8).range(0..=100))]
+    cache_sample_percent: Option<u8>,
+    /// Extend quarantine to the same action over other input contents.
+    #[arg(long, global = true)]
+    quarantine_family: bool,
     /// Opt in to host-aware scheduling and local test reuse.
     #[arg(long, global = true, value_enum)]
     performance_profile: Option<Profile>,
@@ -32,15 +44,41 @@ pub struct Flags {
     /// Shorthand for --reuse-vendor and --seed-test-target.
     #[arg(long, global = true, action = clap::ArgAction::Set)]
     warm_tests: Option<bool>,
+    /// Target size of the shared cache after automatic cleanup.
     #[arg(long, global = true, value_name = "SIZE")]
     auto_gc_max_bytes: Option<String>,
     /// Daily byte target for compiler checkpoints across this checkout.
     #[arg(long, global = true, value_name = "SIZE")]
     auto_gc_test_max_bytes: Option<String>,
+    /// Expire cache entries older than this many days.
     #[arg(long, global = true, value_name = "DAYS")]
     auto_gc_max_age_days: Option<String>,
+    /// Prune local warm working trees older than this many days.
     #[arg(long, global = true, value_name = "DAYS")]
     auto_gc_warm_max_age_days: Option<String>,
+    /// Reclaim cache space when free disk falls below SIZE or N% (off by default).
+    #[arg(long, global = true, value_name = "SIZE|PCT")]
+    auto_gc_min_free: Option<String>,
+}
+
+impl Flags {
+    /// Explicit global cache options must survive the scenario environment scrub.
+    pub(crate) fn cache_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if let Some(value) = &self.local_assurance {
+            args.push(format!("--local-assurance={value}"));
+        }
+        if let Some(value) = &self.remote_assurance {
+            args.push(format!("--remote-assurance={value}"));
+        }
+        if let Some(value) = self.cache_sample_percent {
+            args.push(format!("--cache-sample-percent={value}"));
+        }
+        if self.quarantine_family {
+            args.push("--quarantine-family".into());
+        }
+        args
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -63,10 +101,15 @@ struct Execution {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Cache {
+    local_assurance: Option<String>,
+    remote_assurance: Option<String>,
+    sample_percent: Option<u8>,
+    quarantine_family: Option<bool>,
     max_size: Option<String>,
     test_max_size: Option<String>,
     max_age: Option<String>,
     warm_max_age: Option<String>,
+    min_free: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -126,6 +169,10 @@ impl<T> Setting<T> {
 
 #[derive(Default)]
 pub struct Resolved {
+    local_assurance: Setting<String>,
+    remote_assurance: Setting<String>,
+    sample_percent: Setting<u8>,
+    quarantine_family: Setting<bool>,
     profile: Setting<Profile>,
     incremental: Setting<bool>,
     vendor: Setting<bool>,
@@ -137,6 +184,7 @@ pub struct Resolved {
     test_bytes: Setting<String>,
     age: Setting<String>,
     warm_age: Setting<String>,
+    min_free: Setting<String>,
 }
 
 impl Resolved {
@@ -150,10 +198,19 @@ impl Resolved {
         self.jobs
             .apply(layer.execution.jobs.map(NonZeroUsize::get), source);
         self.machine.apply(layer.execution.machine_jobs, source);
+        self.local_assurance
+            .apply(layer.cache.local_assurance, source);
+        self.remote_assurance
+            .apply(layer.cache.remote_assurance, source);
+        self.sample_percent
+            .apply(layer.cache.sample_percent, source);
+        self.quarantine_family
+            .apply(layer.cache.quarantine_family, source);
         self.bytes.apply(layer.cache.max_size, source);
         self.test_bytes.apply(layer.cache.test_max_size, source);
         self.age.apply(layer.cache.max_age, source);
         self.warm_age.apply(layer.cache.warm_max_age, source);
+        self.min_free.apply(layer.cache.min_free, source);
     }
 
     fn tune(&mut self, host: crate::tuning::Host) {
@@ -178,6 +235,20 @@ impl Resolved {
         }
     }
 
+    pub fn admission(&self) -> Result<anneal_exec::Admission, String> {
+        use anneal_store::assurance::Minimum;
+        let sample_percent = self.sample_percent.value.unwrap_or(0);
+        if sample_percent > 100 {
+            return Err("cache.sample_percent must be between 0 and 100".into());
+        }
+        Ok(anneal_exec::Admission {
+            local: Minimum::parse(self.local_assurance.value.as_deref().unwrap_or("declared"))?,
+            remote: Minimum::parse(self.remote_assurance.value.as_deref().unwrap_or("declared"))?,
+            sample_percent,
+            quarantine_family: self.quarantine_family.value.unwrap_or(false),
+        })
+    }
+
     pub fn cargo_tests(&self) -> CargoTestOptions {
         CargoTestOptions {
             incremental_tests: self.incremental.value,
@@ -200,6 +271,7 @@ impl Resolved {
             "ANNEAL_AUTO_GC_MAX_BYTES" => Ok(self.bytes.value.clone()),
             "ANNEAL_AUTO_GC_MAX_AGE_DAYS" => Ok(days(&self.age)),
             "ANNEAL_AUTO_GC_WARM_MAX_AGE_DAYS" => Ok(days(&self.warm_age)),
+            crate::maintenance::MIN_FREE => Ok(self.min_free.value.clone()),
             _ => unreachable!(),
         })
     }
@@ -252,6 +324,27 @@ impl Resolved {
             json!(self.shared_artifacts.value.unwrap_or(false)),
             &self.shared_artifacts.source,
         );
+        let admission = self.admission()?;
+        add(
+            "cache.local_assurance",
+            json!(admission.local.as_str()),
+            &self.local_assurance.source,
+        );
+        add(
+            "cache.remote_assurance",
+            json!(admission.remote.as_str()),
+            &self.remote_assurance.source,
+        );
+        add(
+            "cache.sample_percent",
+            json!(admission.sample_percent),
+            &self.sample_percent.source,
+        );
+        add(
+            "cache.quarantine_family",
+            json!(admission.quarantine_family),
+            &self.quarantine_family.source,
+        );
         add("execution.jobs", json!(self.jobs.value), &self.jobs.source);
         add(
             "execution.machine_jobs",
@@ -273,6 +366,11 @@ impl Resolved {
             "cache.warm_max_age",
             json!(self.warm_age.value),
             &self.warm_age.source,
+        );
+        add(
+            "cache.min_free",
+            json!(self.min_free.value),
+            &self.min_free.source,
         );
         if json {
             println!("{}", json!({"version":1,"ok":true,"settings":rows}));
@@ -372,7 +470,22 @@ pub fn resolve(root: &Path, args: &ConfigArgs, config: &Configuration) -> Result
     levels.push((local.clone(), read(&local)?, false));
     for (path, table, user) in levels {
         // A checkout cannot opt its user's shared cache into deletion.
-        if !user && table.contains_key("cache") {
+        if !user
+            && table
+                .get("cache")
+                .and_then(toml::Value::as_table)
+                .is_some_and(|cache| {
+                    cache.keys().any(|k| {
+                        !matches!(
+                            k.as_str(),
+                            "local_assurance"
+                                | "remote_assurance"
+                                | "sample_percent"
+                                | "quarantine_family"
+                        )
+                    })
+                })
+        {
             return Err(format!(
                 "{}: [cache] retention is only allowed in user settings",
                 path.display()
@@ -383,6 +496,18 @@ pub fn resolve(root: &Path, args: &ConfigArgs, config: &Configuration) -> Result
             .map_err(|e| format!("{}: {e}", path.display()))?;
         out.merge(layer, &path.display().to_string());
     }
+    let flags = &args.preferences;
+    out.local_assurance
+        .apply(flags.local_assurance.clone(), "--local-assurance");
+    out.remote_assurance
+        .apply(flags.remote_assurance.clone(), "--remote-assurance");
+    out.sample_percent
+        .apply(flags.cache_sample_percent, "--cache-sample-percent");
+    out.quarantine_family.apply(
+        flags.quarantine_family.then_some(true),
+        "--quarantine-family",
+    );
+    out.admission()?;
     let warm = boolean("ANNEAL_WARM_TESTS")?;
     out.vendor.apply(warm, "ANNEAL_WARM_TESTS");
     out.seed.apply(warm, "ANNEAL_WARM_TESTS");
@@ -399,6 +524,7 @@ pub fn resolve(root: &Path, args: &ConfigArgs, config: &Configuration) -> Result
         (&mut out.bytes, "ANNEAL_AUTO_GC_MAX_BYTES"),
         (&mut out.age, "ANNEAL_AUTO_GC_MAX_AGE_DAYS"),
         (&mut out.warm_age, "ANNEAL_AUTO_GC_WARM_MAX_AGE_DAYS"),
+        (&mut out.min_free, crate::maintenance::MIN_FREE),
     ] {
         setting.apply(variable(name)?, name);
     }
@@ -418,7 +544,6 @@ pub fn resolve(root: &Path, args: &ConfigArgs, config: &Configuration) -> Result
         out.jobs
             .apply(count("ANNEAL_JOBS")?.map(NonZeroUsize::get), "ANNEAL_JOBS");
     }
-    let flags = &args.preferences;
     out.vendor.apply(flags.warm_tests, "--warm-tests");
     out.seed.apply(flags.warm_tests, "--warm-tests");
     out.vendor.apply(flags.reuse_vendor, "--reuse-vendor");
@@ -441,6 +566,8 @@ pub fn resolve(root: &Path, args: &ConfigArgs, config: &Configuration) -> Result
         flags.auto_gc_warm_max_age_days.clone(),
         "--auto-gc-warm-max-age-days",
     );
+    out.min_free
+        .apply(flags.auto_gc_min_free.clone(), "--auto-gc-min-free");
     if let Some(name) = variable("ANNEAL_PERFORMANCE_PROFILE")? {
         let profile = <Profile as clap::ValueEnum>::from_str(&name, false)
             .map_err(|_| "ANNEAL_PERFORMANCE_PROFILE must be manual, auto or agents".to_owned())?;
@@ -493,5 +620,23 @@ mod tests {
         let mut warm = Resolved::default();
         warm.merge(warm_layer, "test");
         assert!(!warm.cargo_tests().shared_test_artifacts);
+    }
+
+    #[test]
+    fn outcome_disk_min_free_merges_from_user_layer() {
+        let mut resolved = Resolved::default();
+        let layer: Layer = toml::from_str("[cache]\nmin_free = \"12%\"\n").unwrap();
+        resolved.merge(layer, "user");
+        let policy = resolved.maintenance().unwrap();
+        assert_eq!(
+            policy.min_free,
+            Some(anneal_store::FreeSpaceFloor::Percent(12))
+        );
+        let bad: Layer = toml::from_str("[cache]\nmin_free = \"90%\"\n").unwrap();
+        resolved.merge(bad, "user");
+        assert!(resolved
+            .maintenance()
+            .unwrap_err()
+            .contains("ANNEAL_AUTO_GC_MIN_FREE"));
     }
 }

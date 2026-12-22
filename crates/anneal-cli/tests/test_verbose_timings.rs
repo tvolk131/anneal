@@ -7,12 +7,14 @@ fn verbose_test_timings_cover_executed_actions_and_preserve_json_and_shard_recor
     for (label, count) in [("//:a", 1), ("//...", 2)] {
         for json in [false, true] {
             let tmp = tempfile::tempdir().unwrap();
+            // Distinct commands force both actions to execute. Identical
+            // commands can coalesce into one execution and a local hit.
             std::fs::write(
                 tmp.path().join("BUILD"),
                 r#"
 genrule(name = "gen", outs = ["data.txt"], cmd = "echo hi > $(OUTS)", deterministic = True)
 command_test(name = "a", deps = ["//:gen"], cmd = "test -s $(SRCS)", deterministic = True)
-command_test(name = "b", deps = ["//:gen"], cmd = "test -s $(SRCS)", deterministic = True)
+command_test(name = "b", deps = ["//:gen"], cmd = "test -f $(SRCS)", deterministic = True)
 "#,
             )
             .unwrap();

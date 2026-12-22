@@ -1,0 +1,96 @@
+# Wave Corpus: kokke/tiny-regex-c master (c)
+# kokke/tiny-regex-c C regex engine running upstream test1 + test2 harnesses with BEGIN-anchor inversion fault.
+
+version = 1
+name = "wave-tiny-regex-c"
+description = "kokke/tiny-regex-c C regex engine running upstream test1 + test2 harnesses with BEGIN-anchor inversion fault."
+initial_source = "pinned"
+
+[sources.pinned]
+workspace = "scripts/fixtures/corpus/wave/sources"
+target = "//:wave_tiny_regex_c"
+
+[setup]
+
+[[setup.edits]]
+path = "anneal.toml"
+content = "# Anneal workspace configuration for kokke/tiny-regex-c master.\n"
+
+[[setup.edits]]
+path = "BUILD.anneal"
+content = '''
+genrule(
+    name = "re_obj",
+    srcs = ["re.c", "re.h"],
+    outs = ["re.o"],
+    toolchains = ["rust", "posix-runtime"],
+    cmd = "cc -O2 -I. -c re.c -o re.o",
+    deterministic = True,
+)
+
+command_test(
+    name = "regex_c_tests",
+    srcs = ["re.c", "re.h", "tests/test1.c", "tests/test2.c"],
+    toolchains = ["rust", "posix-runtime"],
+    cmd = """set -u
+mkdir -p "$TMPDIR/bin"
+cc -O2 -I. re.c tests/test1.c -o "$TMPDIR/bin/test1" || exit 2
+cc -O2 -I. re.c tests/test2.c -o "$TMPDIR/bin/test2" || exit 2
+echo "TAP version 13"
+echo "1..2"
+FAIL=0
+if "$TMPDIR/bin/test1" >/dev/null 2>&1; then echo "ok 1 - upstream_test1"; else echo "not ok 1 - upstream_test1"; FAIL=1; fi
+if "$TMPDIR/bin/test2" >/dev/null 2>&1; then echo "ok 2 - upstream_test2"; else echo "not ok 2 - upstream_test2"; FAIL=1; fi
+exit "$FAIL"
+""",
+)
+'''
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:re_obj", "//:regex_c_tests"]
+min_total_cases = 1
+failed_cases_count = 0
+
+[[steps]]
+name = "inject-regex-begin-anchor-fault"
+kind = "edit"
+path = "re.c"
+replace = "      return ((matchpattern(&pattern[1], text, matchlength)) ? 0 : -1);"
+with = "      return ((matchpattern(&pattern[1], text, matchlength)) ? -1 : 0);"
+expected_matches = 1
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+targets_contain = ["//:regex_c_tests"]
+min_failed_cases = 1
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:re_obj", "//:regex_c_tests"]
+min_total_cases = 1
+failed_cases_count = 0

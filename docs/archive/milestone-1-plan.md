@@ -250,7 +250,7 @@ moment the first snapshot does.
 
 | Risk | Retired by | Status |
 |------|-----------|--------|
-| starlark-rust integration | Spike A | **retired** — see `spikes/FINDINGS.md` |
+| starlark-rust integration | Spike A | **retired** — see [Phase 0 findings](phase-0-findings.md) |
 | macOS materializer at scale | Spike B | **retired** (hardlink throughput carried to Phase 3 benchmarks) |
 | macOS read-only / store-corrupting inputs | APFS `clonefile` materialization | **addressed** — inputs are copy-on-write clones (distinct inode) marked `0444`; a write to an input COWs and cannot corrupt the store (proven by test). Full *read*-isolation of undeclared files remains the Linux-VM path. |
 | snapshot correctness-neutrality | Phase 3 verification harness | **harness built & passing** — `anneal-snapshot` + `verify_correctness_neutral`; a warm (incremental) build that reuses a snapshotted crate produces byte-identical outputs to a cold build. Wired into CI per PR is the remaining step. |

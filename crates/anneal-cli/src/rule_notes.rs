@@ -36,13 +36,23 @@ cargo_workspace(
 )
 "#,
             attrs: &[
+                ("services", "Runtime service labels for uncached tests. Build and install actions stay independent."),
+                ("src", "Use a pinned repository, http_archive, or source tree transformation in place of the local package."),
+                ("subdir", "Select a directory relative to src, for example services/api."),
+                ("test_toolchains", "Additional toolchains available when running Cargo tests."),
+                ("exclude", "Package-relative files or directory trees omitted from the Cargo source snapshot. Keep every build and test input."),
+                ("doctests", "Default True. Disable only for configurations whose library examples require other features. Keep a target that runs them."),
+                ("exclude_integration_tests", "Explicit package:test or package:* exclusions for integration tests. Document how CI runs omitted suites."),
+                ("rustfmt", "Default False. Include a workspace formatting check using the rustfmt toolchain."),
+                ("clippy", "Default False. Include cargo clippy across workspace targets."),
+                ("clippy_args", "Lint arguments after -- such as [-D, warnings]. Requires clippy = True."),
                 ("warm_tests", "Default False. In incremental mode, seeds Linux tests or reuses macOS vendor."),
                 ("incremental_tests", "Default False. Enables CARGO_INCREMENTAL=1 for selected debug [test:...] runs."),
                 ("data", "Default empty. Upstream targets staged into Cargo actions (list or {label: dest})."),
                 ("git_sources", "Default empty. Maps Cargo.lock git+...#<commit> keys to {url, sha256} pins."),
                 ("proc_macro_inputs", "Default unset. Staged paths for all proc-macros; excl. vendor_proc_macro_inputs."),
                 ("vendor_proc_macro_inputs", "Default unset. Staged paths for vendored proc-macros; excl. proc_macro_inputs."),
-                ("reuse_test_dependencies", "Default false. Reuse private registry builds on incremental test edits with filesystem clones. Requires vendor_proc_macro_inputs covering build script reads too."),
+                ("reuse_test_dependencies", "Default false. Reuse eligible workspace compiler outputs locally and private registry builds on clone-capable filesystems for incremental test edits. Requires vendor_proc_macro_inputs covering registry build script reads too."),
                 ("native_libs", "Default []. Native-lib toolchain keys mounted on compile and unit test-run."),
                 ("features", "Default []. Cargo --features names; cannot combine with all_features = True."),
                 ("all_features", "Default False. Passes --all-features; cannot combine with features/no_default_features."),
@@ -50,9 +60,69 @@ cargo_workspace(
                 ("env", "Default {}. Extra string env vars for Cargo; rejects RUSTFLAGS and reserved keys."),
             ],
         },
+        "service" => Notes {
+            summary: "Start a process inside each consuming test sandbox, wait for readiness and supervise shutdown.",
+            outputs: "A service provider for the services list on tests and dependent services.",
+            toolchains: "Python supervisor, plus the declared runtime tools.",
+            example: r#"cargo_workspace(name = "app")
+
+service(
+    name = "api",
+    executable = "//:app[bin:api]",
+    readiness = {"kind": "unix_socket"},
+)
+
+command_test(name = "api_test", services = ["//:api"], cmd = "test -S $ANNEAL_SERVICE_API_SOCK")
+"#,
+            attrs: &[
+                ("executable", "Executable label such as //:app[bin:api]. Specify one of executable, cmd or preset."),
+                ("cmd", "Shell command for the foreground service process."),
+                ("args", "Arguments to the service executable."),
+                ("srcs", "Local files to stage for the service."),
+                ("deps", "Additional artifact labels or a label-to-destination map."),
+                ("services", "Prerequisite services started before this one."),
+                ("toolchains", "Named runtime tools available to the service."),
+                ("env", "Environment variables for the service process."),
+                ("export_env", "Environment variables exposed to consumers."),
+                ("readiness", "Probe kind and options. Supports unix_socket, file, command, tcp, http and none."),
+                ("network", "unix or isolated loopback. Unsupported isolation fails closed."),
+                ("workdir", "Relative working directory in the service tree."),
+                ("startup_timeout_ms", "Time allowed to reach readiness in milliseconds."),
+                ("shutdown_timeout_ms", "Time allowed for graceful shutdown in milliseconds."),
+                ("health_interval_ms", "Interval between health checks in milliseconds."),
+                ("init_sql", "Ordered package-relative PostgreSQL fixture files applied after readiness."),
+                ("init_cmd", "Run this initialization command before allowing dependent services or tests to start."),
+                ("preset", "Use a postgres or redis service with a matching toolchain."),
+            ],
+        },
+        "browser_test" => Notes {
+            summary: "Run an uncached browser test against private Linux loopback services.",
+            outputs: "Test results and service failure logs.",
+            toolchains: "Pinned playwright by default, Python supervisor and posix-runtime.",
+            example: r#"service(
+    name = "web",
+    cmd = "python3 -I -m http.server 8123 --bind 127.0.0.1",
+    srcs = ["index.html"],
+    toolchains = ["python"],
+    network = "loopback",
+    readiness = {"kind": "http", "port": 8123},
+)
+
+browser_test(name = "ui", services = ["//:web"], srcs = ["ui.cjs"], cmd = "node ui.cjs")
+"#,
+            attrs: &[
+                ("services", "Required nonempty list of service labels."),
+                ("timeout_ms", "Bound startup and test execution in milliseconds."),
+                ("srcs", "Package-relative input files for the browser client."),
+                ("deps", "Artifact labels or a map from label to destination."),
+                ("toolchains", "Pinned browser runtime and any additional tools."),
+                ("env", "Additional test environment. Pinned browser settings are reserved."),
+                ("cmd", "Command run after services are ready."),
+            ],
+        },
         "command_test" => Notes {
             summary: "Sealed shell test action executed by anneal test.",
-            outputs: "No build providers; registers a test action (results.txt) for anneal test.",
+            outputs: "Test action (results.txt). Reports case counts for libtest, TAP, node --test, Python unittest and pytest summaries. Other commands use exit status.",
             toolchains: "posix-runtime plus any named toolchains.",
             example: r#"filegroup(name = "fixtures", srcs = ["testdata/sample.json"])
 
@@ -65,6 +135,8 @@ command_test(
 )
 "#,
             attrs: &[
+                ("timeout_ms", "Time limit for the test command in milliseconds."),
+                ("services", "Service labels started and stopped inside this test. Service tests run uncached."),
                 ("srcs", "Default []. Package-relative source files staged as inputs."),
                 ("deps", "Route generated files directly to consumers with deps = {\"//pkg:producer\": \"src/generated.py\"}. Omit generated copies from Git and srcs. Native tools can use anneal setup."),
                 ("toolchains", "Default []. Extra named toolchains added to PATH and env."),
@@ -108,6 +180,107 @@ genrule(
                 ("env", "Default {}. Extra string env vars (overrides toolchain env)."),
                 ("cmd", "Shell command via sh -c; $(SRCS) and $(OUTS) expand to space-joined paths."),
                 ("deterministic", "Default False (non-cacheable unless True)."),
+            ],
+        },
+        "github_repository" => Notes {
+            summary: "Fetch the archive for a pinned commit and verify its bytes.",
+            outputs: "One extracted source tree, usable by workspace src or a tree transformation.",
+            toolchains: "posix-runtime for tar. Zip extraction runs in-process.",
+            example: r#"github_repository(
+    name = "upstream",
+    repo = "BurntSushi/aho-corasick",
+    rev = "56256dca1bcd2365fd1dc987c1c06195429a2e2c",
+    sha256 = "b63614acd239e11a4524b3ac5520ef0a3778c382540470b74a5e8364a969f9fe",
+)
+"#,
+            attrs: &[
+                ("repo", "GitHub owner/repository."),
+                ("rev", "Full 40-hex commit ID."),
+                ("sha256", "64-hex SHA-256 archive digest. Supply exactly one digest."),
+                ("sha512", "Alternative sha512-<base64> archive integrity pin."),
+                ("archive_url", "Mirror URL with the full commit ID in the path."),
+                ("out_dir", "Output tree path. Defaults to the target name."),
+                ("strip_prefix", "Directory to strip during extraction."),
+                ("archive_type", "Choose tar or zip."),
+            ],
+        },
+        "git_repository" => Notes {
+            summary: "Fetch the archive for a pinned commit and verify its bytes.",
+            outputs: "One extracted source tree, usable by workspace src or a tree transformation.",
+            toolchains: "posix-runtime for tar. Zip extraction runs in-process.",
+            example: r#"git_repository(
+    name = "upstream",
+    remote = "https://github.com/BurntSushi/aho-corasick.git",
+    rev = "56256dca1bcd2365fd1dc987c1c06195429a2e2c",
+    sha256 = "b63614acd239e11a4524b3ac5520ef0a3778c382540470b74a5e8364a969f9fe",
+)
+"#,
+            attrs: &[
+                ("remote", "HTTP(S) Git remote. Supply archive_url for non-GitHub remotes."),
+                ("rev", "Full 40-hex commit ID."),
+                ("sha256", "64-hex SHA-256 archive digest. Supply exactly one digest."),
+                ("sha512", "Alternative sha512-<base64> archive integrity pin."),
+                ("archive_url", "Mirror URL with the full commit ID in the path."),
+                ("out_dir", "Output tree path. Defaults to the target name."),
+                ("strip_prefix", "Directory to strip during extraction."),
+                ("archive_type", "Choose tar or zip."),
+            ],
+        },
+        "patch_tree" => Notes {
+            summary: "Apply these local unified diffs in order to a private copy.",
+            outputs: "One immutable source tree. Use it as src in another rule.",
+            toolchains: "python and git.",
+            example: r#"github_repository(
+    name = "upstream",
+    repo = "BurntSushi/aho-corasick",
+    rev = "56256dca1bcd2365fd1dc987c1c06195429a2e2c",
+    sha256 = "b63614acd239e11a4524b3ac5520ef0a3778c382540470b74a5e8364a969f9fe",
+)
+
+patch_tree(name = "source", src = "//:upstream", patches = ["fix.patch"])
+"#,
+            attrs: &[
+                ("src", "Label exposing one input tree."),
+                ("patches", "Apply these local unified diffs in order to a private copy."),
+                ("out_dir", "Output tree path. Defaults to the target name."),
+            ],
+        },
+        "overlay_tree" => Notes {
+            summary: "Map destination paths in the new tree to local source files.",
+            outputs: "One immutable source tree. Use it as src in another rule.",
+            toolchains: "python.",
+            example: r#"github_repository(
+    name = "upstream",
+    repo = "BurntSushi/aho-corasick",
+    rev = "56256dca1bcd2365fd1dc987c1c06195429a2e2c",
+    sha256 = "b63614acd239e11a4524b3ac5520ef0a3778c382540470b74a5e8364a969f9fe",
+)
+
+overlay_tree(name = "source", src = "//:upstream", files = {"Cargo.lock": "search.lock"})
+"#,
+            attrs: &[
+                ("src", "Label exposing one input tree."),
+                ("files", "Map destination paths in the new tree to local source files."),
+                ("out_dir", "Output tree path. Defaults to the target name."),
+            ],
+        },
+        "subtree" => Notes {
+            summary: "Select this clean directory relative to the source tree.",
+            outputs: "One immutable source tree. Use it as src in another rule.",
+            toolchains: "python.",
+            example: r#"github_repository(
+    name = "upstream",
+    repo = "BurntSushi/aho-corasick",
+    rev = "56256dca1bcd2365fd1dc987c1c06195429a2e2c",
+    sha256 = "b63614acd239e11a4524b3ac5520ef0a3778c382540470b74a5e8364a969f9fe",
+)
+
+subtree(name = "source", src = "//:upstream", subdir = "services/api")
+"#,
+            attrs: &[
+                ("src", "Label exposing one input tree."),
+                ("subdir", "Select this clean directory relative to the source tree."),
+                ("out_dir", "Output tree path. Defaults to the target name."),
             ],
         },
         "http_archive" => Notes {
@@ -201,9 +374,36 @@ oci_image(
                 ("out", "Defaults to <name>.oci.tar. Output OCI/Docker tarball path."),
             ],
         },
+        "npm_workspace" => Notes {
+            summary: "Single-package npm ci with a v2 or v3 package-lock.json and SHA-512 pinned registry tarballs. Scripts are explicit and run offline.",
+            outputs: "Exposes the [env] installation tree and [<script>] groups. Typecheck aliases [check]. Test scripts register test actions.",
+            toolchains: "node (npm, node), posix-runtime.",
+            example: r#"nickel_eval(name = "cfg", src = "config.ncl", out = "config.json")
+
+npm_workspace(
+    name = "web",
+    data = {"//:cfg": "src/generated/config.json"},
+    scripts = {
+        "typecheck": {"kind": "build", "deterministic": True},
+        "build": {"kind": "build", "output_dirs": ["dist"], "deterministic": True},
+        "test": {"kind": "test"},
+    },
+)
+"#,
+            attrs: &[
+                ("env", "Environment shared by scripts. Each script can supply its own env map."),
+                ("services", "Runtime service labels for uncached tests. Build and install actions stay independent."),
+                ("src", "Use a pinned repository, http_archive, or source tree transformation in place of the local package."),
+                ("subdir", "Select a directory relative to src, for example services/api."),
+                ("node_modules", "Reuse another npm_workspace installation tree, e.g. //tools:js[env]. Use the same dependency set."),
+                ("srcs", "Explicit package-relative files for all scripts. Omit for whole-package discovery or use per-script inputs. Manifests and routed data remain available."),
+                ("scripts", "Maps scripts to kind, outputs, output_dirs, deterministic, env and optional inputs. Do not combine inputs with srcs. Test scripts may opt out with services = False. Check/typecheck may omit outputs."),
+                ("data", "Default empty. Upstream targets routed into scripts (list or {label: dest})."),
+            ],
+        },
         "pnpm_workspace" => Notes {
             summary: "Offline pnpm workspace install plus declared build and test scripts.",
-            outputs: "Default FileSet of build script outputs; [<script>] groups (typecheck aliases [check]); test scripts register test actions.",
+            outputs: "Exposes the [env] installation tree and [<script>] groups. Typecheck aliases [check]. Test scripts register test actions.",
             toolchains: "node (pnpm, node), posix-runtime.",
             example: r#"nickel_eval(name = "cfg", src = "config.ncl", out = "config.json")
 
@@ -218,13 +418,18 @@ pnpm_workspace(
 )
 "#,
             attrs: &[
-                ("scripts", "Default {} (install only). Maps script names to {kind: test|build, outputs?, output_dirs?, deterministic? (False)}; check/typecheck may omit outputs."),
+                ("skip_dependency_builds", "Acknowledge approved packages that work without lifecycle builds. Installs always use --ignore-scripts. Use * to acknowledge all packages."),
+                ("env", "Environment shared by scripts. Each script can supply its own env map."),
+                ("services", "Runtime service labels for uncached tests. Build and install actions stay independent."),
+                ("src", "Use a pinned repository, http_archive, or source tree transformation in place of the local package."),
+                ("subdir", "Select a directory relative to src, for example services/api."),
+                ("scripts", "Default {} (install only). Maps scripts to kind, outputs, output_dirs, deterministic and env. Test scripts may opt out with services = False. Check/typecheck may omit outputs."),
                 ("data", "Default empty. Upstream targets routed into scripts (list or {label: dest})."),
             ],
         },
         "python_workspace" => Notes {
-            summary: "Checks a locked offline uv project with uv sync and Python source compilation. Optionally builds a wheel and runs tests.",
-            outputs: "Always exposes [check] stamp (.anneal-python/<name>.ok); wheel adds [wheel] (dist/<wheel>) as default output; test registers a test action.",
+            summary: "Syncs a locked Python environment from local or hash-pinned registry wheels. Checks sources, runs tests and generates files or builds a wheel.",
+            outputs: "Exposes [check] and the reusable [env] tree. A generator or wheel supplies the default files and [generate] or [wheel]. A test registers a test action.",
             toolchains: "python (python3), uv.",
             example: r#"python_workspace(
     name = "pypkg",
@@ -235,11 +440,20 @@ pnpm_workspace(
 )
 "#,
             attrs: &[
+                ("services", "Service labels started in the test sandbox. Requires test."),
+                ("src", "Use a pinned repository, http_archive, or source tree transformation in place of the local package."),
+                ("subdir", "Select a directory relative to src, for example services/api."),
                 ("srcs", "Package-relative source files (pyproject.toml and uv.lock are implicit)."),
                 ("deps", "Default empty. Upstream targets staged into sandbox (list or {label: dest})."),
+                ("venv", "Reuse a python_workspace environment by label, e.g. //tools:python[env]. The supplying target owns pyproject.toml and uv.lock."),
                 ("test", "Default omitted (no test action). Non-empty Python argv (always non-cacheable)."),
-                ("wheel", "Default omitted (check stamp only). Bare .whl filename built into dist/<wheel>."),
-                ("deterministic", "Default False. Wheel backends may emit timestamps. Set True only for reproducible wheel bytes to enable caching. Tests always run."),
+                ("writable_test_srcs", "Regular files from srcs to copy privately for test-only mutations. Requires test. Other phases keep immutable inputs."),
+                ("wheel", "Bare .whl filename built into dist/<wheel>. Mutually exclusive with generate."),
+                ("generate", "Python arguments for a generator run in the locked environment. Declare outs or out_dirs."),
+                ("outs", "Package-relative files written by generate."),
+                ("out_dirs", "Package-relative directory trees written by generate."),
+                ("env", "Variables for generate and test. Anneal adds src/ and the package root to PYTHONPATH. UV_*, PATH, VIRTUAL_ENV and Python isolation variables including PYTHONPATH are reserved. Keep secrets out of BUILD files."),
+                ("deterministic", "Default False. Enable only for reproducible generator or wheel outputs. Tests always run."),
             ],
         },
         "tar_pkg" => Notes {

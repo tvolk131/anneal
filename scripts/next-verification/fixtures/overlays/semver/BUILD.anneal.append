@@ -1,0 +1,12 @@
+
+cargo_workspace(
+    name = "semver-serde",
+    features = ["serde"],
+)
+
+cargo_workspace(
+    name = "semver-no-default-serde",
+    no_default_features = True,
+    features = ["serde"],
+    doctests = False,
+)

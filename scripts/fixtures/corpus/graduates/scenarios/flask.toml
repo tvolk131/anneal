@@ -1,0 +1,168 @@
+# Graduate #6: pallets/flask (Python python_workspace, unmodified upstream uv.lock).
+# Reuses pinned survey target //:survey_flask without duplicating pins.
+# Adds 20 non-.py test fixture files omitted by `anneal init` and filters out
+# tests/test_cli.py::test_get_version (requires editable .dist-info metadata).
+
+version = 1
+name = "graduate-flask"
+description = "pallets/flask Python web framework with locked uv.lock, 493 pytest cases, get_debug_flag inversion fault, recovery, and clean-vs-warm parity."
+initial_source = "pinned"
+
+[sources.pinned]
+workspace = "scripts/fixtures/corpus/survey/sources"
+target = "//:survey_flask"
+
+[setup]
+
+[[setup.edits]]
+path = "anneal.toml"
+content = "# Anneal workspace configuration for pallets/flask (graduated from survey).\n"
+
+[[setup.edits]]
+path = "BUILD.anneal"
+content = '''
+python_workspace(
+    name = "Flask",
+    srcs = [
+        "LICENSE.txt",
+        "README.md",
+        "src/flask/__init__.py",
+        "src/flask/__main__.py",
+        "src/flask/app.py",
+        "src/flask/blueprints.py",
+        "src/flask/cli.py",
+        "src/flask/config.py",
+        "src/flask/ctx.py",
+        "src/flask/debughelpers.py",
+        "src/flask/globals.py",
+        "src/flask/helpers.py",
+        "src/flask/json/__init__.py",
+        "src/flask/json/provider.py",
+        "src/flask/json/tag.py",
+        "src/flask/logging.py",
+        "src/flask/py.typed",
+        "src/flask/sansio/app.py",
+        "src/flask/sansio/blueprints.py",
+        "src/flask/sansio/scaffold.py",
+        "src/flask/sessions.py",
+        "src/flask/signals.py",
+        "src/flask/templating.py",
+        "src/flask/testing.py",
+        "src/flask/typing.py",
+        "src/flask/views.py",
+        "src/flask/wrappers.py",
+        "tests/conftest.py",
+        "tests/static/config.json",
+        "tests/static/config.toml",
+        "tests/static/index.html",
+        "tests/templates/_macro.html",
+        "tests/templates/context_template.html",
+        "tests/templates/escaping_template.html",
+        "tests/templates/mail.txt",
+        "tests/templates/nested/nested.txt",
+        "tests/templates/non_escaping_template.txt",
+        "tests/templates/simple_template.html",
+        "tests/templates/template_filter.html",
+        "tests/templates/template_test.html",
+        "tests/test_appctx.py",
+        "tests/test_apps/.env",
+        "tests/test_apps/.flaskenv",
+        "tests/test_apps/blueprintapp/__init__.py",
+        "tests/test_apps/blueprintapp/apps/__init__.py",
+        "tests/test_apps/blueprintapp/apps/admin/__init__.py",
+        "tests/test_apps/blueprintapp/apps/admin/static/css/test.css",
+        "tests/test_apps/blueprintapp/apps/admin/static/test.txt",
+        "tests/test_apps/blueprintapp/apps/admin/templates/admin/index.html",
+        "tests/test_apps/blueprintapp/apps/frontend/__init__.py",
+        "tests/test_apps/blueprintapp/apps/frontend/templates/frontend/index.html",
+        "tests/test_apps/cliapp/__init__.py",
+        "tests/test_apps/cliapp/app.py",
+        "tests/test_apps/cliapp/factory.py",
+        "tests/test_apps/cliapp/importerrorapp.py",
+        "tests/test_apps/cliapp/inner1/__init__.py",
+        "tests/test_apps/cliapp/inner1/inner2/__init__.py",
+        "tests/test_apps/cliapp/inner1/inner2/flask.py",
+        "tests/test_apps/cliapp/message.txt",
+        "tests/test_apps/cliapp/multiapp.py",
+        "tests/test_apps/helloworld/hello.py",
+        "tests/test_apps/helloworld/wsgi.py",
+        "tests/test_apps/subdomaintestmodule/__init__.py",
+        "tests/test_apps/subdomaintestmodule/static/hello.txt",
+        "tests/test_async.py",
+        "tests/test_basic.py",
+        "tests/test_blueprints.py",
+        "tests/test_cli.py",
+        "tests/test_config.py",
+        "tests/test_converters.py",
+        "tests/test_helpers.py",
+        "tests/test_instance_config.py",
+        "tests/test_json.py",
+        "tests/test_json_tag.py",
+        "tests/test_logging.py",
+        "tests/test_regression.py",
+        "tests/test_reqctx.py",
+        "tests/test_request.py",
+        "tests/test_session_interface.py",
+        "tests/test_signals.py",
+        "tests/test_subclassing.py",
+        "tests/test_templating.py",
+        "tests/test_testing.py",
+        "tests/test_user_error_handler.py",
+        "tests/test_views.py",
+        "tests/type_check/typing_app_decorators.py",
+        "tests/type_check/typing_error_handler.py",
+        "tests/type_check/typing_route.py",
+    ],
+    test = ["-m", "pytest", "-q", "-k", "not test_get_version"],
+)
+'''
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:Flask"]
+min_total_cases = 490
+failed_cases_count = 0
+
+[[steps]]
+name = "inject-debug-flag-inversion-fault"
+kind = "edit"
+path = "src/flask/helpers.py"
+replace = '    return bool(val and val.lower() not in {"0", "false", "no"})'
+with = '    return not bool(val and val.lower() not in {"0", "false", "no"})'
+expected_matches = 1
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+targets = ["//:Flask"]
+min_failed_cases = 1
+failed_actions = ["python_workspace test //:Flask"]
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:Flask"]
+min_total_cases = 490
+failed_cases_count = 0

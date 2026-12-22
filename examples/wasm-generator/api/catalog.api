@@ -1,0 +1,14 @@
+# Product catalog service
+service catalog 1 /api/v1/catalog
+
+type Product
+  field sku string required
+  field title string required
+  field price billing.Money required
+  field active bool required
+  field stock u32 required
+
+route GET /products list_products none Product none 600
+route GET /products/:sku get_product none Product none 600
+route PUT /products/:sku upsert_product Product Product admin 60
+route DELETE /products/:sku archive_product none none admin 30

@@ -1,0 +1,12 @@
+# FIXTURE: a relay 1.x deployment.
+listen = "0.0.0.0:8443"
+log_level = "warn"
+
+[upstream]
+url = "http://10.0.0.5:8080"
+timeout_ms = 2500
+retries = 3
+
+[tls]
+cert = "/etc/relay/tls.crt"
+key = "/etc/relay/tls.key"

@@ -1,0 +1,3 @@
+# Protobuf contract checks. Toolchains come from the repository's Nix shell;
+# protoc and the Python protobuf runtime are hash-pinned in tools/BUILD.
+[toolchains]

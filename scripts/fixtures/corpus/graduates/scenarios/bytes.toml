@@ -1,0 +1,88 @@
+# Graduate #3: tokio-rs/bytes (Rust cargo_workspace + reviewed Cargo.lock patch).
+# Reuses pinned survey target //:survey_bytes without duplicating pins.
+# Excludes benches/ (nightly #![feature(test)]) via cargo_workspace exclude.
+
+version = 1
+name = "graduate-bytes"
+description = "tokio-rs/bytes Rust byte buffer crate with 1,328 unit+integration+doc tests, Bytes::slice truncation fault, recovery, and clean-vs-warm parity."
+initial_source = "pinned"
+
+[sources.pinned]
+workspace = "scripts/fixtures/corpus/survey/sources"
+target = "//:survey_bytes"
+
+[setup]
+patches = ["scripts/fixtures/corpus/graduates/patches/bytes-lock.patch"]
+
+[[setup.edits]]
+path = "anneal.toml"
+content = "# Anneal workspace configuration for tokio-rs/bytes (graduated from survey).\n"
+
+[[setup.edits]]
+path = "BUILD.anneal"
+content = '''
+cargo_workspace(
+    name = "bytes",
+    exclude = ["benches"],
+    env = {
+        "CARGO_PROFILE_DEV_DEBUG": "0",
+        "CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG": "0",
+        "CARGO_PROFILE_DEV_STRIP": "symbols",
+        "CARGO_PROFILE_TEST_DEBUG": "0",
+        "CARGO_PROFILE_TEST_BUILD_OVERRIDE_DEBUG": "0",
+        "CARGO_PROFILE_TEST_STRIP": "symbols",
+    },
+)
+'''
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:bytes"]
+min_total_cases = 1300
+failed_cases_count = 0
+allow_zero_case_actions = true
+
+[[steps]]
+name = "inject-bytes-slice-len-fault"
+kind = "edit"
+path = "src/bytes.rs"
+replace = "        ret.len = end - begin;"
+with = "        ret.len = (end - begin).saturating_sub(1);"
+expected_matches = 1
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+targets_contain = ["//:bytes"]
+min_failed_cases = 1
+allow_zero_case_actions = true
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:bytes"]
+min_total_cases = 1300
+failed_cases_count = 0
+allow_zero_case_actions = true

@@ -1,0 +1,426 @@
+# Anneal Expanded Wave Upstream Correctness Corpus Catalog (v1).
+#
+# Twenty-two additional real, digest-pinned upstream repositories spanning Rust,
+# C, Python, and JavaScript. Combined with the 10-repo core catalog, this gives
+# 32 distinct real upstream repositories verified under Anneal.
+
+version = 1
+cohort = "wave"
+
+[[integrations]]
+id = "rust-shlex"
+origin = "new"
+cohort = "wave"
+upstream = "comex/rust-shlex"
+ref = "1.3.0"
+source_targets = ["//:wave_rust_shlex"]
+scenario = "scripts/fixtures/corpus/wave/scenarios/rust-shlex.toml"
+languages = ["rust"]
+rules = ["cargo_workspace"]
+capabilities = ["fresh_adoption", "real_tests", "semantic_fault", "recovery", "clean_vs_warm_parity", "seeded_edit"]
+patches = []
+description = "POSIX shell word splitter & quoter crate (zero external crates) with unit + doctest suite and split() error inversion fault."
+scope_notes = "Runs root shlex crate unit and doc tests; excludes fuzz/ subcrate."
+
+[integrations.seeded_edit]
+path = "src/lib.rs"
+comment_prefix = "//"
+
+[[integrations]]
+id = "rust-fnv"
+origin = "new"
+cohort = "wave"
+upstream = "servo/rust-fnv"
+ref = "v1.0.7"
+source_targets = ["//:wave_rust_fnv"]
+scenario = "scripts/fixtures/corpus/wave/scenarios/rust-fnv.toml"
+languages = ["rust"]
+rules = ["cargo_workspace"]
+capabilities = ["fresh_adoption", "real_tests", "semantic_fault", "recovery", "clean_vs_warm_parity", "seeded_edit"]
+patches = []
+description = "Servo FNV-1a Rust hasher crate (zero external crates) with prime corruption fault caught by unit tests."
+scope_notes = "Runs full default-feature unit and doc tests under stable rustc."
+
+[integrations.seeded_edit]
+path = "lib.rs"
+comment_prefix = "//"
+
+[[integrations]]
+id = "rustc-hash"
+origin = "new"
+cohort = "wave"
+upstream = "rust-lang/rustc-hash"
+ref = "v2.1.5"
+source_targets = ["//:wave_rustc_hash"]
+scenario = "scripts/fixtures/corpus/wave/scenarios/rustc-hash.toml"
+languages = ["rust"]
+rules = ["cargo_workspace"]
+capabilities = ["fresh_adoption", "real_tests", "semantic_fault", "recovery", "clean_vs_warm_parity", "seeded_edit"]
+patches = ["scripts/fixtures/corpus/wave/patches/rustc-hash-lock.patch"]
+description = "Rust compiler FxHash crate with unit+doc suite and rotate_left(26 -> 13) finalize fault."
+scope_notes = "Runs default std feature tests; optional rand/nightly features omitted."
+
+[integrations.seeded_edit]
+path = "src/lib.rs"
+comment_prefix = "//"
+
+[[integrations]]
+id = "semver"
+origin = "new"
+cohort = "wave"
+upstream = "dtolnay/semver"
+ref = "1.0.28"
+source_targets = ["//:wave_semver"]
+scenario = "scripts/fixtures/corpus/wave/scenarios/semver.toml"
+languages = ["rust"]
+rules = ["cargo_workspace"]
+capabilities = ["fresh_adoption", "real_tests", "semantic_fault", "recovery", "clean_vs_warm_parity", "seeded_edit"]
+patches = ["scripts/fixtures/corpus/wave/patches/semver-lock.patch"]
+description = "Cargo Semantic Versioning parser and evaluator crate with multi-file integration tests and comparator inversion fault."
+scope_notes = "Runs default std feature unit, integration, and doc tests; optional serde feature omitted."
+
+[integrations.seeded_edit]
+path = "src/eval.rs"
+comment_prefix = "//"
+
+[[integrations]]
+id = "itoa"
+origin = "new"
+cohort = "wave"
+upstream = "dtolnay/itoa"
+ref = "1.0.19"
+source_targets = ["//:wave_itoa"]
+scenario = "scripts/fixtures/corpus/wave/scenarios/itoa.toml"
+languages = ["rust"]
+rules = ["cargo_workspace"]
+capabilities = ["fresh_adoption", "real_tests", "semantic_fault", "recovery", "clean_vs_warm_parity", "seeded_edit"]
+patches = ["scripts/fixtures/corpus/wave/patches/itoa-lock.patch"]
+description = "dtolnay fast integer-to-string crate with signed-integer minus-sign fault caught by upstream test suite."
+scope_notes = "Runs default tests under stable rustc; optional no-panic feature and benches omitted."
+
+[integrations.seeded_edit]
+path = "src/lib.rs"
+comment_prefix = "//"
+
+[[integrations]]
+id = "cjson"
+origin = "new"
+cohort = "wave"
+upstream = "DaveGamble/cJSON"
+ref = "v1.7.19"
+source_targets = ["//:wave_cjson"]
+scenario = "scripts/fixtures/corpus/wave/scenarios/cjson.toml"
+languages = ["c"]
+rules = ["genrule", "command_test", "tar_pkg"]
+capabilities = ["fresh_adoption", "real_tests", "code_generation", "semantic_fault", "recovery", "clean_vs_warm_parity", "seeded_edit"]
+patches = []
+description = "DaveGamble/cJSON ANSI C JSON library compiled with Nix cc, packaged via tar_pkg, and tested via 5 upstream Unity suites."
+scope_notes = "Runs 5 core Unity test binaries (parse_number, parse_string, print_object, compare_tests, minify_tests); omits fuzzing and CMake install."
+
+[integrations.seeded_edit]
+path = "cJSON.c"
+comment_prefix = "//"
+
+[[integrations]]
+id = "xxhash"
+origin = "new"
+cohort = "wave"
+upstream = "Cyan4973/xxHash"
+ref = "v0.8.4"
+source_targets = ["//:wave_xxhash"]
+scenario = "scripts/fixtures/corpus/wave/scenarios/xxhash.toml"
+languages = ["c"]
+rules = ["genrule", "command_test", "tar_pkg"]
+capabilities = ["fresh_adoption", "real_tests", "code_generation", "semantic_fault", "recovery", "clean_vs_warm_parity", "seeded_edit"]
+patches = []
+description = "Cyan4973/xxHash C library + xxhsum CLI compiled with Nix cc, packaged via tar_pkg, verified against official XXH32/64/XXH3 vectors."
+scope_notes = "Builds xxhsum CLI and checks canonical empty-input and README hash vectors; omits long-running collision fuzzers."
+
+[integrations.seeded_edit]
+path = "xxhash.h"
+comment_prefix = "//"
+
+[[integrations]]
+id = "inih"
+origin = "new"
+cohort = "wave"
+upstream = "benhoyt/inih"
+ref = "master"
+source_targets = ["//:wave_inih"]
+scenario = "scripts/fixtures/corpus/wave/scenarios/inih.toml"
+languages = ["c"]
+rules = ["genrule", "command_test"]
+capabilities = ["fresh_adoption", "real_tests", "semantic_fault", "recovery", "clean_vs_warm_parity", "seeded_edit"]
+patches = []
+description = "benhoyt/inih C INI parser compared byte-for-byte against 3 upstream golden baselines (multiline, single-line, string)."
+scope_notes = "Runs 3 core C baseline harnesses from tests/unittest.sh; omits C++ wrapper and fuzzing targets."
+
+[integrations.seeded_edit]
+path = "ini.c"
+comment_prefix = "//"
+
+[[integrations]]
+id = "tiny-aes-c"
+origin = "new"
+cohort = "wave"
+upstream = "kokke/tiny-AES-c"
+ref = "v1.0.0"
+source_targets = ["//:wave_tiny_aes_c"]
+scenario = "scripts/fixtures/corpus/wave/scenarios/tiny-aes-c.toml"
+languages = ["c"]
+rules = ["genrule", "command_test"]
+capabilities = ["fresh_adoption", "real_tests", "semantic_fault", "recovery", "clean_vs_warm_parity", "seeded_edit"]
+patches = []
+description = "kokke/tiny-AES-c portable AES-128/192/256 C library tested across all 3 key sizes with SubBytes S-box fault."
+scope_notes = "Runs upstream test.c across AES128, AES192, and AES256 modes; omits C++ wrapper."
+
+[integrations.seeded_edit]
+path = "aes.c"
+comment_prefix = "//"
+
+[[integrations]]
+id = "tiny-regex-c"
+origin = "new"
+cohort = "wave"
+upstream = "kokke/tiny-regex-c"
+ref = "master"
+source_targets = ["//:wave_tiny_regex_c"]
+scenario = "scripts/fixtures/corpus/wave/scenarios/tiny-regex-c.toml"
+languages = ["c"]
+rules = ["genrule", "command_test"]
+capabilities = ["fresh_adoption", "real_tests", "semantic_fault", "recovery", "clean_vs_warm_parity", "seeded_edit"]
+patches = []
+description = "kokke/tiny-regex-c C regex engine running upstream test1 + test2 harnesses with BEGIN-anchor inversion fault."
+scope_notes = "Runs upstream C test1 and test2 suites; omits randomized Python exrex fuzzers."
+
+[integrations.seeded_edit]
+path = "re.c"
+comment_prefix = "//"
+
+[[integrations]]
+id = "parson"
+origin = "new"
+cohort = "wave"
+upstream = "kgabis/parson"
+ref = "master"
+source_targets = ["//:wave_parson"]
+scenario = "scripts/fixtures/corpus/wave/scenarios/parson.toml"
+languages = ["c"]
+rules = ["genrule", "command_test"]
+capabilities = ["fresh_adoption", "real_tests", "semantic_fault", "recovery", "clean_vs_warm_parity", "seeded_edit"]
+patches = []
+description = "kgabis/parson C JSON library running all 362 upstream C assertions + allocation failure tests with json_parse_string fault."
+scope_notes = "Compiles and runs full tests.c with -DTESTS_MAIN; omits C++ and hash-collision benchmark targets."
+
+[integrations.seeded_edit]
+path = "parson.c"
+comment_prefix = "//"
+
+[[integrations]]
+id = "jsmn"
+origin = "new"
+cohort = "wave"
+upstream = "zserge/jsmn"
+ref = "v1.1.0"
+source_targets = ["//:wave_jsmn"]
+scenario = "scripts/fixtures/corpus/wave/scenarios/jsmn.toml"
+languages = ["c"]
+rules = ["genrule", "command_test", "tar_pkg"]
+capabilities = ["fresh_adoption", "real_tests", "semantic_fault", "recovery", "clean_vs_warm_parity", "seeded_edit"]
+patches = []
+description = "zserge/jsmn header-only C JSON tokenizer compiled & packaged via tar_pkg and tested in default + JSMN_STRICT modes (32 tests)."
+scope_notes = "Builds example/simple.c + tar_pkg and runs upstream test/tests.c under default and -DJSMN_STRICT."
+
+[integrations.seeded_edit]
+path = "jsmn.h"
+comment_prefix = "//"
+
+[[integrations]]
+id = "sds"
+origin = "new"
+cohort = "wave"
+upstream = "antirez/sds"
+ref = "2.0.0"
+source_targets = ["//:wave_sds"]
+scenario = "scripts/fixtures/corpus/wave/scenarios/sds.toml"
+languages = ["c"]
+rules = ["genrule", "command_test"]
+capabilities = ["fresh_adoption", "real_tests", "semantic_fault", "recovery", "clean_vs_warm_parity", "seeded_edit"]
+patches = []
+description = "antirez/sds Simple Dynamic Strings C library (used in Redis) running all 44 upstream SDS_TEST_MAIN tests with sdscmp inversion fault."
+scope_notes = "Compiles sds.o library object and runs built-in 44-test SDS_TEST_MAIN suite."
+
+[integrations.seeded_edit]
+path = "sds.c"
+comment_prefix = "//"
+
+[[integrations]]
+id = "tomli"
+origin = "new"
+cohort = "wave"
+upstream = "hukkin/tomli"
+ref = "2.5.0"
+source_targets = ["//:wave_tomli"]
+scenario = "scripts/fixtures/corpus/wave/scenarios/tomli.toml"
+languages = ["python"]
+rules = ["command_test", "tar_pkg"]
+capabilities = ["fresh_adoption", "real_tests", "semantic_fault", "recovery", "clean_vs_warm_parity", "seeded_edit"]
+patches = []
+description = "hukkin/tomli pure-Python TOML 1.1 parser packaged via tar_pkg and tested via upstream unittest (test_error + test_misc)."
+scope_notes = "Runs upstream stdlib unittest modules (test_error, test_misc) under Nix Python 3.13; omits 900+ external toml-test data files and mypyc."
+
+[integrations.seeded_edit]
+path = "src/tomli/_parser.py"
+comment_prefix = "#"
+
+[[integrations]]
+id = "colorama"
+origin = "new"
+cohort = "wave"
+upstream = "tartley/colorama"
+ref = "0.4.6"
+source_targets = ["//:wave_colorama"]
+scenario = "scripts/fixtures/corpus/wave/scenarios/colorama.toml"
+languages = ["python"]
+rules = ["command_test", "tar_pkg"]
+capabilities = ["fresh_adoption", "real_tests", "semantic_fault", "recovery", "clean_vs_warm_parity", "seeded_edit"]
+patches = []
+description = "tartley/colorama ANSI terminal library packaged via tar_pkg and running all 52 upstream unittest cases with CSI fault."
+scope_notes = "Runs full colorama/tests/*_test.py under Nix Python 3.13 (Windows-only tests skip cleanly on macOS/Linux)."
+
+[integrations.seeded_edit]
+path = "colorama/ansi.py"
+comment_prefix = "#"
+
+[[integrations]]
+id = "bottle"
+origin = "new"
+cohort = "wave"
+upstream = "bottlepy/bottle"
+ref = "0.13.5"
+source_targets = ["//:wave_bottle"]
+scenario = "scripts/fixtures/corpus/wave/scenarios/bottle.toml"
+languages = ["python"]
+rules = ["command_test", "tar_pkg"]
+capabilities = ["fresh_adoption", "real_tests", "semantic_fault", "recovery", "clean_vs_warm_parity", "seeded_edit"]
+patches = []
+description = "bottlepy/bottle micro WSGI web framework packaged via tar_pkg and running all 359 upstream unittest cases with html_escape fault."
+scope_notes = "Runs full 359-case stdlib unittest suite under Nix Python 3.13; omits optional third-party server/template adapters."
+
+[integrations.seeded_edit]
+path = "bottle.py"
+comment_prefix = "#"
+
+[[integrations]]
+id = "jmespath"
+origin = "new"
+cohort = "wave"
+upstream = "jmespath/jmespath.py"
+ref = "1.1.0"
+source_targets = ["//:wave_jmespath"]
+scenario = "scripts/fixtures/corpus/wave/scenarios/jmespath.toml"
+languages = ["python"]
+rules = ["command_test", "tar_pkg"]
+capabilities = ["fresh_adoption", "real_tests", "semantic_fault", "recovery", "clean_vs_warm_parity", "seeded_edit"]
+patches = []
+description = "jmespath/jmespath.py JSON query language packaged via tar_pkg and running 5 upstream unittest modules with flatten-token fault."
+scope_notes = "Runs stdlib unittest suites (test_lexer, test_parser, test_functions, test_custom_functions, test_search) under Nix Python 3.13; omits pytest-only test_compliance and hypothesis."
+
+[integrations.seeded_edit]
+path = "jmespath/lexer.py"
+comment_prefix = "#"
+
+[[integrations]]
+id = "trough"
+origin = "new"
+cohort = "wave"
+upstream = "wooorm/trough"
+ref = "2.2.0"
+source_targets = ["//:wave_trough"]
+scenario = "scripts/fixtures/corpus/wave/scenarios/trough.toml"
+languages = ["javascript"]
+rules = ["command_test", "tar_pkg"]
+capabilities = ["fresh_adoption", "real_tests", "semantic_fault", "recovery", "clean_vs_warm_parity", "seeded_edit"]
+patches = []
+description = "wooorm/trough async/sync middleware pipeline packaged via tar_pkg and running 32 upstream node:test TAP cases with error-swallowing fault."
+scope_notes = "Runs upstream ESM node:test suite directly on Nix Node 22; omits eslint/prettier/c8 dev tooling."
+
+[integrations.seeded_edit]
+path = "lib/index.js"
+comment_prefix = "//"
+
+[[integrations]]
+id = "comma-separated-tokens"
+origin = "new"
+cohort = "wave"
+upstream = "wooorm/comma-separated-tokens"
+ref = "2.0.3"
+source_targets = ["//:wave_comma_separated_tokens"]
+scenario = "scripts/fixtures/corpus/wave/scenarios/comma-separated-tokens.toml"
+languages = ["javascript"]
+rules = ["command_test", "tar_pkg"]
+capabilities = ["fresh_adoption", "real_tests", "semantic_fault", "recovery", "clean_vs_warm_parity", "seeded_edit"]
+patches = []
+description = "wooorm/comma-separated-tokens HTML token parser/serializer packaged via tar_pkg and running upstream node:test TAP suite."
+scope_notes = "Runs upstream ESM node:test suite directly on Nix Node 22; omits lint/coverage dev tooling."
+
+[integrations.seeded_edit]
+path = "index.js"
+comment_prefix = "//"
+
+[[integrations]]
+id = "space-separated-tokens"
+origin = "new"
+cohort = "wave"
+upstream = "wooorm/space-separated-tokens"
+ref = "2.0.2"
+source_targets = ["//:wave_space_separated_tokens"]
+scenario = "scripts/fixtures/corpus/wave/scenarios/space-separated-tokens.toml"
+languages = ["javascript"]
+rules = ["command_test", "tar_pkg"]
+capabilities = ["fresh_adoption", "real_tests", "semantic_fault", "recovery", "clean_vs_warm_parity", "seeded_edit"]
+patches = []
+description = "wooorm/space-separated-tokens HTML token parser/serializer packaged via tar_pkg and running upstream node:test TAP suite."
+scope_notes = "Runs upstream ESM node:test suite directly on Nix Node 22; omits lint/coverage dev tooling."
+
+[integrations.seeded_edit]
+path = "index.js"
+comment_prefix = "//"
+
+[[integrations]]
+id = "zwitch"
+origin = "new"
+cohort = "wave"
+upstream = "wooorm/zwitch"
+ref = "2.0.4"
+source_targets = ["//:wave_zwitch"]
+scenario = "scripts/fixtures/corpus/wave/scenarios/zwitch.toml"
+languages = ["javascript"]
+rules = ["command_test", "tar_pkg"]
+capabilities = ["fresh_adoption", "real_tests", "semantic_fault", "recovery", "clean_vs_warm_parity", "seeded_edit"]
+patches = []
+description = "wooorm/zwitch property-based AST handler dispatcher packaged via tar_pkg and running upstream node:test TAP suite."
+scope_notes = "Runs upstream ESM node:test suite directly on Nix Node 22; omits lint/coverage dev tooling."
+
+[integrations.seeded_edit]
+path = "index.js"
+comment_prefix = "//"
+
+[[integrations]]
+id = "longest-streak"
+origin = "new"
+cohort = "wave"
+upstream = "wooorm/longest-streak"
+ref = "3.1.0"
+source_targets = ["//:wave_longest_streak"]
+scenario = "scripts/fixtures/corpus/wave/scenarios/longest-streak.toml"
+languages = ["javascript"]
+rules = ["command_test", "tar_pkg"]
+capabilities = ["fresh_adoption", "real_tests", "semantic_fault", "recovery", "clean_vs_warm_parity", "seeded_edit"]
+patches = []
+description = "wooorm/longest-streak substring streak counter packaged via tar_pkg and running upstream node:test TAP suite."
+scope_notes = "Runs upstream ESM node:test suite directly on Nix Node 22; omits lint/coverage dev tooling."
+
+[integrations.seeded_edit]
+path = "index.js"
+comment_prefix = "//"

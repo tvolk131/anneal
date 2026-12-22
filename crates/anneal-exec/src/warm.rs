@@ -11,8 +11,8 @@
 //! correctness rules from §5.5 live here:
 //!
 //! * **Unchanged files are left untouched** — *verified*, not assumed: the baseline
-//!   records `(mtime, size)` at commit, and reuse stat-checks each unchanged input.
-//!   A mismatch means something touched the file since the commit (power loss
+//!   records `(mtime, ctime, size)` after staging, and reuse stat-checks each unchanged input.
+//!   A mismatch means something touched the file since staging (power loss
 //!   tearing a just-placed input, an external edit, a `LoudBestEffort` escape) and
 //!   the file is re-placed. The check is content-blind by design — re-place is
 //!   always safe, and a re-placed file gets a fresh mtime so the native tool
@@ -27,16 +27,292 @@
 //!
 //! Only declared input paths are touched — never `target/` (the warm snapshot).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io;
 #[cfg(any(test, target_os = "macos"))]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 use anneal_cas::Cas;
 use anneal_core::Digest;
 use anneal_store::WarmManifest;
+
+/// Metadata which a per-file digest diff cannot represent. Rebuild in the
+/// same warm slot when the layout changes, so a sequence of edits doesn't
+/// strand a separate working tree per revision.
+#[derive(Default)]
+pub(crate) struct TreeLayout {
+    encoded: Vec<u8>,
+    dirs: BTreeSet<PathBuf>,
+    links: Vec<(PathBuf, String)>,
+}
+
+impl TreeLayout {
+    fn tag(&mut self, kind: u8, path: &Path) {
+        self.encoded.push(kind);
+        self.encoded
+            .extend_from_slice(path.as_os_str().as_encoded_bytes());
+        self.encoded.push(0);
+    }
+
+    pub(crate) fn directory(&mut self, path: &Path) {
+        self.tag(b'd', path);
+        self.dirs.insert(path.to_owned());
+    }
+
+    pub(crate) fn executable(&mut self, path: &Path) {
+        self.tag(b'x', path);
+    }
+
+    pub(crate) fn link(&mut self, path: PathBuf, target: String) {
+        self.tag(b'l', &path);
+        self.encoded.extend_from_slice(target.as_bytes());
+        self.encoded.push(0);
+        self.links.push((path, target));
+    }
+
+    pub(crate) fn digest(&self) -> Option<Digest> {
+        (!self.encoded.is_empty()).then(|| Digest::of(&self.encoded))
+    }
+
+    /// A previous tool invocation might have replaced a directory or link.
+    /// Check parent directories before touching any of their children.
+    pub(crate) fn intact<'a>(
+        &'a self,
+        root: &Path,
+        workdir: &Path,
+        files: impl Iterator<Item = &'a PathBuf>,
+    ) -> bool {
+        if !fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()) {
+            return false;
+        }
+        let mut cwd = root.to_owned();
+        for component in workdir.components() {
+            cwd.push(component);
+            if !fs::symlink_metadata(&cwd).is_ok_and(|m| m.is_dir()) {
+                return false;
+            }
+        }
+        // A tree may be staged under implicit ancestors, e.g. inputs/api.
+        // Check ancestors of removed files too, before sync can unlink them.
+        let mut checked = HashSet::new();
+        let mut known = HashSet::new();
+        for path in files
+            .chain(self.dirs.iter())
+            .chain(self.links.iter().map(|(p, _)| p))
+        {
+            let Some(parent) = path.parent() else {
+                return false;
+            };
+            if !self.dirs.is_empty() && self.dirs.contains(parent) {
+                known.insert(path.as_path());
+            }
+            if parent.as_os_str().is_empty() || !checked.insert(parent) {
+                continue;
+            }
+            let mut dir = cwd.clone();
+            for component in parent.components() {
+                dir.push(component);
+                match fs::symlink_metadata(&dir) {
+                    Ok(meta) if meta.is_dir() => (),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                    _ => return false,
+                }
+            }
+        }
+        // A tool can add an undeclared file to a staged tree on hosts without
+        // read-only mounts. File sync only reconciles known paths. Discard the
+        // sandbox if a directory contains anything else, including a new link.
+        for dir in &self.dirs {
+            let path = cwd.join(dir);
+            if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                return false;
+            }
+            let Ok(mut entries) = fs::read_dir(path) else {
+                return false;
+            };
+            if !entries.all(|e| e.is_ok_and(|e| known.contains(dir.join(e.file_name()).as_path())))
+            {
+                return false;
+            }
+        }
+        self.links.iter().all(|(p, target)| {
+            fs::read_link(cwd.join(p)).is_ok_and(|actual| actual.as_os_str() == target.as_str())
+        })
+    }
+}
+
+static DETACH_NONCE: AtomicU64 = AtomicU64::new(0);
+
+// The fingerprint, build, deps and incremental passes can run concurrently.
+// Share a helper budget across all of them. Callers always participate, so
+// exhaustion (or a failed OS thread spawn) simply means less parallelism.
+static HELPERS: AtomicUsize = AtomicUsize::new(0);
+struct HelperPermit;
+impl Drop for HelperPermit {
+    fn drop(&mut self) {
+        HELPERS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn for_indices(
+    len: usize,
+    min_per_worker: usize,
+    f: impl Fn(usize) -> io::Result<()> + Sync,
+) -> io::Result<()> {
+    let batches = len / min_per_worker.max(1);
+    if batches < 2 {
+        return (0..len).try_for_each(f);
+    }
+    let cap = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(8)
+        - 1;
+    let next = AtomicUsize::new(0);
+    let error = OnceLock::new();
+    let work = || {
+        while error.get().is_none() {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= len {
+                break;
+            }
+            if let Err(e) = f(i) {
+                let _ = error.set(e);
+                break;
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..cap.min(batches - 1) {
+            if next.load(Ordering::Relaxed) >= len
+                || HELPERS
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        (n < cap).then_some(n + 1)
+                    })
+                    .is_err()
+            {
+                break;
+            }
+            let permit = HelperPermit;
+            let run = &work;
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    let _permit = permit;
+                    run();
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+        work();
+    });
+    error.into_inner().map_or(Ok(()), Err)
+}
+
+pub(crate) fn parallel_for_each<T: Sync>(
+    items: &[T],
+    min_per_worker: usize,
+    f: impl Fn(&T) -> io::Result<()> + Sync,
+) -> io::Result<()> {
+    for_indices(items.len(), min_per_worker, |i| f(&items[i]))
+}
+
+/// Preserve input order independently of worker completion order.
+pub(crate) fn parallel_map<T: Sync, R: Send + Sync>(
+    items: &[T],
+    min_per_worker: usize,
+    f: impl Fn(&T) -> io::Result<R> + Sync,
+) -> io::Result<Vec<R>> {
+    if items.len() / min_per_worker.max(1) < 2 {
+        return items.iter().map(f).collect();
+    }
+    let slots: Vec<_> = (0..items.len()).map(|_| OnceLock::new()).collect();
+    for_indices(items.len(), min_per_worker, |i| {
+        let _ = slots[i].set(f(&items[i])?);
+        Ok(())
+    })?;
+    slots
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .ok_or_else(|| io::ErrorKind::InvalidData.into())
+        })
+        .collect()
+}
+
+/// Keep only staged inputs for a warm action with no persistent output
+/// paths. Tree inputs have their own inventory in `TreeLayout::intact`, so
+/// skip their contents here. Only descend into real input parent directories.
+/// A previous command may have replaced any other entry with a symlink.
+pub(crate) fn retain_inputs<'a>(
+    root: &Path,
+    inputs: impl Iterator<Item = &'a Path>,
+) -> io::Result<()> {
+    let mut leaves = HashSet::new();
+    let mut parents = HashSet::new();
+    for path in inputs {
+        leaves.insert(path);
+        parents.extend(path.ancestors().skip(1));
+    }
+    let mut dirs = vec![PathBuf::new()];
+    while let Some(dir) = dirs.pop() {
+        // Finish enumeration before unlinking anything, including on APFS.
+        let entries = fs::read_dir(root.join(&dir))?.collect::<io::Result<Vec<_>>>()?;
+        for entry in entries {
+            let rel = dir.join(entry.file_name());
+            if leaves.contains(rel.as_path()) {
+                continue;
+            }
+            if parents.contains(rel.as_path()) && entry.file_type()?.is_dir() {
+                dirs.push(rel);
+            } else {
+                remove_entry_nofollow(&entry.path())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remove_entry_nofollow(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => anneal_store::remove_dir_all_resilient(path),
+        Ok(_) => fs::remove_file(path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Remove the contents of a Cargo `target` directory in parallel without
+/// following symlinks at any level, leaving the `target` directory itself in
+/// place. Speeds up sandbox teardown on large multi-crate workspaces.
+pub(crate) fn remove_dir_contents_parallel(dir: &Path) -> io::Result<()> {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return Ok(());
+    };
+    if !meta.is_dir() {
+        return Ok(());
+    }
+    let debug = dir.join("debug");
+    if debug.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        for sub in ["deps", ".fingerprint", "build", "incremental"] {
+            let sub_dir = debug.join(sub);
+            if sub_dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                let entries: Vec<PathBuf> = fs::read_dir(&sub_dir)?
+                    .map(|e| e.map(|e| e.path()))
+                    .collect::<io::Result<Vec<_>>>()?;
+                parallel_for_each(&entries, 8, |p| remove_entry_nofollow(p))?;
+            }
+        }
+    }
+    let top: Vec<PathBuf> = fs::read_dir(dir)?
+        .map(|e| e.map(|e| e.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    parallel_for_each(&top, 4, |p| remove_entry_nofollow(p))
+}
 
 /// Copy a Cargo target without sharing writable inodes or following links.
 /// Preserve fingerprint mtimes even on filesystems without reflinks.
@@ -44,24 +320,69 @@ pub(crate) fn copy_private(source: &Path, dest: &Path) -> io::Result<()> {
     private_tree(source, dest, true)
 }
 
-/// Preserve the last successful checkpoint only when every file can be
-/// cloned. Falling back to copying a large rustc query graph is too costly.
-pub(crate) fn clone_private(source: &Path, dest: &Path) -> io::Result<()> {
-    private_tree(source, dest, false)
+/// Clone a single file or directory privately without walking the clone to
+/// rewrite directory mtimes. Callers must either clone from a tree already
+/// validated by `WarmManifest::private_inventory` or validate the destination
+/// with `private_inventory` before trusting it.
+pub(crate) fn clone_entry(source: &Path, dest: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(source)?;
+    if !meta.is_dir() && !meta.is_file() {
+        return Err(io::Error::other("unsupported Cargo target entry"));
+    }
+    #[cfg(target_os = "macos")]
+    if clone_path(source, dest)? {
+        return Ok(());
+    }
+    copy_tree(source, dest, false)
+}
+
+/// Detach a hard-linked regular file in place so it has `nlink == 1`,
+/// preserving its permissions and mtime without creating a temporary directory.
+pub(crate) fn detach_file(path: &Path) -> io::Result<()> {
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let nonce = DETACH_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".anneal-detach-{}-{nonce}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    #[cfg(target_os = "macos")]
+    {
+        if clone_path(path, &tmp)? {
+            return match fs::rename(&tmp, path) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp);
+                    Err(e)
+                }
+            };
+        }
+    }
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let result = (|| -> io::Result<()> {
+        cow_core::transfer(path, &tmp, true)?;
+        fs::set_permissions(&tmp, meta.permissions())?;
+        fs::File::open(&tmp)?.set_modified(meta.modified()?)?;
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 fn private_tree(source: &Path, dest: &Path, allow_copy: bool) -> io::Result<()> {
     #[cfg(target_os = "macos")]
-    if source.symlink_metadata()?.is_dir() && clone_directory(source, dest)? {
+    if source.symlink_metadata()?.is_dir() && clone_path(source, dest)? {
         return validate_clone(source, dest, 0);
     }
     copy_tree(source, dest, allow_copy)
 }
 
-// APFS can clone a complete Cargo target in one syscall. A failed clone
-// leaves the destination absent, so other volumes can use the file path.
+// APFS can clone a complete Cargo target or file in one syscall. A failed clone
+// leaves the destination absent, so other volumes can use the portable path.
 #[cfg(target_os = "macos")]
-fn clone_directory(source: &Path, dest: &Path) -> io::Result<bool> {
+pub(crate) fn clone_path(source: &Path, dest: &Path) -> io::Result<bool> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -100,12 +421,10 @@ fn copy_tree(source: &Path, dest: &Path, allow_copy: bool) -> io::Result<()> {
             copy_tree(&entry.path(), &dest.join(entry.file_name()), allow_copy)?;
         }
     } else if meta.is_file() {
-        if allow_copy {
-            fs::copy(source, dest)?;
-        } else {
-            cow_core::transfer(source, dest, false)?;
-            fs::set_permissions(dest, meta.permissions())?;
-        }
+        // Individual hard-linked objects are detached outside the directory
+        // clone path. Prefer a private reflink for those files too.
+        cow_core::transfer(source, dest, allow_copy)?;
+        fs::set_permissions(dest, meta.permissions())?;
     } else {
         return Err(io::Error::other("unsupported Cargo target entry"));
     }
@@ -146,46 +465,70 @@ pub(crate) fn sync_with_executables(
     writable: &BTreeSet<PathBuf>,
     executable: &BTreeSet<PathBuf>,
 ) -> io::Result<SyncStats> {
-    let mut stats = SyncStats::default();
+    let items: Vec<(&PathBuf, Digest)> = desired.iter().map(|(p, d)| (p, *d)).collect();
+    if items.len() >= 16 {
+        let mut parents = HashSet::new();
+        for &(rel, digest) in &items {
+            let needs_place =
+                writable.contains(rel) || old.entry(rel).is_none_or(|prev| prev.digest != digest);
+            if needs_place {
+                if let Some(parent) = rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    if parents.insert(parent) {
+                        fs::create_dir_all(cwd.join(parent))?;
+                    }
+                }
+            }
+        }
+    }
 
-    // Added / changed / unchanged.
-    for (rel, digest) in desired {
+    let left = AtomicUsize::new(0);
+    let replaced = AtomicUsize::new(0);
+    let added = AtomicUsize::new(0);
+
+    // Added / changed / unchanged (drift-checked).
+    parallel_for_each(&items, 16, |&(rel, digest)| {
         let is_writable = writable.contains(rel);
         let is_executable = executable.contains(rel);
+        let dest = cwd.join(rel);
         match old.entry(rel) {
-            Some(prev) if prev.digest == *digest && !is_writable => {
+            Some(prev) if prev.digest == digest && !is_writable => {
                 // Drift check: the baseline says this digest is already placed;
                 // verify the file on disk still carries the committed stat
                 // facts. Any mismatch re-places — self-healing, in the safe
                 // direction (a fresh mtime forces the tool to reconsider).
-                if prev.matches_file(&cwd.join(rel)) {
-                    stats.left += 1;
+                if prev.matches_input(&dest, Some(is_executable)) {
+                    left.fetch_add(1, Ordering::Relaxed);
                 } else {
-                    place_fresh(cas, &cwd.join(rel), digest, is_writable, is_executable)?;
-                    stats.replaced += 1;
+                    place_fresh(cas, &dest, &digest, is_writable, is_executable)?;
+                    replaced.fetch_add(1, Ordering::Relaxed);
                 }
             }
             Some(_) => {
-                place_fresh(cas, &cwd.join(rel), digest, is_writable, is_executable)?;
-                stats.replaced += 1;
+                place_fresh(cas, &dest, &digest, is_writable, is_executable)?;
+                replaced.fetch_add(1, Ordering::Relaxed);
             }
             None => {
-                place_fresh(cas, &cwd.join(rel), digest, is_writable, is_executable)?;
-                stats.added += 1;
+                place_fresh(cas, &dest, &digest, is_writable, is_executable)?;
+                added.fetch_add(1, Ordering::Relaxed);
             }
         }
-    }
+        Ok(())
+    })?;
 
     // Removed: present last time, not declared now. Leaving a stale source file behind
     // is a phantom compile, so this is correctness, not tidiness.
-    for (rel, _) in old.iter() {
-        if !desired.contains_key(rel) {
-            remove(&cwd.join(rel))?;
-            stats.removed += 1;
-        }
-    }
+    let removals: Vec<&PathBuf> = old
+        .iter()
+        .filter_map(|(rel, _)| (!desired.contains_key(rel)).then_some(rel))
+        .collect();
+    parallel_for_each(&removals, 16, |rel| remove(&cwd.join(rel)))?;
 
-    Ok(stats)
+    Ok(SyncStats {
+        left: left.into_inner(),
+        replaced: replaced.into_inner(),
+        added: added.into_inner(),
+        removed: removals.len(),
+    })
 }
 
 /// Place `digest`'s content at `dest` as a **fresh** file with a distinct inode and
@@ -223,6 +566,47 @@ mod tests {
     use std::fs::OpenOptions;
     use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn input_only_reuse_discards_nested_writes_without_following_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("work");
+        fs::create_dir_all(root.join("src/out")).unwrap();
+        fs::create_dir_all(root.join("deps")).unwrap();
+        fs::write(root.join("src/lib"), "source").unwrap();
+        fs::write(root.join("deps/archive"), "dep").unwrap();
+        fs::write(tmp.path().join("outside"), "safe").unwrap();
+        fs::write(root.join("src/out/stray"), "untracked").unwrap();
+        std::os::unix::fs::symlink(tmp.path(), root.join("src/link")).unwrap();
+        retain_inputs(&root, [Path::new("src/lib"), Path::new("deps")].into_iter()).unwrap();
+        assert!(!root.join("src/out").exists());
+        assert!(root.join("src/link").symlink_metadata().is_err());
+        assert_eq!(fs::read(tmp.path().join("outside")).unwrap(), b"safe");
+        assert_eq!(fs::read(root.join("src/lib")).unwrap(), b"source");
+        assert_eq!(fs::read(root.join("deps/archive")).unwrap(), b"dep");
+    }
+
+    #[test]
+    fn nested_parallel_passes_preserve_order_and_propagate_failures() {
+        let items: Vec<_> = (0..128).collect();
+        let sums = parallel_map(&items, 8, |a| {
+            let vals = parallel_map(&items, 32, |b| Ok(a + b))?;
+            Ok(vals.into_iter().sum::<usize>())
+        })
+        .unwrap();
+        assert_eq!(
+            sums,
+            items.iter().map(|i| 8128 + 128 * i).collect::<Vec<_>>()
+        );
+        let err = parallel_for_each(&items, 4, |i| {
+            if *i == 33 {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
 
     fn setup() -> (tempfile::TempDir, Cas, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
@@ -276,6 +660,42 @@ mod tests {
         assert_eq!(fs::read(dest.join("alias")).unwrap(), b"original");
         std::os::unix::fs::symlink(&dest, src.join("deps/link")).unwrap();
         assert!(copy_private(&src, &cwd.join("bad")).is_err());
+    }
+
+    #[test]
+    fn detach_file_breaks_hardlinks_and_preserves_metadata() {
+        let (_tmp, _, cwd) = setup();
+        let file = cwd.join("obj.o");
+        let alias = cwd.join("alias.o");
+        fs::write(&file, b"compiled-object").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(12345);
+        fs::File::open(&file).unwrap().set_modified(stamp).unwrap();
+        fs::hard_link(&file, &alias).unwrap();
+        assert_eq!(fs::symlink_metadata(&file).unwrap().nlink(), 2);
+
+        detach_file(&file).unwrap();
+        assert_eq!(fs::symlink_metadata(&file).unwrap().nlink(), 1);
+        assert_eq!(fs::symlink_metadata(&alias).unwrap().nlink(), 1);
+        assert_eq!(fs::read(&file).unwrap(), b"compiled-object");
+        assert_eq!(mtime(&file), stamp);
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        fs::write(&alias, b"mutated").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"compiled-object");
+        assert_eq!(fs::read_dir(&cwd).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn clone_entry_rejects_symlinks() {
+        let (_tmp, _, cwd) = setup();
+        let target = cwd.join("real");
+        let link = cwd.join("link");
+        fs::write(&target, b"data").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(clone_entry(&link, &cwd.join("out")).is_err());
     }
 
     fn inode(p: &Path) -> u64 {
@@ -529,6 +949,7 @@ mod tests {
                 WarmEntry {
                     digest: d,
                     mtime_nanos: 0,
+                    ctime_nanos: 0,
                     size: 0,
                 },
             )]
@@ -544,5 +965,110 @@ mod tests {
         )
         .unwrap();
         assert_eq!(stats.replaced, 1);
+    }
+
+    #[test]
+    fn parallel_sync_reconciles_large_tree_with_drift_writable_added_and_removed() {
+        let (_t, cas, cwd) = setup();
+        let mut initial = BTreeMap::new();
+        for i in 0..72 {
+            let rel = PathBuf::from(format!("pkg/g{:02}/f_{i:03}.rs", i / 12));
+            let body = format!("pub const N: usize = {i};\n");
+            let d = cas.put(body.as_bytes()).unwrap();
+            place_fresh(&cas, &cwd.join(&rel), &d, i == 5, false).unwrap();
+            initial.insert(rel, d);
+        }
+        let committed = WarmManifest::record("parallel-sync", &cwd, &initial).unwrap();
+        let unchanged_path = cwd.join("pkg/g00/f_000.rs");
+        let unchanged_ino = inode(&unchanged_path);
+        let unchanged_mtime = mtime(&unchanged_path);
+
+        // Simulate drift on f_010 (same bytes, future mtime) and mutation on writable f_005.
+        let drifted = cwd.join("pkg/g00/f_010.rs");
+        fs::set_permissions(&drifted, fs::Permissions::from_mode(0o644)).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&drifted)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(3600))
+            .unwrap();
+        fs::write(cwd.join("pkg/g00/f_005.rs"), b"mutated").unwrap();
+
+        let mut next = initial.clone();
+        // Edit f_020
+        let edited_d = cas.put(b"pub const N: usize = 999;\n").unwrap();
+        next.insert(PathBuf::from("pkg/g01/f_020.rs"), edited_d);
+        // Remove f_070 and f_071
+        next.remove(&PathBuf::from("pkg/g05/f_070.rs"));
+        next.remove(&PathBuf::from("pkg/g05/f_071.rs"));
+        // Add 2 new files in a brand-new directory
+        let added_d = cas.put(b"pub const ADDED: bool = true;\n").unwrap();
+        next.insert(PathBuf::from("pkg/new_dir/a.rs"), added_d);
+        next.insert(PathBuf::from("pkg/new_dir/b.rs"), added_d);
+
+        let stats = sync_with_executables(
+            &cas,
+            &cwd,
+            &committed,
+            &next,
+            &writable(&["pkg/g00/f_005.rs"]),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            stats,
+            SyncStats {
+                left: 67,
+                replaced: 3, // f_005 (writable), f_010 (drifted), f_020 (changed)
+                added: 2,
+                removed: 2,
+            }
+        );
+        assert_eq!(inode(&unchanged_path), unchanged_ino);
+        assert_eq!(mtime(&unchanged_path), unchanged_mtime);
+        assert_eq!(
+            fs::read_to_string(cwd.join("pkg/g00/f_005.rs")).unwrap(),
+            "pub const N: usize = 5;\n"
+        );
+        assert_eq!(
+            fs::read_to_string(cwd.join("pkg/g01/f_020.rs")).unwrap(),
+            "pub const N: usize = 999;\n"
+        );
+        assert!(!cwd.join("pkg/g05/f_070.rs").exists());
+        assert!(!cwd.join("pkg/g05/f_071.rs").exists());
+        assert_eq!(
+            fs::read_to_string(cwd.join("pkg/new_dir/a.rs")).unwrap(),
+            "pub const ADDED: bool = true;\n"
+        );
+    }
+
+    #[test]
+    fn remove_dir_contents_parallel_clears_target_without_following_symlinks() {
+        let (_t, _, cwd) = setup();
+        let outside_dir = cwd.join("outside_dir");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_file = outside_dir.join("keep.txt");
+        fs::write(&outside_file, b"precious").unwrap();
+
+        let target = cwd.join("target");
+        for sub in ["deps", ".fingerprint", "build", "incremental"] {
+            let dir = target.join("debug").join(sub);
+            fs::create_dir_all(&dir).unwrap();
+            for i in 0..24 {
+                fs::write(dir.join(format!("item-{i:02}")), b"artifact").unwrap();
+            }
+        }
+        std::os::unix::fs::symlink(&outside_dir, target.join("debug/deps/escape-dir")).unwrap();
+        std::os::unix::fs::symlink(&outside_file, target.join("debug/escape-file")).unwrap();
+        fs::write(target.join(".rustc_info.json"), b"{}").unwrap();
+
+        remove_dir_contents_parallel(&target).unwrap();
+        assert!(target.is_dir(), "target root directory must remain");
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+        assert_eq!(
+            fs::read(&outside_file).unwrap(),
+            b"precious",
+            "symlink targets outside cwd/target must never be deleted"
+        );
     }
 }

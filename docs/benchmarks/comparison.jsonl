@@ -1,0 +1,270 @@
+{"duration_ms": 222.76, "kind": "timing", "note": "", "returncode": 0, "round": 0, "scenario": "cold_fresh", "tool": "native", "workflow": "api-client"}
+{"duration_ms": 188.63, "kind": "timing", "note": "", "returncode": 0, "round": 1, "scenario": "cold_fresh", "tool": "native", "workflow": "api-client"}
+{"duration_ms": 273.57, "kind": "timing", "note": "", "returncode": 0, "round": 2, "scenario": "cold_fresh", "tool": "native", "workflow": "api-client"}
+{"duration_ms": 159.16, "kind": "timing", "note": "", "returncode": 0, "round": 0, "scenario": "clean_warm_daemon", "tool": "native", "workflow": "api-client"}
+{"duration_ms": 157.06, "kind": "timing", "note": "", "returncode": 0, "round": 1, "scenario": "clean_warm_daemon", "tool": "native", "workflow": "api-client"}
+{"duration_ms": 158.22, "kind": "timing", "note": "", "returncode": 0, "round": 2, "scenario": "clean_warm_daemon", "tool": "native", "workflow": "api-client"}
+{"duration_ms": 155.17, "kind": "timing", "note": "", "returncode": 0, "round": 0, "scenario": "warm_noop", "tool": "native", "workflow": "api-client"}
+{"duration_ms": 157.78, "kind": "timing", "note": "", "returncode": 0, "round": 1, "scenario": "warm_noop", "tool": "native", "workflow": "api-client"}
+{"duration_ms": 158.39, "kind": "timing", "note": "", "returncode": 0, "round": 2, "scenario": "warm_noop", "tool": "native", "workflow": "api-client"}
+{"duration_ms": 159.27, "kind": "timing", "note": "", "returncode": 0, "round": 3, "scenario": "warm_noop", "tool": "native", "workflow": "api-client"}
+{"duration_ms": 209.91, "kind": "timing", "note": "", "returncode": 0, "round": 4, "scenario": "warm_noop", "tool": "native", "workflow": "api-client"}
+{"duration_ms": 166.05, "kind": "timing", "note": "", "returncode": 0, "round": 0, "scenario": "comment_edit_cutoff", "tool": "native", "workflow": "api-client"}
+{"duration_ms": 157.05, "kind": "timing", "note": "", "returncode": 0, "round": 1, "scenario": "comment_edit_cutoff", "tool": "native", "workflow": "api-client"}
+{"duration_ms": 163.45, "kind": "timing", "note": "", "returncode": 0, "round": 2, "scenario": "comment_edit_cutoff", "tool": "native", "workflow": "api-client"}
+{"duration_ms": 162.42, "kind": "timing", "note": "", "returncode": 0, "round": 3, "scenario": "comment_edit_cutoff", "tool": "native", "workflow": "api-client"}
+{"duration_ms": 155.73, "kind": "timing", "note": "", "returncode": 0, "round": 4, "scenario": "comment_edit_cutoff", "tool": "native", "workflow": "api-client"}
+{"duration_ms": 159.19, "kind": "timing", "note": "", "returncode": 0, "round": 0, "scenario": "codegen_edit", "tool": "native", "workflow": "api-client"}
+{"duration_ms": 166.25, "kind": "timing", "note": "", "returncode": 0, "round": 1, "scenario": "codegen_edit", "tool": "native", "workflow": "api-client"}
+{"duration_ms": 161.25, "kind": "timing", "note": "", "returncode": 0, "round": 2, "scenario": "codegen_edit", "tool": "native", "workflow": "api-client"}
+{"duration_ms": 162.66, "kind": "timing", "note": "", "returncode": 0, "round": 3, "scenario": "codegen_edit", "tool": "native", "workflow": "api-client"}
+{"duration_ms": 159.53, "kind": "timing", "note": "", "returncode": 0, "round": 4, "scenario": "codegen_edit", "tool": "native", "workflow": "api-client"}
+{"duration_ms": 154.35, "kind": "timing", "note": "", "returncode": 0, "round": 0, "scenario": "leaf_test_edit", "tool": "native", "workflow": "api-client"}
+{"duration_ms": 159.17, "kind": "timing", "note": "", "returncode": 0, "round": 1, "scenario": "leaf_test_edit", "tool": "native", "workflow": "api-client"}
+{"duration_ms": 155.53, "kind": "timing", "note": "", "returncode": 0, "round": 2, "scenario": "leaf_test_edit", "tool": "native", "workflow": "api-client"}
+{"duration_ms": 154.23, "kind": "timing", "note": "", "returncode": 0, "round": 3, "scenario": "leaf_test_edit", "tool": "native", "workflow": "api-client"}
+{"duration_ms": 165.91, "kind": "timing", "note": "", "returncode": 0, "round": 4, "scenario": "leaf_test_edit", "tool": "native", "workflow": "api-client"}
+{"fault_caught": true, "fault_ms": 162.54, "fault_rc": 1, "kind": "fault", "repair_ms": 158.0, "repair_passed": true, "repair_rc": 0, "test": "schema_break_repair", "tool": "native", "workflow": "api-client"}
+{"fault_caught": true, "fault_ms": 165.69, "fault_rc": 1, "kind": "fault", "repair_ms": 158.73, "repair_passed": true, "repair_rc": 0, "test": "stale_worktree_artifact", "tool": "native", "workflow": "api-client"}
+{"blocked": false, "fault_ms": 159.54, "fault_rc": 0, "kind": "fault", "repair_passed": true, "test": "undeclared_sibling_read", "tool": "native", "workflow": "api-client"}
+{"blocked": false, "fault_ms": 162.41, "fault_rc": 0, "kind": "fault", "repair_passed": true, "test": "undeclared_external_read", "tool": "native", "workflow": "api-client"}
+{"duration_ms": 876.29, "kind": "timing", "note": "tests: 1 passed, 0 failed (7/7 action(s) demanded, 0 cached, 0 pruned) in 0.87s", "returncode": 0, "round": 0, "scenario": "cold_fresh", "tool": "anneal", "workflow": "api-client"}
+{"duration_ms": 881.15, "kind": "timing", "note": "tests: 1 passed, 0 failed (7/7 action(s) demanded, 0 cached, 0 pruned) in 0.87s", "returncode": 0, "round": 1, "scenario": "cold_fresh", "tool": "anneal", "workflow": "api-client"}
+{"duration_ms": 877.32, "kind": "timing", "note": "tests: 1 passed, 0 failed (7/7 action(s) demanded, 0 cached, 0 pruned) in 0.87s", "returncode": 0, "round": 2, "scenario": "cold_fresh", "tool": "anneal", "workflow": "api-client"}
+{"duration_ms": 876.46, "kind": "timing", "note": "tests: 1 passed, 0 failed (7/7 action(s) demanded, 0 cached, 0 pruned) in 0.87s", "returncode": 0, "round": 0, "scenario": "clean_warm_daemon", "tool": "anneal", "workflow": "api-client"}
+{"duration_ms": 936.17, "kind": "timing", "note": "tests: 1 passed, 0 failed (7/7 action(s) demanded, 0 cached, 0 pruned) in 0.93s", "returncode": 0, "round": 1, "scenario": "clean_warm_daemon", "tool": "anneal", "workflow": "api-client"}
+{"duration_ms": 869.96, "kind": "timing", "note": "tests: 1 passed, 0 failed (7/7 action(s) demanded, 0 cached, 0 pruned) in 0.86s", "returncode": 0, "round": 2, "scenario": "clean_warm_daemon", "tool": "anneal", "workflow": "api-client"}
+{"duration_ms": 37.33, "kind": "timing", "note": "tests: 1 passed, 0 failed (7/7 action(s) demanded, 7 cached, 0 pruned) in 0.03s", "returncode": 0, "round": 0, "scenario": "warm_noop", "tool": "anneal", "workflow": "api-client"}
+{"duration_ms": 37.16, "kind": "timing", "note": "tests: 1 passed, 0 failed (7/7 action(s) demanded, 7 cached, 0 pruned) in 0.03s", "returncode": 0, "round": 1, "scenario": "warm_noop", "tool": "anneal", "workflow": "api-client"}
+{"duration_ms": 37.8, "kind": "timing", "note": "tests: 1 passed, 0 failed (7/7 action(s) demanded, 7 cached, 0 pruned) in 0.03s", "returncode": 0, "round": 2, "scenario": "warm_noop", "tool": "anneal", "workflow": "api-client"}
+{"duration_ms": 36.71, "kind": "timing", "note": "tests: 1 passed, 0 failed (7/7 action(s) demanded, 7 cached, 0 pruned) in 0.03s", "returncode": 0, "round": 3, "scenario": "warm_noop", "tool": "anneal", "workflow": "api-client"}
+{"duration_ms": 36.47, "kind": "timing", "note": "tests: 1 passed, 0 failed (7/7 action(s) demanded, 7 cached, 0 pruned) in 0.03s", "returncode": 0, "round": 4, "scenario": "warm_noop", "tool": "anneal", "workflow": "api-client"}
+{"duration_ms": 170.86, "kind": "timing", "note": "tests: 1 passed, 0 failed (7/7 action(s) demanded, 5 cached, 0 pruned) in 0.16s", "returncode": 0, "round": 0, "scenario": "comment_edit_cutoff", "tool": "anneal", "workflow": "api-client"}
+{"duration_ms": 173.78, "kind": "timing", "note": "tests: 1 passed, 0 failed (7/7 action(s) demanded, 5 cached, 0 pruned) in 0.17s", "returncode": 0, "round": 1, "scenario": "comment_edit_cutoff", "tool": "anneal", "workflow": "api-client"}
+{"duration_ms": 172.7, "kind": "timing", "note": "tests: 1 passed, 0 failed (7/7 action(s) demanded, 5 cached, 0 pruned) in 0.16s", "returncode": 0, "round": 2, "scenario": "comment_edit_cutoff", "tool": "anneal", "workflow": "api-client"}
+{"duration_ms": 187.81, "kind": "timing", "note": "tests: 1 passed, 0 failed (7/7 action(s) demanded, 5 cached, 0 pruned) in 0.18s", "returncode": 0, "round": 3, "scenario": "comment_edit_cutoff", "tool": "anneal", "workflow": "api-client"}
+{"duration_ms": 191.58, "kind": "timing", "note": "tests: 1 passed, 0 failed (7/7 action(s) demanded, 5 cached, 0 pruned) in 0.18s", "returncode": 0, "round": 4, "scenario": "comment_edit_cutoff", "tool": "anneal", "workflow": "api-client"}
+{"duration_ms": 443.08, "kind": "timing", "note": "tests: 1 passed, 0 failed (7/7 action(s) demanded, 5 cached, 0 pruned) in 0.43s", "returncode": 0, "round": 0, "scenario": "codegen_edit", "tool": "anneal", "workflow": "api-client"}
+{"duration_ms": 440.47, "kind": "timing", "note": "tests: 1 passed, 0 failed (7/7 action(s) demanded, 5 cached, 0 pruned) in 0.43s", "returncode": 0, "round": 1, "scenario": "codegen_edit", "tool": "anneal", "workflow": "api-client"}
+{"duration_ms": 454.81, "kind": "timing", "note": "tests: 1 passed, 0 failed (7/7 action(s) demanded, 5 cached, 0 pruned) in 0.45s", "returncode": 0, "round": 2, "scenario": "codegen_edit", "tool": "anneal", "workflow": "api-client"}
+{"duration_ms": 430.06, "kind": "timing", "note": "tests: 1 passed, 0 failed (7/7 action(s) demanded, 5 cached, 0 pruned) in 0.42s", "returncode": 0, "round": 3, "scenario": "codegen_edit", "tool": "anneal", "workflow": "api-client"}
+{"duration_ms": 456.68, "kind": "timing", "note": "tests: 1 passed, 0 failed (7/7 action(s) demanded, 5 cached, 0 pruned) in 0.45s", "returncode": 0, "round": 4, "scenario": "codegen_edit", "tool": "anneal", "workflow": "api-client"}
+{"duration_ms": 302.86, "kind": "timing", "note": "tests: 1 passed, 0 failed (7/7 action(s) demanded, 6 cached, 0 pruned) in 0.29s", "returncode": 0, "round": 0, "scenario": "leaf_test_edit", "tool": "anneal", "workflow": "api-client"}
+{"duration_ms": 245.29, "kind": "timing", "note": "tests: 1 passed, 0 failed (7/7 action(s) demanded, 6 cached, 0 pruned) in 0.24s", "returncode": 0, "round": 1, "scenario": "leaf_test_edit", "tool": "anneal", "workflow": "api-client"}
+{"duration_ms": 250.58, "kind": "timing", "note": "tests: 1 passed, 0 failed (7/7 action(s) demanded, 6 cached, 0 pruned) in 0.24s", "returncode": 0, "round": 2, "scenario": "leaf_test_edit", "tool": "anneal", "workflow": "api-client"}
+{"duration_ms": 253.79, "kind": "timing", "note": "tests: 1 passed, 0 failed (7/7 action(s) demanded, 6 cached, 0 pruned) in 0.25s", "returncode": 0, "round": 3, "scenario": "leaf_test_edit", "tool": "anneal", "workflow": "api-client"}
+{"duration_ms": 247.92, "kind": "timing", "note": "tests: 1 passed, 0 failed (7/7 action(s) demanded, 6 cached, 0 pruned) in 0.24s", "returncode": 0, "round": 4, "scenario": "leaf_test_edit", "tool": "anneal", "workflow": "api-client"}
+{"fault_caught": true, "fault_ms": 556.3, "fault_rc": 1, "kind": "fault", "repair_ms": 39.61, "repair_passed": true, "repair_rc": 0, "test": "schema_break_repair", "tool": "anneal", "workflow": "api-client"}
+{"fault_caught": true, "fault_ms": 41.29, "fault_rc": 1, "kind": "fault", "repair_ms": 37.33, "repair_passed": true, "repair_rc": 0, "test": "stale_worktree_artifact", "tool": "anneal", "workflow": "api-client"}
+{"blocked": true, "fault_ms": 173.88, "fault_rc": 1, "kind": "fault", "repair_passed": true, "test": "undeclared_sibling_read", "tool": "anneal", "workflow": "api-client"}
+{"blocked": true, "fault_ms": 176.03, "fault_rc": 1, "kind": "fault", "repair_passed": true, "test": "undeclared_external_read", "tool": "anneal", "workflow": "api-client"}
+{"duration_ms": 8471.14, "kind": "timing", "note": "INFO: Build completed successfully, 9 total actions", "returncode": 0, "round": 0, "scenario": "cold_fresh", "tool": "bazel", "workflow": "api-client"}
+{"duration_ms": 7994.64, "kind": "timing", "note": "INFO: Build completed successfully, 9 total actions", "returncode": 0, "round": 1, "scenario": "cold_fresh", "tool": "bazel", "workflow": "api-client"}
+{"duration_ms": 9427.29, "kind": "timing", "note": "INFO: Build completed successfully, 9 total actions", "returncode": 0, "round": 2, "scenario": "cold_fresh", "tool": "bazel", "workflow": "api-client"}
+{"duration_ms": 1674.47, "kind": "timing", "note": "INFO: Build completed successfully, 9 total actions", "returncode": 0, "round": 0, "scenario": "clean_warm_daemon", "tool": "bazel", "workflow": "api-client"}
+{"duration_ms": 1346.9, "kind": "timing", "note": "INFO: Build completed successfully, 9 total actions", "returncode": 0, "round": 1, "scenario": "clean_warm_daemon", "tool": "bazel", "workflow": "api-client"}
+{"duration_ms": 1558.89, "kind": "timing", "note": "INFO: Build completed successfully, 9 total actions", "returncode": 0, "round": 2, "scenario": "clean_warm_daemon", "tool": "bazel", "workflow": "api-client"}
+{"duration_ms": 245.21, "kind": "timing", "note": "", "returncode": 0, "round": 0, "scenario": "warm_noop", "tool": "bazel", "workflow": "api-client"}
+{"duration_ms": 176.26, "kind": "timing", "note": "", "returncode": 0, "round": 1, "scenario": "warm_noop", "tool": "bazel", "workflow": "api-client"}
+{"duration_ms": 128.36, "kind": "timing", "note": "", "returncode": 0, "round": 2, "scenario": "warm_noop", "tool": "bazel", "workflow": "api-client"}
+{"duration_ms": 119.7, "kind": "timing", "note": "", "returncode": 0, "round": 3, "scenario": "warm_noop", "tool": "bazel", "workflow": "api-client"}
+{"duration_ms": 117.7, "kind": "timing", "note": "", "returncode": 0, "round": 4, "scenario": "warm_noop", "tool": "bazel", "workflow": "api-client"}
+{"duration_ms": 249.39, "kind": "timing", "note": "INFO: Build completed successfully, 2 total actions", "returncode": 0, "round": 0, "scenario": "comment_edit_cutoff", "tool": "bazel", "workflow": "api-client"}
+{"duration_ms": 223.33, "kind": "timing", "note": "INFO: Build completed successfully, 2 total actions", "returncode": 0, "round": 1, "scenario": "comment_edit_cutoff", "tool": "bazel", "workflow": "api-client"}
+{"duration_ms": 272.11, "kind": "timing", "note": "INFO: Build completed successfully, 2 total actions", "returncode": 0, "round": 2, "scenario": "comment_edit_cutoff", "tool": "bazel", "workflow": "api-client"}
+{"duration_ms": 243.3, "kind": "timing", "note": "INFO: Build completed successfully, 2 total actions", "returncode": 0, "round": 3, "scenario": "comment_edit_cutoff", "tool": "bazel", "workflow": "api-client"}
+{"duration_ms": 206.68, "kind": "timing", "note": "INFO: Build completed successfully, 2 total actions", "returncode": 0, "round": 4, "scenario": "comment_edit_cutoff", "tool": "bazel", "workflow": "api-client"}
+{"duration_ms": 647.43, "kind": "timing", "note": "INFO: Build completed successfully, 4 total actions", "returncode": 0, "round": 0, "scenario": "codegen_edit", "tool": "bazel", "workflow": "api-client"}
+{"duration_ms": 481.87, "kind": "timing", "note": "INFO: Build completed successfully, 4 total actions", "returncode": 0, "round": 1, "scenario": "codegen_edit", "tool": "bazel", "workflow": "api-client"}
+{"duration_ms": 394.3, "kind": "timing", "note": "INFO: Build completed successfully, 4 total actions", "returncode": 0, "round": 2, "scenario": "codegen_edit", "tool": "bazel", "workflow": "api-client"}
+{"duration_ms": 563.53, "kind": "timing", "note": "INFO: Build completed successfully, 4 total actions", "returncode": 0, "round": 3, "scenario": "codegen_edit", "tool": "bazel", "workflow": "api-client"}
+{"duration_ms": 585.2, "kind": "timing", "note": "INFO: Build completed successfully, 4 total actions", "returncode": 0, "round": 4, "scenario": "codegen_edit", "tool": "bazel", "workflow": "api-client"}
+{"duration_ms": 378.11, "kind": "timing", "note": "INFO: Build completed successfully, 3 total actions", "returncode": 0, "round": 0, "scenario": "leaf_test_edit", "tool": "bazel", "workflow": "api-client"}
+{"duration_ms": 523.17, "kind": "timing", "note": "INFO: Build completed successfully, 3 total actions", "returncode": 0, "round": 1, "scenario": "leaf_test_edit", "tool": "bazel", "workflow": "api-client"}
+{"duration_ms": 460.23, "kind": "timing", "note": "INFO: Build completed successfully, 3 total actions", "returncode": 0, "round": 2, "scenario": "leaf_test_edit", "tool": "bazel", "workflow": "api-client"}
+{"duration_ms": 466.87, "kind": "timing", "note": "INFO: Build completed successfully, 3 total actions", "returncode": 0, "round": 3, "scenario": "leaf_test_edit", "tool": "bazel", "workflow": "api-client"}
+{"duration_ms": 540.04, "kind": "timing", "note": "INFO: Build completed successfully, 3 total actions", "returncode": 0, "round": 4, "scenario": "leaf_test_edit", "tool": "bazel", "workflow": "api-client"}
+{"fault_caught": true, "fault_ms": 779.84, "fault_rc": 3, "kind": "fault", "repair_ms": 703.28, "repair_passed": true, "repair_rc": 0, "test": "schema_break_repair", "tool": "bazel", "workflow": "api-client"}
+{"fault_caught": true, "fault_ms": 769.15, "fault_rc": 3, "kind": "fault", "repair_ms": 680.64, "repair_passed": true, "repair_rc": 0, "test": "stale_worktree_artifact", "tool": "bazel", "workflow": "api-client"}
+{"blocked": true, "fault_ms": 277.07, "fault_rc": 1, "kind": "fault", "repair_passed": true, "test": "undeclared_sibling_read", "tool": "bazel", "workflow": "api-client"}
+{"blocked": false, "fault_ms": 351.6, "fault_rc": 0, "kind": "fault", "repair_passed": true, "test": "undeclared_external_read", "tool": "bazel", "workflow": "api-client"}
+{"duration_ms": 3099.99, "kind": "timing", "note": "[2026-12-15T22:40:25.802-06:00] Commands: 3 (cached: 0, remote: 0, local: 3)", "returncode": 0, "round": 0, "scenario": "cold_fresh", "tool": "buck2", "workflow": "api-client"}
+{"duration_ms": 24091.53, "kind": "timing", "note": "[2026-12-15T22:40:50.523-06:00] Commands: 3 (cached: 0, remote: 0, local: 3)", "returncode": 0, "round": 1, "scenario": "cold_fresh", "tool": "buck2", "workflow": "api-client"}
+{"duration_ms": 5387.51, "kind": "timing", "note": "[2026-12-15T22:40:56.382-06:00] Commands: 3 (cached: 0, remote: 0, local: 3)", "returncode": 0, "round": 2, "scenario": "cold_fresh", "tool": "buck2", "workflow": "api-client"}
+{"duration_ms": 453.36, "kind": "timing", "note": "[2026-12-15T22:40:59.187-06:00] Commands: 3 (cached: 0, remote: 0, local: 3)", "returncode": 0, "round": 0, "scenario": "clean_warm_daemon", "tool": "buck2", "workflow": "api-client"}
+{"duration_ms": 2699.79, "kind": "timing", "note": "[2026-12-15T22:41:01.987-06:00] Commands: 3 (cached: 0, remote: 0, local: 3)", "returncode": 0, "round": 1, "scenario": "clean_warm_daemon", "tool": "buck2", "workflow": "api-client"}
+{"duration_ms": 7054.5, "kind": "timing", "note": "[2026-12-15T22:41:09.250-06:00] Commands: 3 (cached: 0, remote: 0, local: 3)", "returncode": 0, "round": 2, "scenario": "clean_warm_daemon", "tool": "buck2", "workflow": "api-client"}
+{"duration_ms": 147.71, "kind": "timing", "note": "Commands: 0 (in-memory DICE cache hit)", "returncode": 0, "round": 0, "scenario": "warm_noop", "tool": "buck2", "workflow": "api-client"}
+{"duration_ms": 74.58, "kind": "timing", "note": "Commands: 0 (in-memory DICE cache hit)", "returncode": 0, "round": 1, "scenario": "warm_noop", "tool": "buck2", "workflow": "api-client"}
+{"duration_ms": 59.37, "kind": "timing", "note": "Commands: 0 (in-memory DICE cache hit)", "returncode": 0, "round": 2, "scenario": "warm_noop", "tool": "buck2", "workflow": "api-client"}
+{"duration_ms": 37.58, "kind": "timing", "note": "Commands: 0 (in-memory DICE cache hit)", "returncode": 0, "round": 3, "scenario": "warm_noop", "tool": "buck2", "workflow": "api-client"}
+{"duration_ms": 34.86, "kind": "timing", "note": "Commands: 0 (in-memory DICE cache hit)", "returncode": 0, "round": 4, "scenario": "warm_noop", "tool": "buck2", "workflow": "api-client"}
+{"duration_ms": 506.38, "kind": "timing", "note": "[2026-12-15T22:41:10.210-06:00] Commands: 1 (cached: 0, remote: 0, local: 1)", "returncode": 0, "round": 0, "scenario": "comment_edit_cutoff", "tool": "buck2", "workflow": "api-client"}
+{"duration_ms": 2652.89, "kind": "timing", "note": "[2026-12-15T22:41:12.873-06:00] Commands: 1 (cached: 0, remote: 0, local: 1)", "returncode": 0, "round": 1, "scenario": "comment_edit_cutoff", "tool": "buck2", "workflow": "api-client"}
+{"duration_ms": 2027.24, "kind": "timing", "note": "[2026-12-15T22:41:14.888-06:00] Commands: 1 (cached: 0, remote: 0, local: 1)", "returncode": 0, "round": 2, "scenario": "comment_edit_cutoff", "tool": "buck2", "workflow": "api-client"}
+{"duration_ms": 1453.47, "kind": "timing", "note": "[2026-12-15T22:41:16.342-06:00] Commands: 1 (cached: 0, remote: 0, local: 1)", "returncode": 0, "round": 3, "scenario": "comment_edit_cutoff", "tool": "buck2", "workflow": "api-client"}
+{"duration_ms": 314.34, "kind": "timing", "note": "[2026-12-15T22:41:16.670-06:00] Commands: 1 (cached: 0, remote: 0, local: 1)", "returncode": 0, "round": 4, "scenario": "comment_edit_cutoff", "tool": "buck2", "workflow": "api-client"}
+{"duration_ms": 861.15, "kind": "timing", "note": "[2026-12-15T22:41:17.815-06:00] Commands: 2 (cached: 0, remote: 0, local: 2)", "returncode": 0, "round": 0, "scenario": "codegen_edit", "tool": "buck2", "workflow": "api-client"}
+{"duration_ms": 1185.7, "kind": "timing", "note": "[2026-12-15T22:41:19.013-06:00] Commands: 2 (cached: 0, remote: 0, local: 2)", "returncode": 0, "round": 1, "scenario": "codegen_edit", "tool": "buck2", "workflow": "api-client"}
+{"duration_ms": 344.18, "kind": "timing", "note": "[2026-12-15T22:41:19.358-06:00] Commands: 2 (cached: 0, remote: 0, local: 2)", "returncode": 0, "round": 2, "scenario": "codegen_edit", "tool": "buck2", "workflow": "api-client"}
+{"duration_ms": 493.15, "kind": "timing", "note": "[2026-12-15T22:41:19.846-06:00] Commands: 2 (cached: 0, remote: 0, local: 2)", "returncode": 0, "round": 3, "scenario": "codegen_edit", "tool": "buck2", "workflow": "api-client"}
+{"duration_ms": 3855.73, "kind": "timing", "note": "[2026-12-15T22:41:23.689-06:00] Commands: 2 (cached: 0, remote: 0, local: 2)", "returncode": 0, "round": 4, "scenario": "codegen_edit", "tool": "buck2", "workflow": "api-client"}
+{"duration_ms": 840.51, "kind": "timing", "note": "[2026-12-15T22:41:27.755-06:00] Commands: 1 (cached: 0, remote: 0, local: 1)", "returncode": 0, "round": 0, "scenario": "leaf_test_edit", "tool": "buck2", "workflow": "api-client"}
+{"duration_ms": 1311.62, "kind": "timing", "note": "[2026-12-15T22:41:29.072-06:00] Commands: 1 (cached: 0, remote: 0, local: 1)", "returncode": 0, "round": 1, "scenario": "leaf_test_edit", "tool": "buck2", "workflow": "api-client"}
+{"duration_ms": 1339.78, "kind": "timing", "note": "[2026-12-15T22:41:30.402-06:00] Commands: 1 (cached: 0, remote: 0, local: 1)", "returncode": 0, "round": 2, "scenario": "leaf_test_edit", "tool": "buck2", "workflow": "api-client"}
+{"duration_ms": 2570.88, "kind": "timing", "note": "[2026-12-15T22:41:32.975-06:00] Commands: 1 (cached: 0, remote: 0, local: 1)", "returncode": 0, "round": 3, "scenario": "leaf_test_edit", "tool": "buck2", "workflow": "api-client"}
+{"duration_ms": 2589.31, "kind": "timing", "note": "[2026-12-15T22:41:35.557-06:00] Commands: 1 (cached: 0, remote: 0, local: 1)", "returncode": 0, "round": 4, "scenario": "leaf_test_edit", "tool": "buck2", "workflow": "api-client"}
+{"fault_caught": true, "fault_ms": 2363.42, "fault_rc": 3, "kind": "fault", "repair_ms": 1702.06, "repair_passed": true, "repair_rc": 0, "test": "schema_break_repair", "tool": "buck2", "workflow": "api-client"}
+{"fault_caught": true, "fault_ms": 4907.49, "fault_rc": 3, "kind": "fault", "repair_ms": 3449.54, "repair_passed": true, "repair_rc": 0, "test": "stale_worktree_artifact", "tool": "buck2", "workflow": "api-client"}
+{"blocked": false, "fault_ms": 321.88, "fault_rc": 0, "kind": "fault", "repair_passed": true, "test": "undeclared_sibling_read", "tool": "buck2", "workflow": "api-client"}
+{"blocked": false, "fault_ms": 284.98, "fault_rc": 0, "kind": "fault", "repair_passed": true, "test": "undeclared_external_read", "tool": "buck2", "workflow": "api-client"}
+{"duration_ms": 1287.18, "kind": "timing", "note": "Cache:             0/3 hit (0%)", "returncode": 0, "round": 0, "scenario": "cold_fresh", "tool": "nx", "workflow": "api-client"}
+{"duration_ms": 1147.95, "kind": "timing", "note": "Cache:             0/3 hit (0%)", "returncode": 0, "round": 1, "scenario": "cold_fresh", "tool": "nx", "workflow": "api-client"}
+{"duration_ms": 1257.6, "kind": "timing", "note": "Cache:             0/3 hit (0%)", "returncode": 0, "round": 2, "scenario": "cold_fresh", "tool": "nx", "workflow": "api-client"}
+{"duration_ms": 1654.94, "kind": "timing", "note": "Cache:             0/3 hit (0%)", "returncode": 0, "round": 0, "scenario": "clean_warm_daemon", "tool": "nx", "workflow": "api-client"}
+{"duration_ms": 1058.75, "kind": "timing", "note": "Cache:             0/3 hit (0%)", "returncode": 0, "round": 1, "scenario": "clean_warm_daemon", "tool": "nx", "workflow": "api-client"}
+{"duration_ms": 1034.18, "kind": "timing", "note": "Cache:             0/3 hit (0%)", "returncode": 0, "round": 2, "scenario": "clean_warm_daemon", "tool": "nx", "workflow": "api-client"}
+{"duration_ms": 519.08, "kind": "timing", "note": "Cache:             3/3 hit (100%)", "returncode": 0, "round": 0, "scenario": "warm_noop", "tool": "nx", "workflow": "api-client"}
+{"duration_ms": 783.24, "kind": "timing", "note": "Cache:             3/3 hit (100%)", "returncode": 0, "round": 1, "scenario": "warm_noop", "tool": "nx", "workflow": "api-client"}
+{"duration_ms": 636.78, "kind": "timing", "note": "Cache:             3/3 hit (100%)", "returncode": 0, "round": 2, "scenario": "warm_noop", "tool": "nx", "workflow": "api-client"}
+{"duration_ms": 554.35, "kind": "timing", "note": "Cache:             3/3 hit (100%)", "returncode": 0, "round": 3, "scenario": "warm_noop", "tool": "nx", "workflow": "api-client"}
+{"duration_ms": 545.91, "kind": "timing", "note": "Cache:             3/3 hit (100%)", "returncode": 0, "round": 4, "scenario": "warm_noop", "tool": "nx", "workflow": "api-client"}
+{"duration_ms": 437.54, "kind": "timing", "note": "Cache:             2/3 hit (67%)", "returncode": 0, "round": 0, "scenario": "comment_edit_cutoff", "tool": "nx", "workflow": "api-client"}
+{"duration_ms": 452.28, "kind": "timing", "note": "Cache:             2/3 hit (67%)", "returncode": 0, "round": 1, "scenario": "comment_edit_cutoff", "tool": "nx", "workflow": "api-client"}
+{"duration_ms": 422.89, "kind": "timing", "note": "Cache:             2/3 hit (67%)", "returncode": 0, "round": 2, "scenario": "comment_edit_cutoff", "tool": "nx", "workflow": "api-client"}
+{"duration_ms": 400.2, "kind": "timing", "note": "Cache:             2/3 hit (67%)", "returncode": 0, "round": 3, "scenario": "comment_edit_cutoff", "tool": "nx", "workflow": "api-client"}
+{"duration_ms": 417.36, "kind": "timing", "note": "Cache:             2/3 hit (67%)", "returncode": 0, "round": 4, "scenario": "comment_edit_cutoff", "tool": "nx", "workflow": "api-client"}
+{"duration_ms": 697.66, "kind": "timing", "note": "Cache:             1/3 hit (33%)", "returncode": 0, "round": 0, "scenario": "codegen_edit", "tool": "nx", "workflow": "api-client"}
+{"duration_ms": 641.81, "kind": "timing", "note": "Cache:             1/3 hit (33%)", "returncode": 0, "round": 1, "scenario": "codegen_edit", "tool": "nx", "workflow": "api-client"}
+{"duration_ms": 659.7, "kind": "timing", "note": "Cache:             1/3 hit (33%)", "returncode": 0, "round": 2, "scenario": "codegen_edit", "tool": "nx", "workflow": "api-client"}
+{"duration_ms": 623.61, "kind": "timing", "note": "Cache:             1/3 hit (33%)", "returncode": 0, "round": 3, "scenario": "codegen_edit", "tool": "nx", "workflow": "api-client"}
+{"duration_ms": 607.38, "kind": "timing", "note": "Cache:             1/3 hit (33%)", "returncode": 0, "round": 4, "scenario": "codegen_edit", "tool": "nx", "workflow": "api-client"}
+{"duration_ms": 689.19, "kind": "timing", "note": "Cache:             2/3 hit (67%)", "returncode": 0, "round": 0, "scenario": "leaf_test_edit", "tool": "nx", "workflow": "api-client"}
+{"duration_ms": 729.12, "kind": "timing", "note": "Cache:             2/3 hit (67%)", "returncode": 0, "round": 1, "scenario": "leaf_test_edit", "tool": "nx", "workflow": "api-client"}
+{"duration_ms": 587.13, "kind": "timing", "note": "Cache:             2/3 hit (67%)", "returncode": 0, "round": 2, "scenario": "leaf_test_edit", "tool": "nx", "workflow": "api-client"}
+{"duration_ms": 461.27, "kind": "timing", "note": "Cache:             2/3 hit (67%)", "returncode": 0, "round": 3, "scenario": "leaf_test_edit", "tool": "nx", "workflow": "api-client"}
+{"duration_ms": 463.32, "kind": "timing", "note": "Cache:             2/3 hit (67%)", "returncode": 0, "round": 4, "scenario": "leaf_test_edit", "tool": "nx", "workflow": "api-client"}
+{"fault_caught": true, "fault_ms": 564.52, "fault_rc": 1, "kind": "fault", "repair_ms": 328.54, "repair_passed": true, "repair_rc": 0, "test": "schema_break_repair", "tool": "nx", "workflow": "api-client"}
+{"fault_caught": true, "fault_ms": 416.1, "fault_rc": 1, "kind": "fault", "repair_ms": 337.93, "repair_passed": true, "repair_rc": 0, "test": "stale_worktree_artifact", "tool": "nx", "workflow": "api-client"}
+{"blocked": false, "fault_ms": 377.81, "fault_rc": 0, "kind": "fault", "repair_passed": true, "test": "undeclared_sibling_read", "tool": "nx", "workflow": "api-client"}
+{"blocked": false, "fault_ms": 641.93, "fault_rc": 0, "kind": "fault", "repair_passed": true, "test": "undeclared_external_read", "tool": "nx", "workflow": "api-client"}
+{"duration_ms": 1992.17, "kind": "timing", "note": "", "returncode": 0, "round": 0, "scenario": "cold_fresh", "tool": "native", "workflow": "rust-fanout"}
+{"duration_ms": 2039.01, "kind": "timing", "note": "", "returncode": 0, "round": 1, "scenario": "cold_fresh", "tool": "native", "workflow": "rust-fanout"}
+{"duration_ms": 1844.64, "kind": "timing", "note": "", "returncode": 0, "round": 2, "scenario": "cold_fresh", "tool": "native", "workflow": "rust-fanout"}
+{"duration_ms": 2146.22, "kind": "timing", "note": "", "returncode": 0, "round": 0, "scenario": "clean_warm_daemon", "tool": "native", "workflow": "rust-fanout"}
+{"duration_ms": 1849.51, "kind": "timing", "note": "", "returncode": 0, "round": 1, "scenario": "clean_warm_daemon", "tool": "native", "workflow": "rust-fanout"}
+{"duration_ms": 1324.79, "kind": "timing", "note": "", "returncode": 0, "round": 2, "scenario": "clean_warm_daemon", "tool": "native", "workflow": "rust-fanout"}
+{"duration_ms": 100.26, "kind": "timing", "note": "", "returncode": 0, "round": 0, "scenario": "warm_noop", "tool": "native", "workflow": "rust-fanout"}
+{"duration_ms": 113.47, "kind": "timing", "note": "", "returncode": 0, "round": 1, "scenario": "warm_noop", "tool": "native", "workflow": "rust-fanout"}
+{"duration_ms": 109.63, "kind": "timing", "note": "", "returncode": 0, "round": 2, "scenario": "warm_noop", "tool": "native", "workflow": "rust-fanout"}
+{"duration_ms": 108.32, "kind": "timing", "note": "", "returncode": 0, "round": 3, "scenario": "warm_noop", "tool": "native", "workflow": "rust-fanout"}
+{"duration_ms": 111.97, "kind": "timing", "note": "", "returncode": 0, "round": 4, "scenario": "warm_noop", "tool": "native", "workflow": "rust-fanout"}
+{"duration_ms": 580.57, "kind": "timing", "note": "", "returncode": 0, "round": 0, "scenario": "leaf_edit_svc01", "tool": "native", "workflow": "rust-fanout"}
+{"duration_ms": 612.36, "kind": "timing", "note": "", "returncode": 0, "round": 1, "scenario": "leaf_edit_svc01", "tool": "native", "workflow": "rust-fanout"}
+{"duration_ms": 637.6, "kind": "timing", "note": "", "returncode": 0, "round": 2, "scenario": "leaf_edit_svc01", "tool": "native", "workflow": "rust-fanout"}
+{"duration_ms": 759.74, "kind": "timing", "note": "", "returncode": 0, "round": 3, "scenario": "leaf_edit_svc01", "tool": "native", "workflow": "rust-fanout"}
+{"duration_ms": 592.06, "kind": "timing", "note": "", "returncode": 0, "round": 4, "scenario": "leaf_edit_svc01", "tool": "native", "workflow": "rust-fanout"}
+{"duration_ms": 1644.63, "kind": "timing", "note": "", "returncode": 0, "round": 0, "scenario": "root_edit_core", "tool": "native", "workflow": "rust-fanout"}
+{"duration_ms": 1134.76, "kind": "timing", "note": "", "returncode": 0, "round": 1, "scenario": "root_edit_core", "tool": "native", "workflow": "rust-fanout"}
+{"duration_ms": 1209.22, "kind": "timing", "note": "", "returncode": 0, "round": 2, "scenario": "root_edit_core", "tool": "native", "workflow": "rust-fanout"}
+{"duration_ms": 1156.34, "kind": "timing", "note": "", "returncode": 0, "round": 3, "scenario": "root_edit_core", "tool": "native", "workflow": "rust-fanout"}
+{"duration_ms": 1026.4, "kind": "timing", "note": "", "returncode": 0, "round": 4, "scenario": "root_edit_core", "tool": "native", "workflow": "rust-fanout"}
+{"fault_caught": true, "fault_ms": 611.77, "fault_rc": 101, "kind": "fault", "repair_ms": 1148.48, "repair_passed": true, "repair_rc": 0, "test": "core_break_repair", "tool": "native", "workflow": "rust-fanout"}
+{"fault_caught": true, "fault_ms": 396.87, "fault_rc": 101, "kind": "fault", "repair_ms": 454.01, "repair_passed": true, "repair_rc": 0, "test": "leaf_svc05_break_repair", "tool": "native", "workflow": "rust-fanout"}
+{"blocked": false, "fault_ms": 471.47, "fault_rc": 0, "kind": "fault", "repair_passed": true, "test": "undeclared_external_read", "tool": "native", "workflow": "rust-fanout"}
+{"duration_ms": 2256.24, "kind": "timing", "note": "tests: 12 passed, 0 failed (14/15 action(s) demanded, 0 cached, 1 pruned) in 2.23s", "returncode": 0, "round": 0, "scenario": "cold_fresh", "tool": "anneal", "workflow": "rust-fanout"}
+{"duration_ms": 1593.7, "kind": "timing", "note": "tests: 12 passed, 0 failed (14/15 action(s) demanded, 0 cached, 1 pruned) in 1.58s", "returncode": 0, "round": 1, "scenario": "cold_fresh", "tool": "anneal", "workflow": "rust-fanout"}
+{"duration_ms": 1768.41, "kind": "timing", "note": "tests: 12 passed, 0 failed (14/15 action(s) demanded, 0 cached, 1 pruned) in 1.76s", "returncode": 0, "round": 2, "scenario": "cold_fresh", "tool": "anneal", "workflow": "rust-fanout"}
+{"duration_ms": 1304.79, "kind": "timing", "note": "tests: 12 passed, 0 failed (14/15 action(s) demanded, 0 cached, 1 pruned) in 1.30s", "returncode": 0, "round": 0, "scenario": "clean_warm_daemon", "tool": "anneal", "workflow": "rust-fanout"}
+{"duration_ms": 1384.53, "kind": "timing", "note": "tests: 12 passed, 0 failed (14/15 action(s) demanded, 0 cached, 1 pruned) in 1.37s", "returncode": 0, "round": 1, "scenario": "clean_warm_daemon", "tool": "anneal", "workflow": "rust-fanout"}
+{"duration_ms": 1568.89, "kind": "timing", "note": "tests: 12 passed, 0 failed (14/15 action(s) demanded, 0 cached, 1 pruned) in 1.55s", "returncode": 0, "round": 2, "scenario": "clean_warm_daemon", "tool": "anneal", "workflow": "rust-fanout"}
+{"duration_ms": 57.52, "kind": "timing", "note": "tests: 12 passed, 0 failed (14/15 action(s) demanded, 14 cached, 1 pruned) in 0.05s", "returncode": 0, "round": 0, "scenario": "warm_noop", "tool": "anneal", "workflow": "rust-fanout"}
+{"duration_ms": 60.36, "kind": "timing", "note": "tests: 12 passed, 0 failed (14/15 action(s) demanded, 14 cached, 1 pruned) in 0.05s", "returncode": 0, "round": 1, "scenario": "warm_noop", "tool": "anneal", "workflow": "rust-fanout"}
+{"duration_ms": 65.55, "kind": "timing", "note": "tests: 12 passed, 0 failed (14/15 action(s) demanded, 14 cached, 1 pruned) in 0.06s", "returncode": 0, "round": 2, "scenario": "warm_noop", "tool": "anneal", "workflow": "rust-fanout"}
+{"duration_ms": 51.59, "kind": "timing", "note": "tests: 12 passed, 0 failed (14/15 action(s) demanded, 14 cached, 1 pruned) in 0.04s", "returncode": 0, "round": 3, "scenario": "warm_noop", "tool": "anneal", "workflow": "rust-fanout"}
+{"duration_ms": 42.84, "kind": "timing", "note": "tests: 12 passed, 0 failed (14/15 action(s) demanded, 14 cached, 1 pruned) in 0.04s", "returncode": 0, "round": 4, "scenario": "warm_noop", "tool": "anneal", "workflow": "rust-fanout"}
+{"duration_ms": 1440.53, "kind": "timing", "note": "tests: 12 passed, 0 failed (14/15 action(s) demanded, 0 cached, 1 pruned) in 1.43s", "returncode": 0, "round": 0, "scenario": "leaf_edit_svc01", "tool": "anneal", "workflow": "rust-fanout"}
+{"duration_ms": 1038.97, "kind": "timing", "note": "tests: 12 passed, 0 failed (14/15 action(s) demanded, 10 cached, 1 pruned) in 1.03s", "returncode": 0, "round": 1, "scenario": "leaf_edit_svc01", "tool": "anneal", "workflow": "rust-fanout"}
+{"duration_ms": 1068.89, "kind": "timing", "note": "tests: 12 passed, 0 failed (14/15 action(s) demanded, 10 cached, 1 pruned) in 1.05s", "returncode": 0, "round": 2, "scenario": "leaf_edit_svc01", "tool": "anneal", "workflow": "rust-fanout"}
+{"duration_ms": 705.32, "kind": "timing", "note": "tests: 12 passed, 0 failed (14/15 action(s) demanded, 10 cached, 1 pruned) in 0.70s", "returncode": 0, "round": 3, "scenario": "leaf_edit_svc01", "tool": "anneal", "workflow": "rust-fanout"}
+{"duration_ms": 1036.85, "kind": "timing", "note": "tests: 12 passed, 0 failed (14/15 action(s) demanded, 10 cached, 1 pruned) in 1.03s", "returncode": 0, "round": 4, "scenario": "leaf_edit_svc01", "tool": "anneal", "workflow": "rust-fanout"}
+{"duration_ms": 945.82, "kind": "timing", "note": "tests: 12 passed, 0 failed (14/15 action(s) demanded, 0 cached, 1 pruned) in 0.93s", "returncode": 0, "round": 0, "scenario": "root_edit_core", "tool": "anneal", "workflow": "rust-fanout"}
+{"duration_ms": 1201.67, "kind": "timing", "note": "tests: 12 passed, 0 failed (14/15 action(s) demanded, 12 cached, 1 pruned) in 1.19s", "returncode": 0, "round": 1, "scenario": "root_edit_core", "tool": "anneal", "workflow": "rust-fanout"}
+{"duration_ms": 1075.43, "kind": "timing", "note": "tests: 12 passed, 0 failed (14/15 action(s) demanded, 12 cached, 1 pruned) in 1.06s", "returncode": 0, "round": 2, "scenario": "root_edit_core", "tool": "anneal", "workflow": "rust-fanout"}
+{"duration_ms": 1227.11, "kind": "timing", "note": "tests: 12 passed, 0 failed (14/15 action(s) demanded, 12 cached, 1 pruned) in 1.22s", "returncode": 0, "round": 3, "scenario": "root_edit_core", "tool": "anneal", "workflow": "rust-fanout"}
+{"duration_ms": 1574.02, "kind": "timing", "note": "tests: 12 passed, 0 failed (14/15 action(s) demanded, 12 cached, 1 pruned) in 1.56s", "returncode": 0, "round": 4, "scenario": "root_edit_core", "tool": "anneal", "workflow": "rust-fanout"}
+{"fault_caught": true, "fault_ms": 1235.24, "fault_rc": 1, "kind": "fault", "repair_ms": 44.73, "repair_passed": true, "repair_rc": 0, "test": "core_break_repair", "tool": "anneal", "workflow": "rust-fanout"}
+{"fault_caught": true, "fault_ms": 1284.47, "fault_rc": 1, "kind": "fault", "repair_ms": 60.3, "repair_passed": true, "repair_rc": 0, "test": "leaf_svc05_break_repair", "tool": "anneal", "workflow": "rust-fanout"}
+{"blocked": true, "fault_ms": 721.85, "fault_rc": 1, "kind": "fault", "repair_passed": true, "test": "undeclared_external_read", "tool": "anneal", "workflow": "rust-fanout"}
+{"duration_ms": 9881.76, "kind": "timing", "note": "INFO: Build completed successfully, 85 total actions", "returncode": 0, "round": 0, "scenario": "cold_fresh", "tool": "bazel", "workflow": "rust-fanout"}
+{"duration_ms": 16956.37, "kind": "timing", "note": "INFO: Build completed successfully, 85 total actions", "returncode": 0, "round": 1, "scenario": "cold_fresh", "tool": "bazel", "workflow": "rust-fanout"}
+{"duration_ms": 24458.26, "kind": "timing", "note": "INFO: Build completed successfully, 85 total actions", "returncode": 0, "round": 2, "scenario": "cold_fresh", "tool": "bazel", "workflow": "rust-fanout"}
+{"duration_ms": 1691.91, "kind": "timing", "note": "INFO: Build completed successfully, 85 total actions", "returncode": 0, "round": 0, "scenario": "clean_warm_daemon", "tool": "bazel", "workflow": "rust-fanout"}
+{"duration_ms": 1394.3, "kind": "timing", "note": "INFO: Build completed successfully, 85 total actions", "returncode": 0, "round": 1, "scenario": "clean_warm_daemon", "tool": "bazel", "workflow": "rust-fanout"}
+{"duration_ms": 1428.33, "kind": "timing", "note": "INFO: Build completed successfully, 85 total actions", "returncode": 0, "round": 2, "scenario": "clean_warm_daemon", "tool": "bazel", "workflow": "rust-fanout"}
+{"duration_ms": 152.55, "kind": "timing", "note": "", "returncode": 0, "round": 0, "scenario": "warm_noop", "tool": "bazel", "workflow": "rust-fanout"}
+{"duration_ms": 168.21, "kind": "timing", "note": "", "returncode": 0, "round": 1, "scenario": "warm_noop", "tool": "bazel", "workflow": "rust-fanout"}
+{"duration_ms": 124.92, "kind": "timing", "note": "", "returncode": 0, "round": 2, "scenario": "warm_noop", "tool": "bazel", "workflow": "rust-fanout"}
+{"duration_ms": 255.23, "kind": "timing", "note": "", "returncode": 0, "round": 3, "scenario": "warm_noop", "tool": "bazel", "workflow": "rust-fanout"}
+{"duration_ms": 146.25, "kind": "timing", "note": "", "returncode": 0, "round": 4, "scenario": "warm_noop", "tool": "bazel", "workflow": "rust-fanout"}
+{"duration_ms": 799.5, "kind": "timing", "note": "INFO: Build completed successfully, 9 total actions", "returncode": 0, "round": 0, "scenario": "leaf_edit_svc01", "tool": "bazel", "workflow": "rust-fanout"}
+{"duration_ms": 417.09, "kind": "timing", "note": "INFO: Build completed successfully, 5 total actions", "returncode": 0, "round": 1, "scenario": "leaf_edit_svc01", "tool": "bazel", "workflow": "rust-fanout"}
+{"duration_ms": 391.89, "kind": "timing", "note": "INFO: Build completed successfully, 5 total actions", "returncode": 0, "round": 2, "scenario": "leaf_edit_svc01", "tool": "bazel", "workflow": "rust-fanout"}
+{"duration_ms": 359.81, "kind": "timing", "note": "INFO: Build completed successfully, 5 total actions", "returncode": 0, "round": 3, "scenario": "leaf_edit_svc01", "tool": "bazel", "workflow": "rust-fanout"}
+{"duration_ms": 478.56, "kind": "timing", "note": "INFO: Build completed successfully, 5 total actions", "returncode": 0, "round": 4, "scenario": "leaf_edit_svc01", "tool": "bazel", "workflow": "rust-fanout"}
+{"duration_ms": 1032.17, "kind": "timing", "note": "INFO: Build completed successfully, 49 total actions", "returncode": 0, "round": 0, "scenario": "root_edit_core", "tool": "bazel", "workflow": "rust-fanout"}
+{"duration_ms": 1018.24, "kind": "timing", "note": "INFO: Build completed successfully, 25 total actions", "returncode": 0, "round": 1, "scenario": "root_edit_core", "tool": "bazel", "workflow": "rust-fanout"}
+{"duration_ms": 857.45, "kind": "timing", "note": "INFO: Build completed successfully, 25 total actions", "returncode": 0, "round": 2, "scenario": "root_edit_core", "tool": "bazel", "workflow": "rust-fanout"}
+{"duration_ms": 816.03, "kind": "timing", "note": "INFO: Build completed successfully, 25 total actions", "returncode": 0, "round": 3, "scenario": "root_edit_core", "tool": "bazel", "workflow": "rust-fanout"}
+{"duration_ms": 792.56, "kind": "timing", "note": "INFO: Build completed successfully, 25 total actions", "returncode": 0, "round": 4, "scenario": "root_edit_core", "tool": "bazel", "workflow": "rust-fanout"}
+{"fault_caught": true, "fault_ms": 1041.26, "fault_rc": 3, "kind": "fault", "repair_ms": 1011.98, "repair_passed": true, "repair_rc": 0, "test": "core_break_repair", "tool": "bazel", "workflow": "rust-fanout"}
+{"fault_caught": true, "fault_ms": 905.93, "fault_rc": 3, "kind": "fault", "repair_ms": 752.71, "repair_passed": true, "repair_rc": 0, "test": "leaf_svc05_break_repair", "tool": "bazel", "workflow": "rust-fanout"}
+{"blocked": false, "fault_ms": 669.36, "fault_rc": 0, "kind": "fault", "repair_passed": true, "test": "undeclared_external_read", "tool": "bazel", "workflow": "rust-fanout"}
+{"duration_ms": 1424.2, "kind": "timing", "note": "[2026-12-15T22:44:54.898-06:00] Commands: 36 (cached: 0, remote: 0, local: 36)", "returncode": 0, "round": 0, "scenario": "cold_fresh", "tool": "buck2", "workflow": "rust-fanout"}
+{"duration_ms": 1994.41, "kind": "timing", "note": "[2026-12-15T22:44:57.266-06:00] Commands: 36 (cached: 0, remote: 0, local: 36)", "returncode": 0, "round": 1, "scenario": "cold_fresh", "tool": "buck2", "workflow": "rust-fanout"}
+{"duration_ms": 2690.06, "kind": "timing", "note": "[2026-12-15T22:45:00.269-06:00] Commands: 36 (cached: 0, remote: 0, local: 36)", "returncode": 0, "round": 2, "scenario": "cold_fresh", "tool": "buck2", "workflow": "rust-fanout"}
+{"duration_ms": 966.43, "kind": "timing", "note": "[2026-12-15T22:45:03.055-06:00] Commands: 36 (cached: 0, remote: 0, local: 36)", "returncode": 0, "round": 0, "scenario": "clean_warm_daemon", "tool": "buck2", "workflow": "rust-fanout"}
+{"duration_ms": 874.37, "kind": "timing", "note": "[2026-12-15T22:45:04.067-06:00] Commands: 36 (cached: 0, remote: 0, local: 36)", "returncode": 0, "round": 1, "scenario": "clean_warm_daemon", "tool": "buck2", "workflow": "rust-fanout"}
+{"duration_ms": 1930.64, "kind": "timing", "note": "[2026-12-15T22:45:06.133-06:00] Commands: 36 (cached: 0, remote: 0, local: 36)", "returncode": 0, "round": 2, "scenario": "clean_warm_daemon", "tool": "buck2", "workflow": "rust-fanout"}
+{"duration_ms": 27.43, "kind": "timing", "note": "Commands: 0 (in-memory DICE cache hit)", "returncode": 0, "round": 0, "scenario": "warm_noop", "tool": "buck2", "workflow": "rust-fanout"}
+{"duration_ms": 18.27, "kind": "timing", "note": "Commands: 0 (in-memory DICE cache hit)", "returncode": 0, "round": 1, "scenario": "warm_noop", "tool": "buck2", "workflow": "rust-fanout"}
+{"duration_ms": 17.47, "kind": "timing", "note": "Commands: 0 (in-memory DICE cache hit)", "returncode": 0, "round": 2, "scenario": "warm_noop", "tool": "buck2", "workflow": "rust-fanout"}
+{"duration_ms": 16.88, "kind": "timing", "note": "Commands: 0 (in-memory DICE cache hit)", "returncode": 0, "round": 3, "scenario": "warm_noop", "tool": "buck2", "workflow": "rust-fanout"}
+{"duration_ms": 17.65, "kind": "timing", "note": "Commands: 0 (in-memory DICE cache hit)", "returncode": 0, "round": 4, "scenario": "warm_noop", "tool": "buck2", "workflow": "rust-fanout"}
+{"duration_ms": 379.03, "kind": "timing", "note": "[2026-12-15T22:45:06.631-06:00] Commands: 6 (cached: 0, remote: 0, local: 6)", "returncode": 0, "round": 0, "scenario": "leaf_edit_svc01", "tool": "buck2", "workflow": "rust-fanout"}
+{"duration_ms": 351.44, "kind": "timing", "note": "[2026-12-15T22:45:06.983-06:00] Commands: 4 (cached: 0, remote: 0, local: 4)", "returncode": 0, "round": 1, "scenario": "leaf_edit_svc01", "tool": "buck2", "workflow": "rust-fanout"}
+{"duration_ms": 326.88, "kind": "timing", "note": "[2026-12-15T22:45:07.312-06:00] Commands: 4 (cached: 0, remote: 0, local: 4)", "returncode": 0, "round": 2, "scenario": "leaf_edit_svc01", "tool": "buck2", "workflow": "rust-fanout"}
+{"duration_ms": 378.34, "kind": "timing", "note": "[2026-12-15T22:45:07.690-06:00] Commands: 4 (cached: 0, remote: 0, local: 4)", "returncode": 0, "round": 3, "scenario": "leaf_edit_svc01", "tool": "buck2", "workflow": "rust-fanout"}
+{"duration_ms": 343.25, "kind": "timing", "note": "[2026-12-15T22:45:08.032-06:00] Commands: 4 (cached: 0, remote: 0, local: 4)", "returncode": 0, "round": 4, "scenario": "leaf_edit_svc01", "tool": "buck2", "workflow": "rust-fanout"}
+{"duration_ms": 1628.81, "kind": "timing", "note": "[2026-12-15T22:45:10.074-06:00] Commands: 36 (cached: 0, remote: 0, local: 36)", "returncode": 0, "round": 0, "scenario": "root_edit_core", "tool": "buck2", "workflow": "rust-fanout"}
+{"duration_ms": 2272.0, "kind": "timing", "note": "[2026-12-15T22:45:12.344-06:00] Commands: 24 (cached: 0, remote: 0, local: 24)", "returncode": 0, "round": 1, "scenario": "root_edit_core", "tool": "buck2", "workflow": "rust-fanout"}
+{"duration_ms": 2611.35, "kind": "timing", "note": "[2026-12-15T22:45:14.959-06:00] Commands: 24 (cached: 0, remote: 0, local: 24)", "returncode": 0, "round": 2, "scenario": "root_edit_core", "tool": "buck2", "workflow": "rust-fanout"}
+{"duration_ms": 1915.86, "kind": "timing", "note": "[2026-12-15T22:45:16.875-06:00] Commands: 24 (cached: 0, remote: 0, local: 24)", "returncode": 0, "round": 3, "scenario": "root_edit_core", "tool": "buck2", "workflow": "rust-fanout"}
+{"duration_ms": 2176.3, "kind": "timing", "note": "[2026-12-15T22:45:19.053-06:00] Commands: 24 (cached: 0, remote: 0, local: 24)", "returncode": 0, "round": 4, "scenario": "root_edit_core", "tool": "buck2", "workflow": "rust-fanout"}
+{"fault_caught": true, "fault_ms": 1573.58, "fault_rc": 3, "kind": "fault", "repair_ms": 1254.2, "repair_passed": true, "repair_rc": 0, "test": "core_break_repair", "tool": "buck2", "workflow": "rust-fanout"}
+{"fault_caught": true, "fault_ms": 396.42, "fault_rc": 3, "kind": "fault", "repair_ms": 445.97, "repair_passed": true, "repair_rc": 0, "test": "leaf_svc05_break_repair", "tool": "buck2", "workflow": "rust-fanout"}
+{"blocked": false, "fault_ms": 311.69, "fault_rc": 0, "kind": "fault", "repair_passed": true, "test": "undeclared_external_read", "tool": "buck2", "workflow": "rust-fanout"}
+{"duration_ms": 2829.91, "kind": "timing", "note": "Cache:             0/12 hit (0%)", "returncode": 0, "round": 0, "scenario": "cold_fresh", "tool": "nx", "workflow": "rust-fanout"}
+{"duration_ms": 2747.77, "kind": "timing", "note": "Cache:             0/12 hit (0%)", "returncode": 0, "round": 1, "scenario": "cold_fresh", "tool": "nx", "workflow": "rust-fanout"}
+{"duration_ms": 2613.85, "kind": "timing", "note": "Cache:             0/12 hit (0%)", "returncode": 0, "round": 2, "scenario": "cold_fresh", "tool": "nx", "workflow": "rust-fanout"}
+{"duration_ms": 3781.5, "kind": "timing", "note": "Cache:             0/12 hit (0%)", "returncode": 0, "round": 0, "scenario": "clean_warm_daemon", "tool": "nx", "workflow": "rust-fanout"}
+{"duration_ms": 4595.39, "kind": "timing", "note": "Cache:             0/12 hit (0%)", "returncode": 0, "round": 1, "scenario": "clean_warm_daemon", "tool": "nx", "workflow": "rust-fanout"}
+{"duration_ms": 2856.48, "kind": "timing", "note": "Cache:             0/12 hit (0%)", "returncode": 0, "round": 2, "scenario": "clean_warm_daemon", "tool": "nx", "workflow": "rust-fanout"}
+{"duration_ms": 382.77, "kind": "timing", "note": "Cache:             12/12 hit (100%)", "returncode": 0, "round": 0, "scenario": "warm_noop", "tool": "nx", "workflow": "rust-fanout"}
+{"duration_ms": 332.51, "kind": "timing", "note": "Cache:             12/12 hit (100%)", "returncode": 0, "round": 1, "scenario": "warm_noop", "tool": "nx", "workflow": "rust-fanout"}
+{"duration_ms": 352.09, "kind": "timing", "note": "Cache:             12/12 hit (100%)", "returncode": 0, "round": 2, "scenario": "warm_noop", "tool": "nx", "workflow": "rust-fanout"}
+{"duration_ms": 337.6, "kind": "timing", "note": "Cache:             12/12 hit (100%)", "returncode": 0, "round": 3, "scenario": "warm_noop", "tool": "nx", "workflow": "rust-fanout"}
+{"duration_ms": 301.53, "kind": "timing", "note": "Cache:             12/12 hit (100%)", "returncode": 0, "round": 4, "scenario": "warm_noop", "tool": "nx", "workflow": "rust-fanout"}
+{"duration_ms": 864.14, "kind": "timing", "note": "Cache:             10/12 hit (83%)", "returncode": 0, "round": 0, "scenario": "leaf_edit_svc01", "tool": "nx", "workflow": "rust-fanout"}
+{"duration_ms": 829.69, "kind": "timing", "note": "Cache:             10/12 hit (83%)", "returncode": 0, "round": 1, "scenario": "leaf_edit_svc01", "tool": "nx", "workflow": "rust-fanout"}
+{"duration_ms": 872.21, "kind": "timing", "note": "Cache:             10/12 hit (83%)", "returncode": 0, "round": 2, "scenario": "leaf_edit_svc01", "tool": "nx", "workflow": "rust-fanout"}
+{"duration_ms": 845.6, "kind": "timing", "note": "Cache:             10/12 hit (83%)", "returncode": 0, "round": 3, "scenario": "leaf_edit_svc01", "tool": "nx", "workflow": "rust-fanout"}
+{"duration_ms": 833.33, "kind": "timing", "note": "Cache:             10/12 hit (83%)", "returncode": 0, "round": 4, "scenario": "leaf_edit_svc01", "tool": "nx", "workflow": "rust-fanout"}
+{"duration_ms": 2656.25, "kind": "timing", "note": "Cache:             0/12 hit (0%)", "returncode": 0, "round": 0, "scenario": "root_edit_core", "tool": "nx", "workflow": "rust-fanout"}
+{"duration_ms": 2473.21, "kind": "timing", "note": "Cache:             0/12 hit (0%)", "returncode": 0, "round": 1, "scenario": "root_edit_core", "tool": "nx", "workflow": "rust-fanout"}
+{"duration_ms": 2639.37, "kind": "timing", "note": "Cache:             0/12 hit (0%)", "returncode": 0, "round": 2, "scenario": "root_edit_core", "tool": "nx", "workflow": "rust-fanout"}
+{"duration_ms": 2482.29, "kind": "timing", "note": "Cache:             0/12 hit (0%)", "returncode": 0, "round": 3, "scenario": "root_edit_core", "tool": "nx", "workflow": "rust-fanout"}
+{"duration_ms": 2483.2, "kind": "timing", "note": "Cache:             0/12 hit (0%)", "returncode": 0, "round": 4, "scenario": "root_edit_core", "tool": "nx", "workflow": "rust-fanout"}
+{"fault_caught": true, "fault_ms": 536.56, "fault_rc": 1, "kind": "fault", "repair_ms": 310.49, "repair_passed": true, "repair_rc": 0, "test": "core_break_repair", "tool": "nx", "workflow": "rust-fanout"}
+{"fault_caught": true, "fault_ms": 595.68, "fault_rc": 1, "kind": "fault", "repair_ms": 290.53, "repair_passed": true, "repair_rc": 0, "test": "leaf_svc05_break_repair", "tool": "nx", "workflow": "rust-fanout"}
+{"blocked": false, "fault_ms": 843.47, "fault_rc": 0, "kind": "fault", "repair_passed": true, "test": "undeclared_external_read", "tool": "nx", "workflow": "rust-fanout"}

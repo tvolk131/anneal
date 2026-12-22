@@ -1,0 +1,11 @@
+{"builds": true, "platform": "darwin-arm64", "repeats": 5, "step": "meta"}
+{"check_ms": 28.9, "checks": ["committed lock unchanged", "two libraries materialized", "no network fetches", "check passes", "lock pins web_rules 2.0.0"], "ok": true, "step": "lock", "sync_ms": 83.7, "warm_sync_ms": 28.2}
+{"checks": ["macro from @web expands to a genrule"], "cold_describe_ms": 59.0, "ok": true, "step": "load", "warm_describe_ms": 63.7}
+{"build_ms": 231.1, "cached_build_ms": 132.9, "checks": ["first build executes the genrule", "repeat build is cached", "2.0.0 page has no lang"], "ok": true, "step": "build"}
+{"build_after_upgrade_ms": 438.6, "checks": ["update writes the lock", "web_rules 2.1.0 locked", "upgraded macro reruns the action", "2.1.0 page has lang from the library's own //:lang.bzl"], "describe_after_upgrade_ms": 42.8, "ok": true, "step": "upgrade", "update_ms": 69.1}
+{"build_after_revert_ms": 234.7, "checks": ["reverted lock is a cache hit", "reverted output identical"], "ok": true, "step": "revert"}
+{"checks": ["missing store fails closed with a sync hint", "sync restores the store from the lock"], "ok": true, "resync_ms": 84.7, "step": "offline"}
+{"checks": ["load refuses the tampered tree", "check reports tampering", "sync repairs the tree"], "ok": true, "step": "tamper"}
+{"checks": ["changed release refused"], "ok": true, "step": "publish"}
+{"checks": ["packed anneal_compat 0.1.0", "packed anneal_contracts 0.1.0", "stdlib libraries materialized", "compat macro expands", "macro routes the consumer-owned engine", "contract macro routes the consumer-owned helper"], "describe_ms": 144.2, "files": 11, "libraries": 2, "ok": true, "step": "stdlib", "sync_ms": 244.2}
+{"checks": ["scratch <= 300 MiB"], "ok": true, "scratch_bytes": 236492, "step": "scratch"}

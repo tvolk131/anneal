@@ -1,0 +1,18 @@
+# Run inside the Nix services shell (pinned PostgreSQL 16):
+#   nix develop .#services --command anneal --workspace-root examples/contracts-database verify --full
+[[verify.required]]
+target = "//:app_fresh"
+kind = "test"
+
+[[verify.required]]
+target = "//:app_upgrade"
+kind = "test"
+
+[[verify.required]]
+target = "//:upgrade_contract"
+kind = "test"
+
+# Native tools (IDE, `python3 -m unittest`) read generated/bindings.py from
+# the checkout: `anneal setup` writes it.
+[[materialize]]
+target = "//:app_fresh"

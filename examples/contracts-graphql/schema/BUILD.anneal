@@ -1,0 +1,8 @@
+npm_workspace(
+    name = "contract",
+    node_modules = "//tooling:env[env]",
+    data = {"//tooling:codegen": "codegen.mjs"},
+    scripts = {
+        "normalize": {"kind": "build", "outputs": ["contract.graphql"], "deterministic": True},
+    },
+)

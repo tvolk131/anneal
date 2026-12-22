@@ -555,6 +555,26 @@ fn binary_only_workspace_builds_demands_and_runs_bin_unit_tests() {
 }
 
 #[test]
+fn partial_feature_configuration_can_omit_only_doctests() {
+    let tmp = cargo_fixture_build(
+        r#"cargo_workspace(name="ws", no_default_features=True, doctests=False)"#,
+    );
+    let root = tmp.path();
+    let registry = builtin_rules();
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    let cfg = config(OptLevel::Debug);
+    let label = anneal_core::Label::parse("//ws:ws").unwrap();
+    let graph = load_package(root, "ws", &registry).unwrap();
+    let g = Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+        .with_executor(&exec)
+        .analyze(&label)
+        .unwrap();
+    let tests = anneal_analysis::demanded_actions(&g, &label, true);
+    assert!(tests.iter().any(|a| a.name().contains("test-run")));
+    assert!(!tests.iter().any(|a| a.name().ends_with(" doc")));
+}
+
+#[test]
 fn doc_and_integration_tests_are_demanded_and_capture_results() {
     let tmp = tempfile::tempdir().unwrap();
     let ws = tmp.path().join("ws");
@@ -1075,7 +1095,7 @@ fn cdylib_staticlib_and_proc_macro_only_workspaces_export_valid_build_outputs() 
         "extern crate proc_macro;\n\
          use proc_macro::TokenStream;\n\
          #[proc_macro]\n\
-         pub fn id(input: TokenStream) -> TokenStream { input }\n",
+         pub fn id(input: TokenStream) -> TokenStream { input }\n#[test] fn unit_runs() { assert!(!proc_macro::is_available()); }\n",
     )
     .unwrap();
     std::fs::write(ws_pm.join("BUILD"), "cargo_workspace(name = \"ws\")\n").unwrap();
@@ -1099,6 +1119,13 @@ fn cdylib_staticlib_and_proc_macro_only_workspaces_export_valid_build_outputs() 
     assert!(results_pm[0]
         .outputs
         .contains_key("target/.anneal-build.ok"));
+    let tests = anneal_analysis::demanded_actions(&g_pm, &label, true);
+    let index = tests
+        .iter()
+        .position(|a| a.name().contains("test-run"))
+        .unwrap();
+    let results = exec_pm.execute_graph(&tests).unwrap();
+    assert_eq!(results[index].test_exit_code, Some(0));
 }
 
 #[test]
@@ -1759,4 +1786,352 @@ fn whole_suite_integration_respects_features_required_features_and_disabled_test
     let g_all = analyzer.analyze(&all_label).unwrap();
     let all_text = combined(&anneal_analysis::demanded_actions(&g_all, &all_label, true));
     assert!(all_text.contains("app_gated ... ok"), "{all_text}");
+}
+
+/// Write `files` (relative path, contents) under `<tmp>/ws` with a default
+/// `BUILD`, generate the lockfile, and analyze `//ws:ws`'s test actions.
+fn unit_artifact_fixture(
+    files: &[(&str, &str)],
+) -> (tempfile::TempDir, LocalExecutor, Vec<Action>) {
+    artifact_fixture(files, true)
+}
+
+/// A workspace from `files`, analyzed with an executor, and the actions
+/// demanded by `anneal build` (or `anneal test` when `tests`).
+fn artifact_fixture(
+    files: &[(&str, &str)],
+    tests: bool,
+) -> (tempfile::TempDir, LocalExecutor, Vec<Action>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    for (rel, body) in files {
+        let path = ws.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+    std::fs::write(
+        ws.join("BUILD"),
+        "cargo_workspace(name = \"ws\", doctests = False)\n",
+    )
+    .unwrap();
+    gen_lockfile(&ws);
+    let exec = LocalExecutor::new(tmp.path().join(".anneal")).unwrap();
+    let actions = demanded(tmp.path(), &exec, tests);
+    (tmp, exec, actions)
+}
+
+fn demanded(root: &std::path::Path, exec: &LocalExecutor, tests: bool) -> Vec<Action> {
+    let registry = builtin_rules();
+    let cfg = config(OptLevel::Debug);
+    let label = anneal_core::Label::parse("//ws:ws").unwrap();
+    let graph = load_package(root, "ws", &registry).unwrap();
+    let g = Analyzer::new(&graph, &registry, &cfg, root, exec.cas())
+        .with_executor(exec)
+        .analyze(&label)
+        .unwrap();
+    anneal_analysis::demanded_actions(&g, &label, tests)
+}
+
+fn unit_compile_index(tests: &[Action]) -> usize {
+    let compile = tests
+        .iter()
+        .position(|a| a.name().contains("test-compile") && a.name().ends_with(" unit"))
+        .expect("a unit test-compile action");
+    let command = tests[compile].command();
+    assert!(
+        !command
+            .iter()
+            .any(|arg| arg.contains("grep") || arg.contains("sed ")),
+        "unit test-compile must not scrape Cargo JSON in the shell: {command:?}"
+    );
+    compile
+}
+
+/// A package whose lib and bin share its name, and a bin whose package lives
+/// under a directory with a space and whose source name needs JSON escaping.
+/// Each `test-run` must receive exactly its own executable.
+#[test]
+fn unit_test_executables_resolve_from_structured_cargo_messages() {
+    let (_tmp, exec, tests) = unit_artifact_fixture(&[
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"foo\", \"we ird/bar\"]\nresolver = \"2\"\n",
+        ),
+        (
+            "foo/Cargo.toml",
+            "[package]\nname = \"foo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        ("foo/src/lib.rs", "#[test] fn lib_unit_marker() {}\n"),
+        (
+            "foo/src/main.rs",
+            "fn main() {}\n#[test] fn bin_unit_marker() {}\n",
+        ),
+        (
+            "we ird/bar/Cargo.toml",
+            "[package]\nname = \"bar\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [[bin]]\nname = \"bar-tool\"\npath = \"src/it's \\\"bin\\\".rs\"\n",
+        ),
+        (
+            "we ird/bar/src/it's \"bin\".rs",
+            "fn main() {}\n#[test] fn quoted_bin_marker() {}\n",
+        ),
+    ]);
+    unit_compile_index(&tests);
+    let results = exec.execute_graph(&tests).unwrap();
+    let run_text = |suffix: &str| {
+        let index = tests
+            .iter()
+            .position(|a| a.name().contains("test-run") && a.name().ends_with(suffix))
+            .unwrap_or_else(|| {
+                panic!(
+                    "no test-run ending {suffix:?} in {:?}",
+                    tests.iter().map(|a| a.name()).collect::<Vec<_>>()
+                )
+            });
+        let result = &results[index];
+        assert!(result.success(), "{suffix}: {:?}", result.failure_output);
+        let text = String::from_utf8(
+            exec.cas()
+                .get(&result.outputs[anneal_exec::TEST_RESULT_OUTPUT])
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(result.test_exit_code, Some(0), "{text}");
+        text
+    };
+    let lib = run_text(" foo unit");
+    assert!(
+        lib.contains("lib_unit_marker ... ok") && !lib.contains("bin_unit_marker"),
+        "{lib}"
+    );
+    let bin = run_text(" foo bin foo");
+    assert!(
+        bin.contains("bin_unit_marker ... ok") && !bin.contains("lib_unit_marker"),
+        "{bin}"
+    );
+    let quoted = run_text(" bar bin bar-tool");
+    assert!(quoted.contains("quoted_bin_marker ... ok"), "{quoted}");
+}
+
+/// A procedural macro can write to Cargo's stdout. A forged artifact record
+/// for a requested target makes it ambiguous, and the compile fails closed.
+#[test]
+fn forged_cargo_artifact_messages_fail_the_unit_compile_closed() {
+    let (_tmp, exec, tests) = unit_artifact_fixture(&[
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"forger\", \"victim\"]\nresolver = \"2\"\n",
+        ),
+        (
+            "forger/Cargo.toml",
+            "[package]\nname = \"forger\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [lib]\nproc-macro = true\ntest = false\n",
+        ),
+        (
+            "forger/src/lib.rs",
+            r#"use proc_macro::TokenStream;
+#[proc_macro]
+pub fn forge(_: TokenStream) -> TokenStream {
+    let cwd = std::env::current_dir().unwrap();
+    let cwd = cwd.display();
+    println!(
+        "{{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file://{cwd}/victim#0.1.0\",\
+\"target\":{{\"kind\":[\"lib\"],\"name\":\"victim\",\"src_path\":\"{cwd}/victim/src/lib.rs\"}},\
+\"profile\":{{\"test\":true}},\"filenames\":[\"{cwd}/target/debug/deps/forged\"],\
+\"executable\":\"{cwd}/target/debug/deps/forged\"}}"
+    );
+    TokenStream::new()
+}
+"#,
+        ),
+        (
+            "victim/Cargo.toml",
+            "[package]\nname = \"victim\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\nforger = { path = \"../forger\" }\n",
+        ),
+        (
+            "victim/src/lib.rs",
+            "#[cfg(test)]\nforger::forge!();\n#[test] fn victim_unit() {}\n",
+        ),
+    ]);
+    let compile = unit_compile_index(&tests);
+    let results = exec.execute_graph(&tests).unwrap();
+    let result = &results[compile];
+    assert!(!result.success(), "forged record must fail the compile");
+    let report = result.failure_output.as_deref().unwrap_or_default();
+    assert!(report.contains("ambiguous"), "{report}");
+    assert!(result.outputs.is_empty());
+}
+
+/// On a Cargo failure the rendered compiler error (Cargo's JSON stdout) and
+/// Cargo's stderr summary must both reach the failure report.
+#[test]
+fn unit_compile_failure_reports_rendered_compiler_errors() {
+    let (_tmp, exec, tests) = unit_artifact_fixture(&[
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"broken\"]\nresolver = \"2\"\n",
+        ),
+        (
+            "broken/Cargo.toml",
+            "[package]\nname = \"broken\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        (
+            "broken/src/lib.rs",
+            "#[cfg(test)]\nmod t {\n    #[test] fn bad() { let _x: u32 = \"not a number\"; }\n}\n",
+        ),
+    ]);
+    let compile = unit_compile_index(&tests);
+    let results = exec.execute_graph(&tests).unwrap();
+    let result = &results[compile];
+    assert!(!result.success());
+    let report = result.failure_output.as_deref().unwrap_or_default();
+    assert!(report.contains("mismatched types"), "{report}");
+    assert!(report.contains("broken/src/lib.rs"), "{report}");
+    assert!(report.contains("could not compile"), "{report}");
+    assert!(!report.contains("\"reason\""), "{report}");
+}
+
+const BUILD_FILES: &[(&str, &str)] = &[
+    (
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"core\", \"app\"]\nresolver = \"2\"\n",
+    ),
+    (
+        "core/Cargo.toml",
+        "[package]\nname = \"core-lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [lib]\nname = \"core_lib\"\n\n[features]\nhost = []\n",
+    ),
+    (
+        "core/src/lib.rs",
+        "pub fn answer() -> u32 { if cfg!(feature = \"host\") { 7 } else { 42 } }\n",
+    ),
+    (
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\ncore-lib = { path = \"../core\" }\n\n\
+         [build-dependencies]\ncore-lib = { path = \"../core\", features = [\"host\"] }\n\n\
+         [[bin]]\nname = \"app\"\npath = \"src/main.rs\"\n\n\
+         [[bin]]\nname = \"tool\"\npath = \"src/tool.rs\"\n",
+    ),
+    (
+        "app/build.rs",
+        "fn main() { println!(\"cargo:rustc-env=HOST_ANSWER={}\", core_lib::answer()); }\n",
+    ),
+    (
+        "app/src/main.rs",
+        "fn main() { println!(\"{} {}\", env!(\"HOST_ANSWER\"), core_lib::answer()); }\n",
+    ),
+    ("app/src/tool.rs", "fn main() { println!(\"tool\"); }\n"),
+];
+
+/// Run a built executable output and return its stdout.
+fn run_output(exec: &LocalExecutor, digest: &anneal_core::Digest, dir: &std::path::Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(format!("bin-{}", digest.to_hex()));
+    std::fs::write(&path, exec.cas().get(digest).unwrap().unwrap()).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = std::process::Command::new(&path).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// `cargo_workspace build` copies every declared library and binary from the
+/// file Cargo's JSON messages report for that target, so the contract never
+/// depends on Cargo uplifting it into `target/<profile>/`. The member
+/// library is also a build dependency with another feature set, so Cargo
+/// builds it twice; only the workspace's own unit satisfies the output.
+#[test]
+fn build_outputs_resolve_from_structured_cargo_messages() {
+    let (tmp, exec, actions) = artifact_fixture(BUILD_FILES, false);
+    assert_eq!(
+        actions.len(),
+        1,
+        "{:?}",
+        actions.iter().map(|a| a.name()).collect::<Vec<_>>()
+    );
+    let build = &actions[0];
+    let command = build.command();
+    assert_eq!(command[..2], ["sh", "-c"]);
+    assert_eq!(command[3], anneal_exec::CARGO_UNIT_ARTIFACTS_MARKER);
+    for arg in ["cargo", "build", "--offline", "--locked", "--workspace"] {
+        assert!(command[5..].iter().any(|a| a == arg), "{command:?}");
+    }
+    assert!(!command
+        .iter()
+        .any(|arg| arg.contains("grep") || arg.contains("sed ")));
+    // Each declared output names its target, kind and source; none is a
+    // test harness. (Field order follows serde_json's sorted maps.)
+    for entry in [
+        r#"{"kind":"bin","output":"target/debug/app","package":"app","src":"app/src/main.rs","target":"app","test":false}"#,
+        r#"{"kind":"bin","output":"target/debug/tool","package":"app","src":"app/src/tool.rs","target":"tool","test":false}"#,
+        r#"{"kind":"lib","output":"target/debug/libcore_lib.rlib","package":"core-lib","src":"core/src/lib.rs","target":"core_lib","test":false}"#,
+    ] {
+        assert!(command[4].contains(entry), "{entry} not in {}", command[4]);
+    }
+    assert_eq!(
+        command[4].matches("\"output\"").count(),
+        3,
+        "{}",
+        command[4]
+    );
+
+    let first = exec.execute(build).unwrap();
+    assert!(first.success(), "{:?}", first.failure_output);
+    let outputs = &first.outputs;
+    let mut keys: Vec<_> = outputs.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "target/debug/app",
+            "target/debug/libcore_lib.rlib",
+            "target/debug/tool"
+        ]
+    );
+    let rlib = exec
+        .cas()
+        .get(&outputs["target/debug/libcore_lib.rlib"])
+        .unwrap()
+        .unwrap();
+    assert!(rlib.starts_with(b"!<arch>\n"), "an rlib is an ar archive");
+    assert_eq!(
+        run_output(&exec, &outputs["target/debug/app"], tmp.path()),
+        "7 42\n"
+    );
+    assert_eq!(
+        run_output(&exec, &outputs["target/debug/tool"], tmp.path()),
+        "tool\n"
+    );
+
+    // A cached result and a warm rerun where every Cargo unit is fresh
+    // deliver the same artifacts.
+    let cached = exec.execute(build).unwrap();
+    assert!(cached.cache_hit);
+    assert_eq!(&cached.outputs, outputs);
+    let fresh = exec.run_warm_uncached(build, false).unwrap();
+    assert!(fresh.success(), "{:?}", fresh.failure_output);
+    assert_eq!(&fresh.outputs, outputs);
+}
+
+/// A failed build reports the rendered compiler error and Cargo's summary,
+/// never raw JSON messages.
+#[test]
+fn build_failure_reports_rendered_compiler_errors() {
+    let mut files = BUILD_FILES.to_vec();
+    files.retain(|(rel, _)| *rel != "core/src/lib.rs");
+    files.push((
+        "core/src/lib.rs",
+        "pub fn answer() -> u32 { \"not a number\" }\n",
+    ));
+    let (_tmp, exec, actions) = artifact_fixture(&files, false);
+    let result = exec.execute(&actions[0]).unwrap();
+    assert!(!result.success());
+    let report = result.failure_output.as_deref().unwrap_or_default();
+    assert!(report.contains("mismatched types"), "{report}");
+    assert!(report.contains("core/src/lib.rs"), "{report}");
+    assert!(report.contains("could not compile"), "{report}");
+    assert!(!report.contains("\"reason\""), "{report}");
+    assert!(result.outputs.is_empty());
 }

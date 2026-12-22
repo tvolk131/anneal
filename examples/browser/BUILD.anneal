@@ -1,0 +1,16 @@
+service(
+    name = "web",
+    srcs = ["index.html"],
+    toolchains = ["python"],
+    cmd = "python3 -I -m http.server 8123 --bind 127.0.0.1",
+    network = "loopback",
+    readiness = {"kind": "http", "port": 8123, "path": "/index.html"},
+)
+
+browser_test(
+    name = "basket",
+    services = ["//:web"],
+    srcs = ["basket.cjs"],
+    cmd = "node basket.cjs",
+    timeout_ms = 45000,
+)

@@ -185,6 +185,22 @@ fn full_query_resolves_and_caches() {
     let second = exec.run_query(&spec).unwrap();
     assert!(second.cache_hit, "identical query key must hit the cache");
     assert_eq!(first.stdout, second.stdout);
+
+    let hex = anneal_core::Digest::of(&first.stdout).to_hex();
+    let path = exec
+        .store()
+        .store_root()
+        .join("objects")
+        .join(&hex[..2])
+        .join(&hex[2..]);
+    let mut bad = first.stdout.clone();
+    bad[0] ^= 1;
+    fs::write(&path, bad).unwrap();
+    let repaired = exec.run_query(&spec).unwrap();
+    assert!(!repaired.cache_hit);
+    assert_eq!(repaired.stdout, first.stdout);
+    assert_eq!(fs::read(path).unwrap(), first.stdout);
+    assert!(exec.run_query(&spec).unwrap().cache_hit);
 }
 
 #[test]
@@ -266,4 +282,33 @@ fn metadata_embeds_sandbox_paths() {
             "macOS host query root embedded in output"
         );
     }
+}
+
+#[test]
+fn shared_store_scopes_metadata_to_the_visible_sandbox_root() {
+    if !host_ready() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let fixture = tempfile::tempdir().unwrap();
+    write_fixture(fixture.path());
+    let workspace = |name: &str| {
+        let store =
+            anneal_store::Store::open_split(tmp.path().join("shared"), tmp.path().join(name))
+                .unwrap();
+        let guard = store.lock().unwrap();
+        LocalExecutor::with_store_guard(store, guard)
+    };
+    let a = workspace("a");
+    let b = workspace("b");
+    let spec = metadata_query(&a, fixture.path(), "cargo-metadata-full", &[]);
+    let first = a.run_query(&spec).unwrap();
+    let second = b.run_query(&spec).unwrap();
+    // A serialized cross-checkout lookup must never silently return the
+    // other checkout's absolute metadata. Only Linux shares the guest root.
+    assert_eq!(second.cache_hit, cfg!(target_os = "linux"));
+    assert_eq!(first.stdout == second.stdout, cfg!(target_os = "linux"));
+    assert!(a.run_query(&spec).unwrap().cache_hit);
+    assert!(b.run_query(&spec).unwrap().cache_hit);
+    assert!(a.store().actions().list_quarantined().unwrap().is_empty());
 }

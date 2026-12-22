@@ -8,13 +8,16 @@
 //!
 //! ## Soundness & Fail-Open Rules
 //!
-//! - Any probe (`-vV`, `--print`), incremental (`-C incremental=...`), stdin,
+//! - Any probe (`-vV`, `--print`), unsupported incremental unit, stdin,
 //!   exotic `--emit`, untracked library search paths, or transport error fails open
 //!   to direct `rustc` execution.
 //! - Two-level keying (`K1` primary invocation + `--extern` content hashes →
 //!   manifest of `.d` dep-info paths → `K2` hashing every file `rustc` actually
 //!   read) ensures edits to `mod` submodules, `include!`, `include_str!`, or
 //!   `OUT_DIR` generated files always bust the cache.
+//! - Keys that hash the live sandbox path (Darwin workspace units, or
+//!   `env!("OUT_DIR")` in K2) are marked `bound`. The parent skips their
+//!   lookups and entries in a per-run sandbox, where that path never recurs.
 //! - `rustc` `stderr`/`stdout` (including Cargo `--json=artifacts` pipelining
 //!   messages) and `.d` dep-info files are captured with canonical placeholders
 //!   and rewritten to the caller's live paths on cache hit.
@@ -28,12 +31,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anneal_core::{Digest, DigestHasher};
+use anneal_rustc_wrapper::{parse_dep_info, NO_MACROS};
 use serde::{Deserialize, Serialize};
 
-const PROTOCOL_VERSION: &str = "anneal-rustc-cache-v3";
+const PROTOCOL_VERSION: &str = "anneal-rustc-cache-v4";
+const COMPILER_CONTEXT: &str = "ANNEAL_COMPILER_CONTEXT";
 const MACRO_CONTEXT: &str = "ANNEAL_MACRO_CONTEXT";
 const VENDOR_MACRO_CONTEXT: &str = "ANNEAL_VENDOR_MACRO_CONTEXT";
-const NO_MACROS: &[u8] = b"\n# anneal:no-proc-macro-dependencies\n";
 const PLACEHOLDER_CWD: &str = "__ANNEAL_CWD__";
 const PLACEHOLDER_OUT_DIR: &str = "__ANNEAL_OUT_DIR__";
 
@@ -43,17 +47,23 @@ enum Request {
     Compile,
     Manifest {
         k1: String,
+        #[serde(skip_serializing_if = "is_false")]
+        bound: bool,
     },
     Fetch {
         #[serde(skip_serializing_if = "BTreeMap::is_empty")]
         shared: BTreeMap<String, (String, u32)>,
         k2: String,
+        #[serde(skip_serializing_if = "is_false")]
+        bound: bool,
         out_dir: String,
         cwd: String,
     },
     Store {
         k1: String,
         k2: String,
+        #[serde(skip_serializing_if = "is_false")]
+        bound: bool,
         dep_paths: Vec<String>,
         out_dir: String,
         cwd: String,
@@ -67,9 +77,16 @@ enum Request {
     },
 }
 
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
 #[derive(Deserialize)]
 struct ManifestResponse {
     ok: bool,
+    /// The parent declined a key bound to a sandbox root that never recurs.
+    #[serde(default)]
+    bypass: bool,
     #[serde(default)]
     dep_paths: Vec<String>,
 }
@@ -77,6 +94,8 @@ struct ManifestResponse {
 #[derive(Deserialize)]
 struct FetchResponse {
     ok: bool,
+    #[serde(default)]
+    bypass: bool,
     #[serde(default)]
     stdout: String,
     #[serde(default)]
@@ -107,13 +126,21 @@ fn main() {
         .and_then(|_| CwdAliases::detect())
         .and_then(|cwd| {
             let normalize = cwd.normalize_paths();
-            if normalize
+            let custom = custom_compiler(Path::new(&rustc), &rustc_args, &cwd.sandbox_root)
+                || env::var_os("RUSTC_WORKSPACE_WRAPPER").is_some_and(|v| !v.is_empty());
+            // Remap emitted paths independently from compiler cache admission.
+            // A variable Darwin checkout still needs all path-sensitive inputs
+            // in its invocation key even when its output paths are remapped.
+            let remap_build = cfg!(target_os = "macos")
+                && env::var("ANNEAL_CARGO_REMAP_BUILD_ROOT").as_deref() == Ok("1");
+            if (normalize || remap_build)
                 && rustc_args
                     .iter()
                     .any(|arg| arg == "--emit" || arg.starts_with("--emit="))
             {
                 rustc_args.insert(
-                    0,
+                    // A nested Cargo wrapper must receive the compiler as argv[1].
+                    if custom { rustc_args.len() } else { 0 },
                     format!(
                         "--remap-path-prefix={}=/anneal-work",
                         cwd.sandbox_root.display()
@@ -121,7 +148,14 @@ fn main() {
                 );
             }
             let dep_info = cargo_dep_info(&rustc_args)?;
-            Some(compile(&rustc, &rustc_args, cwd, normalize, &dep_info))
+            Some(compile(
+                &rustc,
+                &rustc_args,
+                cwd,
+                normalize,
+                &dep_info,
+                custom,
+            ))
         })
         .unwrap_or_else(|| exec_passthrough(&rustc, &rustc_args));
     std::process::exit(code);
@@ -140,6 +174,24 @@ fn flag_values<'a>(args: &'a [String], flag: &'a str) -> impl Iterator<Item = &'
             }
         }
     })
+}
+
+/// Cargo nests a workspace wrapper between RUSTC_WRAPPER and rustc.
+/// Neither that program nor user-supplied linker inputs are covered by the
+/// pinned compiler identity. Leave their invalidation to the full input set.
+fn custom_compiler(program: &Path, args: &[String], root: &Path) -> bool {
+    let ordinary = program == Path::new("rustc")
+        || (program.is_absolute() && program.ends_with("rustc") && !program.starts_with(root));
+    !ordinary
+        || args.first().is_some_and(|s| !s.starts_with('-'))
+        || flag_values(args, "-C")
+            .chain(flag_values(args, "--codegen"))
+            .any(|flag| {
+                matches!(
+                    flag.split('=').next(),
+                    Some("linker" | "link-arg" | "link-args" | "codegen-backend")
+                )
+            })
 }
 
 fn may_supply_macros(spec: &str) -> bool {
@@ -209,6 +261,11 @@ fn exec_passthrough(rustc: &str, rustc_args: &[String]) -> i32 {
     }
 }
 
+// Cargo can chdir into a crate without changing PWD.
+fn pwd_alias(canon: &Path, pwd: &Path) -> bool {
+    pwd.is_absolute() && pwd != canon && fs::canonicalize(pwd).as_deref().ok() == Some(canon)
+}
+
 struct CwdAliases {
     canon: PathBuf,
     canon_str: String,
@@ -237,9 +294,8 @@ impl CwdAliases {
         let canon = fs::canonicalize(&canon).unwrap_or(canon);
         let canon_str = canon.to_string_lossy().into_owned();
         let pwd = env::var_os("PWD")
-            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .filter(|p| p != &canon);
+            .filter(|p| pwd_alias(&canon, p));
         let pwd_str = pwd.as_ref().map(|p| p.to_string_lossy().into_owned());
         let sandbox_root = env::var_os("ANNEAL_RUSTC_SANDBOX_ROOT")
             .filter(|v| !v.is_empty())
@@ -291,6 +347,19 @@ impl CwdAliases {
         false
     }
 
+    /// Whether a hashed value names this sandbox. Such a key only recurs
+    /// where the same root does, which the parent decides.
+    fn mentions(&self, s: &str) -> bool {
+        [
+            Some(&self.canon_str),
+            self.pwd_str.as_ref(),
+            Some(&self.sandbox_root_str),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|root| root.len() > 1 && s.contains(root.as_str()))
+    }
+
     fn replace_in(&self, s: &str, replacement: &str) -> String {
         // Replace longer `canon` prefix first, then `sandbox_root` prefix.
         let mut out = s.replace(&self.canon_str, replacement);
@@ -311,6 +380,8 @@ struct ParsedInvocation {
     cwd: CwdAliases,
     out_dir_env: Option<PathBuf>,
     k1: String,
+    /// K1 hashes the live sandbox path.
+    bound: bool,
     expected_files: Vec<String>,
     dep_info_file: String,
 }
@@ -328,22 +399,34 @@ fn cache_invocation(
         .ok()
         .filter(|s| !s.is_empty())?;
 
-    if context_key.is_none() {
+    let incremental = flag_values(rustc_args, "-C").any(|v| v.starts_with("incremental="));
+    if !incremental && context_key.is_none() {
         let parsed = parse_invocation(rustc_args, &rustc_identity, cwd, normalize)?;
         return Some((sock_path, parsed));
     }
 
-    // A consumer can invoke arbitrary proc macros, including re-exports.
-    // Only opted-in dependency libraries get this additional cache path.
-    // Build scripts still run, and workspace and test units always bypass it.
-    if context_key != Some(VENDOR_MACRO_CONTEXT)
-        || env::var("ANNEAL_TEST_VENDOR_LIBS").as_deref() != Ok("1")
+    if env::var("ANNEAL_TEST_VENDOR_LIBS").as_deref() != Ok("1")
         || env::var("ANNEAL_INCREMENTAL_TEST").as_deref() != Ok("1")
         || env::var_os("ANNEAL_VENDOR_MACRO_INPUTS").is_none()
-        || !vendor_library(rustc_args)
     {
         return None;
     }
+    let namespace = if incremental {
+        // Cache only the ordinary compiler outputs. The query graph stays
+        // private and rustc validates it on the next actual compilation.
+        if context_key.is_some()
+            || env::var("ANNEAL_TEST_DEPENDENCIES").as_deref() != Ok("2")
+            || cwd.vendored()
+            || !workspace_unit(rustc_args, &cwd.sandbox_root)
+        {
+            return None;
+        }
+        "workspace-test"
+    } else if context_key == Some(VENDOR_MACRO_CONTEXT) && rust_library(rustc_args) {
+        "vendor-test"
+    } else {
+        return None;
+    };
     let context = Digest::from_hex(&env::var(VENDOR_MACRO_CONTEXT).ok()?).ok()?;
     // No path normalization here. Macro output can embed absolute paths.
     let mut parsed = parse_invocation(rustc_args, &rustc_identity, cwd, false)?;
@@ -353,11 +436,36 @@ fn cache_invocation(
     key.update(parsed.cwd.canon.as_os_str().as_encoded_bytes());
     key.update(&[0]);
     key.update(parsed.out_dir.as_os_str().as_encoded_bytes());
-    parsed.k1 = format!("vendor-test:{}", key.finalize().to_hex());
+    parsed.k1 = format!("{namespace}:{}", key.finalize().to_hex());
+    parsed.bound = true;
     Some((sock_path, parsed))
 }
 
-fn vendor_library(args: &[String]) -> bool {
+// A workspace build script may read arbitrary files when executed. Reuse
+// only its compiled executable, never Cargo's run fingerprint or OUT_DIR.
+// Keep units requiring native linkage or extra linker inputs out of this path.
+fn workspace_unit(args: &[String], root: &Path) -> bool {
+    if args
+        .iter()
+        .any(|a| a == "--test" || a.starts_with("-l") || a.starts_with("-Z") || a.starts_with('@'))
+        || flag_values(args, "-C").any(|v| v.starts_with("link") || v.starts_with("profile-"))
+    {
+        return false;
+    }
+    let Some(dir) = flag_values(args, "--out-dir").next().map(Path::new) else {
+        return false;
+    };
+    let debug = root.join("target/debug");
+    if rust_library(args) {
+        return dir == debug.join("deps");
+    }
+    flag_values(args, "--crate-type").eq(["bin"])
+        && flag_values(args, "--crate-name").eq(["build_script_build"])
+        && flag_values(args, "--extern").next().is_none()
+        && dir.parent().is_some_and(|p| p == debug.join("build"))
+}
+
+fn rust_library(args: &[String]) -> bool {
     !args.iter().any(|arg| arg == "--test")
         && matches!(
             flag_values(args, "--crate-type")
@@ -373,20 +481,34 @@ fn compile(
     cwd: CwdAliases,
     normalize: bool,
     dep_info: &Path,
+    custom: bool,
 ) -> i32 {
-    let context_key = flag_values(rustc_args, "--extern")
-        .any(may_supply_macros)
-        .then(|| {
-            if env::var_os(VENDOR_MACRO_CONTEXT).is_some()
-                && env::var_os("CARGO_PRIMARY_PACKAGE").is_none()
-                && cwd.vendored()
-            {
-                VENDOR_MACRO_CONTEXT
-            } else {
-                MACRO_CONTEXT
-            }
-        });
-    let cache = cache_invocation(rustc_args, cwd, normalize, context_key);
+    // An ordinary warm target includes Cargo's build-script run state.
+    // rerun-if-changed can omit reads or directory listings, so make Cargo
+    // reconsider workspace build scripts whenever any staged input changes.
+    // Selected tests start fresh or explicitly discard workspace run state.
+    let workspace_script = flag_values(rustc_args, "--crate-name")
+        .any(|name| name.starts_with("build_script_"))
+        && flag_values(rustc_args, "--crate-type").eq(["bin"])
+        && env::var_os("ANNEAL_INCREMENTAL_TEST").is_none()
+        && !cwd.vendored();
+    let context_key = if custom || workspace_script {
+        Some(COMPILER_CONTEXT)
+    } else {
+        flag_values(rustc_args, "--extern")
+            .any(may_supply_macros)
+            .then(|| {
+                if env::var_os(VENDOR_MACRO_CONTEXT).is_some()
+                    && env::var_os("CARGO_PRIMARY_PACKAGE").is_none()
+                    && cwd.vendored()
+                {
+                    VENDOR_MACRO_CONTEXT
+                } else {
+                    MACRO_CONTEXT
+                }
+            })
+    };
+    let mut cache = cache_invocation(rustc_args, cwd, normalize, context_key);
     // Keep a miss socket alive through compilation AND publication. It is
     // close-on-exec, so even an interrupted wrapper releases its claim.
     let _claim = match cache
@@ -399,6 +521,10 @@ fn compile(
             return 0;
         }
         Some(Lookup::Miss(connection)) => Some(connection),
+        Some(Lookup::Bypass) => {
+            cache = None;
+            None
+        }
         None => None,
     };
     // Only a real compilation consumes a slot. Wait for cache lookups and
@@ -465,10 +591,15 @@ fn compile(
 enum Lookup {
     Hit(FetchResponse),
     Miss(UnixStream),
+    /// Compile without publishing: no later run can read this key.
+    Bypass,
 }
 
 fn fetch_compilation(sock_path: &str, parsed: &ParsedInvocation) -> Option<Lookup> {
-    let (manifest, connection) = rpc_manifest(sock_path, &parsed.k1).ok()?;
+    let (manifest, connection) = rpc_manifest(sock_path, &parsed.k1, parsed.bound).ok()?;
+    if manifest.bypass {
+        return Some(Lookup::Bypass);
+    }
     if !manifest.ok || manifest.dep_paths.is_empty() {
         return Some(Lookup::Miss(connection));
     }
@@ -484,6 +615,7 @@ fn fetch_compilation(sock_path: &str, parsed: &ParsedInvocation) -> Option<Looku
     let (hit, connection) = rpc_fetch(
         sock_path,
         &key,
+        parsed.bound || env_bound(&manifest.dep_paths, &parsed.cwd),
         &parsed.out_dir.to_string_lossy(),
         &parsed.cwd.canon_str,
         &parsed.expected_files,
@@ -491,6 +623,8 @@ fn fetch_compilation(sock_path: &str, parsed: &ParsedInvocation) -> Option<Looku
     .ok()?;
     Some(if hit.ok {
         Lookup::Hit(hit)
+    } else if hit.bypass {
+        Lookup::Bypass
     } else {
         Lookup::Miss(connection)
     })
@@ -502,9 +636,7 @@ fn parse_invocation(
     cwd: CwdAliases,
     normalize_cwd_paths: bool,
 ) -> Option<ParsedInvocation> {
-    // In the selected-test profile Cargo still builds registry dependencies
-    // without incremental state. handle_codegen_arg rejects every invocation
-    // that actually has an incremental directory.
+    // cache_invocation has already gated -C incremental by unit and profile.
     if env::var("CARGO_INCREMENTAL").ok().as_deref() == Some("1")
         && env::var("ANNEAL_INCREMENTAL_TEST").ok().as_deref() != Some("1")
     {
@@ -593,7 +725,7 @@ fn parse_invocation(
                     &cwd,
                     normalize_cwd_paths,
                     &mut norm_args,
-                )?;
+                );
                 i += 1;
             }
             s if s.starts_with("-C") => {
@@ -604,7 +736,7 @@ fn parse_invocation(
                     &cwd,
                     normalize_cwd_paths,
                     &mut norm_args,
-                )?;
+                );
             }
             "-L" => {
                 let val = args.get(i + 1)?;
@@ -660,7 +792,7 @@ fn parse_invocation(
                 let digest = hash_file(&abs).ok()?;
                 let rel = cwd
                     .strip_prefix_canonical(&abs)
-                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .and_then(|r| r.to_str().map(str::to_owned))
                     .unwrap_or_else(|| s.to_owned());
                 source_files.push((rel.clone(), digest));
                 norm_args.push(format!("SRC:{rel}"));
@@ -765,6 +897,8 @@ fn parse_invocation(
         let val = normalize_arg_str(&v, &cwd, normalize_cwd_paths);
         env_pairs.insert(k, val);
     }
+    let bound = norm_args.iter().any(|arg| cwd.mentions(arg))
+        || env_pairs.values().any(|value| cwd.mentions(value));
     hasher.update(b"---ENV---\0");
     for (k, v) in &env_pairs {
         hasher.update(k.as_bytes());
@@ -794,6 +928,7 @@ fn parse_invocation(
         cwd,
         out_dir_env,
         k1: hasher.finalize().to_hex(),
+        bound,
         expected_files,
         dep_info_file,
     })
@@ -821,15 +956,11 @@ fn handle_codegen_arg(
     cwd: &CwdAliases,
     normalize_cwd: bool,
     norm_args: &mut Vec<String>,
-) -> Option<()> {
-    if val.starts_with("incremental=") {
-        return None;
-    }
+) {
     if let Some(ef) = val.strip_prefix("extra-filename=") {
         *extra_filename = ef.to_owned();
     }
     norm_args.push(format!("-C{}", normalize_arg_str(val, cwd, normalize_cwd)));
-    Some(())
 }
 
 fn handle_lib_search_arg(
@@ -915,6 +1046,7 @@ fn store_compilation(
     let req = Request::Store {
         k1: parsed.k1.clone(),
         k2,
+        bound: parsed.bound || env_bound(&dep_paths, &parsed.cwd),
         dep_paths,
         out_dir: out_dir_str,
         cwd: parsed.cwd.canon_str.clone(),
@@ -935,75 +1067,44 @@ fn parse_dep_info_paths(
     cwd: &CwdAliases,
     out_dir_env: Option<&Path>,
 ) -> Option<Vec<String>> {
-    let mut paths = BTreeSet::new();
-    for line in dep_text.lines() {
-        if let Some(dependency) = line.strip_prefix("# env-dep:") {
-            let name = dependency.split('=').next()?;
-            if name.is_empty() || name.contains(['\\', '\0']) {
-                return None;
-            }
-            paths.insert(format!("env:{name}"));
-            continue;
-        }
-        let Some((_, rhs)) = line.split_once(": ") else {
-            continue;
-        };
-        for raw_token in split_makefile_paths(rhs) {
-            if raw_token.is_empty() {
-                continue;
-            }
-            let p = Path::new(&raw_token);
-            let abs = if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                cwd.canon.join(p)
-            };
-            if let Some(od) = out_dir_env {
-                if let Ok(rel) = abs.strip_prefix(od) {
-                    paths.insert(format!(
-                        "out_dir:{}",
-                        rel.to_string_lossy().replace('\\', "/")
-                    ));
-                    continue;
-                }
-            }
-            if let Some(rel) = cwd.strip_prefix_canonical(&abs) {
-                paths.insert(format!("cwd:{}", rel.to_string_lossy().replace('\\', "/")));
-                continue;
-            }
-            // Any read file outside cwd and OUT_DIR is unpinned by this wrapper -> skip caching.
-            return None;
+    let info = parse_dep_info(dep_text)?;
+    let mut paths: BTreeSet<_> = info
+        .env
+        .into_iter()
+        .map(|name| format!("env:{name}"))
+        .collect();
+    for raw in info.files {
+        let abs = cwd.canon.join(raw);
+        if let Some(rel) = out_dir_env.and_then(|od| abs.strip_prefix(od).ok()) {
+            paths.insert(format!("out_dir:{}", rel.to_str()?));
+        } else {
+            let rel = cwd.strip_prefix_canonical(&abs)?;
+            paths.insert(format!("cwd:{}", rel.to_str()?));
         }
     }
     Some(paths.into_iter().collect())
 }
 
-fn split_makefile_paths(rhs: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut chars = rhs.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(&next) = chars.peek() {
-                if next == ' ' || next == '\\' {
-                    cur.push(next);
-                    chars.next();
-                    continue;
-                }
-            }
-            cur.push(c);
-        } else if c.is_whitespace() {
-            if !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
-            }
-        } else {
-            cur.push(c);
-        }
+/// K2 hashes compiler-observed environment values verbatim. `env!("OUT_DIR")`
+/// can embed the path in the output, so it is never normalized; a key that
+/// hashes the live sandbox path is only reusable where that path recurs.
+fn env_bound(dep_paths: &[String], cwd: &CwdAliases) -> bool {
+    dep_paths
+        .iter()
+        .filter_map(|desc| desc.strip_prefix("env:"))
+        .filter_map(env::var_os)
+        .any(|value| cwd.mentions(&value.to_string_lossy()))
+}
+
+/// Check the actual file on both store and lookup, including paths supplied
+/// by a shared manifest. Keep the original spelling in the key so a retargeted
+/// symlink or an include such as `src/../README.md` is checked again on reuse.
+fn dependency_file(root: &Path, rel: &str) -> Option<PathBuf> {
+    if rel.is_empty() || Path::new(rel).is_absolute() {
+        return None;
     }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
+    let full = fs::canonicalize(root.join(rel)).ok()?;
+    (full.starts_with(root) && full.is_file()).then_some(full)
 }
 
 fn compute_k2(
@@ -1032,10 +1133,10 @@ fn compute_k2(
             continue;
         }
         let full = if let Some(rel) = desc.strip_prefix("cwd:") {
-            cwd.join(rel)
+            dependency_file(cwd, rel)?
         } else {
             let rel = desc.strip_prefix("out_dir:")?;
-            out_dir_env?.join(rel)
+            dependency_file(out_dir_env?, rel)?
         };
         let d = hash_file(&full).ok()?;
         hasher.update(d.as_bytes());
@@ -1044,6 +1145,8 @@ fn compute_k2(
     let hex = hasher.finalize().to_hex();
     Some(if k1.starts_with("vendor-test:") {
         format!("vendor-test:{hex}")
+    } else if k1.starts_with("workspace-test:") {
+        format!("workspace-test:{hex}")
     } else {
         hex
     })
@@ -1105,13 +1208,24 @@ fn send_rpc<Resp: for<'de> Deserialize<'de>>(
     Ok((response, reader.into_inner()))
 }
 
-fn rpc_manifest(sock_path: &str, k1: &str) -> io::Result<(ManifestResponse, UnixStream)> {
-    send_rpc(sock_path, &Request::Manifest { k1: k1.to_owned() })
+fn rpc_manifest(
+    sock_path: &str,
+    k1: &str,
+    bound: bool,
+) -> io::Result<(ManifestResponse, UnixStream)> {
+    send_rpc(
+        sock_path,
+        &Request::Manifest {
+            k1: k1.to_owned(),
+            bound,
+        },
+    )
 }
 
 fn rpc_fetch(
     sock_path: &str,
     k2: &str,
+    bound: bool,
     out_dir: &str,
     cwd: &str,
     expected_files: &[String],
@@ -1142,6 +1256,7 @@ fn rpc_fetch(
         &Request::Fetch {
             shared,
             k2: k2.to_owned(),
+            bound,
             out_dir: out_dir.to_owned(),
             cwd: cwd.to_owned(),
         },
@@ -1197,7 +1312,7 @@ fn is_ignored_env_var(key: &str) -> bool {
             | "RUSTC"
             | "RUSTDOC"
             | "RUSTC_WRAPPER"
-            | "RUSTC_WORKSPACE_WRAPPER"
+            | COMPILER_CONTEXT
             | "RUSTC_LINKER"
             | "ANNEAL_RUSTC_CACHE_SOCK"
             | "ANNEAL_RUSTC_SLOT_SOCK"
@@ -1226,7 +1341,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cache_only_single_library_vendor_units() {
+    fn workspace_cache_excludes_test_binaries_custom_outputs_and_link_inputs() {
+        let lib = "--crate-type lib --out-dir /work/target/debug/deps";
+        let script = "--crate-name build_script_build --crate-type bin --out-dir /work/target/debug/build/pkg-abc";
+        for (args, allowed) in [
+            (lib.to_owned(), true),
+            (script.to_owned(), true),
+            (format!("{lib} --test"), false),
+            (format!("{script} --extern dep=libdep.rlib"), false),
+            (format!("{script} -Clink-arg=obj.o"), false),
+            (format!("{script} -C linker=/bin/custom"), false),
+            (format!("{lib} -l static=example"), false),
+            (lib.replace("/debug/", "/other/"), false),
+            (script.replace("build_script_build", "cli"), false),
+        ] {
+            let flags = args
+                .split_whitespace()
+                .map(String::from)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                workspace_unit(&flags, Path::new("/work")),
+                allowed,
+                "{args}"
+            );
+        }
+        assert!(
+            compute_k2("workspace-test:k", &[], Path::new("/work"), None)
+                .unwrap()
+                .starts_with("workspace-test:")
+        );
+    }
+
+    #[test]
+    fn cache_only_single_library_units() {
         for (args, allowed) in [
             ("--crate-type lib", true),
             ("--crate-type=rlib", true),
@@ -1238,7 +1385,7 @@ mod tests {
             ("", false),
         ] {
             assert_eq!(
-                vendor_library(
+                rust_library(
                     &args
                         .split_whitespace()
                         .map(String::from)
@@ -1307,6 +1454,165 @@ mod tests {
                 "env:VALUE".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn nested_compilers_and_linker_inputs_need_full_invalidation() {
+        let root = Path::new("/work");
+        let custom = |program: &str, args: &[&str]| {
+            custom_compiler(
+                Path::new(program),
+                &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                root,
+            )
+        };
+        assert!(!custom("rustc", &["--crate-name", "app"]));
+        assert!(!custom("/nix/store/rust/bin/rustc", &["-C", "debuginfo=2"]));
+        assert!(custom(
+            "/work/compiler.sh",
+            &["rustc", "--crate-name", "app"]
+        ));
+        assert!(custom("/work/tools/rustc", &["--emit=link"]));
+        assert!(custom("rustc", &["rustc", "--emit=link"]));
+        assert!(custom("rustc", &["-Clinker=tools/link"]));
+        assert!(custom("rustc", &["-C", "link-arg=extra.o"]));
+        assert!(custom("rustc", &["--codegen=linker=tools/link"]));
+    }
+
+    #[test]
+    fn a_workspace_pwd_is_not_an_alias_for_a_member() {
+        let exe = fs::canonicalize(env::current_exe().unwrap()).unwrap();
+        let member = exe.parent().unwrap();
+        assert!(!pwd_alias(member, member.parent().unwrap()));
+        assert!(!pwd_alias(member, Path::new(".")));
+        assert!(pwd_alias(
+            member,
+            &member
+                .join(".")
+                .join("..")
+                .join(member.file_name().unwrap())
+        ));
+    }
+
+    #[test]
+    fn shared_manifest_cannot_redirect_dependency_reads() {
+        // Compiled test binaries can run apart from the original source tree.
+        let root = fs::canonicalize(env::temp_dir())
+            .unwrap()
+            .join(format!("dep-test-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let src = root.join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(root.join("Cargo.toml"), "[workspace]").unwrap();
+        for desc in [
+            "cwd:../Cargo.toml",
+            "cwd:/etc/hosts",
+            "out_dir:../Cargo.toml",
+            "out_dir:/etc/hosts",
+        ] {
+            assert!(compute_k2("k", &[desc.into()], &src, Some(&src)).is_none());
+        }
+        assert!(compute_k2("k", &["cwd:src/../Cargo.toml".into()], &root, None).is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn keys_hashing_the_live_sandbox_path_are_bound() {
+        let cwd = CwdAliases {
+            canon: PathBuf::from("/sbx/k-1-0/vendor/dep"),
+            canon_str: "/sbx/k-1-0/vendor/dep".to_owned(),
+            pwd: None,
+            pwd_str: None,
+            sandbox_root: PathBuf::from("/sbx/k-1-0"),
+            sandbox_root_str: "/sbx/k-1-0".to_owned(),
+        };
+        assert!(cwd.mentions("/sbx/k-1-0/target/debug/build/dep-1/out"));
+        assert!(cwd.mentions("-Ldependency=/sbx/k-1-0/target/debug/deps"));
+        assert!(!cwd.mentions("-Ldependency=__ANNEAL_CWD__/target/debug/deps"));
+        assert!(!cwd.mentions("/sbx/k-1-1/target"));
+        let root = CwdAliases {
+            canon: PathBuf::from("/"),
+            canon_str: "/".to_owned(),
+            pwd: None,
+            pwd_str: None,
+            sandbox_root: PathBuf::from("/"),
+            sandbox_root_str: "/".to_owned(),
+        };
+        assert!(!root.mentions("/usr/lib"));
+
+        // Only compiler-observed variables bind K2, by their live values.
+        let name = format!("ANNEAL_BOUND_TEST_{}", std::process::id());
+        env::set_var(&name, "/sbx/k-1-0/target/debug/build/dep-1/out");
+        let deps = |desc: &str| vec!["cwd:src/lib.rs".to_owned(), desc.to_owned()];
+        assert!(env_bound(&deps(&format!("env:{name}")), &cwd));
+        assert!(!env_bound(&deps("env:ANNEAL_BOUND_TEST_UNSET"), &cwd));
+        assert!(!env_bound(&deps(&format!("cwd:{name}")), &cwd));
+        env::set_var(&name, "/anneal-work/target");
+        assert!(!env_bound(&deps(&format!("env:{name}")), &cwd));
+        env::remove_var(&name);
+    }
+
+    /// Nightly Cargo passes `-Z embed-metadata=no`, which leaves a metadata
+    /// stub in each rlib, and gives consumers both the stub rlib and the full
+    /// `.rmeta` as `--extern`. The key must tell stub and complete outputs
+    /// apart and track the metadata a consumer actually reads.
+    #[test]
+    fn metadata_stub_builds_and_rmeta_externs_key_separately() {
+        let root = fs::canonicalize(env::temp_dir())
+            .unwrap()
+            .join(format!("stub-key-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("target/dep")).unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        let rlib = root.join("target/dep/libdep-1.rlib");
+        let rmeta = root.join("target/dep/libdep-1.rmeta");
+        fs::write(&rlib, "stub").unwrap();
+        fs::write(&rmeta, "metadata v1").unwrap();
+        let cwd = || CwdAliases {
+            canon: root.clone(),
+            canon_str: root.to_string_lossy().into_owned(),
+            pwd: None,
+            pwd_str: None,
+            sandbox_root: root.clone(),
+            sandbox_root_str: root.to_string_lossy().into_owned(),
+        };
+        let out = root.join("target/out");
+        let args = |stub: bool| {
+            let mut args: Vec<String> = [
+                "--crate-name",
+                "app",
+                "--edition=2021",
+                "src/lib.rs",
+                "--crate-type",
+                "lib",
+                "--emit=dep-info,metadata,link",
+                "-C",
+                "extra-filename=-2",
+                "--out-dir",
+            ]
+            .map(String::from)
+            .to_vec();
+            args.push(out.to_string_lossy().into_owned());
+            if stub {
+                args.extend(["-Z", "embed-metadata=no"].map(String::from));
+            }
+            for file in [&rlib, &rmeta] {
+                args.push("--extern".into());
+                args.push(format!("dep={}", file.display()));
+            }
+            args
+        };
+        let k1 = |stub: bool| {
+            parse_invocation(&args(stub), "rustc-id", cwd(), true)
+                .unwrap()
+                .k1
+        };
+        let stub = k1(true);
+        assert_ne!(stub, k1(false));
+        fs::write(&rmeta, "metadata v2").unwrap();
+        assert_ne!(stub, k1(true), "the .rmeta extern is part of the key");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

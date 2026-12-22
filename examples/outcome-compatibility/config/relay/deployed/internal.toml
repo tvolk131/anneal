@@ -1,0 +1,5 @@
+# FIXTURE: a minimal relay 1.x deployment.
+listen = "127.0.0.1:9000"
+
+[upstream]
+url = "http://localhost:8081"

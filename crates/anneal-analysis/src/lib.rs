@@ -28,6 +28,10 @@
 
 mod analyzer;
 mod error;
+mod ownership;
 
-pub use analyzer::{demanded_actions, ActionGraph, AnalyzedTarget, Analyzer};
+pub use analyzer::{
+    demanded_actions, demanded_actions_many, ActionGraph, AnalyzedTarget, Analyzer,
+};
 pub use error::AnalysisError;
+pub use ownership::{ChangeOwners, PathOwners, SourceIndex, SourceReads};

@@ -1,0 +1,82 @@
+# Corpus #6 (NEW): lz4/lz4 v1.10.0 (C systems compression library + CLI + upstream C test harnesses).
+# Exercises: fresh adoption, C compilation via Nix cc, deterministic compressed artifact routing,
+# upstream C tests + CLI round-trip tests, subtle 1-byte decode truncation fault in lib/lz4.c,
+# recovery, and clean-vs-warm parity with byte-identical output digest verification.
+
+version = 1
+name = "corpus-lz4"
+description = "lz4/lz4 v1.10.0 C library + CLI, upstream C test harnesses, decompression truncation fault, recovery, and byte-exact clean-vs-warm parity."
+initial_source = "v1_10_0"
+
+[sources.v1_10_0]
+workspace = "scripts/fixtures/corpus/sources"
+target = "//:lz4_1_10_0"
+
+[setup]
+patches = ["scripts/fixtures/corpus/patches/lz4-adopt.patch"]
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:cli_roundtrip_test", "//:lz4_cli", "//:readme_compressed", "//:upstream_c_tests"]
+total_cases = 7
+failed_cases_count = 0
+
+[[steps]]
+name = "inject-decompress-truncation-fault"
+kind = "edit"
+path = "lib/lz4.c"
+replace = """int LZ4_decompress_safe(const char* source, char* dest, int compressedSize, int maxDecompressedSize)
+{
+    return LZ4_decompress_generic(source, dest, compressedSize, maxDecompressedSize,
+                                  decode_full_block, noDict,
+                                  (BYTE*)dest, NULL, 0);
+}"""
+with = """int LZ4_decompress_safe(const char* source, char* dest, int compressedSize, int maxDecompressedSize)
+{
+    int const r = LZ4_decompress_generic(source, dest, compressedSize, maxDecompressedSize,
+                                         decode_full_block, noDict,
+                                         (BYTE*)dest, NULL, 0);
+    return (r > 0) ? (r - 1) : r;
+}"""
+expected_matches = 1
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+targets = ["//:cli_roundtrip_test", "//:lz4_cli", "//:readme_compressed", "//:upstream_c_tests"]
+total_cases = 7
+min_failed_cases = 4
+failed_actions = [
+    "command_test //:cli_roundtrip_test",
+    "command_test //:upstream_c_tests",
+]
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+compare_outputs = ["genrule //:lz4_cli", "genrule //:readme_compressed"]
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:cli_roundtrip_test", "//:lz4_cli", "//:readme_compressed", "//:upstream_c_tests"]
+total_cases = 7
+failed_cases_count = 0

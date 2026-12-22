@@ -1,11 +1,21 @@
-//! Exercise the real locked uv path with no registry, ambient venv or wheel cache.
+//! Exercise the real locked uv path with no ambient venv or wheel cache,
+//! including SHA-256-pinned registry wheel fetches, relocatable cached `.venv`
+//! reuse across `check`, `generate`, `build`, and `test`, and routed generated
+//! data dependencies.
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
 
+use anneal_action::Action;
 use anneal_analysis::{demanded_actions, ActionGraph, Analyzer};
-use anneal_core::{AxisValues, Configuration, Label, Platform};
-use anneal_exec::LocalExecutor;
+use anneal_core::{AxisValues, Configuration, Digest, Label, Platform};
+use anneal_exec::{ActionResult, LocalExecutor};
 use anneal_loader::load_closure;
 use anneal_rules::builtin_rules;
 
@@ -78,6 +88,179 @@ fn analyze(root: &Path, exec: &LocalExecutor, label: &Label) -> Result<ActionGra
         .map_err(|e| e.to_string())
 }
 
+fn analyze_with_exec(
+    root: &Path,
+    exec: &LocalExecutor,
+    label: &Label,
+) -> Result<ActionGraph, String> {
+    let rules = builtin_rules();
+    let graph = load_closure(root, label, &rules).map_err(|e| e.to_string())?;
+    let cfg = Configuration::new(Platform::new("host", "host"), AxisValues::default());
+    Analyzer::new(&graph, &rules, &cfg, root, exec.cas())
+        .with_executor(exec)
+        .analyze(label)
+        .map_err(|e| e.to_string())
+}
+
+fn find_result<'a>(
+    actions: &[Action],
+    results: &'a [ActionResult],
+    needle: &str,
+) -> &'a ActionResult {
+    actions
+        .iter()
+        .zip(results.iter())
+        .find(|(a, _)| a.name().contains(needle))
+        .map(|(_, r)| r)
+        .unwrap_or_else(|| {
+            let names: Vec<_> = actions.iter().map(|a| a.name()).collect();
+            panic!("action matching {needle:?} not found in {names:?}");
+        })
+}
+
+/// Minimal single-threaded HTTP file server on `127.0.0.1` for testing real
+/// SHA-256 fixed-output wheel downloads without external network access.
+struct LocalWheelServer {
+    base_url: String,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl LocalWheelServer {
+    fn start(files: BTreeMap<String, Vec<u8>>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        if let Some(body) = files.get(path) {
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes());
+                            let _ = stream.write_all(body);
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            base_url: format!("http://{addr}"),
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for LocalWheelServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Build a real wheel using `python_workspace` and return `(bytes, sha256_hex)`.
+fn build_real_wheel(
+    name: &str,
+    version: &str,
+    init_py: &str,
+    main_py: Option<&str>,
+    script_entry: Option<(&str, &str)>,
+) -> (Vec<u8>, String) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let pkg = root.join("pkg");
+    fs::create_dir_all(pkg.join("src").join(name)).unwrap();
+    let wheel_name = format!("{name}-{version}-py3-none-any.whl");
+    let mut srcs = vec![format!("\"src/{name}/__init__.py\"")];
+    fs::write(pkg.join("src").join(name).join("__init__.py"), init_py).unwrap();
+    if let Some(code) = main_py {
+        fs::write(pkg.join("src").join(name).join("__main__.py"), code).unwrap();
+        srcs.push(format!("\"src/{name}/__main__.py\""));
+    }
+    fs::write(
+        pkg.join("BUILD"),
+        format!(
+            r#"python_workspace(
+    name = "pkg",
+    srcs = [{}],
+    wheel = "{wheel_name}",
+    deterministic = True,
+)"#,
+            srcs.join(", ")
+        ),
+    )
+    .unwrap();
+    let scripts_toml = match script_entry {
+        Some((cmd, target)) => format!("\n[project.scripts]\n{cmd} = \"{target}\"\n"),
+        None => String::new(),
+    };
+    fs::write(
+        pkg.join("pyproject.toml"),
+        format!(
+            r#"[project]
+name = "{name}"
+version = "{version}"
+requires-python = ">=3.10"
+{scripts_toml}
+[build-system]
+requires = ["uv_build>=0.9,<0.12"]
+build-backend = "uv_build"
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        pkg.join("uv.lock"),
+        format!(
+            r#"version = 1
+revision = 3
+requires-python = ">=3.10"
+
+[[package]]
+name = "{name}"
+version = "{version}"
+source = {{ editable = "." }}
+"#
+        ),
+    )
+    .unwrap();
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    let label = Label::parse("//pkg:pkg").unwrap();
+    let graph = analyze_with_exec(root, &exec, &label).unwrap();
+    let actions = demanded_actions(&graph, &label, false);
+    let results = exec.execute_graph(&actions).unwrap();
+    assert!(results.iter().all(|r| r.success()), "{results:#?}");
+    let digest = find_result(&actions, &results, "python_workspace build").outputs["wheel"];
+    let bytes = exec.cas().get(&digest).unwrap().unwrap();
+    let sha = Digest::of(&bytes).to_hex();
+    (bytes, sha)
+}
+
 #[test]
 fn offline_check_test_and_reproducible_wheel() {
     let tmp = fixture();
@@ -85,11 +268,13 @@ fn offline_check_test_and_reproducible_wheel() {
     let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
     let label = Label::parse("//lib:lib").unwrap();
     let graph = analyze(root, &exec, &label).unwrap();
+    let env_label = Label::parse("//lib:lib[env]").unwrap();
     let check = Label::parse("//lib:lib[check]").unwrap();
-    assert_eq!(demanded_actions(&graph, &check, false).len(), 1);
-    assert_eq!(demanded_actions(&graph, &label, false).len(), 2);
+    assert_eq!(demanded_actions(&graph, &env_label, false).len(), 1);
+    assert_eq!(demanded_actions(&graph, &check, false).len(), 2);
+    assert_eq!(demanded_actions(&graph, &label, false).len(), 3);
     let actions = demanded_actions(&graph, &label, true);
-    assert_eq!(actions.len(), 3);
+    assert_eq!(actions.len(), 4);
     for action in &actions {
         assert!(!action.allows_network());
         assert_eq!(action.env()["UV_OFFLINE"], "1");
@@ -100,28 +285,43 @@ fn offline_check_test_and_reproducible_wheel() {
     }
     let first = exec.execute_graph(&actions).unwrap();
     assert!(first.iter().all(|r| r.success()), "{first:#?}");
-    assert_eq!(first[2].test_exit_code, Some(0), "{first:#?}");
-    let wheel = first[1].outputs["wheel"];
+    assert_eq!(
+        find_result(&actions, &first, "python_workspace test").test_exit_code,
+        Some(0),
+        "{first:#?}"
+    );
+    let wheel = find_result(&actions, &first, "python_workspace build").outputs["wheel"];
     assert!(exec.cas().get(&wheel).unwrap().unwrap().starts_with(b"PK"));
     let warm = exec.execute_graph(&actions).unwrap();
-    assert!(warm[0].cache_hit && warm[1].cache_hit && !warm[2].cache_hit);
+    assert!(find_result(&actions, &warm, "python_workspace env").cache_hit);
+    assert!(find_result(&actions, &warm, "python_workspace check").cache_hit);
+    assert!(find_result(&actions, &warm, "python_workspace build").cache_hit);
+    assert!(!find_result(&actions, &warm, "python_workspace test").cache_hit);
+
     let cold = LocalExecutor::new(root.join("cold")).unwrap();
     let graph = analyze(root, &cold, &label).unwrap();
-    let rebuilt = cold
-        .execute_graph(&demanded_actions(&graph, &label, false))
-        .unwrap();
-    assert!(!rebuilt[1].cache_hit);
-    assert_eq!(rebuilt[1].outputs["wheel"], wheel);
+    let cold_actions = demanded_actions(&graph, &label, false);
+    let rebuilt = cold.execute_graph(&cold_actions).unwrap();
+    let rebuilt_wheel = find_result(&cold_actions, &rebuilt, "python_workspace build");
+    assert!(!rebuilt_wheel.cache_hit);
+    assert_eq!(rebuilt_wheel.outputs["wheel"], wheel);
     assert!(!root.join("lib/.venv").exists());
 
+    // Editing a `.py` file must reuse the cached `.venv` while rerunning check/build/test.
     fs::write(root.join("lib/src/demo/__init__.py"), "value = 41\n").unwrap();
     let graph = analyze(root, &exec, &label).unwrap();
-    let changed = exec
-        .execute_graph(&demanded_actions(&graph, &label, true))
-        .unwrap();
-    assert!(!changed[0].cache_hit);
-    assert_ne!(changed[1].outputs["wheel"], wheel);
-    assert_eq!(changed[2].test_exit_code, Some(1));
+    let changed_actions = demanded_actions(&graph, &label, true);
+    let changed = exec.execute_graph(&changed_actions).unwrap();
+    assert!(find_result(&changed_actions, &changed, "python_workspace env").cache_hit);
+    assert!(!find_result(&changed_actions, &changed, "python_workspace check").cache_hit);
+    assert_ne!(
+        find_result(&changed_actions, &changed, "python_workspace build").outputs["wheel"],
+        wheel
+    );
+    assert_eq!(
+        find_result(&changed_actions, &changed, "python_workspace test").test_exit_code,
+        Some(1)
+    );
 }
 
 #[test]
@@ -131,11 +331,11 @@ fn routed_wheel_is_installed_and_missing_wheel_fails_closed() {
     let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
     let lib = Label::parse("//lib:lib").unwrap();
     let graph = analyze(root, &exec, &lib).unwrap();
-    let built = exec
-        .execute_graph(&demanded_actions(&graph, &lib, false))
-        .unwrap();
-    assert!(built[1].success(), "{built:#?}");
-    let hash = built[1].outputs["wheel"].to_hex();
+    let lib_actions = demanded_actions(&graph, &lib, false);
+    let built = exec.execute_graph(&lib_actions).unwrap();
+    assert!(built.iter().all(|r| r.success()), "{built:#?}");
+    let hash =
+        find_result(&lib_actions, &built, "python_workspace build").outputs["wheel"].to_hex();
 
     let app = root.join("app");
     fs::create_dir(&app).unwrap();
@@ -193,29 +393,35 @@ wheels = [{{ filename = "demo-1.0.0-py3-none-any.whl", hash = "sha256:{hash}" }}
     .unwrap();
     let label = Label::parse("//app:app").unwrap();
     let graph = analyze(root, &exec, &label).unwrap();
-    let results = exec
-        .execute_graph(&demanded_actions(&graph, &label, true))
-        .unwrap();
+    let app_actions = demanded_actions(&graph, &label, true);
+    let results = exec.execute_graph(&app_actions).unwrap();
     assert!(results.iter().all(|r| r.success()), "{results:#?}");
-    assert_eq!(results.last().unwrap().test_exit_code, Some(0));
+    assert_eq!(
+        find_result(&app_actions, &results, "python_workspace test").test_exit_code,
+        Some(0)
+    );
 
     let lock = app.join("uv.lock");
     let original = fs::read_to_string(&lock).unwrap();
     fs::write(&lock, original.replace(&hash, &"0".repeat(64))).unwrap();
     let graph = analyze(root, &exec, &label).unwrap();
-    let results = exec
-        .execute_graph(&demanded_actions(&graph, &label, false))
-        .unwrap();
+    let bad_actions = demanded_actions(&graph, &label, false);
+    let results = exec.execute_graph(&bad_actions).unwrap();
+    let env_res = find_result(&bad_actions, &results, "python_workspace env //app:app");
     assert!(
-        results
-            .last()
-            .unwrap()
+        env_res
             .failure_output
             .as_deref()
             .unwrap()
             .contains("Hash mismatch"),
         "{results:#?}"
     );
+    assert!(
+        find_result(&bad_actions, &results, "python_workspace check //app:app")
+            .skipped_dependency
+            .is_some()
+    );
+
     fs::write(&lock, original).unwrap();
     fs::write(
         app.join("BUILD"),
@@ -223,10 +429,12 @@ wheels = [{{ filename = "demo-1.0.0-py3-none-any.whl", hash = "sha256:{hash}" }}
     )
     .unwrap();
     let graph = analyze(root, &exec, &label).unwrap();
-    let results = exec
-        .execute_graph(&demanded_actions(&graph, &label, false))
-        .unwrap();
-    assert!(!results[0].success(), "{results:#?}");
+    let missing_actions = demanded_actions(&graph, &label, false);
+    let results = exec.execute_graph(&missing_actions).unwrap();
+    assert!(
+        !find_result(&missing_actions, &results, "python_workspace env //app:app").success(),
+        "{results:#?}"
+    );
 }
 
 #[test]
@@ -235,17 +443,25 @@ fn invalid_python_and_stale_locks_stop_the_build() {
     let root = tmp.path();
     let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
     let label = Label::parse("//lib:lib").unwrap();
-    let fails = || {
-        let graph = analyze(root, &exec, &label).unwrap();
-        let results = exec
-            .execute_graph(&demanded_actions(&graph, &label, true))
-            .unwrap();
-        assert!(!results[0].success(), "{results:#?}");
-        assert!(results[1..].iter().all(|r| r.skipped_dependency.is_some()));
-        results[0].failure_output.clone().unwrap()
-    };
+
     fs::write(root.join("lib/test_demo.py"), "def broken(\n").unwrap();
-    assert!(fails().contains("SyntaxError"));
+    let graph = analyze(root, &exec, &label).unwrap();
+    let actions = demanded_actions(&graph, &label, true);
+    let results = exec.execute_graph(&actions).unwrap();
+    let check_res = find_result(&actions, &results, "python_workspace check");
+    assert!(!check_res.success(), "{results:#?}");
+    assert!(check_res
+        .failure_output
+        .as_deref()
+        .unwrap()
+        .contains("SyntaxError"));
+    assert!(find_result(&actions, &results, "python_workspace build")
+        .skipped_dependency
+        .is_some());
+    assert!(find_result(&actions, &results, "python_workspace test")
+        .skipped_dependency
+        .is_some());
+
     fs::write(root.join("lib/test_demo.py"), "").unwrap();
     let lock = root.join("lib/uv.lock");
     fs::write(
@@ -253,7 +469,22 @@ fn invalid_python_and_stale_locks_stop_the_build() {
         fs::read_to_string(&lock).unwrap().replace("1.0.0", "0.1.0"),
     )
     .unwrap();
-    assert!(fails().contains("lock"));
+    let graph = analyze(root, &exec, &label).unwrap();
+    let actions = demanded_actions(&graph, &label, true);
+    let results = exec.execute_graph(&actions).unwrap();
+    let env_res = find_result(&actions, &results, "python_workspace env");
+    assert!(!env_res.success(), "{results:#?}");
+    assert!(env_res.failure_output.as_deref().unwrap().contains("lock"));
+    assert!(find_result(&actions, &results, "python_workspace check")
+        .skipped_dependency
+        .is_some());
+    assert!(find_result(&actions, &results, "python_workspace build")
+        .skipped_dependency
+        .is_some());
+    assert!(find_result(&actions, &results, "python_workspace test")
+        .skipped_dependency
+        .is_some());
+
     fs::remove_file(lock).unwrap();
     assert!(analyze(root, &exec, &label)
         .err()
@@ -274,10 +505,54 @@ fn input_and_output_contract_is_validated_before_execution() {
             BUILD.replace(r#"["-m", "unittest", "test_demo"]"#, "[]"),
             "Python arguments",
         ),
+        (
+            r#"python_workspace(name = "lib", srcs = ["test_demo.py"], generate = [])"#.to_owned(),
+            "Python arguments",
+        ),
+        (
+            r#"python_workspace(name = "lib", srcs = ["test_demo.py"], generate = ["-c", "pass"])"#
+                .to_owned(),
+            "at least one output",
+        ),
+        (
+            r#"python_workspace(name = "lib", srcs = ["test_demo.py"], outs = ["out.json"])"#
+                .to_owned(),
+            "require `generate`",
+        ),
+        (
+            r#"python_workspace(name = "lib", srcs = ["test_demo.py"], wheel = "demo-1.0.0-py3-none-any.whl", generate = ["-c", "pass"], outs = ["out.json"])"#
+                .to_owned(),
+            "cannot set both `wheel` and `generate`",
+        ),
+        (
+            r#"python_workspace(name = "lib", srcs = ["test_demo.py"], generate = ["-c", "pass"], outs = [".venv/bad.txt"])"#
+                .to_owned(),
+            "reserved directory",
+        ),
+        (
+            r#"python_workspace(name = "lib", srcs = ["test_demo.py"], generate = ["-c", "pass"], outs = ["test_demo.py"])"#
+                .to_owned(),
+            "collides with an input",
+        ),
+        (
+            r#"python_workspace(name = "lib", srcs = ["test_demo.py"], generate = ["-c", "pass"], outs = ["gen/a.json"], out_dirs = ["gen"])"#
+                .to_owned(),
+            "overlapping output",
+        ),
+        (
+            r#"python_workspace(name = "lib", srcs = ["test_demo.py"], env = {"UV_OFFLINE": "0"})"#
+                .to_owned(),
+            "reserved isolation variable",
+        ),
+        (
+            r#"python_workspace(name = "lib", srcs = ["test_demo.py"], env = {"PYTHONPATH": "/tmp"})"#
+                .to_owned(),
+            "reserved isolation variable",
+        ),
     ] {
         fs::write(root.join("lib/BUILD"), build).unwrap();
         let error = analyze(root, &exec, &label).err().unwrap();
-        assert!(error.contains(message), "{error}");
+        assert!(error.contains(message), "expected {message:?} in {error}");
     }
 }
 
@@ -379,7 +654,8 @@ class Demo(unittest.TestCase):
     )
     .unwrap();
     fs::write(root.join("undeclared.py"), "invalid syntax!").unwrap();
-    fs::write(root.join(".python-version"), "3.11\n").unwrap();
+    // This test exercises ancestor discovery with a compatible interpreter.
+    fs::write(root.join(".python-version"), "3\n").unwrap();
     fs::write(root.join("uv.toml"), "offline = false\n").unwrap();
     fs::write(
         root.join("pyproject.toml"),
@@ -420,8 +696,12 @@ source = { editable = "." }
     let actions = demanded_actions(&graph, &label, true);
     let results = exec.execute_graph(&actions).unwrap();
     assert!(results.iter().all(|r| r.success()), "{results:#?}");
-    assert_eq!(results[2].test_exit_code, Some(0), "{results:#?}");
-    let wheel = results[1].outputs["wheel"];
+    assert_eq!(
+        find_result(&actions, &results, "python_workspace test").test_exit_code,
+        Some(0),
+        "{results:#?}"
+    );
+    let wheel = find_result(&actions, &results, "python_workspace build").outputs["wheel"];
     assert!(exec.cas().get(&wheel).unwrap().unwrap().starts_with(b"PK"));
 
     // A subpackage under a repo whose root also has a pyproject.toml must stay
@@ -470,11 +750,13 @@ source = { virtual = "." }
 
     let sub_label = Label::parse("//sub:sub").unwrap();
     let sub_graph = analyze(root, &exec, &sub_label).unwrap();
-    let sub_results = exec
-        .execute_graph(&demanded_actions(&sub_graph, &sub_label, true))
-        .unwrap();
+    let sub_actions = demanded_actions(&sub_graph, &sub_label, true);
+    let sub_results = exec.execute_graph(&sub_actions).unwrap();
     assert!(sub_results.iter().all(|r| r.success()), "{sub_results:#?}");
-    assert_eq!(sub_results.last().unwrap().test_exit_code, Some(0));
+    assert_eq!(
+        find_result(&sub_actions, &sub_results, "python_workspace test").test_exit_code,
+        Some(0)
+    );
 }
 
 #[test]
@@ -559,9 +841,497 @@ requires-dist = [{ name = "a", editable = "members/a" }]
     let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
     let label = Label::parse("//:ws").unwrap();
     let graph = analyze(root, &exec, &label).unwrap();
-    let results = exec
-        .execute_graph(&demanded_actions(&graph, &label, true))
-        .unwrap();
+    let actions = demanded_actions(&graph, &label, true);
+    let results = exec.execute_graph(&actions).unwrap();
     assert!(results.iter().all(|r| r.success()), "{results:#?}");
-    assert_eq!(results.last().unwrap().test_exit_code, Some(0));
+    assert_eq!(
+        find_result(&actions, &results, "python_workspace test").test_exit_code,
+        Some(0)
+    );
+}
+
+#[test]
+fn registry_wheels_generate_data_deps_and_cached_env_reuse() {
+    let (greeter_bytes, greeter_sha) = build_real_wheel(
+        "greeter",
+        "1.0.0",
+        "def greet(who, env):\n    return f'hello {who} [{env}]'\n\ndef cli():\n    import sys\n    print(greet(sys.argv[1], 'cli'))\n",
+        None,
+        Some(("greeter-cli", "greeter:cli")),
+    );
+    let (runner_bytes, runner_sha) = build_real_wheel(
+        "minipytest",
+        "0.2.0",
+        "",
+        Some("import importlib, sys\n\nmod = importlib.import_module(sys.argv[1])\nran = 0\nfor name in sorted(dir(mod)):\n    if name.startswith('test_'):\n        getattr(mod, name)()\n        ran += 1\nassert ran > 0\nprint(f'{ran} passed')\n"),
+        None,
+    );
+    let greeter_path = "/packages/greeter-1.0.0-py3-none-any.whl";
+    let runner_path = "/packages/minipytest-0.2.0-py3-none-any.whl";
+    let server = LocalWheelServer::start(BTreeMap::from([
+        (greeter_path.to_owned(), greeter_bytes.clone()),
+        (runner_path.to_owned(), runner_bytes.clone()),
+    ]));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+
+    // Upstream generated data dependency (mirrors `//spec:py_constants` in FastAPI).
+    fs::create_dir_all(root.join("spec")).unwrap();
+    fs::write(root.join("spec/value.txt"), "world-v1").unwrap();
+    fs::write(
+        root.join("spec/BUILD"),
+        r#"genrule(
+    name = "py_constants",
+    srcs = ["value.txt"],
+    outs = ["generated_constants.py"],
+    cmd = "printf 'TARGET = \"%s\"\\n' \"$(cat value.txt)\" > generated_constants.py",
+    deterministic = True,
+)"#,
+    )
+    .unwrap();
+
+    // Python backend package with locked registry deps, a `generate` target, and
+    // a sibling test target that shares the cached `.venv`.
+    let backend = root.join("backend");
+    fs::create_dir_all(backend.join("app/core")).unwrap();
+    fs::write(backend.join("app/__init__.py"), "").unwrap();
+    fs::write(backend.join("app/core/__init__.py"), "").unwrap();
+    fs::write(
+        backend.join("app/main.py"),
+        r#"import json, os
+import greeter
+from app.core.generated_constants import TARGET
+
+def build_schema():
+    return {
+        "greeting": greeter.greet(TARGET, os.environ["APP_ENV"]),
+        "target": TARGET,
+    }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        backend.join("export_schema.py"),
+        r#"import json
+from pathlib import Path
+from app.main import build_schema
+
+data = build_schema()
+Path("schema.json").write_text(json.dumps(data, sort_keys=True) + "\n", encoding="utf-8")
+out_dir = Path("bundle")
+out_dir.mkdir(parents=True, exist_ok=True)
+(out_dir / "summary.txt").write_text(data["greeting"] + "\n", encoding="utf-8")
+"#,
+    )
+    .unwrap();
+    fs::write(
+        backend.join("test_backend.py"),
+        r#"import json, os, shutil, subprocess, sys
+from pathlib import Path
+from app.main import build_schema
+
+def test_schema_and_relocatable_venv():
+    assert sys.prefix != sys.base_prefix
+    assert build_schema()["greeting"] == "hello world-v1 [test]"
+    # Verify generated default outputs from sibling `//backend:openapi` were routed in.
+    routed_schema = json.loads(Path("generated/schema.json").read_text(encoding="utf-8"))
+    assert routed_schema["greeting"] == "hello world-v1 [production]"
+    routed_summary = Path("generated/bundle/summary.txt").read_text(encoding="utf-8").strip()
+    assert routed_summary == "hello world-v1 [production]"
+    # Verify relocatable console script in `.venv/bin` executes cleanly.
+    cli = shutil.which("greeter-cli")
+    assert cli is not None
+    out = subprocess.check_output([cli, "sandbox"], text=True).strip()
+    assert out == "hello sandbox [cli]"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        backend.join("pyproject.toml"),
+        r#"[project]
+name = "backend"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = ["greeter==1.0.0"]
+
+[tool.uv]
+dev-dependencies = ["minipytest==0.2.0"]
+"#,
+    )
+    .unwrap();
+    let greeter_size = greeter_bytes.len();
+    let runner_size = runner_bytes.len();
+    fs::write(
+        backend.join("uv.lock"),
+        format!(
+            r#"version = 1
+requires-python = ">=3.10"
+
+[[package]]
+name = "backend"
+version = "0.1.0"
+source = {{ virtual = "." }}
+dependencies = [
+    {{ name = "greeter" }},
+]
+
+[package.dev-dependencies]
+dev = [
+    {{ name = "minipytest" }},
+]
+
+[package.metadata]
+requires-dist = [
+    {{ name = "greeter", specifier = "==1.0.0" }},
+]
+
+[package.metadata.requires-dev]
+dev = [
+    {{ name = "minipytest", specifier = "==0.2.0" }},
+]
+
+[[package]]
+name = "greeter"
+version = "1.0.0"
+source = {{ registry = "https://pypi.org/simple" }}
+wheels = [
+    {{ url = "{base}{greeter_path}", hash = "sha256:{greeter_sha}", size = {greeter_size} }},
+]
+
+[[package]]
+name = "minipytest"
+version = "0.2.0"
+source = {{ registry = "https://pypi.org/simple" }}
+wheels = [
+    {{ url = "{base}{runner_path}", hash = "sha256:{runner_sha}", size = {runner_size} }},
+]
+"#,
+            base = server.base_url,
+        ),
+    )
+    .unwrap();
+    fs::write(
+        backend.join("BUILD"),
+        r#"BACKEND_SRCS = [
+    "app/__init__.py",
+    "app/core/__init__.py",
+    "app/main.py",
+]
+
+python_workspace(
+    name = "openapi",
+    srcs = BACKEND_SRCS + ["export_schema.py"],
+    deps = {
+        "//spec:py_constants": "app/core/generated_constants.py",
+    },
+    generate = ["export_schema.py"],
+    outs = ["schema.json"],
+    out_dirs = ["bundle"],
+    env = {"APP_ENV": "production"},
+    deterministic = True,
+)
+
+python_workspace(
+    name = "tests",
+    srcs = BACKEND_SRCS + ["test_backend.py"],
+    venv = "//backend:openapi[env]",
+    deps = {
+        "//spec:py_constants": "app/core/generated_constants.py",
+        "//backend:openapi": "generated",
+    },
+    test = ["-m", "minipytest", "test_backend"],
+    env = {"APP_ENV": "test"},
+)
+
+python_workspace(
+    name = "standalone",
+    srcs = BACKEND_SRCS,
+    deps = {
+        "//spec:py_constants": "app/core/generated_constants.py",
+    },
+)"#,
+    )
+    .unwrap();
+
+    // Downstream non-Python consumer verifying default outputs of `generate`.
+    fs::create_dir_all(root.join("consumer")).unwrap();
+    fs::write(
+        root.join("consumer/BUILD"),
+        r#"genrule(
+    name = "check_schema",
+    deps = {"//backend:openapi": "in"},
+    outs = ["verified.txt"],
+    cmd = "cat in/bundle/summary.txt > verified.txt",
+    deterministic = True,
+)"#,
+    )
+    .unwrap();
+
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+
+    // 1. Build `//backend:openapi` and verify FOD fetches + offline sandbox actions.
+    let gen_label = Label::parse("//backend:openapi").unwrap();
+    let gen_graph = analyze_with_exec(root, &exec, &gen_label).unwrap();
+    let gen_actions = demanded_actions(&gen_graph, &gen_label, false);
+    let fetch_count = gen_actions
+        .iter()
+        .filter(|a| a.name().starts_with("python_workspace fetch "))
+        .count();
+    assert_eq!(fetch_count, 2, "expected 2 FOD wheel fetches");
+    for action in &gen_actions {
+        if action.name().starts_with("python_workspace fetch ") {
+            assert!(action.allows_network());
+            assert!(action.fetch_url().is_some());
+        } else {
+            assert!(
+                !action.allows_network(),
+                "action {} must be offline",
+                action.name()
+            );
+            if action.name().starts_with("python_workspace ") {
+                assert_eq!(action.env()["UV_OFFLINE"], "1");
+            }
+        }
+    }
+    let gen_results = exec.execute_graph(&gen_actions).unwrap();
+    assert!(gen_results.iter().all(|r| r.success()), "{gen_results:#?}");
+    let schema_digest =
+        find_result(&gen_actions, &gen_results, "python_workspace generate").outputs["schema.json"];
+    let schema_text = String::from_utf8(exec.cas().get(&schema_digest).unwrap().unwrap()).unwrap();
+    assert!(
+        schema_text.contains("hello world-v1 [production]"),
+        "{schema_text}"
+    );
+
+    // 2. Run sibling `//backend:tests`: reusing `venv = "//backend:openapi[env]"`
+    //    emits zero duplicate fetch/env actions and hits the cached `.venv`!
+    let test_label = Label::parse("//backend:tests").unwrap();
+    let test_graph = analyze_with_exec(root, &exec, &test_label).unwrap();
+    let test_actions = demanded_actions(&test_graph, &test_label, true);
+    assert!(
+        !test_actions
+            .iter()
+            .any(|a| a.name().starts_with("python_workspace env //backend:tests")),
+        "target using `venv` should reuse upstream env action instead of creating a new one"
+    );
+    let test_results = exec.execute_graph(&test_actions).unwrap();
+    assert!(
+        test_results.iter().all(|r| r.success()),
+        "{test_results:#?}"
+    );
+    assert!(
+        find_result(
+            &test_actions,
+            &test_results,
+            "python_workspace env //backend:openapi"
+        )
+        .cache_hit,
+        "shared relocatable .venv should be a cache hit for sibling test target"
+    );
+    let test_res = find_result(
+        &test_actions,
+        &test_results,
+        "python_workspace test //backend:tests",
+    );
+    let test_log = test_res
+        .outputs
+        .get("results.txt")
+        .and_then(|d| exec.cas().get(d).ok().flatten())
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    assert_eq!(test_res.test_exit_code, Some(0), "test log:\n{test_log}");
+
+    // 2b. A standalone sibling target in the same package without `venv` also
+    //     analyzes and executes cleanly with zero output path collisions.
+    let standalone_label = Label::parse("//backend:standalone").unwrap();
+    let standalone_graph = analyze_with_exec(root, &exec, &standalone_label).unwrap();
+    let standalone_actions = demanded_actions(&standalone_graph, &standalone_label, false);
+    let standalone_results = exec.execute_graph(&standalone_actions).unwrap();
+    assert!(
+        standalone_results.iter().all(|r| r.success()),
+        "{standalone_results:#?}"
+    );
+
+    // 3. Downstream genrule consumes `//backend:openapi`'s default outputs.
+    let cons_label = Label::parse("//consumer:check_schema").unwrap();
+    let cons_graph = analyze_with_exec(root, &exec, &cons_label).unwrap();
+    let cons_actions = demanded_actions(&cons_graph, &cons_label, false);
+    let cons_results = exec.execute_graph(&cons_actions).unwrap();
+    assert!(
+        cons_results.iter().all(|r| r.success()),
+        "{cons_results:#?}"
+    );
+    let verified = find_result(
+        &cons_actions,
+        &cons_results,
+        "genrule //consumer:check_schema",
+    )
+    .outputs["verified.txt"];
+    assert_eq!(
+        String::from_utf8(exec.cas().get(&verified).unwrap().unwrap()).unwrap(),
+        "hello world-v1 [production]\n"
+    );
+
+    // 4. Editing the upstream generated data dependency invalidates generate,
+    //    NOT the cached `.venv`!
+    fs::write(root.join("spec/value.txt"), "world-v2").unwrap();
+    let gen_graph2 = analyze_with_exec(root, &exec, &gen_label).unwrap();
+    let gen_actions2 = demanded_actions(&gen_graph2, &gen_label, false);
+    let gen_results2 = exec.execute_graph(&gen_actions2).unwrap();
+    assert!(
+        gen_results2.iter().all(|r| r.success()),
+        "{gen_results2:#?}"
+    );
+    assert!(
+        find_result(
+            &gen_actions2,
+            &gen_results2,
+            "python_workspace env //backend:openapi"
+        )
+        .cache_hit,
+        "editing generated data dependency must not rebuild .venv"
+    );
+    let schema_digest2 = find_result(&gen_actions2, &gen_results2, "python_workspace generate")
+        .outputs["schema.json"];
+    assert_ne!(schema_digest2, schema_digest);
+    let schema_text2 =
+        String::from_utf8(exec.cas().get(&schema_digest2).unwrap().unwrap()).unwrap();
+    assert!(
+        schema_text2.contains("hello world-v2 [production]"),
+        "{schema_text2}"
+    );
+}
+
+#[test]
+fn registry_wheel_hash_mismatch_fails_closed() {
+    let (wheel_bytes, _real_sha) = build_real_wheel("pinnedpkg", "1.0.0", "X = 1\n", None, None);
+    let wheel_path = "/packages/pinnedpkg-1.0.0-py3-none-any.whl";
+    let server = LocalWheelServer::start(BTreeMap::from([(
+        wheel_path.to_owned(),
+        wheel_bytes.clone(),
+    )]));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let app = root.join("app");
+    fs::create_dir(&app).unwrap();
+    fs::write(
+        app.join("BUILD"),
+        r#"python_workspace(name = "app", srcs = ["main.py"])"#,
+    )
+    .unwrap();
+    fs::write(app.join("main.py"), "import pinnedpkg\n").unwrap();
+    fs::write(
+        app.join("pyproject.toml"),
+        r#"[project]
+name = "app"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = ["pinnedpkg==1.0.0"]
+"#,
+    )
+    .unwrap();
+    let wrong_sha = "0".repeat(64);
+    fs::write(
+        app.join("uv.lock"),
+        format!(
+            r#"version = 1
+requires-python = ">=3.10"
+
+[[package]]
+name = "app"
+version = "0.1.0"
+source = {{ virtual = "." }}
+dependencies = [{{ name = "pinnedpkg" }}]
+
+[package.metadata]
+requires-dist = [{{ name = "pinnedpkg", specifier = "==1.0.0" }}]
+
+[[package]]
+name = "pinnedpkg"
+version = "1.0.0"
+source = {{ registry = "https://pypi.org/simple" }}
+wheels = [
+    {{ url = "{}{wheel_path}", hash = "sha256:{wrong_sha}", size = {} }},
+]
+"#,
+            server.base_url,
+            wheel_bytes.len()
+        ),
+    )
+    .unwrap();
+
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    let label = Label::parse("//app:app").unwrap();
+    let graph = analyze_with_exec(root, &exec, &label).unwrap();
+    let actions = demanded_actions(&graph, &label, false);
+    let err = exec.execute_graph(&actions).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("mismatch") || msg.contains("fixed-output") || msg.contains(&wrong_sha[..8]),
+        "{msg}"
+    );
+}
+
+#[test]
+fn unsupported_git_and_missing_binary_wheel_fail_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let app = root.join("app");
+    fs::create_dir(&app).unwrap();
+    fs::write(
+        app.join("BUILD"),
+        r#"python_workspace(name = "app", srcs = ["main.py"])"#,
+    )
+    .unwrap();
+    fs::write(app.join("main.py"), "pass\n").unwrap();
+    fs::write(
+        app.join("pyproject.toml"),
+        r#"[project]
+name = "app"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = ["onlywin==1.0.0"]
+"#,
+    )
+    .unwrap();
+    let sha = "a".repeat(64);
+    fs::write(
+        app.join("uv.lock"),
+        format!(
+            r#"version = 1
+requires-python = ">=3.10"
+
+[[package]]
+name = "app"
+version = "0.1.0"
+source = {{ virtual = "." }}
+dependencies = [{{ name = "onlywin" }}]
+
+[package.metadata]
+requires-dist = [{{ name = "onlywin", specifier = "==1.0.0" }}]
+
+[[package]]
+name = "onlywin"
+version = "1.0.0"
+source = {{ registry = "https://pypi.org/simple" }}
+sdist = {{ url = "https://example.invalid/onlywin-1.0.0.tar.gz", hash = "sha256:{sha}", size = 100 }}
+wheels = [
+    {{ url = "https://example.invalid/onlywin-1.0.0-cp310-cp310-win32.whl", hash = "sha256:{sha}", size = 100 }},
+]
+"#
+        ),
+    )
+    .unwrap();
+
+    let exec = LocalExecutor::new(root.join(".anneal")).unwrap();
+    let label = Label::parse("//app:app").unwrap();
+    let err = analyze_with_exec(root, &exec, &label).err().unwrap();
+    assert!(
+        err.contains("--no-build")
+            || err.contains("no binary distribution")
+            || err.contains("no compatible wheel"),
+        "{err}"
+    );
 }

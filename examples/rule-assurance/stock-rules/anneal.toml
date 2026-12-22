@@ -1,0 +1,3 @@
+# Anneal workspace configuration for the offline stock-rules assurance suite.
+#
+# Toolchains are supplied by ANNEAL_TOOLCHAIN_MANIFEST (under `nix develop`).

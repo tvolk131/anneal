@@ -1,6 +1,6 @@
 # First-run onboarding with `anneal init`
 
-`anneal init` scans an existing repository (the workspace root and subdirectories up to depth 2) and scaffolds starter `BUILD` files and `anneal.toml` without overwriting existing files.
+`anneal init` scans an existing repository (the workspace root and subdirectories up to bounded depth 4, capped at 512 directories) and scaffolds starter `BUILD` files and `anneal.toml` without overwriting existing files.
 
 ## Before you add BUILD files
 
@@ -25,8 +25,8 @@ verification record.
 even in a clean checkout. `plan` uses Git changes and also gives an overview
 when the tree is clean. A focused command is a starting point. Run the
 broader suite before relying on the result. Unsupported managed setups can
-still have useful native tests, including pytest in a project with a
-registry-backed uv lockfile.
+still have useful native tests, including pytest in a project with
+source-only dependencies.
 
 If you already collect [per-test coverage](plan.md#find-tests-that-exercised-a-line),
 `tests-for` and `plan` can use it to find tests in other modules and packages.
@@ -96,23 +96,53 @@ Preview what `anneal init` plans to create before writing anything:
 
 ```sh
 anneal init --dry-run
+anneal init --dry-run --json
+anneal init --dry-run --report docs/anneal-adoption.md
 ```
+
+`anneal init --dry-run --json` emits machine-readable version 1 JSON proposals (planned files and contents, detected projects, toolchain recommendations and version conflicts, audit suggestions, cross-language source imports into generated files, concrete producer/consumer + out-of-Git migration proposals, and a structured incremental `report` covering CI parity, native library / tool needs, runtime service needs, inferred edges, and remaining gaps) without writing any files or executing project scripts.
+
+Pass `--report <PATH>` to emit a Markdown incremental adoption report to a new workspace-relative file (never overwrites existing files or follows symlinks, and previews under `--dry-run`).
+
+For a guided walkthrough that lets you review audit findings, incremental adoption overview, and toolchain recommendations, choose which starter files to create, preview exact file contents, and confirm before writing:
+
+```sh
+anneal init --interactive
+```
+
+Guided interactive mode defaults to non-destructive choices:
+- Existing files (`BUILD`, `BUILD.anneal`, `anneal.toml`) and symlinks are never overwritten.
+- Toolchain pinning (`--pin-toolchains`) and final file writes require explicit confirmation (`y`/`yes`); pressing Enter at confirmation, answering `n`, or closing stdin cancels with zero files written.
+- Out-of-Git migration proposals are strictly advisory — Anneal never untracks (`git rm`) or deletes tracked files automatically and never runs project scripts implicitly.
 
 If the preview reports no new BUILD targets, check the detection notes.
 `anneal.toml` alone defines no targets. Run `anneal describe` to see
 existing targets or `anneal rules` for help writing a BUILD file.
 [First-use trials](benchmarks/agent-adoption.md) cover ripgrep, Click and Vue.
 
-Write the starter files and validate the workspace:
+Write the starter files noninteractively and validate the workspace:
 
 ```sh
 anneal init
 anneal doctor
-anneal check //...
-anneal test //...
+anneal verify --full
 ```
 
+`anneal init` prints an ordered `next steps:` checklist tailored to the repository (including concrete lockfile, `.gitignore`, pnpm alignment, or wheel remediation steps even when no starter `BUILD` file could be created yet, and placing prerequisites such as `cargo generate-lockfile` ahead of `anneal doctor` and `anneal verify`). `anneal doctor` also runs read-only workspace readiness checks—surfacing missing lockfiles, `.gitignore`-hidden lockfiles (`Cargo.lock`, `package-lock.json`, `pnpm-lock.yaml`, `uv.lock`), `pnpm` `packageManager` version mismatches (checked without executing `pnpm`), missing toolchain configuration, structured `blockers`, an honest `verify_ready` flag (distinguishing a loadable graph from a verification-ready workspace), and prerequisite-ordered `next:` commands (`next_steps` in `anneal doctor --json`). `anneal toolchain doctor` likewise detects `pnpm_version_mismatch` against the active `node` toolchain and `node_missing_pnpm` when `[toolchains.node]` lacks `pnpm`.
+
 `anneal init` never overwrites an existing `BUILD`, `BUILD.anneal`, `anneal.toml`, or symlink, and never edits `.gitignore` (it prints a reminder if `.anneal/` is not listed). Re-running `anneal init` skips any file that already exists. The optional `--pin-toolchains` step updates toolchain entries in a regular `anneal.toml` and refuses a symlink at that path.
+
+## Cross-language generated imports and out-of-Git migration proposals
+
+Both `anneal audit` and `anneal init` (`--dry-run`, `--dry-run --json`, and `--interactive`) run a bounded, symlink-safe, zero-execution static scan for hand-written source files (TypeScript/JavaScript, Python, Rust, Go, C/C++, Protobuf, Nickel) importing or including generated files.
+
+When unrouted imports into generated files are detected (for example, a TypeScript frontend importing an OpenAPI client generated from a Python backend, or Rust/Go/Python code importing Protobuf or Nickel outputs), Anneal surfaces concrete heuristic proposals showing:
+
+- the importing source files and inferred consumer target (`data` for `cargo_workspace` / `pnpm_workspace` / `npm_workspace`, `deps` for `python_workspace` / `genrule` / `command_test`);
+- a starter producer/consumer `BUILD` snippet and `[[materialize]]` entry for `anneal.toml`; and
+- manual, step-by-step out-of-Git migration instructions (`.gitignore`, verifying parity, manual `git rm`, `anneal verify --full`, and `anneal setup`).
+
+Anneal never untracks or deletes tracked files automatically; review each heuristic proposal and run `git rm` manually only after confirming your generator reproduces the outputs.
 
 ## What `anneal init` scaffolds
 
@@ -120,50 +150,73 @@ anneal test //...
 
 A directory with a valid `Cargo.toml` receives `cargo_workspace(name = "<name>")` when:
 
-- no ancestor directory is already a Cargo workspace root (so workspace member crates under a root or subdirectory Cargo workspace are never scaffolded as duplicate targets);
+- no ancestor directory is already a Cargo workspace root (so workspace member crates under a root or subdirectory Cargo workspace are never scaffolded as duplicate targets), unless the subdirectory is explicitly listed under `[workspace].exclude` in the ancestor `Cargo.toml`;
 - the manifest declares `[workspace]` (with at least one member for virtual workspaces) or `[package]` with a `name`;
 - a standalone `[package]` does not declare `[package].workspace` or `*.workspace = true` inheritance; and
 - neither `[workspace].members` nor path dependencies escape the package directory via `..` or absolute paths.
 
-`cargo_workspace` runs Cargo with `--offline --locked`. If `Cargo.lock` (and `vendor/`) is missing, `anneal init` still scaffolds the target and prints a note to run `cargo generate-lockfile` before `anneal check` or `anneal build`. If `Cargo.lock` contains Git dependencies without `vendor/`, `anneal init` points to [pinned Git archives](cargo-git.md). See [Cargo check and test selection](cargo-check.md) for daily commands.
+When an outer `cargo_workspace` (workspace or single-package crate) encloses nested scaffolded packages (such as `apps/web` or an independent crate listed in `[workspace].exclude`), or when a single-package crate's `[package].exclude` lists existing directories holding independent nested `Cargo.toml` sub-crates (never excluding `src`, `tests`, `examples`, `benches`, or local `path =` dependencies), `anneal init` automatically emits `exclude = [...]` on the outer `cargo_workspace` so unrelated ecosystems and benchmark/debug sub-crates do not cause cache churn or package collisions.
+
+`cargo_workspace` runs Cargo with `--offline --locked`. If `Cargo.lock` (and `vendor/`) is missing, `anneal init` still scaffolds the target, warns if `.gitignore` currently ignores `Cargo.lock`, and prints a `cargo generate-lockfile` prerequisite ahead of `anneal doctor` and `anneal verify`. If `Cargo.lock` contains Git dependencies without `vendor/`, `anneal init` points to [pinned Git archives](cargo-git.md). When `Cargo.toml` or `Cargo.lock` references common `-sys` crates (such as `openssl-sys`, `libpq-sys`, `libz-sys`, `curl-sys`), the adoption report highlights the corresponding `native_libs` declaration. See [Cargo check and test selection](cargo-check.md) for daily commands.
+
+### npm packages (`npm_workspace`)
+
+In a single package with a v2 or v3 `package-lock.json` whose dependency entries use HTTPS npm registry tarballs with SHA-512 integrity (no local `link`, bundled entries, or npm `workspaces`), inspect the proposed `check`, `typecheck` and `test` scripts. Incompatible lockfiles are skipped with an actionable note rather than emitting a broken target. Review build and generator scripts with `anneal audit`, declare their actual output paths, and route them directly to consuming targets. Previewing a package never installs dependencies or runs its scripts. A pnpm lockfile takes precedence when both are present. Yarn (`yarn.lock`) and Bun (`bun.lock`) projects are noted as unmodeled with native command guidance via `anneal plan`.
 
 ### pnpm workspaces (`pnpm_workspace`)
 
-For a project with an exact `packageManager` pin, run `anneal doctor TARGET`
-with the proposed label after initialization. It warns about a version mismatch
-when the selected pnpm installation exposes standard package metadata. A
-launcher such as Corepack can hide the installed version. Use a Node toolchain
-that supplies the requested pnpm version because the install runs offline.
+For a project with an exact `packageManager` pin, run `anneal doctor`,
+`anneal doctor TARGET`, or `anneal toolchain doctor`. All three detect a
+`pnpm_version_mismatch` without executing `pnpm` (reading Nix store metadata or
+standard pnpm `package.json` metadata directly). A launcher such as Corepack
+can hide the installed version. `pnpm_workspace` resolves both `node` and
+`pnpm` from the `node` toolchain (`ANNEAL_TOOLCHAIN_MANIFEST` or
+`[toolchains.node]`); standalone `[toolchains.pnpm]` from `anneal toolchain add pnpm`
+serves `genrule`/`command_test` targets rather than `pnpm_workspace`. Use a
+Node toolchain that supplies the requested pnpm version because the install
+runs offline.
 
 A directory with both `package.json` and `pnpm-lock.yaml` (and not inside an ancestor pnpm workspace) receives a `pnpm_workspace` target.
 
-`anneal init` maps only scripts with safe, unambiguous semantics in `pnpm_workspace`:
+`anneal init` maps only scripts with safe, unambiguous, one-shot semantics in `pnpm_workspace` and `npm_workspace`:
 
 - `"check"` → `{"kind": "build"}` (stamp-only; powers `anneal check`)
 - `"typecheck"` → `{"kind": "build"}` (stamp-only; powers `anneal check` when `"check"` is absent)
-- `"test"` → `{"kind": "test"}` (first-class test action for `anneal test`)
+- `"test"` → `{"kind": "test"}` (first-class test action for `anneal test`), falling back to `"test:unit"`, `"test-unit"`, `"test:run"`, `"test:ci"`, or `"test-ci"` when `"test"` is absent, watch-mode, or a placeholder
 
-`anneal init` does not guess `output_dirs` for a `"build"` script and does not wire `"dev"`, `"start"`, or lifecycle scripts. If `package.json` defines `"build"`, `anneal init` prints a note showing how to declare its actual `outputs` or `output_dirs`. See [`pnpm_workspace`](pnpm-workspace.md) and [pnpm package sharing](pnpm-sharing.md).
+When a package has no safe `check` or `typecheck` script, `anneal init` also looks for a one-shot `type-check` or `check-types` script and exposes it through `[check]`. `anneal init` refuses to auto-wire `npm init` placeholder scripts (`no test specified`), watch-mode scripts (`--watch`, `-w`, bare `vitest`, including via `pnpm exec vitest` / `npx vitest`), or network/browser-E2E/container/destructive commands (`curl`, `wget`, `rm -rf`, `docker`, `playwright`, `cypress`, `publish`, `deploy`), and never guesses `output_dirs` for a `"build"` script or wires `"dev"`, `"start"`, or lifecycle scripts. If `package.json` defines `"build"`, `anneal init` prints a note showing how to declare its actual `outputs` or `output_dirs`. See [`pnpm_workspace`](pnpm-workspace.md) and [pnpm package sharing](pnpm-sharing.md).
 
 ### Python workspaces (`python_workspace`)
 
 A directory with both `pyproject.toml` and `uv.lock` (and not inside an ancestor Python workspace) receives a `python_workspace` target **only when the lockfile satisfies Anneal's local/offline constraints**:
 
-- every `[[package]]` entry in `uv.lock` uses `{ editable = "..." }`, `{ virtual = "..." }`, or a local `{ path = "...whl" }` inside the package directory;
-- registry (`registry`), Git (`git`), URL (`url`), directory (`directory`), and non-wheel (sdist) dependencies are skipped with a note because `python_workspace` runs `uv sync --locked --no-build` with `UV_OFFLINE=1` and `UV_NO_INDEX=1`;
+- Package sources may be local editable or virtual projects, local wheels, or registry packages with HTTPS wheels pinned by SHA-256.
+- Git, direct URLs, directories and source-only dependencies are skipped, with `anneal init` listing all offending lockfile entries together (sdist-only packages, git/URL sources, and missing local wheels) instead of stopping at the first blocker. Discovery cannot guarantee a compatible wheel for your interpreter and platform. Review the lockfile before running a build.
 - local wheel files referenced by `{ path = "...whl" }` must exist on disk (missing wheels are skipped with a note explaining how to commit them or route them via `deps`).
 
 For eligible projects, `anneal init`:
 
-- populates `srcs` with `.py` and `.pyi` files, `py.typed` markers, workspace member `pyproject.toml` files, locked local `.whl` files, and any existing `[project].readme`, while excluding automatic inputs (`pyproject.toml`, `uv.lock`) and reserved paths (`.venv/`, `.anneal-python/`, `dist/`);
+- populates `srcs` with `.py` and `.pyi` files, `py.typed` markers, `pytest.ini` (and `setup.cfg` when it defines `[tool:pytest]`, or `tox.ini` when it defines `[pytest]`), workspace member `pyproject.toml` files, locked local `.whl` files, and any existing `[project].readme`, `[project].license.file`, or literal `[project].license-files` entries, while excluding automatic inputs (`pyproject.toml`, `uv.lock`) and reserved paths (`.venv/`, `.anneal-python/`, `.anneal-services/`, `dist/`);
 - omits `wheel` so the default target is a safe check target (add `wheel = "..."` and `deterministic = True` explicitly after verifying the backend produces identical bytes);
-- wires `test = ["-m", "unittest", "discover"]` (or `["-m", "unittest", "discover", "-s", "tests"]` when tests live only under `tests/`) when `test_*.py` files import `unittest` and do not require an unlocked `pytest` runner.
+- proposes `test = ["-m", "pytest", "-q"]` for discovered tests (`test_*.py` and `*_test.py` under root, `tests/`, `test/`, `*/tests/`, or configured `[tool.pytest.ini_options] testpaths`) when pytest is locked. Otherwise it wires `test = ["-m", "unittest", "discover"]` (or `-s tests` / `-s test` when tests live only under `tests/` or `test/`) when `test_*.py` files import `unittest` and do not require an unlocked `pytest` runner.
 
 See [Python workspaces with uv](python.md) for full details on toolchains, wheel builds, and routed wheel dependencies.
 
 ### Nickel configurations (`nickel_eval`)
 
 Top-level `.ncl` files in a scanned directory receive `nickel_eval(name = "...", src = "...")` targets.
+
+## Incremental adoption report: CI, tools, services, and edges
+
+To make incremental adoption of existing mixed repositories transparent without guessing unsafe commands, `anneal init` statically analyzes the repository (never executing scripts and never reading real `.env` secrets) and produces a structured report in `--json`, a concise summary on stdout, and an optional Markdown report via `--report <PATH>`:
+
+- **Starter targets and verification commands** list proposed labels, rules, BUILD files and commands. Review the prerequisites first. For example, a Cargo project without a lockfile or vendored dependencies gets a `cargo generate-lockfile` step before verification. Existing BUILD files that differ from the starter are preserved and flagged for review.
+- **Skipped and unmodeled manifests:** Cargo/Node/Python directories skipped for safety plus unmodeled ecosystems (`go.mod`, `CMakeLists.txt`, `yarn.lock`, `bun.lock`, `requirements.txt`, `setup.py`, `Pipfile`) with concrete next steps.
+- **Dependency and generated edges:** cross-language imports into generated files, FastAPI/OpenAPI-to-frontend pipelines, Rust binding generators (`ts-rs`, `specta`, `typeshare`, `cbindgen`, `uniffi`, `pyo3`), Protobuf schemas, Nickel exports, and escaping local path dependencies. Tracked generated files are never auto-wired into colliding paths or untracked from Git.
+- **CI and task-runner parity:** inspects `.github/workflows/*.yml` and `tox.ini` to distinguish steps already covered by starter targets from remaining CI gaps (`cargo clippy`, `cargo fmt`, feature matrices, `ruff`, `mypy`, `playwright`, CI-only matrices/secrets).
+- **Toolchain and native library needs:** scans root and nested directories for `rust-toolchain.toml` / `rust-toolchain`, `.node-version` / `.nvmrc`, `packageManager`, `[tool.uv] required-version`, `go.mod`, and `.tool-versions`, flags cross-directory version conflicts, and detects Cargo `-sys` `native_libs` needs.
+- **Runtime service needs:** inspects Compose files (`docker-compose*.yml`, `compose*.yml`), GitHub Actions `services:`, and key names (never values) from `.env.example` / `.env.sample` / `.env.template` to surface built-in `service(preset = "postgres")` and `service(preset = "redis")` snippets (see [services](services.md)) as well as custom daemon gaps.
+- **Maintainable `anneal.toml`:** generated `anneal.toml` includes detected toolchain pin commands, real inferred `[[materialize]]` consumer targets, runtime service notes, and starter `[[verify.required]]` examples as clean comments without enabling `provider = "host"` implicitly.
 
 ## Safety boundaries
 
@@ -181,4 +234,4 @@ Anneal resolves toolchains in three tiers:
 
 ## Verification
 
-Onboarding scaffolding guarantees and end-to-end checks are covered by [`crates/anneal-cli/tests/init_onboarding.rs`](../crates/anneal-cli/tests/init_onboarding.rs).
+Onboarding scaffolding guarantees, honest readiness and blocker diagnostics, guided adoption flows, nested mixed-repo `init -> verify` adoption, incremental adoption reports, cross-language import/migration proposals, and fresh-repo adoption guidance are covered by [`crates/anneal-cli/tests/next_onboarding.rs`](../crates/anneal-cli/tests/next_onboarding.rs), [`crates/anneal-cli/tests/adoption.rs`](../crates/anneal-cli/tests/adoption.rs), [`crates/anneal-cli/tests/init_onboarding.rs`](../crates/anneal-cli/tests/init_onboarding.rs), [`crates/anneal-cli/tests/init_guided.rs`](../crates/anneal-cli/tests/init_guided.rs), [`crates/anneal-cli/tests/field_adoption.rs`](../crates/anneal-cli/tests/field_adoption.rs), [`crates/anneal-cli/tests/field_toolchain.rs`](../crates/anneal-cli/tests/field_toolchain.rs), and [`crates/anneal-cli/tests/wave_adoption.rs`](../crates/anneal-cli/tests/wave_adoption.rs). See [first-use onboarding measurements](benchmarks/next-onboarding.md) and [wave adoption measurements](benchmarks/wave-adoption.md) for before/after real-repository evidence.

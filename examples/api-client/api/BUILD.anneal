@@ -1,0 +1,7 @@
+python_workspace(
+    name = "schema",
+    srcs = ["schema.py"],
+    generate = ["schema.py"],
+    outs = ["item.json"],
+    deterministic = True,
+)

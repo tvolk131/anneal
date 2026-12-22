@@ -46,7 +46,7 @@ native tools. The lists were Cargo, Anneal, rustfmt and Git for ripgrep,
 pytest, Anneal, uv and Git for Click, and pnpm, Anneal, Vitest and Git for
 Vue. Tool availability was identical in both conditions.
 
-The [trace](agent-adoption.jsonl) records completed calls through PATH
+The [trace](history.zip "ZIP member agent-adoption.jsonl") records completed calls through PATH
 wrappers in completion order within each session. Each row retains the
 tool, first argument (null if absent) and exit code. Wrappers covered
 anneal, cargo, pytest, python3, uv, node, pnpm, npm and npx. Direct paths,

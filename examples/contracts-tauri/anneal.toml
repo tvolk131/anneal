@@ -1,0 +1,25 @@
+# Use the toolchains supplied by the repository's Nix development shell.
+[toolchains]
+
+[[materialize]]
+target = "//src-tauri:backend"
+
+[[materialize]]
+target = "//web:web"
+
+[[verify.required]]
+target = "//src-tauri:backend"
+kind = "test"
+min_cases = 5
+when = ["//src-tauri:backend", "//upstream:tauri_api_cmd"]
+
+[[verify.required]]
+target = "//web:web"
+kind = "check"
+when = ["//src-tauri:backend", "//src-tauri:ts_bindings", "//web:web"]
+
+[[verify.required]]
+target = "//web:web"
+kind = "test"
+min_cases = 5
+when = ["//src-tauri:backend", "//src-tauri:ts_bindings", "//web:web"]

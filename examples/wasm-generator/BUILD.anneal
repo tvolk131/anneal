@@ -1,0 +1,205 @@
+# Restricted WebAssembly generator prototype targets.
+#
+# Research prototype: `deterministic` is intentionally left at its default
+# (`False` / uncached) so this example introduces no new cache-trust or proof claims.
+
+filegroup(
+    name = "wasm_runtime",
+    srcs = [
+        "runtime/wasm_codec.mjs",
+        "runtime/validator.mjs",
+        "runtime/runner.mjs",
+    ],
+)
+
+filegroup(
+    name = "schemas",
+    srcs = [
+        "schemas/orders.schema",
+        "schemas/users.schema",
+    ],
+)
+
+genrule(
+    name = "generated_schema",
+    srcs = [
+        "generators/schema_codegen.wasm",
+    ],
+    deps = [
+        "//:wasm_runtime",
+        "//:schemas",
+    ],
+    outs = ["generated_schema.mjs"],
+    toolchains = ["node"],
+    cmd = "node runtime/runner.mjs"
+        + " --wasm generators/schema_codegen.wasm"
+        + " --input schemas/users.schema"
+        + " --input schemas/orders.schema"
+        + " --max-memory-pages 16"
+        + " --fuel-limit 500000"
+        + " --max-call-depth 64"
+        + " --timeout-ms 2000"
+        + " --max-output-bytes 65536"
+        + " --out $(OUTS)",
+)
+
+genrule(
+    name = "generated_schema_receipt",
+    srcs = [
+        "generators/schema_codegen.wasm",
+    ],
+    deps = [
+        "//:wasm_runtime",
+        "//:schemas",
+    ],
+    outs = ["generated_schema.receipt.json"],
+    toolchains = ["node"],
+    cmd = "node runtime/runner.mjs"
+        + " --wasm generators/schema_codegen.wasm"
+        + " --input schemas/users.schema"
+        + " --input schemas/orders.schema"
+        + " --max-memory-pages 16"
+        + " --fuel-limit 500000"
+        + " --max-call-depth 64"
+        + " --timeout-ms 2000"
+        + " --max-output-bytes 65536"
+        + " --out $TMPDIR/generated_schema.mjs"
+        + " --receipt $(OUTS)",
+)
+
+genrule(
+    name = "verify_generated",
+    srcs = ["verify_generated.mjs"],
+    deps = ["//:generated_schema"],
+    outs = ["verify_summary.json"],
+    toolchains = ["node"],
+    cmd = "node verify_generated.mjs generated_schema.mjs $(OUTS)",
+)
+
+# ---------------------------------------------------------------------------
+# Real-world workload: API Service Contract & Route Compiler
+# (Restricted pure-Wasm implementation + independent C99 native reference)
+# ---------------------------------------------------------------------------
+
+filegroup(
+    name = "api_contracts",
+    srcs = [
+        "api/auth.api",
+        "api/billing.api",
+        "api/catalog.api",
+        "api/orders.api",
+        "api/users.api",
+    ],
+)
+
+genrule(
+    name = "generated_api_wasm",
+    srcs = [
+        "generators/api_contract_codegen.wasm",
+    ],
+    deps = [
+        "//:wasm_runtime",
+        "//:api_contracts",
+    ],
+    outs = ["generated_api_contract.wasm.mjs"],
+    toolchains = ["node"],
+    cmd = "node runtime/runner.mjs"
+        + " --wasm generators/api_contract_codegen.wasm"
+        + " --input api/users.api"
+        + " --input api/orders.api"
+        + " --input api/catalog.api"
+        + " --input api/billing.api"
+        + " --input api/auth.api"
+        + " --max-memory-pages 16"
+        + " --fuel-limit 5000000"
+        + " --max-call-depth 64"
+        + " --timeout-ms 2000"
+        + " --max-output-bytes 524288"
+        + " --out $(OUTS)",
+)
+
+genrule(
+    name = "generated_api_wasm_receipt",
+    srcs = [
+        "generators/api_contract_codegen.wasm",
+    ],
+    deps = [
+        "//:wasm_runtime",
+        "//:api_contracts",
+    ],
+    outs = ["generated_api_contract.wasm.receipt.json"],
+    toolchains = ["node"],
+    cmd = "node runtime/runner.mjs"
+        + " --wasm generators/api_contract_codegen.wasm"
+        + " --input api/users.api"
+        + " --input api/orders.api"
+        + " --input api/catalog.api"
+        + " --input api/billing.api"
+        + " --input api/auth.api"
+        + " --max-memory-pages 16"
+        + " --fuel-limit 5000000"
+        + " --max-call-depth 64"
+        + " --timeout-ms 2000"
+        + " --max-output-bytes 524288"
+        + " --out $TMPDIR/generated_api_contract.wasm.mjs"
+        + " --receipt $(OUTS)",
+)
+
+genrule(
+    name = "api_codegen_native_bin",
+    srcs = ["native/api_contract_codegen.c"],
+    outs = ["api_contract_codegen_bin"],
+    toolchains = ["rust"],
+    cmd = "cc -O2 -std=c99 -Wall -Wextra -Werror native/api_contract_codegen.c -o $(OUTS)",
+)
+
+genrule(
+    name = "generated_api_native",
+    deps = [
+        "//:api_codegen_native_bin",
+        "//:api_contracts",
+    ],
+    outs = ["generated_api_contract.native.mjs"],
+    toolchains = ["rust"],
+    cmd = "cp api_contract_codegen_bin $TMPDIR/api_contract_codegen_bin"
+        + " && chmod +x $TMPDIR/api_contract_codegen_bin"
+        + " && $TMPDIR/api_contract_codegen_bin"
+        + " --input api/auth.api"
+        + " --input api/billing.api"
+        + " --input api/catalog.api"
+        + " --input api/orders.api"
+        + " --input api/users.api"
+        + " --out $(OUTS)",
+)
+
+genrule(
+    name = "generated_api_native_receipt",
+    deps = [
+        "//:api_codegen_native_bin",
+        "//:api_contracts",
+    ],
+    outs = ["generated_api_contract.native.receipt.json"],
+    toolchains = ["rust"],
+    cmd = "cp api_contract_codegen_bin $TMPDIR/api_contract_codegen_bin"
+        + " && chmod +x $TMPDIR/api_contract_codegen_bin"
+        + " && $TMPDIR/api_contract_codegen_bin"
+        + " --input api/auth.api"
+        + " --input api/billing.api"
+        + " --input api/catalog.api"
+        + " --input api/orders.api"
+        + " --input api/users.api"
+        + " --out $TMPDIR/generated_api_contract.native.mjs"
+        + " --receipt $(OUTS)",
+)
+
+genrule(
+    name = "verify_api_contract",
+    srcs = ["verify_api_contract.mjs"],
+    deps = [
+        "//:generated_api_wasm",
+        "//:generated_api_native",
+    ],
+    outs = ["verify_api_summary.json"],
+    toolchains = ["node"],
+    cmd = "node verify_api_contract.mjs generated_api_contract.wasm.mjs generated_api_contract.native.mjs $(OUTS)",
+)

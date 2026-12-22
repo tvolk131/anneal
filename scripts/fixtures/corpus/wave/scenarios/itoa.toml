@@ -1,0 +1,76 @@
+# Wave Corpus: dtolnay/itoa 1.0.19 (rust)
+# dtolnay fast integer-to-string crate with signed-integer minus-sign fault caught by upstream test suite.
+
+version = 1
+name = "wave-itoa"
+description = "dtolnay fast integer-to-string crate with signed-integer minus-sign fault caught by upstream test suite."
+initial_source = "pinned"
+
+[sources.pinned]
+workspace = "scripts/fixtures/corpus/wave/sources"
+target = "//:wave_itoa"
+
+[setup]
+patches = ["scripts/fixtures/corpus/wave/patches/itoa-lock.patch"]
+
+[[setup.edits]]
+path = "anneal.toml"
+content = "# Anneal workspace configuration for dtolnay/itoa 1.0.19.\n"
+
+[[setup.edits]]
+path = "BUILD.anneal"
+content = '''
+cargo_workspace(name = "itoa")
+'''
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:itoa"]
+min_total_cases = 1
+failed_cases_count = 0
+allow_zero_case_actions = true
+
+[[steps]]
+name = "inject-itoa-sign-fault"
+kind = "edit"
+path = "src/lib.rs"
+replace = "                    unsafe { buf.get_unchecked_mut(offset).write(b'-') };"
+with = "                    unsafe { buf.get_unchecked_mut(offset).write(b'+') };"
+expected_matches = 1
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+targets_contain = ["//:itoa"]
+min_failed_cases = 1
+allow_zero_case_actions = true
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:itoa"]
+min_total_cases = 1
+failed_cases_count = 0
+allow_zero_case_actions = true

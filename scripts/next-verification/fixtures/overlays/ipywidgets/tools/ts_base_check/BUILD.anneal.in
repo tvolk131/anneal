@@ -1,0 +1,13 @@
+npm_workspace(
+    name = "base_typecheck",
+    data = {
+        "//packages/base:ts_srcs": "pkg",
+        "//packages/base:generated_version": "pkg/src/version.ts",
+    },
+    scripts = {
+        "typecheck": {
+            "kind": "build",
+            "deterministic": True,
+        },
+    },
+)

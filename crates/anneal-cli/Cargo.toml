@@ -8,6 +8,11 @@ description = "The `anneal` command-line interface — thin orchestration over t
 name = "anneal"
 path = "src/main.rs"
 
+[features]
+# Native tests can listen on loopback. Seatbelt forbids TCP in sealed runs.
+default = ["loopback-tests"]
+loopback-tests = []
+
 [dependencies]
 cow-core.workspace = true
 anneal-core = { path = "../anneal-core" }
@@ -15,7 +20,7 @@ anneal-loader = { path = "../anneal-loader" }
 anneal-analysis = { path = "../anneal-analysis" }
 anneal-rules = { path = "../anneal-rules" }
 anneal-action = { path = "../anneal-action" }
-anneal-exec = { path = "../anneal-exec" }
+anneal-exec.workspace = true
 anneal-snapshot = { path = "../anneal-snapshot" }
 flate2 = "1"
 tar = { version = "0.4.46", default-features = false }
@@ -27,6 +32,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 toml = "0.8"
 ureq = "3"
+rustix = { version = "1", features = ["event", "fs"] }
 libc = "0.2"
 tempfile = "3"
 

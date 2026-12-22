@@ -1,0 +1,98 @@
+# Graduate #7: tj/commander.js (Node/npm npm_workspace, unmodified upstream package-lock.json).
+# Reuses pinned survey target //:survey_commander without duplicating pins.
+# Runs full upstream `check` (tsc JS + TS + tsd + eslint + prettier) and 1,414 `node --test`
+# cases, skipping 15 executable-fixture cases blocked by baseline archive materialization
+# stripping `+x` bits on `tests/fixtures/pm*` and 2 symlink lookup cases still blocked by
+# local source sweeps skipping symlinks (`tests/fixtures/pmlink*`).
+
+version = 1
+name = "graduate-commander"
+description = "tj/commander.js Node/TS CLI library with locked package-lock.json, full check (tsc/tsd/eslint/prettier) + 1,414 node:test cases, Option.is fault, recovery, and clean-vs-warm parity."
+initial_source = "pinned"
+
+[sources.pinned]
+workspace = "scripts/fixtures/corpus/survey/sources"
+target = "//:survey_commander"
+
+[setup]
+
+[[setup.edits]]
+path = "anneal.toml"
+content = "# Anneal workspace configuration for tj/commander.js (graduated from survey).\n"
+
+[[setup.edits]]
+path = "package.json"
+replace = '    "test": "node --test && npm run check:type:ts",'
+with = '''    "test": "node --test && npm run check:type:ts",
+    "test-parity": "node --test --test-reporter=tap --test-skip-pattern='(default executable command|has no suffix then lookup succeeds|is (?:double )?symlink then lookup succeeds|executable subcommand signals|when executableSubcommand succeeds then call exitOverride)'",'''
+expected_matches = 1
+
+[[setup.edits]]
+path = "BUILD.anneal"
+content = '''
+npm_workspace(
+    name = "commander",
+    scripts = {
+        "check": {"kind": "build"},
+        "test-parity": {"kind": "test"},
+    },
+)
+'''
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:commander"]
+min_total_cases = 1410
+failed_cases_count = 0
+
+[[steps.expect.actions]]
+action = "npm_workspace build //:commander check"
+code = "ok"
+
+[[steps]]
+name = "inject-option-is-fault"
+kind = "edit"
+path = "lib/option.js"
+replace = "    return this.short === arg || this.long === arg;"
+with = "    return this.short === arg && this.long === arg;"
+expected_matches = 1
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+targets = ["//:commander"]
+min_failed_cases = 1
+failed_actions = ["npm_workspace test //:commander test-parity"]
+
+[[steps.expect.actions]]
+action = "npm_workspace build //:commander check"
+code = "ok"
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:commander"]
+min_total_cases = 1410
+failed_cases_count = 0

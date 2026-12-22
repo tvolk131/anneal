@@ -1,0 +1,12 @@
+# Domain schema: customer orders
+schema Order
+field id u64
+field user_id u64
+field total_cents i64
+field currency string
+field status string
+
+schema OrderItem
+field order_id u64
+field sku string
+field quantity u32

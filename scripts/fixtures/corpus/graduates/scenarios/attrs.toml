@@ -1,0 +1,142 @@
+# Graduate #5: python-attrs/attrs (Python python_workspace, unmodified upstream uv.lock).
+# Reuses pinned survey target //:survey_attrs without duplicating pins.
+# Ignores tests/test_packaging.py (5 importlib.metadata tests requiring editable .dist-info).
+
+version = 1
+name = "graduate-attrs"
+description = "python-attrs/attrs Python dataclass library with locked uv.lock, 1,414 pytest cases, instance_of inversion fault, recovery, and clean-vs-warm parity."
+initial_source = "pinned"
+
+[sources.pinned]
+workspace = "scripts/fixtures/corpus/survey/sources"
+target = "//:survey_attrs"
+
+[setup]
+
+[[setup.edits]]
+path = "anneal.toml"
+content = "# Anneal workspace configuration for python-attrs/attrs (graduated from survey).\n"
+
+[[setup.edits]]
+path = "BUILD.anneal"
+content = '''
+python_workspace(
+    name = "attrs",
+    srcs = [
+        "LICENSE",
+        "src/attr/__init__.py",
+        "src/attr/__init__.pyi",
+        "src/attr/_cmp.py",
+        "src/attr/_cmp.pyi",
+        "src/attr/_compat.py",
+        "src/attr/_config.py",
+        "src/attr/_funcs.py",
+        "src/attr/_make.py",
+        "src/attr/_next_gen.py",
+        "src/attr/_typing_compat.pyi",
+        "src/attr/_version_info.py",
+        "src/attr/_version_info.pyi",
+        "src/attr/converters.py",
+        "src/attr/converters.pyi",
+        "src/attr/exceptions.py",
+        "src/attr/exceptions.pyi",
+        "src/attr/filters.py",
+        "src/attr/filters.pyi",
+        "src/attr/py.typed",
+        "src/attr/setters.py",
+        "src/attr/setters.pyi",
+        "src/attr/validators.py",
+        "src/attr/validators.pyi",
+        "src/attrs/__init__.py",
+        "src/attrs/__init__.pyi",
+        "src/attrs/converters.py",
+        "src/attrs/exceptions.py",
+        "src/attrs/filters.py",
+        "src/attrs/py.typed",
+        "src/attrs/setters.py",
+        "src/attrs/validators.py",
+        "tests/__init__.py",
+        "tests/attr_import_star.py",
+        "tests/conftest.py",
+        "tests/dataclass_transform_example.py",
+        "tests/strategies.py",
+        "tests/test_3rd_party.py",
+        "tests/test_abc.py",
+        "tests/test_annotations.py",
+        "tests/test_cmp.py",
+        "tests/test_compat.py",
+        "tests/test_config.py",
+        "tests/test_converters.py",
+        "tests/test_dunders.py",
+        "tests/test_filters.py",
+        "tests/test_forward_references.py",
+        "tests/test_funcs.py",
+        "tests/test_functional.py",
+        "tests/test_hooks.py",
+        "tests/test_import.py",
+        "tests/test_init_subclass.py",
+        "tests/test_make.py",
+        "tests/test_next_gen.py",
+        "tests/test_packaging.py",
+        "tests/test_pattern_matching.py",
+        "tests/test_pyright.py",
+        "tests/test_setattr.py",
+        "tests/test_slots.py",
+        "tests/test_utils.py",
+        "tests/test_validators.py",
+        "tests/test_version_info.py",
+        "tests/utils.py",
+    ],
+    test = ["-m", "pytest", "-q", "--ignore=tests/test_packaging.py"],
+)
+'''
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:attrs"]
+min_total_cases = 1400
+failed_cases_count = 0
+
+[[steps]]
+name = "inject-instance-of-inversion-fault"
+kind = "edit"
+path = "src/attr/validators.py"
+replace = "        if not isinstance(value, self.type):"
+with = "        if isinstance(value, self.type):"
+expected_matches = 1
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+targets = ["//:attrs"]
+min_failed_cases = 1
+failed_actions = ["python_workspace test //:attrs"]
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:attrs"]
+min_total_cases = 1400
+failed_cases_count = 0

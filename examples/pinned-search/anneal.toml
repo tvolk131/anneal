@@ -1,0 +1,6 @@
+# This example is its own Anneal workspace.
+
+[[verify.required]]
+target = "//:integration"
+kind = "test"
+min_cases = 1

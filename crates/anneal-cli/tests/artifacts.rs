@@ -1,20 +1,8 @@
 use serde_json::Value;
-use std::{fs, path::Path, process::Command};
+mod common;
+use common::local_json as run;
 
-fn run(root: &Path, args: &[&str], exit: i32) -> Value {
-    let out = Command::new(env!("CARGO_BIN_EXE_anneal"))
-        .current_dir(root)
-        .env("ANNEAL_STORE_DIR", "local")
-        .env("XDG_CONFIG_HOME", root.join(".anneal/user"))
-        .env_remove("ANNEAL_REMOTE_CACHE")
-        .env_remove("ANNEAL_MACHINE_JOBS")
-        .args(args)
-        .arg("--json")
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(exit), "{args:?}: {out:?}");
-    serde_json::from_slice(&out.stdout).unwrap()
-}
+use std::fs;
 
 #[test]
 fn successful_pattern_and_verify_keep_member_deltas_across_failures() {

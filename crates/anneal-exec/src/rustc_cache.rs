@@ -24,19 +24,24 @@ use anneal_action::{Action, ExecutionMode};
 use anneal_cas::LinkKind;
 use anneal_core::{Digest, DigestHasher};
 use anneal_store::{
-    CacheTier, EnforcementGrade, ProducerClaim, Provenance, Store, StoredResult, Verify,
-    WorkspaceGuard,
+    CacheTier, EnforcementGrade, ProducerClaim, Provenance, Store, StoredResult, WorkspaceGuard,
 };
 use serde_json::{json, Value};
 
 use crate::remote::RemoteCache;
 use crate::sandbox;
+use crate::sandbox_files::Directory;
 use crate::test_artifacts::Artifacts;
 use crate::trust;
 
 const PLACEHOLDER_CWD: &str = "__ANNEAL_CWD__";
 const PLACEHOLDER_OUT_DIR: &str = "__ANNEAL_OUT_DIR__";
 const LRU_TOUCH_INTERVAL: Duration = Duration::from_secs(86_400);
+/// Match `executor::CLAIM_WAIT_TIMEOUT` so 10-30 concurrent workspaces queued
+/// behind `--machine-jobs` coalesce onto one compiler producer instead of
+/// timing out into redundant `rustc` invocations at 10s.
+const RUSTC_CLAIM_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+const RUSTC_CLAIM_HOLD_MAX: Duration = Duration::from_secs(120);
 
 static SOCKET_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -46,6 +51,8 @@ pub struct RustcCacheStats {
     pub hits: u64,
     /// Subset of hits for declared vendor macro consumers during selected tests.
     pub vendor_test_hits: u64,
+    /// Subset of hits for workspace libraries and build script executables.
+    pub workspace_test_hits: u64,
     pub remote_hits: u64,
     /// Cache lookups satisfied by a peer after an initial local miss.
     pub peer_reuses: u64,
@@ -67,6 +74,7 @@ pub struct RustcCacheStats {
 pub(crate) struct RustcCacheStatsInner {
     pub hits: AtomicU64,
     pub vendor_test_hits: AtomicU64,
+    pub workspace_test_hits: AtomicU64,
     pub remote_hits: AtomicU64,
     pub peer_reuses: AtomicU64,
     pub misses: AtomicU64,
@@ -84,6 +92,7 @@ impl RustcCacheStatsInner {
         RustcCacheStats {
             hits: self.hits.load(Ordering::Relaxed),
             vendor_test_hits: self.vendor_test_hits.load(Ordering::Relaxed),
+            workspace_test_hits: self.workspace_test_hits.load(Ordering::Relaxed),
             remote_hits: self.remote_hits.load(Ordering::Relaxed),
             peer_reuses: self.peer_reuses.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
@@ -108,8 +117,12 @@ pub(crate) struct RustcCacheMount {
     pub socket: Option<SocketPaths>,
     /// Guest sandbox workspace root (`ANNEAL_RUSTC_SANDBOX_ROOT`).
     pub sandbox_root_guest: PathBuf,
+    /// Non-system files the loader needs to start the wrapper, exposed
+    /// read-only at their host paths ([`wrapper_runtime_closure`]).
+    pub runtime_closure: Arc<[PathBuf]>,
     /// Pinned Rust toolchain identity (`ANNEAL_RUSTC_IDENTITY`).
     pub rustc_identity: String,
+    pub compiler_context: String,
     pub macro_context: String,
     pub vendor_macro_context: Option<String>,
 }
@@ -228,6 +241,9 @@ pub fn is_eligible(action: &Action) -> bool {
         && action.oci_spec().is_none()
         && action.zip_extract_spec().is_none()
         && action.toolchains().contains_key("rust")
+        // Cargo invokes clippy-driver as a workspace wrapper around rustc.
+        // Its argv and diagnostics cannot use the ordinary rustc cache.
+        && !action.name().starts_with("cargo_workspace clippy ")
         && (action.env().get("CARGO_INCREMENTAL").map(String::as_str) == Some("0")
             || crate::test_compile::selected(action))
 }
@@ -306,13 +322,13 @@ impl MacroInputs {
     }
 }
 
-fn workspace_macro_context(action: &Action, guest_cwd: &Path) -> String {
+fn workspace_macro_context(action: &Action, guest_cwd: &Path, full: &str) -> String {
     if action.env().contains_key("ANNEAL_PROC_MACRO_INPUTS") {
         if let Some(inputs) = MacroInputs::from_action(action) {
             return macro_context(action, guest_cwd, |path| inputs.covers(path));
         }
     }
-    macro_context(action, guest_cwd, |_| true)
+    full.to_owned()
 }
 
 fn vendor_macro_context(action: &Action, guest_cwd: &Path) -> Option<String> {
@@ -330,6 +346,14 @@ fn vendor_macro_context(action: &Action, guest_cwd: &Path) -> Option<String> {
         let mut hash = DigestHasher::new();
         hash.update(b"anneal-test-vendor-libs-v1\0");
         hash.update(digest.as_bytes());
+        if action.env().contains_key("ANNEAL_TEST_DEPENDENCIES") {
+            // A new module path can make an existing mod declaration
+            // ambiguous even though every file in the old .d still matches.
+            for input in action.inputs().values() {
+                hash.update(input.path.as_os_str().as_encoded_bytes());
+                hash.update(&[0]);
+            }
+        }
         hash.update(guest_cwd.as_os_str().as_encoded_bytes());
         return Some(hash.finalize().to_hex());
     }
@@ -344,6 +368,342 @@ pub(crate) fn wrapper_guest_path(host: &Path) -> PathBuf {
     }
 }
 
+/// The files outside the platform's system library roots that the dynamic
+/// loader opens to start the wrapper.
+///
+/// A wrapper built inside `nix develop` links `/nix/store` libraries: macOS
+/// `libiconv`, and on Linux the Nix glibc loader (`PT_INTERP`) and its
+/// libraries. When the project toolchain is not the Nix manifest, none of
+/// those paths is inside the sandbox and Cargo cannot start the wrapper. The
+/// sandbox exposes exactly these files read-only. System libraries are
+/// excluded: Seatbelt already allows `/usr/lib` and `/System`, and the Linux
+/// sandbox mounts the standard loader roots for the wrapper.
+///
+/// Parsing is limited to load commands and the dynamic section. Nothing is
+/// executed. A dependency that cannot be resolved is left out, so the loader
+/// reports it as before.
+pub(crate) fn wrapper_runtime_closure(binary: &Path) -> Arc<[PathBuf]> {
+    type Memo = Mutex<BTreeMap<(PathBuf, String), Arc<[PathBuf]>>>;
+    static MEMO: std::sync::OnceLock<Memo> = std::sync::OnceLock::new();
+    let key = (binary.to_owned(), loader::stat_key(binary));
+    let memo = MEMO.get_or_init(Default::default);
+    if let Some(hit) = memo.lock().ok().and_then(|m| m.get(&key).cloned()) {
+        return hit;
+    }
+    let closure: Arc<[PathBuf]> = loader::closure(binary).into();
+    if let Ok(mut memo) = memo.lock() {
+        memo.insert(key, closure.clone());
+    }
+    closure
+}
+
+/// Minimal Mach-O and ELF readers for [`wrapper_runtime_closure`].
+mod loader {
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    /// Bound the walk; a Nix glibc closure has a handful of files.
+    const MAX_FILES: usize = 256;
+    const MAX_HEADER: usize = 4 << 20;
+    const MAX_FILE: usize = 64 << 20;
+
+    pub(super) fn stat_key(path: &Path) -> String {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path)
+            .map(|m| {
+                format!(
+                    "{}:{}:{}:{}.{}",
+                    m.dev(),
+                    m.ino(),
+                    m.len(),
+                    m.mtime(),
+                    m.mtime_nsec()
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn is_system(path: &Path) -> bool {
+        let roots: &[&str] = if cfg!(target_os = "macos") {
+            &["/usr/lib", "/System"]
+        } else {
+            &["/lib", "/lib64", "/usr/lib", "/usr/lib64"]
+        };
+        roots.iter().any(|root| path.starts_with(root))
+    }
+
+    pub(super) fn closure(binary: &Path) -> Vec<PathBuf> {
+        let mut found = BTreeSet::new();
+        let mut queue = vec![(binary.to_owned(), Vec::<PathBuf>::new())];
+        let executable_dir = binary.parent().unwrap_or(Path::new("/")).to_owned();
+        let mut seen = BTreeSet::new();
+        while let Some((image, inherited)) = queue.pop() {
+            if !seen.insert(image.clone()) || seen.len() > MAX_FILES {
+                continue;
+            }
+            let Some(bytes) = read_image(&image) else {
+                continue;
+            };
+            let deps = if let Some(macho) = macho(&bytes) {
+                macho.resolve(&image, &executable_dir, &inherited)
+            } else if let Some(elf) = elf(&bytes) {
+                elf.resolve(&image, &inherited)
+            } else {
+                continue;
+            };
+            for (dep, rpaths) in deps {
+                if !is_system(&dep) {
+                    found.insert(dep.clone());
+                    queue.push((dep, rpaths));
+                }
+            }
+        }
+        found.into_iter().collect()
+    }
+
+    /// The whole file (ELF reads its dynamic section wherever it lies), or
+    /// for a universal Mach-O the head of the host slice.
+    fn read_image(path: &Path) -> Option<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = fs::File::open(path).ok()?;
+        let mut magic = [0u8; 8];
+        file.read_exact(&mut magic).ok()?;
+        let mut limit = MAX_FILE;
+        let mut start = 0u64;
+        if matches!(u32be(&magic, 0)?, 0xcafe_babe | 0xcafe_babf) {
+            let fat64 = u32be(&magic, 0)? == 0xcafe_babf;
+            let width = if fat64 { 32 } else { 20 };
+            let mut table = vec![0u8; u32be(&magic, 4)?.min(64) as usize * width];
+            file.read_exact(&mut table).ok()?;
+            let host: u32 = if cfg!(target_arch = "aarch64") {
+                0x0100_000c
+            } else {
+                0x0100_0007
+            };
+            start = table.chunks(width).find_map(|arch| {
+                (u32be(arch, 0)? == host).then(|| {
+                    if fat64 {
+                        Some(u64::from_be_bytes(arch.get(8..16)?.try_into().ok()?))
+                    } else {
+                        u32be(arch, 8).map(u64::from)
+                    }
+                })?
+            })?;
+            limit = MAX_HEADER;
+        }
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut bytes = Vec::new();
+        file.take(limit as u64).read_to_end(&mut bytes).ok()?;
+        Some(bytes)
+    }
+
+    fn u16le(b: &[u8], at: usize) -> Option<u16> {
+        Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
+    }
+    fn u32le(b: &[u8], at: usize) -> Option<u32> {
+        Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
+    }
+    fn u32be(b: &[u8], at: usize) -> Option<u32> {
+        Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?))
+    }
+    fn u64le(b: &[u8], at: usize) -> Option<u64> {
+        Some(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?))
+    }
+    fn cstr(b: &[u8], at: usize) -> Option<String> {
+        let tail = b.get(at..)?;
+        let end = tail.iter().position(|&c| c == 0)?;
+        String::from_utf8(tail[..end].to_vec()).ok()
+    }
+
+    pub(super) struct MachO {
+        pub dylibs: Vec<String>,
+        pub rpaths: Vec<String>,
+    }
+
+    /// Load commands of a 64-bit Mach-O image (a thin file or a slice).
+    pub(super) fn macho(header: &[u8]) -> Option<MachO> {
+        if u32le(header, 0)? != 0xfeed_facf {
+            return None;
+        }
+        let commands = u32le(header, 16)?;
+        let mut out = MachO {
+            dylibs: Vec::new(),
+            rpaths: Vec::new(),
+        };
+        let mut at = 32usize;
+        for _ in 0..commands {
+            let kind = u32le(header, at)?;
+            let len = u32le(header, at + 4)? as usize;
+            if len < 8 {
+                return None;
+            }
+            let command = header.get(at..at + len)?;
+            match kind {
+                // LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB,
+                // LC_LAZY_LOAD_DYLIB, LC_LOAD_UPWARD_DYLIB
+                0xc | 0x8000_0018 | 0x8000_001f | 0x20 | 0x8000_0023 => {
+                    out.dylibs.push(cstr(command, u32le(command, 8)? as usize)?);
+                }
+                // LC_RPATH
+                0x8000_001c => out.rpaths.push(cstr(command, u32le(command, 8)? as usize)?),
+                _ => {}
+            }
+            at += len;
+        }
+        Some(out)
+    }
+
+    impl MachO {
+        fn resolve(
+            &self,
+            image: &Path,
+            executable_dir: &Path,
+            inherited: &[PathBuf],
+        ) -> Vec<(PathBuf, Vec<PathBuf>)> {
+            let loader_dir = image.parent().unwrap_or(Path::new("/"));
+            let expand = |path: &str| -> PathBuf {
+                if let Some(rest) = path.strip_prefix("@loader_path") {
+                    loader_dir.join(rest.trim_start_matches('/'))
+                } else if let Some(rest) = path.strip_prefix("@executable_path") {
+                    executable_dir.join(rest.trim_start_matches('/'))
+                } else {
+                    PathBuf::from(path)
+                }
+            };
+            // dyld searches the rpaths of every image in the load chain.
+            let mut rpaths: Vec<PathBuf> = self.rpaths.iter().map(|r| expand(r)).collect();
+            rpaths.extend(inherited.iter().cloned());
+            self.dylibs
+                .iter()
+                .filter_map(|name| {
+                    let path = match name.strip_prefix("@rpath/") {
+                        Some(rest) => rpaths
+                            .iter()
+                            .map(|dir| dir.join(rest))
+                            .find(|path| path.is_file())?,
+                        None => expand(name),
+                    };
+                    // System dylibs live in the shared cache, not on disk.
+                    (is_system(&path) || path.is_file()).then(|| (path, rpaths.clone()))
+                })
+                .collect()
+        }
+    }
+
+    pub(super) struct Elf {
+        pub interpreter: Option<String>,
+        pub needed: Vec<String>,
+        pub rpath: Vec<String>,
+        pub runpath: Vec<String>,
+    }
+
+    /// `PT_INTERP` and the dynamic section of a little-endian ELF64 file.
+    pub(super) fn elf(bytes: &[u8]) -> Option<Elf> {
+        if bytes.get(..4)? != b"\x7fELF" || bytes.get(4)? != &2 || bytes.get(5)? != &1 {
+            return None;
+        }
+        let phoff = u64le(bytes, 32)? as usize;
+        let phentsize = u16le(bytes, 54)? as usize;
+        let phnum = u16le(bytes, 56)? as usize;
+        let mut out = Elf {
+            interpreter: None,
+            needed: Vec::new(),
+            rpath: Vec::new(),
+            runpath: Vec::new(),
+        };
+        let mut loads = Vec::new();
+        let mut dynamic = None;
+        for i in 0..phnum.min(256) {
+            let ph = phoff + i * phentsize;
+            let (kind, offset) = (u32le(bytes, ph)?, u64le(bytes, ph + 8)? as usize);
+            let (vaddr, filesz) = (u64le(bytes, ph + 16)?, u64le(bytes, ph + 32)?);
+            match kind {
+                1 => loads.push((vaddr, filesz, offset)),
+                2 => dynamic = Some((offset, filesz as usize)),
+                3 => out.interpreter = cstr(bytes, offset),
+                _ => {}
+            }
+        }
+        let Some((offset, size)) = dynamic else {
+            return Some(out);
+        };
+        let mut strtab = None;
+        let mut entries = Vec::new();
+        for at in (offset..offset + size).step_by(16) {
+            let (tag, value) = (u64le(bytes, at)?, u64le(bytes, at + 8)?);
+            match tag {
+                0 => break,
+                5 => strtab = Some(value),
+                1 | 15 | 29 => entries.push((tag, value)),
+                _ => {}
+            }
+        }
+        let strtab = strtab.and_then(|address| {
+            loads.iter().find_map(|&(vaddr, filesz, offset)| {
+                (address >= vaddr && address < vaddr + filesz)
+                    .then(|| (address - vaddr) as usize + offset)
+            })
+        })?;
+        for (tag, value) in entries {
+            let text = cstr(bytes, strtab + value as usize)?;
+            match tag {
+                1 => out.needed.push(text),
+                15 => out.rpath.extend(text.split(':').map(str::to_owned)),
+                _ => out.runpath.extend(text.split(':').map(str::to_owned)),
+            }
+        }
+        Some(out)
+    }
+
+    impl Elf {
+        /// `inherited` carries `DT_RPATH` entries of the loading objects,
+        /// which glibc also searches unless the object has `DT_RUNPATH`.
+        fn resolve(&self, image: &Path, inherited: &[PathBuf]) -> Vec<(PathBuf, Vec<PathBuf>)> {
+            let origin = image.parent().unwrap_or(Path::new("/"));
+            let expand = |dir: &String| {
+                PathBuf::from(
+                    dir.replace("${ORIGIN}", &origin.to_string_lossy())
+                        .replace("$ORIGIN", &origin.to_string_lossy()),
+                )
+            };
+            let mut rpath: Vec<PathBuf> = Vec::new();
+            if self.runpath.is_empty() {
+                rpath.extend(self.rpath.iter().map(expand));
+                rpath.extend(inherited.iter().cloned());
+            }
+            let runpath: Vec<PathBuf> = self.runpath.iter().map(expand).collect();
+            let interpreter = self.interpreter.as_ref().map(PathBuf::from);
+            // A non-system loader (Nix glibc) searches its own directory
+            // where a distribution loader searches /lib and /usr/lib.
+            let loader_dir = interpreter
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf);
+            let mut out: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+            if let Some(interpreter) = interpreter.as_ref().filter(|p| p.is_file()) {
+                out.push((interpreter.clone(), Vec::new()));
+            }
+            for name in &self.needed {
+                let found = if name.contains('/') {
+                    Some(expand(name)).filter(|p| p.is_file())
+                } else {
+                    rpath
+                        .iter()
+                        .chain(&runpath)
+                        .chain(loader_dir.iter())
+                        .map(|dir| dir.join(name))
+                        .find(|p| p.is_file())
+                };
+                if let Some(found) = found {
+                    out.push((found, rpath.clone()));
+                }
+            }
+            out
+        }
+    }
+}
+
 /// Start a per-action Unix-socket compiler cache server if `action` is eligible
 /// and `anneal-rustc-wrapper` is available.
 #[allow(clippy::too_many_arguments)]
@@ -352,6 +712,7 @@ pub(crate) fn start_session(
     wrapper_host_path: PathBuf,
     host_cwd: &Path,
     guest_cwd: &Path,
+    transient_root: bool,
     allow_cache: bool,
     machine_jobs: Option<std::num::NonZeroUsize>,
     store: Store,
@@ -362,15 +723,27 @@ pub(crate) fn start_session(
     stats: Arc<RustcCacheStatsInner>,
 ) -> Option<RustcCacheSession> {
     let rust_tc = action.toolchains().get("rust")?;
+    let compiler_context = macro_context(action, guest_cwd, |_| true);
     let mut session = RustcCacheSession {
         host_cwd: host_cwd.to_owned(),
         mount: RustcCacheMount {
             wrapper_guest_path: wrapper_guest_path(&wrapper_host_path),
+            runtime_closure: wrapper_runtime_closure(&wrapper_host_path),
             wrapper_host_path,
             socket: None,
             sandbox_root_guest: guest_cwd.to_path_buf(),
-            rustc_identity: rust_tc.identity().to_owned(),
-            macro_context: workspace_macro_context(action, guest_cwd),
+            // Ordinary crates can skip macro-context hashing altogether.
+            // Partition the compiler identity itself, including K1 manifests.
+            rustc_identity: match action.execution_profile() {
+                None => rust_tc.identity().to_owned(),
+                Some(profile) => format!(
+                    "anneal-profile-v1:{}:{}",
+                    profile.to_hex(),
+                    rust_tc.identity()
+                ),
+            },
+            macro_context: workspace_macro_context(action, guest_cwd, &compiler_context),
+            compiler_context,
             vendor_macro_context: vendor_macro_context(action, guest_cwd),
         },
         permit_failed: Default::default(),
@@ -422,6 +795,7 @@ pub(crate) fn start_session(
     }
     let ctx = Arc::new(ServerCtx {
         allow_cache,
+        transient_root,
         machine_jobs,
         permit_failed: Arc::clone(&session.permit_failed),
         shutdown: Arc::clone(&session.shutdown),
@@ -456,6 +830,8 @@ pub(crate) fn start_session(
 
 struct ServerCtx {
     allow_cache: bool,
+    /// The guest sees a host path allocated for this run only.
+    transient_root: bool,
     machine_jobs: Option<std::num::NonZeroUsize>,
     permit_failed: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
@@ -469,6 +845,18 @@ struct ServerCtx {
     entry_provenance: Provenance,
     artifacts: Option<Artifacts>,
     stats: Arc<RustcCacheStatsInner>,
+}
+
+/// The wrapper marks a key `bound` when it hashes a value containing the
+/// sandbox root. In a transient root such a lookup cannot hit and its entry
+/// can never be read, so neither waits on a producer claim or writes blobs.
+fn unshareable(req: &Value, ctx: &ServerCtx) -> bool {
+    ctx.transient_root && req.get("bound").and_then(Value::as_bool) == Some(true)
+}
+
+fn bypass(ctx: &ServerCtx) -> Value {
+    ctx.stats.misses.fetch_add(1, Ordering::Relaxed);
+    json!({ "ok": false, "bypass": true })
 }
 
 fn manifest_cache_key(k1: &str) -> Digest {
@@ -550,11 +938,23 @@ fn handle_connection(mut stream: UnixStream, ctx: &ServerCtx) -> std::io::Result
     stream.write_all(&bytes)?;
     stream.flush()?;
     // On a miss, the wrapper keeps this connection open until its separate
-    // Store RPC completes. EOF covers errors, early exits and SIGKILL alike.
-    // A hit never holds a claim while Cargo or rustc is running.
+    // Store RPC completes. EOF covers errors, early exits and SIGKILL alike,
+    // while periodic read timeouts release the claim promptly on cancellation
+    // or session shutdown. A hit never holds a claim while rustc is running.
     if claim.is_some() && resp["ok"] == false {
-        stream.set_read_timeout(Some(Duration::from_secs(120)))?;
-        let _ = reader.read(&mut [0]);
+        let stopped = || crate::is_cancelled() || ctx.shutdown.load(Ordering::Acquire);
+        let deadline = std::time::Instant::now() + RUSTC_CLAIM_HOLD_MAX;
+        stream.set_read_timeout(Some(Duration::from_millis(250)))?;
+        while !stopped() && std::time::Instant::now() < deadline {
+            match reader.read(&mut [0]) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                _ => break,
+            }
+        }
     }
     Ok(())
 }
@@ -567,36 +967,57 @@ fn lookup_or_claim<T>(
     key: &Digest,
     local_only: bool,
     claim: &mut Option<ProducerClaim>,
-    decode: impl Fn(&StoredResult) -> Option<T>,
+    metadata_name: &str,
+    parse: impl Fn(&[u8]) -> Option<T>,
 ) -> Option<(StoredResult, T, bool)> {
+    // get() hashes exactly the metadata bytes we parse. Keep the full
+    // artifact preflight before writing any part of a compiler hit.
+    let decode = |stored: &StoredResult| {
+        let bytes = ctx
+            .store
+            .cas()
+            .get(stored.outputs.get(metadata_name)?)
+            .ok()??;
+        parse(&bytes)
+    };
     let local = || {
-        ctx.store
-            .actions()
-            .lookup_verified(
-                key,
-                ctx.store.cas(),
-                if local_only {
-                    Verify::Hash
-                } else {
-                    Verify::Stats
-                },
-            )
-            .ok()
-            .flatten()
-            .filter(|s| provenance_ok(s, ctx.require_enforced))
-            .and_then(|s| decode(&s).map(|metadata| (s, metadata)))
+        let stored = ctx.store.actions().lookup(key).ok()??;
+        if !provenance_ok(&stored, ctx.require_enforced) {
+            return None;
+        }
+        let metadata = decode(&stored)?;
+        for (name, digest) in &stored.outputs {
+            if name != metadata_name && !ctx.store.cas().has_verified(digest).ok()? {
+                return None;
+            }
+        }
+        Some((stored, metadata))
     };
     if let Some((stored, metadata)) = local() {
         return Some((stored, metadata, false));
     }
-    *claim = ctx.guard.claim_producer(key, Duration::from_secs(10)).ok();
+    let stopped = || crate::is_cancelled() || ctx.shutdown.load(Ordering::Acquire);
+    let ready = || {
+        let Ok(Some(stored)) = ctx.store.actions().lookup(key) else {
+            return false;
+        };
+        provenance_ok(&stored, ctx.require_enforced)
+    };
+    *claim = ctx
+        .guard
+        .claim_producer_for_action(key, key, RUSTC_CLAIM_WAIT_TIMEOUT, stopped, ready)
+        .ok();
+    if stopped() {
+        *claim = None;
+        return None;
+    }
     if let Some((stored, metadata)) = local() {
         // Let other waiters restore in parallel with this one.
         *claim = None;
         ctx.stats.peer_reuses.fetch_add(1, Ordering::Relaxed);
         return Some((stored, metadata, false));
     }
-    if local_only {
+    if local_only || ctx.store.actions().is_quarantined(key).unwrap_or(true) {
         return None;
     }
     let stored = ctx
@@ -605,19 +1026,26 @@ fn lookup_or_claim<T>(
         .fetch_stored_result(key, ctx.store.cas(), ctx.require_enforced)
         .ok()??;
     let metadata = decode(&stored)?;
-    let _ = ctx.guard.actions().insert(key, &stored);
+    ctx.guard.actions().insert(key, &stored).ok()?;
     *claim = None;
     Some((stored, metadata, true))
+}
+
+fn local_test_key(key: &str) -> bool {
+    key.starts_with("vendor-test:") || key.starts_with("workspace-test:")
 }
 
 fn handle_manifest(req: &Value, ctx: &ServerCtx, claim: &mut Option<ProducerClaim>) -> Value {
     let Some(k1) = req.get("k1").and_then(Value::as_str) else {
         return json!({ "ok": false });
     };
+    if unshareable(req, ctx) {
+        return bypass(ctx);
+    }
     let key = manifest_cache_key(k1);
     if let Some((_, paths, _)) =
-        lookup_or_claim(ctx, &key, k1.starts_with("vendor-test:"), claim, |stored| {
-            decode_manifest_paths(&ctx.store, stored)
+        lookup_or_claim(ctx, &key, local_test_key(k1), claim, "manifest", |bytes| {
+            serde_json::from_slice::<Vec<String>>(bytes).ok()
         })
     {
         ctx.store.actions().touch_if_older(&key, LRU_TOUCH_INTERVAL);
@@ -625,12 +1053,6 @@ fn handle_manifest(req: &Value, ctx: &ServerCtx, claim: &mut Option<ProducerClai
     }
     ctx.stats.misses.fetch_add(1, Ordering::Relaxed);
     json!({ "ok": false })
-}
-
-fn decode_manifest_paths(store: &Store, stored: &StoredResult) -> Option<Vec<String>> {
-    let digest = stored.outputs.get("manifest")?;
-    let bytes = store.cas().get(digest).ok()??;
-    serde_json::from_slice(&bytes).ok()
 }
 
 fn handle_fetch(req: &Value, ctx: &ServerCtx, claim: &mut Option<ProducerClaim>) -> Value {
@@ -647,13 +1069,14 @@ fn handle_fetch(req: &Value, ctx: &ServerCtx, claim: &mut Option<ProducerClaim>)
     else {
         return json!({ "ok": false });
     };
+    if unshareable(req, ctx) {
+        return bypass(ctx);
+    }
 
     let key = entry_cache_key(k2);
     let Some((stored, meta, from_remote)) =
-        lookup_or_claim(ctx, &key, k2.starts_with("vendor-test:"), claim, |stored| {
-            let digest = stored.outputs.get("__meta__")?;
-            let bytes = ctx.store.cas().get(digest).ok()??;
-            serde_json::from_slice::<Value>(&bytes).ok()
+        lookup_or_claim(ctx, &key, local_test_key(k2), claim, "__meta__", |bytes| {
+            serde_json::from_slice::<Value>(bytes).ok()
         })
     else {
         ctx.stats.misses.fetch_add(1, Ordering::Relaxed);
@@ -678,9 +1101,9 @@ fn handle_fetch(req: &Value, ctx: &ServerCtx, claim: &mut Option<ProducerClaim>)
         return json!({ "ok": false });
     }
 
-    if fs::create_dir_all(&host_out_dir).is_err() {
+    let Some(dir) = output_directory(&ctx.host_cwd, &host_out_dir, true) else {
         return json!({ "ok": false });
-    }
+    };
 
     // Materialize every cached output artifact directly from CAS into `<host_out_dir>`.
     for fname in &files {
@@ -700,11 +1123,15 @@ fn handle_fetch(req: &Value, ctx: &ServerCtx, claim: &mut Option<ProducerClaim>)
             let text = String::from_utf8_lossy(&raw)
                 .replace(PLACEHOLDER_OUT_DIR, guest_out_dir)
                 .replace(PLACEHOLDER_CWD, guest_cwd);
-            if fs::write(&dest, text.as_bytes()).is_err() {
+            if dir
+                .replace(fname.as_ref())
+                .and_then(|mut file| file.write_all(text.as_bytes()))
+                .is_err()
+            {
                 return json!({ "ok": false });
             }
         } else {
-            // A shared test view exposes only read-only aliases to the CAS.
+            // A test view shares private, verified files across test phases.
             // Writable files in the sandbox are always clones or copies.
             let is_exec = meta
                 .get("executables")
@@ -773,6 +1200,10 @@ fn handle_fetch(req: &Value, ctx: &ServerCtx, claim: &mut Option<ProducerClaim>)
     ctx.stats.hits.fetch_add(1, Ordering::Relaxed);
     if k2.starts_with("vendor-test:") {
         ctx.stats.vendor_test_hits.fetch_add(1, Ordering::Relaxed);
+    } else if k2.starts_with("workspace-test:") {
+        ctx.stats
+            .workspace_test_hits
+            .fetch_add(1, Ordering::Relaxed);
     }
     if from_remote {
         ctx.stats.remote_hits.fetch_add(1, Ordering::Relaxed);
@@ -785,6 +1216,17 @@ fn handle_fetch(req: &Value, ctx: &ServerCtx, claim: &mut Option<ProducerClaim>)
     })
 }
 
+fn string_list(req: &Value, field: &str) -> Vec<String> {
+    req.get(field)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn handle_store(req: &Value, ctx: &ServerCtx) -> Value {
     let Some(k1) = req.get("k1").and_then(Value::as_str) else {
         return json!({ "ok": false });
@@ -792,55 +1234,118 @@ fn handle_store(req: &Value, ctx: &ServerCtx) -> Value {
     let Some(k2) = req.get("k2").and_then(Value::as_str) else {
         return json!({ "ok": false });
     };
-    let Some(guest_out_dir) = req.get("out_dir").and_then(Value::as_str) else {
-        return json!({ "ok": false });
-    };
-    let Some(guest_cwd) = req.get("cwd").and_then(Value::as_str) else {
-        return json!({ "ok": false });
-    };
-    let Some(dep_info_file) = req.get("dep_info_file").and_then(Value::as_str) else {
-        return json!({ "ok": false });
-    };
-    let Some(host_out_dir) = translate_sandbox_path(guest_out_dir, &ctx.guest_cwd, &ctx.host_cwd)
-    else {
-        return json!({ "ok": false });
-    };
-
-    let files: Vec<String> = req
-        .get("files")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
-    let dep_paths: Vec<String> = req
-        .get("dep_paths")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+    let files = string_list(req, "files");
+    let dep_paths = string_list(req, "dep_paths");
     if files.is_empty() || dep_paths.is_empty() {
         return json!({ "ok": false });
     }
 
+    // Selected-test units and declared-input macro results stay local.
+    // Keep ordinary crate entries eligible for remote reuse.
+    let mut provenance = ctx.entry_provenance.clone();
+    let local_only = local_test_key(k1) || local_test_key(k2);
+    if local_only {
+        provenance.tier = CacheTier::Local;
+    }
+    // A bound K2 cannot recur, but its K1 manifest still lets the next run
+    // learn that without waiting on this unit's producer claim.
+    let entry = if unshareable(req, ctx) {
+        None
+    } else {
+        let Some(entry) = store_entry(req, ctx, k2, &files, &provenance) else {
+            return json!({ "ok": false });
+        };
+        Some(entry)
+    };
+
+    // Store K1 → dep_paths manifest so future runs (including cold CI runners) can compute K2.
+    // On warm fanout edits, K1's dep_paths are usually identical to the prior
+    // compilation; skip redundant CAS + ActionCache writes when already present
+    // and verified locally.
+    let Ok(manifest_bytes) = serde_json::to_vec(&dep_paths) else {
+        return json!({ "ok": false });
+    };
+    let manifest_key = manifest_cache_key(k1);
+    let expected_manifest_digest = Digest::of(&manifest_bytes);
+    let manifest_already_stored = ctx
+        .store
+        .actions()
+        .lookup(&manifest_key)
+        .ok()
+        .flatten()
+        .is_some_and(|existing| {
+            existing.outputs.get("manifest") == Some(&expected_manifest_digest)
+                && provenance_ok(&existing, ctx.require_enforced)
+                && ctx
+                    .store
+                    .cas()
+                    .has_verified(&expected_manifest_digest)
+                    .unwrap_or(false)
+        });
+    let (manifest_stored, manifest_result) = if manifest_already_stored {
+        (
+            true,
+            StoredResult {
+                exit_code: 0,
+                test_exit_code: None,
+                outputs: BTreeMap::from([("manifest".to_owned(), expected_manifest_digest)]),
+                provenance: Some(provenance),
+            },
+        )
+    } else {
+        let Ok(manifest_digest) = ctx.store.cas().put(&manifest_bytes) else {
+            return json!({ "ok": false });
+        };
+        let result = StoredResult {
+            exit_code: 0,
+            test_exit_code: None,
+            outputs: BTreeMap::from([("manifest".to_owned(), manifest_digest)]),
+            provenance: Some(provenance),
+        };
+        let stored = ctx.guard.actions().insert(&manifest_key, &result).is_ok();
+        (stored, result)
+    };
+
+    // Best-effort upload to remote cache (entry first, then manifest) if Promotable.
+    if let Some(remote) = ctx.remote.as_ref().filter(|_| !local_only) {
+        if let Some((entry_key, entry_result)) = &entry {
+            let _ = remote.upload_stored_result(entry_key, entry_result, ctx.store.cas());
+        }
+        if manifest_stored {
+            let _ = remote.upload_stored_result(&manifest_key, &manifest_result, ctx.store.cas());
+        }
+    }
+
+    if entry.is_some() {
+        ctx.stats.stores.fetch_add(1, Ordering::Relaxed);
+    }
+    json!({ "ok": true })
+}
+
+/// Copy one compilation's outputs into the CAS and publish its K2 entry.
+fn store_entry(
+    req: &Value,
+    ctx: &ServerCtx,
+    k2: &str,
+    files: &[String],
+    provenance: &Provenance,
+) -> Option<(Digest, StoredResult)> {
+    let guest_out_dir = req.get("out_dir").and_then(Value::as_str)?;
+    let guest_cwd = req.get("cwd").and_then(Value::as_str)?;
+    let dep_info_file = req.get("dep_info_file").and_then(Value::as_str)?;
+    let host_out_dir = translate_sandbox_path(guest_out_dir, &ctx.guest_cwd, &ctx.host_cwd)?;
+    let dir = output_directory(&ctx.host_cwd, &host_out_dir, false)?;
     let mut outputs: BTreeMap<String, Digest> = BTreeMap::new();
     let mut executables: Vec<String> = Vec::new();
 
-    for fname in &files {
+    for fname in files {
         if !is_safe_basename(fname) {
-            return json!({ "ok": false });
+            return None;
         }
         let full = host_out_dir.join(fname);
-        let Ok(meta) = fs::metadata(&full) else {
-            return json!({ "ok": false });
-        };
+        let meta = fs::symlink_metadata(&full).ok()?;
         if !meta.is_file() {
-            return json!({ "ok": false });
+            return None;
         }
         #[cfg(unix)]
         {
@@ -850,29 +1355,23 @@ fn handle_store(req: &Value, ctx: &ServerCtx) -> Value {
             }
         }
         let digest = if fname == dep_info_file {
-            let Ok(raw) = fs::read_to_string(&full) else {
-                return json!({ "ok": false });
-            };
+            let raw = dir
+                .read(fname.as_ref())
+                .and_then(std::io::read_to_string)
+                .ok()?;
             let norm = raw
                 .replace(guest_out_dir, PLACEHOLDER_OUT_DIR)
                 .replace(guest_cwd, PLACEHOLDER_CWD);
-            match ctx.store.cas().put(norm.as_bytes()) {
-                Ok(d) => d,
-                Err(_) => return json!({ "ok": false }),
-            }
+            ctx.store.cas().put(norm.as_bytes()).ok()?
         } else {
-            match ctx.store.cas().put_file_cow(&full) {
-                Ok((d, kind)) => {
-                    if let Some(files) = &ctx.artifacts {
-                        files.remember(&full, d);
-                    }
-                    if kind == LinkKind::Cloned {
-                        ctx.stats.cow_clones.fetch_add(1, Ordering::Relaxed);
-                    }
-                    d
-                }
-                Err(_) => return json!({ "ok": false }),
+            let (d, kind) = ctx.store.cas().put_file_cow(&full).ok()?;
+            if let Some(files) = &ctx.artifacts {
+                files.remember(&full, d);
             }
+            if kind == LinkKind::Cloned {
+                ctx.stats.cow_clones.fetch_add(1, Ordering::Relaxed);
+            }
+            d
         };
         outputs.insert(format!("file:{fname}"), digest);
     }
@@ -884,21 +1383,10 @@ fn handle_store(req: &Value, ctx: &ServerCtx) -> Value {
         "stdout": req.get("stdout").and_then(Value::as_str).unwrap_or_default(),
         "stderr": req.get("stderr").and_then(Value::as_str).unwrap_or_default(),
     });
-    let Ok(meta_bytes) = serde_json::to_vec(&meta_doc) else {
-        return json!({ "ok": false });
-    };
-    let Ok(meta_digest) = ctx.store.cas().put(&meta_bytes) else {
-        return json!({ "ok": false });
-    };
+    let meta_bytes = serde_json::to_vec(&meta_doc).ok()?;
+    let meta_digest = ctx.store.cas().put(&meta_bytes).ok()?;
     outputs.insert("__meta__".to_owned(), meta_digest);
 
-    // Declared-input macro results are private to the local store.
-    // Keep ordinary crate entries eligible for remote reuse.
-    let mut provenance = ctx.entry_provenance.clone();
-    let local_only = k1.starts_with("vendor-test:") || k2.starts_with("vendor-test:");
-    if local_only {
-        provenance.tier = CacheTier::Local;
-    }
     let entry_result = StoredResult {
         exit_code: 0,
         test_exit_code: None,
@@ -906,39 +1394,8 @@ fn handle_store(req: &Value, ctx: &ServerCtx) -> Value {
         provenance: Some(provenance.clone()),
     };
     let entry_key = entry_cache_key(k2);
-    if ctx
-        .guard
-        .actions()
-        .insert(&entry_key, &entry_result)
-        .is_err()
-    {
-        return json!({ "ok": false });
-    }
-
-    // Store K1 → dep_paths manifest so future runs (including cold CI runners) can compute K2.
-    let Ok(manifest_bytes) = serde_json::to_vec(&dep_paths) else {
-        return json!({ "ok": false });
-    };
-    let Ok(manifest_digest) = ctx.store.cas().put(&manifest_bytes) else {
-        return json!({ "ok": false });
-    };
-    let manifest_result = StoredResult {
-        exit_code: 0,
-        test_exit_code: None,
-        outputs: BTreeMap::from([("manifest".to_owned(), manifest_digest)]),
-        provenance: Some(provenance),
-    };
-    let manifest_key = manifest_cache_key(k1);
-    let _ = ctx.guard.actions().insert(&manifest_key, &manifest_result);
-
-    // Best-effort upload to remote cache (entry first, then manifest) if Promotable.
-    if let Some(remote) = ctx.remote.as_ref().filter(|_| !local_only) {
-        let _ = remote.upload_stored_result(&entry_key, &entry_result, ctx.store.cas());
-        let _ = remote.upload_stored_result(&manifest_key, &manifest_result, ctx.store.cas());
-    }
-
-    ctx.stats.stores.fetch_add(1, Ordering::Relaxed);
-    json!({ "ok": true })
+    ctx.guard.actions().insert(&entry_key, &entry_result).ok()?;
+    Some((entry_key, entry_result))
 }
 
 fn provenance_ok(stored: &StoredResult, require_enforced: bool) -> bool {
@@ -949,6 +1406,10 @@ fn provenance_ok(stored: &StoredResult, require_enforced: bool) -> bool {
         .provenance
         .as_ref()
         .is_some_and(|p| p.grade >= EnforcementGrade::Enforced)
+}
+
+fn output_directory(root: &Path, path: &Path, create: bool) -> Option<Directory> {
+    Directory::beneath(root, path.strip_prefix(root).ok()?, create).ok()
 }
 
 fn is_safe_basename(name: &str) -> bool {
@@ -980,6 +1441,203 @@ fn translate_sandbox_path(guest_path: &str, guest_cwd: &Path, host_cwd: &Path) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pad8(mut bytes: Vec<u8>) -> Vec<u8> {
+        bytes.resize(bytes.len().div_ceil(8) * 8, 0);
+        bytes
+    }
+
+    /// A thin Mach-O with the given `LC_RPATH`s and `LC_LOAD_DYLIB`s.
+    fn macho(rpaths: &[&str], dylibs: &[&str]) -> Vec<u8> {
+        let mut commands = Vec::new();
+        for rpath in rpaths {
+            let text = pad8([rpath.as_bytes(), &[0]].concat());
+            let len = 12 + text.len() as u32;
+            let len = len.div_ceil(8) * 8;
+            let mut command = [
+                0x8000_001c_u32.to_le_bytes(),
+                len.to_le_bytes(),
+                12u32.to_le_bytes(),
+            ]
+            .concat();
+            command.extend(text);
+            command.resize(len as usize, 0);
+            commands.push(command);
+        }
+        for dylib in dylibs {
+            let text = [dylib.as_bytes(), &[0]].concat();
+            let len = (24 + text.len() as u32).div_ceil(8) * 8;
+            let mut command = [0xc_u32, len, 24, 2, 0x10000, 0x10000]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>();
+            command.extend(text);
+            command.resize(len as usize, 0);
+            commands.push(command);
+        }
+        let body: Vec<u8> = commands.concat();
+        let mut out = [
+            0xfeed_facf_u32,
+            0x0100_000c,
+            0,
+            6,
+            commands.len() as u32,
+            body.len() as u32,
+            0,
+            0,
+        ]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect::<Vec<u8>>();
+        out.extend(body);
+        out
+    }
+
+    /// A minimal ELF64 with one `PT_LOAD` covering the file, an optional
+    /// `PT_INTERP`, and a dynamic section with `DT_NEEDED`/`DT_RUNPATH`.
+    fn elf(interpreter: Option<&str>, needed: &[&str], runpath: Option<&str>) -> Vec<u8> {
+        let phnum = 2 + interpreter.is_some() as usize;
+        let phoff = 64usize;
+        let after_ph = phoff + phnum * 56;
+        let mut strtab = vec![0u8];
+        let mut string = |text: &str| {
+            let at = strtab.len() as u64;
+            strtab.extend(text.as_bytes());
+            strtab.push(0);
+            at
+        };
+        let mut dynamic: Vec<(u64, u64)> = needed.iter().map(|n| (1, string(n))).collect();
+        if let Some(runpath) = runpath {
+            dynamic.push((29, string(runpath)));
+        }
+        let interp_at = after_ph;
+        let interp = interpreter
+            .map(|i| [i.as_bytes(), &[0]].concat())
+            .unwrap_or_default();
+        let strtab_at = interp_at + interp.len();
+        let dynamic_at = (strtab_at + strtab.len()).div_ceil(8) * 8;
+        dynamic.push((5, strtab_at as u64));
+        dynamic.push((0, 0));
+        let total = dynamic_at + dynamic.len() * 16;
+        let mut out = vec![0u8; total];
+        out[..4].copy_from_slice(b"\x7fELF");
+        out[4] = 2;
+        out[5] = 1;
+        out[32..40].copy_from_slice(&(phoff as u64).to_le_bytes());
+        out[54..56].copy_from_slice(&56u16.to_le_bytes());
+        out[56..58].copy_from_slice(&(phnum as u16).to_le_bytes());
+        let mut header = |index: usize, kind: u32, offset: usize, size: usize| {
+            let at = phoff + index * 56;
+            out[at..at + 4].copy_from_slice(&kind.to_le_bytes());
+            out[at + 8..at + 16].copy_from_slice(&(offset as u64).to_le_bytes());
+            out[at + 16..at + 24].copy_from_slice(&(offset as u64).to_le_bytes());
+            out[at + 32..at + 40].copy_from_slice(&(size as u64).to_le_bytes());
+        };
+        header(0, 1, 0, total);
+        header(1, 2, dynamic_at, dynamic.len() * 16);
+        if interpreter.is_some() {
+            header(2, 3, interp_at, interp.len());
+        }
+        out[interp_at..interp_at + interp.len()].copy_from_slice(&interp);
+        out[strtab_at..strtab_at + strtab.len()].copy_from_slice(&strtab);
+        for (i, (tag, value)) in dynamic.iter().enumerate() {
+            let at = dynamic_at + i * 16;
+            out[at..at + 8].copy_from_slice(&tag.to_le_bytes());
+            out[at + 8..at + 16].copy_from_slice(&value.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn wrapper_closure_follows_a_private_elf_loader_and_runpath() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let glibc = root.join("store/glibc/lib");
+        let private = root.join("bin/lib");
+        fs::create_dir_all(&glibc).unwrap();
+        fs::create_dir_all(&private).unwrap();
+        let loader = glibc.join("ld-linux.so.2");
+        fs::write(&loader, elf(None, &[], None)).unwrap();
+        // libc resolves through the loader's own directory, as in Nix.
+        fs::write(glibc.join("libc.so.6"), elf(None, &[], None)).unwrap();
+        fs::write(
+            private.join("libgcc_s.so.1"),
+            elf(None, &["libc.so.6"], None),
+        )
+        .unwrap();
+        let wrapper = root.join("bin/wrapper");
+        fs::write(
+            &wrapper,
+            elf(
+                Some(loader.to_str().unwrap()),
+                &["libgcc_s.so.1", "libc.so.6", "libmissing.so"],
+                Some("$ORIGIN/lib"),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            loader::closure(&wrapper),
+            vec![
+                private.join("libgcc_s.so.1"),
+                glibc.join("ld-linux.so.2"),
+                glibc.join("libc.so.6"),
+            ]
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn wrapper_closure_resolves_macho_rpaths_and_skips_system_dylibs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let store = root.join("store/libiconv/lib");
+        fs::create_dir_all(&store).unwrap();
+        fs::create_dir_all(root.join("bin/lib")).unwrap();
+        let iconv = store.join("libiconv.2.dylib");
+        fs::write(&iconv, macho(&[], &["/usr/lib/libSystem.B.dylib"])).unwrap();
+        let private = root.join("bin/lib/libprivate.dylib");
+        fs::write(&private, macho(&[], &[iconv.to_str().unwrap()])).unwrap();
+        let wrapper = root.join("bin/wrapper");
+        fs::write(
+            &wrapper,
+            macho(
+                &["@loader_path/lib"],
+                &[
+                    "@rpath/libprivate.dylib",
+                    "/usr/lib/libSystem.B.dylib",
+                    "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+                ],
+            ),
+        )
+        .unwrap();
+        assert_eq!(loader::closure(&wrapper), vec![private, iconv]);
+        // Text files and missing files contribute nothing.
+        fs::write(root.join("script"), b"#!/bin/sh\n").unwrap();
+        assert!(loader::closure(&root.join("script")).is_empty());
+        assert!(loader::closure(&root.join("absent")).is_empty());
+    }
+
+    #[test]
+    fn wrapper_closure_of_this_binary_is_outside_system_roots() {
+        // The test binary links like the wrapper: inside `nix develop` it
+        // carries the same `/nix/store` dependencies.
+        let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let closure = wrapper_runtime_closure(&exe);
+        for path in closure.iter() {
+            assert!(path.is_file(), "{}", path.display());
+            assert!(!loader::is_system(path), "{}", path.display());
+        }
+        if cfg!(target_os = "macos") && std::env::var_os("IN_NIX_SHELL").is_some() {
+            assert!(
+                closure.iter().any(|p| p.starts_with("/nix/store")),
+                "{closure:?}"
+            );
+        }
+        assert!(Arc::ptr_eq(&closure, &wrapper_runtime_closure(&exe)));
+    }
 
     #[test]
     fn sharing_is_confined_to_private_cargo_libraries() {
@@ -1016,6 +1674,7 @@ mod tests {
         let store = Store::open(tmp.path().join(".anneal")).unwrap();
         ServerCtx {
             allow_cache: true,
+            transient_root: false,
             machine_jobs: None,
             permit_failed: Default::default(),
             shutdown: Default::default(),
@@ -1038,29 +1697,116 @@ mod tests {
     }
 
     #[test]
-    fn declared_vendor_libraries_are_local_even_on_enforced_hosts() {
+    fn syntactically_valid_manifest_tampering_still_misses() {
         let tmp = tempfile::tempdir().unwrap();
         let ctx = test_server(&tmp);
-        fs::create_dir(tmp.path().join("target")).unwrap();
-        fs::write(tmp.path().join("target/lib.rlib"), b"object").unwrap();
-        let req = json!({"k1":"vendor-test:x","k2":"vendor-test:y","cwd":"/work","out_dir":"/work/target",
+        let key = manifest_cache_key("workspace-test:manifest");
+        let digest = ctx.store.cas().put(br#"["a.rs"]"#).unwrap();
+        let stored = StoredResult {
+            outputs: BTreeMap::from([("manifest".to_owned(), digest)]),
+            exit_code: 0,
+            test_exit_code: None,
+            provenance: Some(ctx.entry_provenance.clone()),
+        };
+        ctx.guard.actions().insert(&key, &stored).unwrap();
+        let req = json!({"k1": "workspace-test:manifest"});
+        assert_eq!(handle_manifest(&req, &ctx, &mut None)["ok"], true);
+        let hex = digest.to_hex();
+        let blob = ctx
+            .store
+            .store_root()
+            .join("objects")
+            .join(&hex[..2])
+            .join(&hex[2..]);
+        fs::write(blob, br#"["b.rs"]"#).unwrap();
+        assert_eq!(handle_manifest(&req, &ctx, &mut None)["ok"], false);
+    }
+
+    #[test]
+    fn selected_test_units_are_local_even_on_enforced_hosts() {
+        for namespace in ["vendor-test", "workspace-test"] {
+            let k1 = format!("{namespace}:x");
+            let k2 = format!("{namespace}:y");
+            let tmp = tempfile::tempdir().unwrap();
+            let ctx = test_server(&tmp);
+            fs::create_dir(tmp.path().join("target")).unwrap();
+            fs::write(tmp.path().join("target/lib.rlib"), b"object").unwrap();
+            let req = json!({"k1":k1,"k2":k2,"cwd":"/work","out_dir":"/work/target",
             "dep_info_file":"lib.d","files":["lib.rlib"],"dep_paths":["lib.rs"]});
-        assert_eq!(handle_store(&req, &ctx)["ok"], true);
-        for key in [
-            manifest_cache_key("vendor-test:x"),
-            entry_cache_key("vendor-test:y"),
-        ] {
-            let stored = ctx
+            assert_eq!(handle_store(&req, &ctx)["ok"], true);
+            for key in [manifest_cache_key(&k1), entry_cache_key(&k2)] {
+                let stored = ctx
+                    .store
+                    .actions()
+                    .lookup_verified(&key, ctx.store.cas(), anneal_store::Verify::Hash)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(stored.provenance.unwrap().tier, CacheTier::Local);
+            }
+            fs::remove_file(tmp.path().join("target/lib.rlib")).unwrap();
+            assert_eq!(handle_fetch(&req, &ctx, &mut None)["ok"], true);
+            assert_eq!(
+                ctx.stats.snapshot().workspace_test_hits,
+                u64::from(namespace == "workspace-test")
+            );
+            assert_eq!(
+                ctx.stats.snapshot().vendor_test_hits,
+                u64::from(namespace == "vendor-test")
+            );
+        }
+    }
+
+    #[test]
+    fn bound_keys_in_a_transient_root_skip_claims_and_entries_but_keep_manifests() {
+        let k1 = "bound-k1";
+        let req = |bound: bool| {
+            json!({"k1":k1,"k2":"bound-k2","bound":bound,"cwd":"/work","out_dir":"/work/target",
+                "dep_info_file":"lib.d","files":["lib.rlib"],"dep_paths":["env:OUT_DIR"]})
+        };
+        for transient in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut ctx = test_server(&tmp);
+            ctx.transient_root = transient;
+            fs::create_dir(tmp.path().join("target")).unwrap();
+            fs::write(tmp.path().join("target/lib.rlib"), b"object").unwrap();
+
+            // Bound lookups neither wait for nor take a producer claim.
+            let mut claim = None;
+            let manifest = handle_manifest(&req(true), &ctx, &mut claim);
+            assert_eq!(manifest["bypass"] == true, transient, "{manifest}");
+            assert_eq!(claim.is_none(), transient);
+            drop(claim);
+            let mut claim = None;
+            let fetch = handle_fetch(&req(true), &ctx, &mut claim);
+            assert_eq!(fetch["bypass"] == true, transient, "{fetch}");
+            assert_eq!(claim.is_none(), transient);
+            drop(claim);
+            assert_eq!(ctx.stats.snapshot().misses, 2);
+
+            assert_eq!(handle_store(&req(true), &ctx)["ok"], true);
+            let entry = ctx
                 .store
                 .actions()
-                .lookup_verified(&key, ctx.store.cas(), Verify::Hash)
-                .unwrap()
+                .lookup(&entry_cache_key("bound-k2"))
                 .unwrap();
-            assert_eq!(stored.provenance.unwrap().tier, CacheTier::Local);
+            assert_eq!(entry.is_some(), !transient);
+            assert_eq!(ctx.stats.snapshot().stores, u64::from(!transient));
+            let blobs = ctx.store.cas().list_blobs().unwrap().len();
+            // Manifest only, or manifest, metadata and the library.
+            assert_eq!(blobs, if transient { 1 } else { 3 });
+            // The manifest still lets the next run decline without a claim.
+            let manifest = handle_manifest(&req(false), &ctx, &mut None);
+            assert_eq!(manifest["dep_paths"], json!(["env:OUT_DIR"]));
+
+            // An unbound key is stored even in a transient root.
+            assert_eq!(handle_store(&req(false), &ctx)["ok"], true);
+            assert!(ctx
+                .store
+                .actions()
+                .lookup(&entry_cache_key("bound-k2"))
+                .unwrap()
+                .is_some());
         }
-        fs::remove_file(tmp.path().join("target/lib.rlib")).unwrap();
-        assert_eq!(handle_fetch(&req, &ctx, &mut None)["ok"], true);
-        assert_eq!(ctx.stats.snapshot().vendor_test_hits, 1);
     }
 
     #[test]
@@ -1176,5 +1922,140 @@ mod tests {
         assert!(!is_safe_basename("../evil"));
         assert!(!is_safe_basename("sub/file"));
         assert!(!is_safe_basename(""));
+    }
+
+    #[test]
+    fn shutdown_unblocks_waiting_manifest_claim_and_held_miss_claim_promptly() {
+        use std::sync::Barrier;
+        use std::time::Instant;
+
+        // 1) Waiting peer unblocks promptly on shutdown instead of waiting out 60s.
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = Arc::new(test_server(&tmp));
+        let key = manifest_cache_key("shutdown-wait");
+        let _held = ctx.guard.claim_producer(&key, Duration::ZERO).unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let waiter = {
+            let ctx = Arc::clone(&ctx);
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                barrier.wait();
+                let mut claim = None;
+                let resp = handle_manifest(&json!({"k1": "shutdown-wait"}), &ctx, &mut claim);
+                (resp, claim.is_some(), Instant::now())
+            })
+        };
+        barrier.wait();
+        thread::sleep(Duration::from_millis(20));
+        let shutdown_at = Instant::now();
+        ctx.shutdown.store(true, Ordering::Release);
+        let (resp, has_claim, finished_at) = waiter.join().unwrap();
+        assert_eq!(resp["ok"], false);
+        assert!(!has_claim);
+        assert!(
+            finished_at.saturating_duration_since(shutdown_at) < Duration::from_millis(250),
+            "manifest waiter did not wake promptly on shutdown"
+        );
+
+        // 2) Held miss claim on an open socket releases promptly on shutdown.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let ctx2 = Arc::new(test_server(&tmp2));
+        let key2 = manifest_cache_key("shutdown-hold");
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let worker = {
+            let ctx2 = Arc::clone(&ctx2);
+            thread::spawn(move || handle_connection(server, &ctx2))
+        };
+        writeln!(
+            client,
+            "{}",
+            json!({"op": "manifest", "k1": "shutdown-hold"})
+        )
+        .unwrap();
+        let mut line = String::new();
+        BufReader::new(&client).read_line(&mut line).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["ok"], false);
+        assert!(ctx2.guard.is_producer_claimed(&key2));
+
+        let shutdown_at = Instant::now();
+        ctx2.shutdown.store(true, Ordering::Release);
+        worker.join().unwrap().unwrap();
+        assert!(
+            shutdown_at.elapsed() < Duration::from_secs(1),
+            "held miss claim did not release promptly on shutdown"
+        );
+        assert!(!ctx2.guard.is_producer_claimed(&key2));
+        drop(client);
+    }
+
+    #[test]
+    fn enforced_manifest_waiter_waits_for_enforced_publication() {
+        use std::sync::Barrier;
+        use std::time::Instant;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut server = test_server(&tmp);
+        server.require_enforced = true;
+        let ctx = Arc::new(server);
+        let key = manifest_cache_key("enforced-only");
+        let held = ctx.guard.claim_producer(&key, Duration::ZERO).unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let waiter = {
+            let ctx = Arc::clone(&ctx);
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
+                barrier.wait();
+                let mut claim = None;
+                let resp = handle_manifest(&json!({"k1": "enforced-only"}), &ctx, &mut claim);
+                (resp, Instant::now())
+            })
+        };
+        barrier.wait();
+        thread::sleep(Duration::from_millis(25));
+
+        // Publish a BestEffort entry first: enforced waiter must stay parked.
+        let manifest_digest = ctx.store.cas().put(br#"["src/lib.rs"]"#).unwrap();
+        let weak = StoredResult {
+            exit_code: 0,
+            test_exit_code: None,
+            outputs: BTreeMap::from([("manifest".to_owned(), manifest_digest)]),
+            provenance: Some(Provenance {
+                platform: trust::host_platform(),
+                grade: EnforcementGrade::Unenforced,
+                tier: CacheTier::Local,
+                warm_state: false,
+            }),
+        };
+        ctx.guard.actions().insert(&key, &weak).unwrap();
+        thread::sleep(Duration::from_millis(35));
+        assert!(
+            !waiter.is_finished(),
+            "enforced waiter must not wake on BestEffort publication"
+        );
+
+        // Now publish an Enforced entry: waiter must wake in parallel while claim is still held.
+        let strong = StoredResult {
+            exit_code: 0,
+            test_exit_code: None,
+            outputs: BTreeMap::from([("manifest".to_owned(), manifest_digest)]),
+            provenance: Some(Provenance {
+                platform: trust::host_platform(),
+                grade: EnforcementGrade::Enforced,
+                tier: CacheTier::Promotable,
+                warm_state: false,
+            }),
+        };
+        let published_at = Instant::now();
+        ctx.guard.actions().insert(&key, &strong).unwrap();
+        let (resp, woke_at) = waiter.join().unwrap();
+        drop(held);
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["dep_paths"], json!(["src/lib.rs"]));
+        assert!(
+            woke_at.saturating_duration_since(published_at) < Duration::from_millis(250),
+            "enforced waiter wake took too long"
+        );
     }
 }

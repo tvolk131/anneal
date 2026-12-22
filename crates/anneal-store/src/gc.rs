@@ -103,6 +103,8 @@ pub struct GcReport {
     pub warm_bytes_freed: u64,
     pub blobs_removed: u64,
     pub blobs_bytes_freed: u64,
+    pub staging_files_removed: u64,
+    pub staging_bytes_freed: u64,
 }
 
 impl GcReport {
@@ -110,22 +112,106 @@ impl GcReport {
         self.actions_bytes_freed
             .saturating_add(self.warm_bytes_freed)
             .saturating_add(self.blobs_bytes_freed)
+            .saturating_add(self.staging_bytes_freed)
+    }
+
+    /// Field-wise sum, used to combine the tiers of one pressure pass.
+    pub fn merged(mut self, other: &GcReport) -> GcReport {
+        self.zip(other, u64::saturating_add);
+        self
+    }
+
+    /// Field-wise difference. Two dry runs over the same state report the
+    /// same garbage, so later tiers subtract it to avoid double counting.
+    pub(crate) fn without(mut self, other: &GcReport) -> GcReport {
+        self.zip(other, u64::saturating_sub);
+        self
+    }
+
+    fn zip(&mut self, o: &GcReport, f: fn(u64, u64) -> u64) {
+        for (a, b) in [
+            (&mut self.actions_removed, o.actions_removed),
+            (&mut self.actions_bytes_freed, o.actions_bytes_freed),
+            (&mut self.snapshots_removed, o.snapshots_removed),
+            (&mut self.warm_dirs_removed, o.warm_dirs_removed),
+            (&mut self.warm_bytes_freed, o.warm_bytes_freed),
+            (&mut self.blobs_removed, o.blobs_removed),
+            (&mut self.blobs_bytes_freed, o.blobs_bytes_freed),
+            (&mut self.staging_files_removed, o.staging_files_removed),
+            (&mut self.staging_bytes_freed, o.staging_bytes_freed),
+        ] {
+            *a = f(*a, b);
+        }
     }
 }
 
+/// How much content-addressed deduplication saves, from the roots that keep
+/// blobs alive. Counts each blob once per root (action, snapshot, warm
+/// baseline). Logical bytes only; see `cache stats --physical` for blocks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DedupStats {
+    pub roots: u64,
+    /// (root, blob) pairs whose blob is present in the CAS.
+    pub references: u64,
+    /// Bytes the roots would occupy if every reference stored its own copy.
+    pub referenced_bytes: u64,
+    /// Bytes of distinct referenced blobs actually stored.
+    pub unique_bytes: u64,
+    /// Referenced digests with no blob (evicted or never stored).
+    pub missing_references: u64,
+    /// Blobs no surviving root references. Ordinary GC reclaims these.
+    pub unreferenced_blobs: u64,
+    pub unreferenced_bytes: u64,
+    /// Roots whose manifests could not be read during this lock-free scan.
+    pub unreadable_roots: u64,
+}
+
+impl DedupStats {
+    pub fn saved_bytes(&self) -> u64 {
+        self.referenced_bytes.saturating_sub(self.unique_bytes)
+    }
+}
+
+/// Logical inventory plus deduplication accounting for `cache stats`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoreAccounting {
+    pub stats: StoreStats,
+    pub dedup: DedupStats,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum WarmScan {
+pub(crate) enum WarmScan {
     Full,   // Manual GC and stats include local bytes in totals.
     Mark,   // Automatic cache GC only needs references from warm baselines.
     Expire, // Warm-only maintenance needs just the key and timestamp.
 }
 
-struct WarmDirInfo {
-    warm_path: PathBuf,
-    meta_dir: PathBuf,
+pub(crate) struct WarmDirInfo {
+    pub(crate) name: String,
+    pub(crate) warm_path: PathBuf,
+    pub(crate) meta_dir: PathBuf,
     bytes: u64,
-    modified: Option<SystemTime>,
+    pub(crate) modified: Option<SystemTime>,
     referenced_blobs: HashSet<Digest>,
+}
+
+impl WarmDirInfo {
+    /// Pointer (commit record) before pointee (warm tree). Never follows a
+    /// link: both paths were checked to be real directories by the scan and
+    /// `remove_dir_all` does not traverse symlinks.
+    pub(crate) fn remove(&self) -> io::Result<()> {
+        for dir in [&self.meta_dir, &self.warm_path] {
+            #[cfg(target_os = "linux")]
+            if dir == &self.warm_path {
+                crate::remove_legacy_accounts(dir);
+            }
+            match crate::remove_dir_all_resilient(dir) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                result => result?,
+            }
+        }
+        Ok(())
+    }
 }
 
 /// One candidate root eligible for LRU eviction under `max_bytes`.
@@ -170,6 +256,66 @@ impl Store {
             total_bytes,
         })
     }
+
+    /// `stats` plus deduplication accounting. Read-only and lock-free, like
+    /// `stats`: manifests that vanish under a concurrent GC are counted as
+    /// unreadable instead of failing the report.
+    pub fn accounting(&self) -> io::Result<StoreAccounting> {
+        let stats = self.stats()?;
+        let cas = self.cas();
+        let blobs = cas.list_blobs()?;
+        let sizes: HashMap<Digest, u64> = blobs.iter().map(|b| (b.digest, b.size)).collect();
+        let mut dedup = DedupStats::default();
+        let mut live: HashSet<Digest> = HashSet::new();
+        let mut tree_cache = HashMap::new();
+        let mut count_root = |refs: Option<HashSet<Digest>>, dedup: &mut DedupStats| {
+            let Some(refs) = refs else {
+                dedup.unreadable_roots += 1;
+                return;
+            };
+            dedup.roots += 1;
+            for digest in refs {
+                match sizes.get(&digest) {
+                    Some(&size) => {
+                        dedup.references += 1;
+                        dedup.referenced_bytes = dedup.referenced_bytes.saturating_add(size);
+                        if live.insert(digest) {
+                            dedup.unique_bytes = dedup.unique_bytes.saturating_add(size);
+                        }
+                    }
+                    None => dedup.missing_references += 1,
+                }
+            }
+        };
+        for action in self.actions().list_entries()? {
+            let refs = collect_action_blobs(cas, &action, &mut tree_cache).ok();
+            count_root(refs, &mut dedup);
+        }
+        for slot in self.snapshots().list_slots()? {
+            let refs = SnapshotStore::manifest_referenced_blobs(cas, &slot.manifest)
+                .ok()
+                .map(|blobs| {
+                    let mut set: HashSet<Digest> = blobs.into_iter().collect();
+                    set.insert(slot.manifest);
+                    set
+                });
+            count_root(refs, &mut dedup);
+        }
+        // Read only well-formed warm keys. A foreign entry does not make the
+        // report fail, unlike a GC pass, which must refuse to proceed.
+        if let Ok(warm) = scan_warm_dirs(self, WarmScan::Mark) {
+            for dir in warm {
+                count_root(Some(dir.referenced_blobs), &mut dedup);
+            }
+        }
+        for blob in &blobs {
+            if !live.contains(&blob.digest) {
+                dedup.unreferenced_blobs += 1;
+                dedup.unreferenced_bytes = dedup.unreferenced_bytes.saturating_add(blob.size);
+            }
+        }
+        Ok(StoreAccounting { stats, dedup })
+    }
 }
 
 impl WorkspaceGuard {
@@ -181,6 +327,20 @@ impl WorkspaceGuard {
     }
 
     pub(crate) fn gc_inner(&self, policy: &GcPolicy, automatic: bool) -> io::Result<GcReport> {
+        self.gc_reclaim(policy, automatic, None)
+    }
+
+    /// `reclaim_bytes` evicts the oldest eligible roots until at least that
+    /// many retained logical bytes are freed (or no candidates remain). Used
+    /// by pressure relief, which knows a deficit rather than a target size.
+    /// It combines with `max_bytes` by taking the stricter budget. `Some(0)`
+    /// sweeps only unreferenced data, even in an automatic pass.
+    pub(crate) fn gc_reclaim(
+        &self,
+        policy: &GcPolicy,
+        automatic: bool,
+        reclaim_bytes: Option<u64>,
+    ) -> io::Result<GcReport> {
         if !self.exclusive_store {
             return Err(io::Error::other(
                 "gc on a split store requires Store::lock_exclusive_store()",
@@ -191,7 +351,10 @@ impl WorkspaceGuard {
 
         // Warm-only automatic passes must never sweep shared data. Avoid even
         // walking the shared cache when only this worktree's stamp is due.
-        let warm_only = automatic && policy.max_age.is_none() && policy.max_bytes.is_none();
+        let warm_only = automatic
+            && policy.max_age.is_none()
+            && policy.max_bytes.is_none()
+            && reclaim_bytes.is_none();
         let now = SystemTime::now();
         let protected = |modified: Option<SystemTime>| {
             automatic
@@ -201,8 +364,9 @@ impl WorkspaceGuard {
         };
 
         // 1. Inventory blobs, actions, snapshots, and warm directories.
-        let (blobs, actions, snapshots) = if warm_only {
-            (Vec::new(), Vec::new(), Vec::new())
+        let mut staging = Vec::new();
+        let (blobs, actions, stale_actions, snapshots) = if warm_only {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
         } else {
             // These inventory roots are created on open. Following a
             // substituted directory could sweep a different store, and
@@ -216,11 +380,10 @@ impl WorkspaceGuard {
                     ));
                 }
             }
-            (
-                cas.list_blobs()?,
-                store.actions().list_entries()?,
-                store.snapshots().list_slots()?,
-            )
+            let blobs = cas.list_blobs_with_staging(|path| staging.push(path))?;
+            let (actions, stale_actions) = store.actions().list_entries_for_gc(&mut staging)?;
+            let snapshots = store.snapshots().list_slots()?;
+            (blobs, actions, stale_actions, snapshots)
         };
         let blob_sizes: HashMap<Digest, u64> = blobs.iter().map(|b| (b.digest, b.size)).collect();
 
@@ -345,8 +508,17 @@ impl WorkspaceGuard {
             .map(|(_, w)| w.bytes)
             .sum();
 
-        // 4. Size-budget LRU eviction (oldest roots first).
-        if let Some(budget) = policy.max_bytes {
+        // 4. Size-budget LRU eviction (oldest roots first). A reclaim target
+        //    becomes a budget relative to what survives the age limits.
+        let retained = live_blobs_bytes
+            .saturating_add(live_actions_bytes)
+            .saturating_add(live_warm_bytes);
+        let reclaim_budget = reclaim_bytes.map(|r| retained.saturating_sub(r));
+        let budget = match (policy.max_bytes, reclaim_budget) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if let Some(budget) = budget {
             let mut candidates: Vec<(SystemTime, EvictTarget)> = Vec::new();
             for (i, a) in actions.iter().enumerate() {
                 if action_alive[i] && !protected(a.modified) {
@@ -438,6 +610,16 @@ impl WorkspaceGuard {
             }
         }
 
+        // Sweep corrupt active action files and stale active files left behind
+        // for durably quarantined keys (never touching quarantine records).
+        for (key, size) in &stale_actions {
+            report.actions_removed += 1;
+            report.actions_bytes_freed = report.actions_bytes_freed.saturating_add(*size);
+            if !policy.dry_run {
+                store.actions().remove_regular_entry(key)?;
+            }
+        }
+
         for (i, s) in snapshots.iter().enumerate() {
             if !snapshot_alive[i] {
                 report.snapshots_removed += 1;
@@ -471,25 +653,19 @@ impl WorkspaceGuard {
                 };
                 report.warm_bytes_freed = report.warm_bytes_freed.saturating_add(bytes);
                 if !policy.dry_run {
-                    // Pointer (commit record) before pointee (warm tree).
-                    for dir in [&w.meta_dir, &w.warm_path] {
-                        #[cfg(target_os = "linux")]
-                        if dir == &w.warm_path {
-                            crate::remove_legacy_accounts(dir);
-                        }
-                        match fs::remove_dir_all(dir) {
-                            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                            result => result?,
-                        }
-                    }
+                    w.remove()?;
                 }
             }
         }
 
-        // Drop derived tree hardlinks before sweeping their CAS blobs.
+        // Drop derived tree views before sweeping their CAS blobs.
         if !policy.dry_run && !warm_only {
             self.sweep_claims()?;
             self.sweep_tree_mounts(|d| refcounts.contains_key(d))?;
+        }
+
+        for path in staging {
+            sweep_staging_file(&path, now, &mut report)?;
         }
 
         // Sweep unreferenced CAS blobs last.
@@ -505,6 +681,39 @@ impl WorkspaceGuard {
 
         Ok(report)
     }
+}
+
+// The exclusive store lock excludes active Anneal builds. Also leave a day
+// of grace for independent writers that use the CAS outside a build.
+fn sweep_staging_file(path: &Path, now: SystemTime, report: &mut GcReport) -> io::Result<()> {
+    if !path
+        .parent()
+        .is_some_and(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()))
+    {
+        return Ok(());
+    }
+    let meta = match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        other => other?,
+    };
+    if !meta.is_file()
+        || meta
+            .modified()
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .is_none_or(|age| age < DAY)
+    {
+        return Ok(());
+    }
+    if !report.dry_run {
+        match fs::remove_file(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            other => other?,
+        }
+    }
+    report.staging_files_removed += 1;
+    report.staging_bytes_freed = report.staging_bytes_freed.saturating_add(meta.len());
+    Ok(())
 }
 
 /// Collect all CAS digests referenced by one action cache entry, expanding any
@@ -529,10 +738,16 @@ fn collect_action_blobs(
 }
 
 // Avoid reading every binary output into memory during a maintenance pass.
-// An I/O failure while marking live children must abort before the sweep.
+// An I/O or structural failure while marking live children must abort before
+// the sweep, whereas a corrupt regular blob cannot serve as a tree manifest
+// and must not wedge GC or automatic retention.
 fn tree_children(cas: &anneal_cas::Cas, digest: &Digest) -> io::Result<Vec<Digest>> {
     const HEADER: &[u8] = b"anneal-tree-v1\n";
-    let Some(mut file) = cas.open_blob(digest)? else {
+    let Some(mut file) = (match cas.open_blob(digest) {
+        Ok(file) => file,
+        Err(e) if anneal_cas::is_corruption(&e) => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    }) else {
         return Ok(Vec::new());
     };
     let mut bytes = Vec::with_capacity(HEADER.len());
@@ -549,7 +764,7 @@ fn tree_children(cas: &anneal_cas::Cas, digest: &Digest) -> io::Result<Vec<Diges
 /// Scan `local/warm/` and `local/warm-meta/` for warm directories, their total
 /// disk footprint, last-modified time, and any CAS digests referenced in their
 /// commit records.
-fn scan_warm_dirs(store: &Store, scan: WarmScan) -> io::Result<Vec<WarmDirInfo>> {
+pub(crate) fn scan_warm_dirs(store: &Store, scan: WarmScan) -> io::Result<Vec<WarmDirInfo>> {
     let warm_root = store.local_root().join("warm");
     let meta_root = store.local_root().join("warm-meta");
     let mut names: HashSet<String> = HashSet::new();
@@ -617,6 +832,7 @@ fn scan_warm_dirs(store: &Store, scan: WarmScan) -> io::Result<Vec<WarmDirInfo>>
         }
 
         out.push(WarmDirInfo {
+            name,
             warm_path,
             meta_dir,
             bytes,
@@ -628,7 +844,7 @@ fn scan_warm_dirs(store: &Store, scan: WarmScan) -> io::Result<Vec<WarmDirInfo>>
 }
 
 /// Recursive byte size of a file or directory tree (without following symlinks).
-fn dir_size(path: &Path) -> u64 {
+pub(crate) fn dir_size(path: &Path) -> u64 {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return 0;
     };
@@ -664,6 +880,59 @@ mod tests {
             .unwrap()
             .set_modified(past)
             .unwrap();
+    }
+
+    #[test]
+    fn gc_reclaims_only_stale_regular_cas_staging_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path().join(".anneal")).unwrap();
+        let guard = store.lock().unwrap();
+        let root = store.store_root().join("objects");
+        fs::create_dir_all(root.join("0a")).unwrap();
+        let doomed = [".tmp.stream.1.0", ".tmp.cow.1.2", "0a/.tmp.8.123"];
+        let keep = [
+            ".tmp.1.1",
+            "0a/.tmp.1.0.more",
+            "0a/.tmp.1.01",
+            "0a/.tmp.0.3",
+            "0a/.tmp.user",
+        ];
+        for name in doomed.iter().chain(&keep) {
+            fs::write(root.join(name), b"debris").unwrap();
+            set_past_mtime(&root.join(name), DAY * 2);
+        }
+        fs::write(root.join("0a/.tmp.1.7"), b"fresh").unwrap();
+        fs::create_dir(root.join("0a/.tmp.1.8")).unwrap();
+        let outside = tmp.path().join(".tmp.3.9");
+        fs::write(&outside, b"keep").unwrap();
+        set_past_mtime(&outside, DAY * 2);
+        std::os::unix::fs::symlink(&outside, root.join("0a/.tmp.2.1")).unwrap();
+        std::os::unix::fs::symlink(tmp.path(), root.join("ab")).unwrap();
+        assert_eq!(
+            guard
+                .gc_inner(&GcPolicy::default(), true)
+                .unwrap()
+                .staging_files_removed,
+            0
+        );
+        for dry_run in [true, false] {
+            let report = guard
+                .gc(&GcPolicy {
+                    dry_run,
+                    ..GcPolicy::default()
+                })
+                .unwrap();
+            assert_eq!(report.staging_files_removed, 3);
+            assert_eq!(report.total_bytes_freed(), 18);
+            assert!(doomed
+                .iter()
+                .all(|name| root.join(name).exists() == dry_run));
+            assert!(keep.iter().all(|name| root.join(name).exists()));
+            assert!(root.join("0a/.tmp.1.7").is_file());
+            assert!(root.join("0a/.tmp.1.8").is_dir());
+            assert!(root.join("0a/.tmp.2.1").is_symlink());
+            assert!(outside.is_file());
+        }
     }
 
     #[test]
@@ -859,5 +1128,66 @@ mod tests {
         assert_eq!(r2.warm_dirs_removed, 1);
         assert!(r2.warm_bytes_freed >= 4096);
         assert!(!warm_dir.exists());
+    }
+
+    #[test]
+    fn outcome_disk_reclaim_bytes_frees_at_least_the_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path().join(".anneal")).unwrap();
+        let guard = store.lock_exclusive_store().unwrap();
+        let keys: Vec<_> = (0..4u32)
+            .map(|i| {
+                let blob = store.cas().put(&vec![i as u8; 10 * 1024]).unwrap();
+                let key = Digest::of(format!("{i}-action").as_bytes());
+                guard
+                    .actions()
+                    .insert(
+                        &key,
+                        &StoredResult {
+                            exit_code: 0,
+                            test_exit_code: None,
+                            outputs: BTreeMap::from([("out".to_owned(), blob)]),
+                            provenance: None,
+                        },
+                    )
+                    .unwrap();
+                let hex = key.to_hex();
+                let entry = store
+                    .store_root()
+                    .join("actions")
+                    .join(&hex[..2])
+                    .join(&hex[2..]);
+                set_past_mtime(&entry, DAY * (10 - i));
+                key
+            })
+            .collect();
+        let dry = guard
+            .gc_reclaim(
+                &GcPolicy {
+                    dry_run: true,
+                    ..GcPolicy::default()
+                },
+                false,
+                Some(15 * 1024),
+            )
+            .unwrap();
+        assert_eq!(dry.actions_removed, 2);
+        assert!(keys
+            .iter()
+            .all(|k| store.actions().lookup(k).unwrap().is_some()));
+        let report = guard
+            .gc_reclaim(&GcPolicy::default(), false, Some(15 * 1024))
+            .unwrap();
+        assert_eq!(report.actions_removed, 2, "{report:?}");
+        assert!(report.total_bytes_freed() >= 15 * 1024);
+        assert!(store.actions().lookup(&keys[0]).unwrap().is_none());
+        assert!(store.actions().lookup(&keys[1]).unwrap().is_none());
+        assert!(store.actions().lookup(&keys[2]).unwrap().is_some());
+        assert!(store.actions().lookup(&keys[3]).unwrap().is_some());
+        // Zero reclaim in an automatic pass sweeps garbage, never roots.
+        let auto = guard
+            .gc_reclaim(&GcPolicy::default(), true, Some(0))
+            .unwrap();
+        assert_eq!(auto.actions_removed, 0);
     }
 }

@@ -1,0 +1,15 @@
+# Managed Anneal workspace configuration for ipywidgets (w1 + w4).
+#
+# All five generated version modules are migrated out of Git and routed
+# directly through the managed action graph; `anneal setup` materializes
+# ignored copies for editors and native tools. The full Python widget
+# protocol runtime pytest suite runs inside the managed sealed graph.
+[toolchains]
+
+[toolchains.ipywidgets_py]
+root = "@IPYWIDGETS_PY_VENV@"
+tools = { pytest = "bin/pytest", python = "bin/python" }
+env = { IPYWIDGETS_PYTHON = "@IPYWIDGETS_PY_VENV@/bin/python" }
+
+[[materialize]]
+target = "//:generated_versions"

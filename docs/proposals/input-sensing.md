@@ -1,6 +1,6 @@
 # Input sensing
 
-> **Status:** Proposed, not implemented.
+> **Status** — [Script probing](../local-development.md) is available for direct Python and Node tests. System tracing remains proposed.
 > **Prerequisites:** stable diagnostic schema, trace backend evaluation, and explicit rules for
 > mapping observed reads to repository-owned declarations.
 
@@ -25,4 +25,4 @@ A future design must define:
 - diagnostics for reads that cannot be attributed safely;
 - reproducible tests demonstrating that sensing cannot relax the sealed contract.
 
-No `anneal sense` command exists today.
+The current `anneal sense` command uses language hooks and cannot observe every native call or child process.

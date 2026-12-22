@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "tasks-core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "tasks_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "export-ts"
+path = "src/bin/export_ts.rs"
+
+[dependencies]
+serde = { version = "=1.0.228", features = ["derive"] }
+ts-rs = "=12.0.1"

@@ -1,0 +1,19 @@
+# Authentication and session tokens service
+service auth 1 /api/v1/auth
+
+enum TokenScope READ WRITE ADMIN
+
+type Credentials
+  field email string required
+  field password_hash bytes required
+  field totp_code string optional
+
+type SessionToken
+  field token_id string required
+  field user_id u64 required
+  field scope TokenScope required
+  field expires_at_unix i64 required
+
+route POST /login issue_token Credentials SessionToken none 60
+route POST /revoke revoke_token SessionToken none bearer 120
+route GET /sessions/:token_id inspect_session none SessionToken admin 240

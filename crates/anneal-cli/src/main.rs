@@ -4,17 +4,25 @@
 //! and execution options, and delegates each subcommand to its focused module.
 
 mod artifacts;
+mod audit;
 mod cache;
 mod cases;
 mod config;
+mod dev;
 mod diagnostics;
 mod discover;
+mod dispatch;
 mod doctor;
 mod explain;
 mod freshness;
+mod generate;
+mod guide;
+mod help;
 mod history;
+mod infer;
 mod init;
 mod journal;
+mod libraries;
 mod maintenance;
 mod materialize;
 mod member_tests;
@@ -25,7 +33,12 @@ mod plan;
 mod python_inputs;
 mod query;
 mod reference;
+mod repro_runner;
+mod reproducibility;
+mod resources;
 mod rule_notes;
+mod scenario;
+mod sense;
 mod serve;
 mod settings;
 mod shard;
@@ -34,39 +47,53 @@ mod test_options;
 mod toolchain_cmd;
 mod tuning;
 mod verify;
+mod workspace;
 
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
-use crate::config::{build_config, build_exec_options, ConfigArgs};
+use crate::config::ConfigArgs;
+use crate::dispatch::Settings;
 
-/// Anneal — a native-tool-preserving build system.
+/// Build and verify projects with their native tools.
 #[derive(Parser)]
-#[command(name = "anneal", version, about, mut_subcommands = |cmd| cmd.defer(compact_help))]
+#[command(name = "anneal", version, defer = help::root)]
 struct Cli {
+    /// Infer missing BUILD packages in memory. Use --infer=partial to allow reported gaps.
+    #[arg(long, global = true, value_name = "MODE", num_args = 0..=1, default_missing_value = "strict", require_equals = true)]
+    infer: Option<infer::InferMode>,
     #[command(subcommand)]
     command: Command,
     #[command(flatten)]
     config: ConfigArgs,
 }
 
-// Clap propagates global arguments before building each subcommand. Keep
-// them parseable at every depth, with one reference list at the top level.
-fn compact_help(cmd: clap::Command) -> clap::Command {
-    cmd.mut_args(|arg| {
-        if arg.is_global_set() {
-            arg.hide(true)
-        } else {
-            arg
-        }
-    })
-    .mut_subcommands(|sub| sub.defer(compact_help))
-    .before_help("See 'anneal --help' for global options.")
-}
-
 #[derive(Subcommand)]
 enum Command {
+    /// Compare independent cold builds of a stock or custom target.
+    Reproducibility {
+        #[command(flatten)]
+        args: reproducibility::Args,
+        #[arg(long, global=true, hide=true, value_parser=clap::value_parser!(u32).range(0..16))]
+        replay_index: Option<u32>,
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// Inspect adoption gaps and generated files without executing project scripts.
+    Audit(audit::Args),
+    /// Inspect declared paths from source files to checks and tests without running them.
+    Coverage {
+        /// Show only files with no recognized verification path.
+        #[arg(long)]
+        gaps: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Explain why a target is included in or excluded from change-based verification.
+    WhyNot(verify::WhyNot),
+    /// Read or search the offline workflow guide, or install the portable skill.
+    Guide(guide::Args),
     /// List built-in rules or show a rule's BUILD attributes, outputs and toolchains.
     Rules {
         kind: Option<String>,
@@ -208,6 +235,12 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Preview affected targets, generated files and required checks for a hypothetical edit.
+    Impact {
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Find native tests or declared test targets for a file.
     TestsFor {
         path: String,
@@ -224,6 +257,12 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Reverify a target or the full workspace on Git-visible content edits.
+    Watch(verify::watch::Args),
+    /// Observe Python or Node script inputs inside a declared test sandbox.
+    Sense(sense::Args),
+    /// Start a private service graph and optionally run a client inside it.
+    Dev(dev::Args),
     /// Verify the workspace and record a comparison baseline.
     Baseline {
         #[command(subcommand)]
@@ -231,6 +270,9 @@ enum Command {
     },
     /// Repeat the last failed verification steps using current sources.
     Retry {
+        /// With --json, use the same compact result as verify.
+        #[arg(long, requires = "json")]
+        compact: bool,
         #[arg(long)]
         json: bool,
     },
@@ -278,6 +320,11 @@ enum Command {
         #[arg(long)]
         explain: bool,
     },
+    /// Refresh or check generated copies for editors and native tools.
+    #[command(
+        after_help = "Uses [[materialize]] consumers in anneal.toml. Ignored copies follow setup rules and tracked copies follow refresh rules. --watch follows Git-visible source changes."
+    )]
+    Gen(generate::Args),
     /// Prepare ignored generated inputs for native tools. Managed builds need no setup.
     #[command(
         after_help = "Route generated files through deps or data. Leave them out of Git. For native tools, ignore each destination and add a [[materialize]] entry with target = \"//pkg:consumer\" to anneal.toml. Setup skips tracked groups. Review [[setup.install]] commands before opting in."
@@ -330,60 +377,16 @@ enum Command {
         command: CacheCommand,
     },
     /// Scaffold BUILD or BUILD.anneal and anneal.toml without overwriting files.
-    Init {
-        /// Scaffold only this detected directory (use . for the root) plus root config.
-        #[arg(long, value_name = "DIR", conflicts_with = "pin_toolchains")]
-        only: Option<PathBuf>,
-        /// Preview files that would be created without writing anything.
-        #[arg(long)]
-        dry_run: bool,
-        /// Resolve and SHA-256 pin detected toolchains (`rust-toolchain.toml`,
-        /// `.node-version`, `packageManager`, `go.mod`) into `anneal.toml`.
-        #[arg(long)]
-        pin_toolchains: bool,
-    },
+    Init(init::Args),
+    /// Sync, check and update locked external Starlark rule libraries.
+    Libraries(libraries::Args),
     /// Manage pinned toolchains in `anneal.toml`.
-    Toolchain {
-        #[command(subcommand)]
-        command: ToolchainCommand,
-    },
-}
-
-#[derive(Subcommand)]
-enum ToolchainCommand {
-    /// Resolve an official upstream release manifest (`rust`, `node`, `pnpm`,
-    /// `go`, `uv`, `nickel`) and write per-platform SHA-256 pins into `anneal.toml`.
-    Add {
-        /// Preset name: `rust`, `node`, `pnpm`, `go`, `uv`, or `nickel`.
-        preset: String,
-        /// Version string (e.g. `1.85.0`, `22.14.0`, `10.6.0`, `1.24.1`, `0.6.6`).
-        version: String,
-        /// Comma-separated platforms to pin (default: `macos-aarch64,macos-x86_64,linux-x86_64,linux-aarch64`).
-        #[arg(long, value_delimiter = ',', value_name = "OS-ARCH")]
-        platforms: Vec<String>,
-    },
-    /// Download a toolchain archive/binary, compute its SHA-256, and pin it in `anneal.toml`.
-    Pin {
-        /// Logical toolchain name (e.g. `mytool`, `rust`, `node`, `nickel`).
-        name: String,
-        /// Download URL for the toolchain archive or binary.
-        url: String,
-        /// Optional expected SHA-256 hex digest to verify before writing.
-        #[arg(long, value_name = "HEX")]
-        sha256: Option<String>,
-        /// Optional platform key (e.g. `macos-aarch64`, `linux-x86_64`) to write under `platforms.<KEY>`.
-        #[arg(long, value_name = "OS-ARCH")]
-        platform: Option<String>,
-        /// Archive format: `tar` (default) or `binary`.
-        #[arg(long, value_name = "FMT")]
-        format: Option<String>,
-        /// Optional top-level directory prefix to strip when unpacking a tar archive.
-        #[arg(long, value_name = "DIR")]
-        strip_prefix: Option<String>,
-        /// Logical tool mapping `NAME=RELATIVE_PATH` (repeatable, e.g. `--tool mytool=bin/mytool`).
-        #[arg(long = "tool", value_name = "NAME=PATH")]
-        tools: Vec<String>,
-    },
+    Toolchain(toolchain_cmd::Args),
+    /// Replay a pinned workspace and assert command outcomes.
+    Scenario(scenario::Args),
+    /// Inspect local worker slots and resource usage.
+    #[command(visible_aliases = ["jobs", "agents"])]
+    Resources(resources::Args),
 }
 
 #[derive(Subcommand)]
@@ -404,11 +407,33 @@ enum ConfigCommand {
 
 #[derive(Subcommand)]
 enum CacheCommand {
+    /// Inspect or exchange observational family evidence. Imports never grant cache trust.
+    Evidence {
+        /// Show a single family digest from reproducibility check or explain --trust.
+        #[arg(long, value_name = "SHA256")]
+        family: Option<String>,
+        /// Write an unsigned summary for --family to a new file.
+        #[arg(long, requires = "family", value_name = "FILE")]
+        export: Option<PathBuf>,
+        /// Merge an unsigned summary from a trusted peer or CI job.
+        #[arg(long, conflicts_with_all = ["family", "export"], value_name = "FILE")]
+        import: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List recorded conflicts in the selected local store.
+    Quarantine {
+        #[arg(long)]
+        json: bool,
+    },
     /// Show counts and byte sizes of CAS blobs, action entries, snapshots, and warm trees.
     Stats {
         /// Scan this workspace's warm trees and the whole store for shared disk blocks.
         #[arg(long)]
         physical: bool,
+        /// Print machine-readable accounting (logical, dedup, filesystem, retention, physical).
+        #[arg(long)]
+        json: bool,
     },
     /// Garbage-collect unreferenced blobs and (optionally) age/size-bounded cache entries.
     Gc {
@@ -429,6 +454,17 @@ enum CacheCommand {
         /// expiring shared store CAS/action entries (0 prunes all warm trees).
         #[arg(long, value_name = "DAYS")]
         warm_max_age_days: Option<u64>,
+        /// Free space until the disk has this much free (SIZE or N%, at most 50%):
+        /// unreferenced data first, then this checkout's warm trees, then the
+        /// oldest shared cache entries. Combine with --dry-run to preview.
+        #[arg(
+            long,
+            value_name = "SIZE|PCT",
+            conflicts_with_all = ["max_bytes", "max_age_days", "prune_warm", "warm_max_age_days"]
+        )]
+        min_free: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
     /// Run a self-hosted, disk-backed HTTP remote cache server (`--remote-cache`).
     Serve {
@@ -454,53 +490,30 @@ enum CacheCommand {
 enum BaselineCommand {
     /// Run full verification and save its results, including failures.
     Create {
+        /// Also write portable verification evidence to a new file.
+        #[arg(long, value_name = "PATH")]
+        receipt: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
 }
 
-impl Command {
-    fn json(&self) -> bool {
-        match self {
-            Self::Config {
-                command: Some(ConfigCommand::Show { json, .. }),
-            }
-            | Self::Config {
-                command: Some(ConfigCommand::Paths { json }),
-            }
-            | Self::Outputs { json, .. }
-            | Self::Inspect { json, .. }
-            | Self::Diff { json, .. }
-            | Self::Rules { json, .. }
-            | Self::Baseline {
-                command: BaselineCommand::Create { json },
-            }
-            | Self::Describe { json, .. }
-            | Self::Owners { json, .. }
-            | Self::Deps { json, .. }
-            | Self::Rdeps { json, .. }
-            | Self::TestsFor { json, .. }
-            | Self::Status { json, .. }
-            | Self::History { json, .. }
-            | Self::Failures { json, .. }
-            | Self::Verify { json, .. }
-            | Self::Retry { json, .. }
-            | Self::Build { json, .. }
-            | Self::Check { json, .. }
-            | Self::Test { json, .. }
-            | Self::Doctor { json, .. }
-            | Self::Plan { json, .. }
-            | Self::Explain { json, .. } => *json,
-            _ => false,
-        }
-    }
+/// Error output follows the selected command's flag even if setup fails.
+/// A literal `--json` forwarded to a child is never a flag here.
+fn json_requested(matches: &clap::ArgMatches) -> bool {
+    matches!(matches.try_get_one::<bool>("json"), Ok(Some(true)))
+        || matches
+            .subcommand()
+            .is_some_and(|(_, sub)| json_requested(sub))
 }
 
 fn main() {
     anneal_exec::install_signal_handlers();
-    let cli = Cli::parse();
-    let json = cli.command.json();
-    let code = match run(cli) {
+    let mut matches = Cli::command().get_matches();
+    let json = json_requested(&matches);
+    let cli = Cli::from_arg_matches_mut(&mut matches)
+        .unwrap_or_else(|error| error.format(&mut Cli::command()).exit());
+    let code = match run(cli, json) {
         Ok(code) => code,
         Err(message) => {
             if json {
@@ -521,128 +534,155 @@ fn main() {
     std::process::exit(code);
 }
 
-fn run(cli: Cli) -> Result<i32, String> {
-    let root = match &cli.config.workspace_root {
-        Some(dir) => dir.clone(),
-        None => std::env::current_dir().map_err(|e| format!("cannot read current dir: {e}"))?,
+fn run(cli: Cli, json: bool) -> Result<i32, String> {
+    let Cli {
+        infer,
+        command,
+        config: args,
+    } = cli;
+    let inv = dispatch::Invocation {
+        args: &args,
+        infer,
+        json,
     };
-    match &cli.command {
-        Command::Outputs { target, json } => {
-            return artifacts::show(
-                &root,
-                cli.config.store_dir.as_deref(),
-                target,
-                artifacts::View::Outputs,
-                *json,
-            )
+    let store_dir = args.store_dir.as_deref();
+    match command {
+        Command::Guide(guide_args) => {
+            inv.without_inference()?;
+            guide::run(&guide_args).map(|()| 0)
         }
+        Command::Init(init_args) => init::run_args(&inv.workspace()?.root, &init_args),
+        Command::Resources(resource_args) => {
+            resources::run(&inv.workspace()?.root, &args, &resource_args)
+        }
+        Command::Scenario(scenario_args) => {
+            scenario::run(&inv.workspace()?.root, &scenario_args, &args)
+        }
+        Command::Toolchain(toolchain_args) => {
+            toolchain_cmd::run(&inv.workspace()?.root, &toolchain_args)
+        }
+        Command::Libraries(library_args) => libraries::run(&inv.workspace()?.root, &library_args),
+        Command::Audit(audit_args) => audit::run(&inv.workspace()?.root, audit_args),
+        Command::Coverage { json, gaps } => {
+            audit::coverage::run(&inv.workspace()?.root, json, gaps)
+        }
+        Command::WhyNot(why_not) => verify::why_not(&inv.workspace()?.root, &why_not),
+        Command::Outputs { target, json } => artifacts::show(
+            &inv.workspace()?.root,
+            store_dir,
+            &target,
+            artifacts::View::Outputs,
+            json,
+        ),
         Command::Inspect {
             target,
             output,
             text,
             files,
             json,
-        } => {
-            return artifacts::show(
-                &root,
-                cli.config.store_dir.as_deref(),
-                target,
-                artifacts::View::Inspect {
-                    files: *files,
-                    text: *text,
-                    output: output.as_deref(),
-                },
-                *json,
-            )
-        }
-        Command::Diff { target, json, .. } => {
-            return artifacts::show(
-                &root,
-                cli.config.store_dir.as_deref(),
-                target,
-                artifacts::View::Diff,
-                *json,
-            )
-        }
+        } => artifacts::show(
+            &inv.workspace()?.root,
+            store_dir,
+            &target,
+            artifacts::View::Inspect {
+                files,
+                text,
+                output: output.as_deref(),
+            },
+            json,
+        ),
+        Command::Diff { target, json, .. } => artifacts::show(
+            &inv.workspace()?.root,
+            store_dir,
+            &target,
+            artifacts::View::Diff,
+            json,
+        ),
         Command::Rules {
             kind,
             examples,
             json,
-        } => return reference::show(kind.as_deref(), *examples, *json),
-        Command::Config {
-            command: Some(ConfigCommand::Paths { json }),
-        } => return settings::paths(&root, *json),
+        } => {
+            inv.workspace()?;
+            reference::show(kind.as_deref(), examples, json)
+        }
+        Command::Config { command } => {
+            let ws = inv.workspace()?;
+            let (explain, json) = match command {
+                Some(ConfigCommand::Paths { json }) => return settings::paths(&ws.root, json),
+                Some(ConfigCommand::Show { explain, json }) => (explain, json),
+                None => (false, false),
+            };
+            ws.settings(&ws.config()?)?.show(explain, json)
+        }
         Command::Describe { target, json } => {
-            return discover::show(&root, "describe", target.as_deref(), *json)
+            let ws = inv.inferred()?;
+            discover::show(&ws.root, "describe", target.as_deref(), json)
         }
         Command::Owners { path, json } => {
-            return discover::show(&root, "owners", Some(path), *json)
+            let ws = inv.inferred()?;
+            discover::show(&ws.root, "owners", Some(&path), json)
         }
         Command::Deps { target, json } => {
-            return discover::show(&root, "deps", Some(target), *json)
+            let ws = inv.inferred()?;
+            discover::show(&ws.root, "deps", Some(&target), json)
         }
         Command::Rdeps { target, json } => {
-            return discover::show(&root, "rdeps", Some(target), *json)
+            let ws = inv.inferred()?;
+            discover::show(&ws.root, "rdeps", Some(&target), json)
+        }
+        Command::Impact { path, json } => {
+            discover::impact::show(&inv.workspace()?.root, &path, json)
         }
         Command::TestsFor { path, line, json } => {
-            return discover::tests_for(&root, path, *line, *json)
+            discover::tests_for(&inv.workspace()?.root, &path, line, json)
         }
-        Command::Status { json } => return journal::show(&root, journal::View::Status, *json),
-        Command::History { json } => return journal::show(&root, journal::View::History, *json),
+        Command::Status { json } => {
+            journal::show(&inv.workspace()?.root, journal::View::Status, json)
+        }
+        Command::History { json } => {
+            journal::show(&inv.workspace()?.root, journal::View::History, json)
+        }
         Command::Failures { new, json } => {
-            return journal::show(&root, journal::View::Failures(*new), *json)
+            journal::show(&inv.workspace()?.root, journal::View::Failures(new), json)
         }
-        _ => {}
-    }
-    if let Command::Plan { base, since, json } = &cli.command {
-        return plan::show(&root, base.as_deref(), since.as_deref(), *json);
-    }
-    if let Command::Explain {
-        target,
-        trust,
-        json,
-    } = &cli.command
-    {
-        return match target {
-            Some(target) => explain::show(&root, target, *trust, *json),
-            None => explain::list(&root, *json),
-        };
-    }
-    let config = build_config(&cli.config)?;
-    let settings = match &cli.command {
-        Command::Config { command: None } => {
-            return settings::resolve(&root, &cli.config, &config)?.show(false, false)
+        Command::Plan { base, since, json } => {
+            let ws = inv.inferred()?;
+            let inference = ws.activation.as_ref().map(infer::Activation::report);
+            plan::show(&ws.root, base.as_deref(), since.as_deref(), json, inference)
         }
-        Command::Config {
-            command: Some(ConfigCommand::Show { explain, json }),
+        Command::Explain {
+            target,
+            trust,
+            json,
         } => {
-            return settings::resolve(&root, &cli.config, &config)?.show(*explain, *json);
+            let ws = inv.workspace()?;
+            match target {
+                Some(target) => explain::show(&ws.root, &target, trust, json),
+                None => explain::list(&ws.root, json),
+            }
         }
-        Command::Verify { .. }
-        | Command::Retry { .. }
-        | Command::Baseline { .. }
-        | Command::Build { .. }
-        | Command::Test { .. }
-        | Command::Check { .. }
-        | Command::Doctor { .. }
-        | Command::Run { .. }
-        | Command::Stage { .. }
-        | Command::Setup { .. }
-        | Command::Materialize { .. } => settings::resolve(&root, &cli.config, &config)?,
-        _ => settings::Resolved::default(),
-    };
-    let mut opts = build_exec_options(&cli.config, &settings)?;
-    opts.json = cli.command.json();
-    if let Command::Test { selection, .. } = &cli.command {
-        opts.test = selection.clone();
-        // Verbose test JSON includes structured phase timings. The progress
-        // observer independently suppresses human-readable output in JSON.
-    } else if opts.json {
-        opts.verbose = false;
-    }
-    match cli.command {
+        Command::Gen(gen_args) => {
+            let ws = inv.workspace()?;
+            generate::run(&ws.root, &ws.config()?, &args, &gen_args)
+        }
+        Command::Watch(watch_args) => {
+            let ws = inv.workspace()?;
+            verify::watch::run(&ws.root, &ws.config()?, &args, &watch_args)
+        }
+        Command::Reproducibility {
+            args: repro_args,
+            replay_index,
+            ..
+        } => {
+            let ws = inv.workspace()?;
+            let (config, opts) = ws.exec(Settings::Resolve)?;
+            repro_runner::run(repro_args, &ws.root, &config, &opts, replay_index)
+        }
         Command::Stage { target, check } => {
-            materialize::stage(&target, &root, &config, &opts, check)
+            let ws = inv.workspace()?;
+            let (config, opts) = ws.exec(Settings::Resolve)?;
+            materialize::stage(&target, &ws.root, &config, &opts, check)
         }
         Command::Build {
             target,
@@ -650,47 +690,87 @@ fn run(cli: Cli) -> Result<i32, String> {
             explain,
             ..
         } => {
+            let ws = inv.inferred()?;
+            let (config, mut opts) = ws.exec(Settings::Resolve)?;
             opts.explain = explain;
-            pipeline::build(&target, out.as_deref(), &config, &root, &opts)
+            pipeline::build(&target, out.as_deref(), &config, &ws.root, &opts)
         }
-        Command::Check { target, .. } => pipeline::check(&target, &config, &root, &opts),
-        Command::Doctor { target, .. } => doctor::run(target.as_deref(), &root, &config, &opts),
-        Command::Verify { selection, .. } => {
-            verify::run(&root, &config, &opts, verify::Request::Verify(selection))
+        Command::Check { target, .. } => {
+            let ws = inv.inferred()?;
+            let (config, opts) = ws.exec(Settings::Resolve)?;
+            pipeline::check(&target, &config, &ws.root, &opts)
         }
-        Command::Retry { .. } => verify::run(&root, &config, &opts, verify::Request::Retry),
-        Command::Baseline { .. } => verify::run(&root, &config, &opts, verify::Request::Baseline),
-        Command::Outputs { .. }
-        | Command::Inspect { .. }
-        | Command::Diff { .. }
-        | Command::Rules { .. }
-        | Command::History { .. }
-        | Command::Status { .. }
-        | Command::Failures { .. }
-        | Command::Describe { .. }
-        | Command::Owners { .. }
-        | Command::Deps { .. }
-        | Command::Rdeps { .. }
-        | Command::TestsFor { .. }
-        | Command::Config { .. }
-        | Command::Plan { .. }
-        | Command::Explain { .. } => {
-            unreachable!("handled before loading execution options")
+        Command::Doctor { target, .. } => {
+            let ws = inv.workspace()?;
+            let (config, opts) = ws.exec(Settings::Doctor)?;
+            doctor::run(target.as_deref(), &ws.root, &config, &opts)
+        }
+        Command::Sense(sense_args) => {
+            let ws = inv.workspace()?;
+            let (config, opts) = ws.exec(Settings::Resolve)?;
+            sense::run(&ws.root, &config, &opts, sense_args)
+        }
+        Command::Dev(dev_args) => {
+            let ws = inv.workspace()?;
+            let (config, opts) = ws.exec(Settings::Resolve)?;
+            dev::run(&ws.root, &config, &opts, dev_args)
+        }
+        Command::Verify { mut selection, .. } => {
+            let ws = inv.inferred()?;
+            let (config, opts) = ws.exec(Settings::Resolve)?;
+            if let Some(activation) = &ws.activation {
+                selection.inferred(activation.report());
+            }
+            verify::run(&ws.root, &config, &opts, verify::Request::Verify(selection))
+        }
+        Command::Retry { compact, .. } => {
+            let ws = inv.workspace()?;
+            let (config, opts) = ws.exec(Settings::Resolve)?;
+            verify::run(&ws.root, &config, &opts, verify::Request::Retry { compact })
+        }
+        Command::Baseline {
+            command: BaselineCommand::Create { receipt, .. },
+        } => {
+            let ws = inv.workspace()?;
+            let (config, opts) = ws.exec(Settings::Resolve)?;
+            verify::run(&ws.root, &config, &opts, verify::Request::Baseline(receipt))
         }
         Command::Run { target, bin, args } => {
-            pipeline::run_target(&target, bin.as_deref(), &args, &config, &root, &opts)
+            let ws = inv.workspace()?;
+            let (config, opts) = ws.exec(Settings::Resolve)?;
+            if opts.execution_policy.is_hermit() {
+                return Err("hermit cannot cover a host-side run command".into());
+            }
+            pipeline::run_target(&target, bin.as_deref(), &args, &config, &ws.root, &opts)
         }
-        Command::Test { failed: true, .. } => pipeline::retry_failed(&config, &root, &opts),
-        Command::Test { target, base, .. } => match (target, base) {
-            (Some(target), None) => pipeline::test(&target, &config, &root, &opts),
-            (None, Some(base)) => pipeline::test_affected(&base, &config, &root, &opts),
-            (None, None) => Err("specify a target label or --base <git-ref>".to_owned()),
-            (Some(target), Some(_)) => Err(format!(
-                "specify either a target ({target}) or --base, not both"
-            )),
-        },
+        Command::Test {
+            target,
+            base,
+            failed,
+            selection,
+            ..
+        } => {
+            let ws = inv.inferred()?;
+            // Verbose test JSON includes structured phase timings. The progress
+            // observer independently suppresses human-readable output in JSON.
+            let (config, mut opts) = ws.exec_verbose(Settings::Resolve)?;
+            opts.test = selection;
+            if failed {
+                return pipeline::retry_failed(&config, &ws.root, &opts);
+            }
+            match (target, base) {
+                (Some(target), None) => pipeline::test(&target, &config, &ws.root, &opts),
+                (None, Some(base)) => pipeline::test_affected(&base, &config, &ws.root, &opts),
+                (None, None) => Err("specify a target label or --base <git-ref>".to_owned()),
+                (Some(target), Some(_)) => Err(format!(
+                    "specify either a target ({target}) or --base, not both"
+                )),
+            }
+        }
         Command::Setup { check, install } => {
-            materialize::setup(&root, &config, &opts, check, install)
+            let ws = inv.workspace()?;
+            let (config, opts) = ws.exec(Settings::Resolve)?;
+            materialize::setup(&ws.root, &config, &opts, check, install)
         }
         Command::Materialize {
             target,
@@ -700,106 +780,118 @@ fn run(cli: Cli) -> Result<i32, String> {
             list,
             force,
         } => {
+            let ws = inv.workspace()?;
+            let (config, opts) = ws.exec(Settings::Resolve)?;
+            let root = &ws.root;
             if list {
-                materialize::list(&root, &opts)
+                materialize::list(root, &opts)
             } else if clean {
-                materialize::clean(target.as_deref(), force, &root, &opts)
+                materialize::clean(target.as_deref(), force, root, &opts)
             } else if refresh || (check && target.is_none()) {
-                materialize::configured(target.as_deref(), check, &config, &root, &opts)
+                materialize::configured(target.as_deref(), check, &config, root, &opts)
             } else {
                 let target = target.as_deref().ok_or_else(|| {
                     "materialize requires a target label or --refresh / --check / --clean / --list".to_owned()
                 })?;
-                materialize::apply(target, check, force, &config, &root, &opts)
+                materialize::apply(target, check, force, &config, root, &opts)
             }
         }
+        // Queries ignore execution options but still reject invalid global
+        // configuration and runtime flags like executing commands.
         Command::Affected {
             since,
             base,
             format,
             explain,
-        } => query::affected(
-            since.as_deref(),
-            base.as_deref(),
-            format.as_deref(),
-            explain,
-            &root,
-        ),
+        } => {
+            let ws = inv.inferred()?;
+            ws.exec(Settings::Default)?;
+            query::affected(
+                since.as_deref(),
+                base.as_deref(),
+                format.as_deref(),
+                explain,
+                &ws.root,
+            )
+        }
         Command::Why {
             from,
             to,
             since,
             all,
-        } => query::why(&from, to.as_deref(), since.as_deref(), all, &root),
-        Command::Cache { command } => match command {
-            CacheCommand::Stats { physical } => cache::stats(&root, &opts, physical),
-            CacheCommand::Gc {
-                dry_run,
-                max_bytes,
-                max_age_days,
-                prune_warm,
-                warm_max_age_days,
-            } => cache::gc(
-                &root,
-                &opts,
-                dry_run,
-                max_bytes.as_deref(),
-                max_age_days,
-                prune_warm,
-                warm_max_age_days,
-            ),
-            CacheCommand::Serve {
-                bind,
-                dir,
-                bearer_token,
-                read_only,
-                max_bytes,
-            } => serve::serve(serve::ServeOptions {
-                bind,
-                dir: dir.unwrap_or_else(|| root.join(".anneal/cache-server")),
-                bearer_token,
-                read_only,
-                max_bytes,
-            }),
-        },
-        Command::Init {
-            dry_run,
-            pin_toolchains,
-            only,
-        } => init::run(&root, dry_run, pin_toolchains, only.as_deref()),
-        Command::Toolchain { command } => match command {
-            ToolchainCommand::Add {
-                preset,
-                version,
-                platforms,
-            } => toolchain_cmd::add(
-                &root,
-                toolchain_cmd::AddOptions {
-                    preset,
-                    version,
-                    platforms,
-                },
-            ),
-            ToolchainCommand::Pin {
-                name,
-                url,
-                sha256,
-                platform,
-                format,
-                strip_prefix,
-                tools,
-            } => toolchain_cmd::pin(
-                &root,
-                toolchain_cmd::PinOptions {
-                    name,
-                    url,
-                    sha256,
-                    platform,
-                    format,
-                    strip_prefix,
-                    tools,
-                },
-            ),
-        },
+        } => {
+            let ws = inv.workspace()?;
+            ws.exec(Settings::Default)?;
+            query::why(&from, to.as_deref(), since.as_deref(), all, &ws.root)
+        }
+        Command::Cache { command } => {
+            let ws = inv.workspace()?;
+            let (_, opts) = ws.exec(Settings::Default)?;
+            let root = &ws.root;
+            match command {
+                CacheCommand::Evidence {
+                    family,
+                    export,
+                    import,
+                    json,
+                } => cache::evidence(
+                    root,
+                    &opts,
+                    family.as_deref(),
+                    export.as_deref(),
+                    import.as_deref(),
+                    json,
+                ),
+                CacheCommand::Quarantine { json } => cache::quarantine(root, &opts, json),
+                CacheCommand::Stats { physical, json } => cache::stats(root, &opts, physical, json),
+                CacheCommand::Gc {
+                    dry_run,
+                    max_bytes,
+                    max_age_days,
+                    prune_warm,
+                    warm_max_age_days,
+                    min_free,
+                    json,
+                } => cache::gc(
+                    root,
+                    &opts,
+                    dry_run,
+                    max_bytes.as_deref(),
+                    max_age_days,
+                    prune_warm,
+                    warm_max_age_days,
+                    min_free.as_deref(),
+                    json,
+                ),
+                CacheCommand::Serve {
+                    bind,
+                    dir,
+                    bearer_token,
+                    read_only,
+                    max_bytes,
+                } => serve::serve(serve::ServeOptions {
+                    bind,
+                    dir: dir.unwrap_or_else(|| root.join(".anneal/cache-server")),
+                    bearer_token,
+                    read_only,
+                    max_bytes,
+                }),
+            }
+        }
     }
+}
+
+#[test]
+fn json_follows_the_selected_command_and_ignores_forwarded_arguments() {
+    let json = |args: &str| {
+        let parsed = Cli::command()
+            .try_get_matches_from(args.split_whitespace())
+            .unwrap();
+        json_requested(&parsed)
+    };
+    assert!(json("anneal cache stats --json"));
+    assert!(json("anneal toolchain status --json"));
+    assert!(json("anneal libraries list --json"));
+    assert!(!json("anneal run //:app -- --json"));
+    assert!(!json("anneal test //:app"));
 }

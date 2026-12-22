@@ -27,6 +27,7 @@
 //! deep tool-internal pruning. Regular files, directories, and symlinks are handled.
 
 pub mod tree;
+mod verify;
 
 use std::fs::{self, OpenOptions, Permissions};
 use std::io;
@@ -36,6 +37,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anneal_cas::Cas;
 use anneal_core::Digest;
+
+use crate::verify::DigestDedup;
+pub use anneal_cas::verify_members;
 
 /// Metadata for one entry in the snapshot index, returned by [`SnapshotStore::list_slots`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,23 +105,12 @@ impl SnapshotStore {
     /// **degrades to a cold start** (`Ok(false)`), never fails the build: the
     /// worst case is rebuilding tool state, which is the §1.4 invariant.
     pub fn restore(&self, cas: &Cas, key: &Digest, dir: &Path) -> io::Result<bool> {
-        let manifest_digest = match read_index(&self.index_path(key))? {
-            Some(d) => d,
-            None => return Ok(false),
-        };
-        let Some(manifest) = cas.get(&manifest_digest)? else {
-            // Torn store (index published, blob missing — no GC exists yet, but
-            // an incomplete import or a bug could produce it): cold start.
+        let Some(snapshot) = self.verified_entries(cas, key)? else {
             return Ok(false);
         };
-        if manifest == ABSENT_MANIFEST {
+        let Contents::Present(entries) = snapshot else {
             return Ok(true);
-        }
-        let Ok(entries) = decode(&manifest) else {
-            // A corrupt manifest blob is the same accelerator-only failure.
-            return Ok(false);
         };
-
         fs::create_dir_all(dir)?;
         // Entries are in parent-first order, so directories exist before their contents.
         for entry in &entries {
@@ -152,6 +145,65 @@ impl SnapshotStore {
             }
         }
         Ok(true)
+    }
+
+    /// A cached producer may be skipped only if every required state file
+    /// can still be restored. A torn slot forces the producer to run again.
+    pub fn has_verified(&self, cas: &Cas, key: &Digest) -> io::Result<bool> {
+        let Some(manifest) = self.read_verified_manifest(cas, key)? else {
+            return Ok(false);
+        };
+        let ManifestBytes::Present(bytes) = manifest else {
+            return Ok(true);
+        };
+        let Ok((_, count)) = parse_header(&bytes) else {
+            return Ok(false);
+        };
+        let mut dedup = DigestDedup::new(count.min(bytes.len() / 58));
+        if visit_manifest(&bytes, |_, _, _, _, kind| {
+            if let RawEntryKind::File(digest) = kind {
+                dedup.insert(digest);
+            }
+        })
+        .is_err()
+        {
+            return Ok(false);
+        }
+        cas.has_all_verified(&dedup.into_vec())
+    }
+
+    // Preflight all files before writing any of them. A cold start with a
+    // partially populated target directory can change incremental behavior.
+    fn verified_entries(&self, cas: &Cas, key: &Digest) -> io::Result<Option<Contents>> {
+        let Some(manifest) = self.read_verified_manifest(cas, key)? else {
+            return Ok(None);
+        };
+        let ManifestBytes::Present(bytes) = manifest else {
+            return Ok(Some(Contents::Absent));
+        };
+        let Ok((entries, distinct)) = decode_with_distinct(&bytes) else {
+            return Ok(None);
+        };
+        if !cas.has_all_verified(&distinct)? {
+            return Ok(None);
+        }
+        Ok(Some(Contents::Present(entries)))
+    }
+
+    fn read_verified_manifest(&self, cas: &Cas, key: &Digest) -> io::Result<Option<ManifestBytes>> {
+        let Some(digest) = read_index(&self.index_path(key))? else {
+            return Ok(None);
+        };
+        let manifest = match cas.get(&digest) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Ok(None),
+            Err(e) if anneal_cas::is_corruption(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if manifest == ABSENT_MANIFEST {
+            return Ok(Some(ManifestBytes::Absent));
+        }
+        Ok(Some(ManifestBytes::Present(manifest)))
     }
 
     /// Whether a snapshot index entry exists for `key`.
@@ -209,20 +261,27 @@ impl SnapshotStore {
         cas: &Cas,
         manifest_digest: &Digest,
     ) -> io::Result<Vec<Digest>> {
-        let Some(bytes) = cas.get(manifest_digest)? else {
-            return Ok(Vec::new());
+        let bytes = match cas.get(manifest_digest) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Ok(Vec::new()),
+            Err(e) if anneal_cas::is_corruption(&e) => return Ok(Vec::new()),
+            Err(e) => return Err(e),
         };
         if bytes == ABSENT_MANIFEST {
             return Ok(Vec::new());
         }
-        let Ok(entries) = decode(&bytes) else {
+        let Ok((_, count)) = parse_header(&bytes) else {
             return Ok(Vec::new());
         };
-        let mut digests = Vec::new();
-        for entry in entries {
-            if let EntryKind::File(d) = entry.kind {
-                digests.push(d);
+        let mut digests = Vec::with_capacity(count.min(bytes.len() / 58));
+        if visit_manifest(&bytes, |_, _, _, _, kind| {
+            if let RawEntryKind::File(digest) = kind {
+                digests.push(Digest::from_sha256_bytes(*digest));
             }
+        })
+        .is_err()
+        {
+            return Ok(Vec::new());
         }
         Ok(digests)
     }
@@ -230,6 +289,16 @@ impl SnapshotStore {
     fn index_path(&self, key: &Digest) -> PathBuf {
         self.index.join(key.to_hex())
     }
+}
+
+enum ManifestBytes {
+    Absent,
+    Present(Vec<u8>),
+}
+
+enum Contents {
+    Absent,
+    Present(Vec<Entry>),
 }
 
 /// One filesystem entry recorded in a snapshot manifest.
@@ -341,29 +410,81 @@ fn encode(entries: &[Entry]) -> Vec<u8> {
     buf
 }
 
-fn decode(bytes: &[u8]) -> io::Result<Vec<Entry>> {
+enum RawEntryKind<'a> {
+    Dir,
+    File(&'a [u8; 32]),
+    Symlink(&'a [u8]),
+}
+
+fn parse_header(bytes: &[u8]) -> io::Result<(Cursor<'_>, usize)> {
     let mut cur = Cursor { bytes, pos: 0 };
     let count = cur.u64()?;
-    let mut entries = Vec::with_capacity(count as usize);
+    if count > (bytes.len() / 25) as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid snapshot entry count",
+        ));
+    }
+    Ok((cur, count as usize))
+}
+
+fn visit_manifest<'a>(
+    bytes: &'a [u8],
+    mut on_entry: impl FnMut(u32, u64, u32, &Path, RawEntryKind<'a>),
+) -> io::Result<()> {
+    let (mut cur, count) = parse_header(bytes)?;
+    let mut paths = Vec::with_capacity(count);
+
     for _ in 0..count {
         let mode = cur.u32()?;
         let secs = cur.u64()?;
         let nanos = cur.u32()?;
-        let path = PathBuf::from(String::from_utf8_lossy(cur.bytes()?).into_owned());
+        let raw_path = cur.bytes()?;
         let kind = match cur.u8()? {
-            0 => EntryKind::Dir,
+            0 => RawEntryKind::Dir,
             1 => {
-                let raw = cur.take(32)?;
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(raw);
-                EntryKind::File(Digest::from_hex(&hex(&arr)).expect("32 bytes is valid"))
+                let raw: &'a [u8; 32] = cur.take(32)?.try_into().unwrap();
+                RawEntryKind::File(raw)
             }
-            2 => EntryKind::Symlink(String::from_utf8_lossy(cur.bytes()?).into_owned()),
+            2 => RawEntryKind::Symlink(cur.bytes()?),
             other => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("bad entry tag {other}"),
-                ))
+                ));
+            }
+        };
+        let is_dir = matches!(kind, RawEntryKind::Dir);
+        let name = String::from_utf8_lossy(raw_path);
+        let path = Path::new(name.as_ref());
+        verify::validate_entry_path(path, "snapshot")?;
+        on_entry(mode, secs, nanos, path, kind);
+        paths.push((name, is_dir));
+    }
+    verify::validate_paths(&paths, "snapshot")?;
+    if cur.pos != bytes.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trailing snapshot data",
+        ));
+    }
+    Ok(())
+}
+
+fn decode_with_distinct(bytes: &[u8]) -> io::Result<(Vec<Entry>, Vec<Digest>)> {
+    let (_, count) = parse_header(bytes)?;
+    let mut entries = Vec::with_capacity(count);
+    let mut dedup = DigestDedup::new(count.min(bytes.len() / 58));
+    visit_manifest(bytes, |mode, secs, nanos, path, kind| {
+        let path = path.to_owned();
+        let kind = match kind {
+            RawEntryKind::Dir => EntryKind::Dir,
+            RawEntryKind::File(raw) => {
+                dedup.insert(raw);
+                EntryKind::File(Digest::from_sha256_bytes(*raw))
+            }
+            RawEntryKind::Symlink(target) => {
+                EntryKind::Symlink(String::from_utf8_lossy(target).into_owned())
             }
         };
         entries.push(Entry {
@@ -373,16 +494,8 @@ fn decode(bytes: &[u8]) -> io::Result<Vec<Entry>> {
             secs,
             nanos,
         });
-    }
-    Ok(entries)
-}
-
-fn hex(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
+    })?;
+    Ok((entries, dedup.into_vec()))
 }
 
 fn put_u32(buf: &mut Vec<u8>, v: u32) {
@@ -401,8 +514,8 @@ struct Cursor<'a> {
     pos: usize,
 }
 
-impl Cursor<'_> {
-    fn take(&mut self, n: usize) -> io::Result<&[u8]> {
+impl<'a> Cursor<'a> {
+    fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
         let end = self.pos.checked_add(n).filter(|e| *e <= self.bytes.len());
         match end {
             Some(end) => {
@@ -425,8 +538,9 @@ impl Cursor<'_> {
     fn u64(&mut self) -> io::Result<u64> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
-    fn bytes(&mut self) -> io::Result<&[u8]> {
-        let len = self.u64()? as usize;
+    fn bytes(&mut self) -> io::Result<&'a [u8]> {
+        let len = usize::try_from(self.u64()?)
+            .map_err(|_| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated manifest"))?;
         self.take(len)
     }
 }
@@ -464,6 +578,38 @@ fn tmp_nonce() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_or_corrupt_files_force_a_clean_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas = Cas::open(tmp.path().join("cas")).unwrap();
+        let store = SnapshotStore::open(tmp.path().join("slots")).unwrap();
+        let dir = tmp.path().join("state");
+        let dest = tmp.path().join("out");
+        let key = Digest::of(b"state");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("a"), b"good").unwrap();
+        fs::write(dir.join("b"), b"last").unwrap();
+        store.save(&cas, &key, &dir).unwrap();
+        assert!(store.has_verified(&cas, &key).unwrap());
+        let digest = Digest::of(b"last");
+        let hex = digest.to_hex();
+        let path = tmp
+            .path()
+            .join("cas/objects")
+            .join(&hex[..2])
+            .join(&hex[2..]);
+        fs::write(path, b"oops").unwrap();
+        for _ in 0..2 {
+            assert!(!store.has_verified(&cas, &key).unwrap());
+            assert!(!store.restore(&cas, &key, &dest).unwrap());
+            assert!(!dest.exists());
+            cas.remove_blob(&digest).unwrap();
+        }
+        store.save(&cas, &key, &dir).unwrap();
+        assert!(store.restore(&cas, &key, &dest).unwrap());
+        assert_eq!(fs::read(dest.join("b")).unwrap(), b"last");
+    }
 
     #[test]
     fn save_restore_preserves_content_mode_and_nanosecond_mtime() {
@@ -572,5 +718,155 @@ mod tests {
         let meta = fs::metadata(dst.join("readonly.toml")).unwrap();
         assert_eq!(meta.permissions().mode() & 0o777, 0o444);
         assert_eq!(meta.modified().unwrap(), when);
+    }
+
+    fn cas_blob_path(cas_root: &Path, digest: &Digest) -> PathBuf {
+        let hex = digest.to_hex();
+        cas_root.join("objects").join(&hex[..2]).join(&hex[2..])
+    }
+
+    #[test]
+    fn corrupt_manifest_has_no_trustworthy_gc_references() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cas");
+        let cas = Cas::open(&root).unwrap();
+        let digest = cas.put(ABSENT_MANIFEST).unwrap();
+        let path = cas_blob_path(&root, &digest);
+        fs::write(&path, b"corrupt").unwrap();
+        assert!(SnapshotStore::manifest_referenced_blobs(&cas, &digest)
+            .unwrap()
+            .is_empty());
+        // A filesystem error still aborts the mark phase before sweeping.
+        if path.exists() {
+            fs::remove_file(&path).unwrap();
+        }
+        fs::create_dir(&path).unwrap();
+        assert!(SnapshotStore::manifest_referenced_blobs(&cas, &digest).is_err());
+    }
+
+    #[test]
+    fn snapshot_rejects_traversal_duplicates_and_symlink_parents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas = Cas::open(tmp.path().join("cas")).unwrap();
+        let store = SnapshotStore::open(tmp.path().join("snap")).unwrap();
+        let blob = cas.put(b"safe").unwrap();
+
+        let mk_file = |p: &str| Entry {
+            path: PathBuf::from(p),
+            kind: EntryKind::File(blob),
+            mode: 0o644,
+            secs: 1,
+            nanos: 0,
+        };
+        let mk_sym = |p: &str| Entry {
+            path: PathBuf::from(p),
+            kind: EntryKind::Symlink("/tmp".to_owned()),
+            mode: 0o777,
+            secs: 1,
+            nanos: 0,
+        };
+
+        let malformed = [
+            vec![mk_file("../escape")],
+            vec![mk_file("/abs/escape")],
+            vec![mk_file("a/b"), mk_file("a//b")],
+            vec![mk_sym("a"), mk_file("a/escape")],
+            vec![mk_file("a/escape"), mk_sym("a")],
+            vec![mk_sym("a"), mk_file("a-b"), mk_file("a/escape")],
+        ];
+
+        for (i, entries) in malformed.into_iter().enumerate() {
+            let manifest_digest = cas.put(&encode(&entries)).unwrap();
+            let key = Digest::of(format!("bad-snap-{i}").as_bytes());
+            write_index(&store.index_path(&key), &manifest_digest).unwrap();
+            let dst = tmp.path().join(format!("dst-{i}"));
+
+            assert!(!store.has_verified(&cas, &key).unwrap());
+            assert!(!store.restore(&cas, &key, &dst).unwrap());
+            assert!(!dst.exists(), "malformed snapshot must not create dst");
+            assert!(
+                SnapshotStore::manifest_referenced_blobs(&cas, &manifest_digest)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_large_verification_handles_duplicates_no_memo_and_deterministic_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas_root = tmp.path().join("cas");
+        let cas = Cas::open(&cas_root).unwrap();
+        let store = SnapshotStore::open(tmp.path().join("snap")).unwrap();
+
+        let src = tmp.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let mut digests = Vec::new();
+        for i in 0..160u32 {
+            let payload = format!("snap-payload-{i:04}");
+            fs::write(src.join(format!("f_{i:04}.dat")), &payload).unwrap();
+            digests.push(Digest::of(payload.as_bytes()));
+        }
+        for i in 0..24u32 {
+            fs::write(src.join(format!("dup_{i:04}.dat")), "snap-payload-0000").unwrap();
+        }
+
+        let key = Digest::of(b"large-snap");
+        assert!(store.save(&cas, &key, &src).unwrap());
+        assert!(store.has_verified(&cas, &key).unwrap());
+
+        // Corrupt the last distinct blob: must fail preflight without memoization and not touch dst.
+        let last = *digests.last().unwrap();
+        let last_path = cas_blob_path(&cas_root, &last);
+        let last_bytes = fs::read(&last_path).unwrap();
+        fs::write(&last_path, b"corrupt").unwrap();
+        let bad_dst = tmp.path().join("bad-dst");
+        assert!(!store.has_verified(&cas, &key).unwrap());
+        assert!(!store.restore(&cas, &key, &bad_dst).unwrap());
+        assert!(!bad_dst.exists());
+
+        // Restore valid content and confirm deterministic error precedence across parallel path.
+        fs::write(&last_path, &last_bytes).unwrap();
+        assert!(store.has_verified(&cas, &key).unwrap());
+
+        // Note: `collect()` sorts file names lexicographically, so `dup_*` (blob 0) comes first,
+        // then `f_0000.dat` (dup of blob 0), `f_0001.dat` (blob 1), ..., `f_0159.dat` (blob 159).
+        let early = digests[2];
+        let late = digests[140];
+        let early_path = cas_blob_path(&cas_root, &early);
+        let late_path = cas_blob_path(&cas_root, &late);
+        let early_bytes = fs::read(&early_path).unwrap();
+        let late_bytes = fs::read(&late_path).unwrap();
+
+        // Missing early + symlink-tampered late => Ok(false) deterministically.
+        fs::remove_file(&early_path).unwrap();
+        fs::remove_file(&late_path).unwrap();
+        std::os::unix::fs::symlink("/dev/null", &late_path).unwrap();
+        for _ in 0..10 {
+            assert!(!store.has_verified(&cas, &key).unwrap());
+        }
+
+        // Symlink-tampered early + missing late => Err(InvalidData) deterministically.
+        fs::remove_file(&late_path).unwrap();
+        std::os::unix::fs::symlink("/dev/null", &early_path).unwrap();
+        for _ in 0..10 {
+            let err = store.has_verified(&cas, &key).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+
+        // Repair both blobs and verify full restore succeeds.
+        fs::remove_file(&early_path).unwrap();
+        fs::write(&early_path, &early_bytes).unwrap();
+        fs::write(&late_path, &late_bytes).unwrap();
+        let ok_dst = tmp.path().join("ok-dst");
+        assert!(store.restore(&cas, &key, &ok_dst).unwrap());
+        assert_eq!(
+            fs::read(ok_dst.join("f_0159.dat")).unwrap(),
+            b"snap-payload-0159"
+        );
+        assert_eq!(
+            fs::read(ok_dst.join("dup_0023.dat")).unwrap(),
+            b"snap-payload-0000"
+        );
     }
 }

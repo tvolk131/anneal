@@ -1,6 +1,6 @@
 //! Graph queries (`affected`, `why`), change-set computation, and focus-cone derivation.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anneal_core::Label;
@@ -17,7 +17,17 @@ pub fn why(
 ) -> Result<i32, String> {
     let from_label = Label::parse(from).map_err(|e| format!("invalid target {from:?}: {e}"))?;
     let registry = builtin_rules();
-    let graph = load_closure(root, &from_label, &registry).map_err(|e| e.to_string())?;
+    // The historical comparison needs the entire current graph. Comparing a
+    // closure against a whole revision would treat unrelated targets as removed.
+    let graph = if since.is_some() && to.is_none() {
+        let graph = load_workspace(root, &registry).map_err(|e| e.to_string())?;
+        if graph.get(&from_label.base()).is_none() {
+            return Err(format!("unknown target {from_label}"));
+        }
+        graph
+    } else {
+        load_closure(root, &from_label, &registry).map_err(|e| e.to_string())?
+    };
 
     match (to, since) {
         (Some(to), _) => {
@@ -55,42 +65,30 @@ fn why_affected(
     since: &str,
     root: &Path,
 ) -> Result<i32, String> {
-    let changed = anneal_query::changes::changed_since(root, since).map_err(|e| e.to_string())?;
-    let mut changed_packages: BTreeSet<String> = BTreeSet::new();
-    let mut unowned: Vec<PathBuf> = Vec::new();
-    for path in &changed {
-        match anneal_query::owner(root, path) {
-            Some(pkg) => {
-                changed_packages.insert(pkg);
-            }
-            None => unowned.push(path.clone()),
-        }
+    let changes = change_set(None, Some(since), root)?;
+    let (affected, explanations) = changes.impact(root, graph);
+    if affected.workspace_wide {
+        print_fallback(&affected);
+        println!("{from} is affected by changes since {since} (workspace-wide)");
+    } else if let Some(reason) = explanations.iter().find(|e| e.target == from.base()) {
+        println!("{from} is affected by changes since {since}:");
+        print_path(&reason.path);
+    } else {
+        println!("{from} is not affected by changes since {since}");
     }
-    if !unowned.is_empty() {
-        println!(
-            "{from} is affected: an unowned file changed (e.g. {}), so the whole workspace is \
-             conservatively affected",
-            unowned[0].display()
+    Ok(0)
+}
+
+pub(crate) fn print_fallback(result: &anneal_query::Affected) {
+    if let Some(reason) = &result.fallback_reason {
+        eprintln!("note: {reason} — treating the whole workspace as affected");
+    } else if let Some(path) = result.unowned.first() {
+        eprintln!(
+            "note: {} change(s) outside any package (e.g. {}) — treating the whole workspace as affected",
+            result.unowned.len(), path.display()
         );
-        return Ok(0);
-    }
-
-    let changed_targets: BTreeSet<Label> = graph
-        .targets()
-        .filter(|t| changed_packages.contains(t.label.package()))
-        .map(|t| t.label.clone())
-        .collect();
-
-    match anneal_query::shortest_path(graph, from, &changed_targets) {
-        Some(path) => {
-            println!("{from} is affected by changes since {since}:");
-            print_path(&path);
-            Ok(0)
-        }
-        None => {
-            println!("{from} is not affected by changes since {since}");
-            Ok(0)
-        }
+    } else if result.workspace_wide {
+        eprintln!("note: could not establish a narrower impact from graph history — treating the whole workspace as affected");
     }
 }
 
@@ -107,28 +105,14 @@ pub fn affected(
     explain: bool,
     root: &Path,
 ) -> Result<i32, String> {
-    let (_, base_desc, changed) = crate::plan::collect_changes(root, base, since)?;
-
-    if changed.is_empty() {
-        if format == Some("json") {
-            let mut json = serde_json::json!({
-                "base": base_desc,
-                "changed_files": [],
-                "unowned": [],
-                "workspace_wide": false,
-                "targets": [],
-            });
-            if explain {
-                json["explanations"] = serde_json::json!([]);
-            }
-            println!("{json}");
-        } else {
-            println!("no changes since {base_desc}");
-        }
-        return Ok(0);
-    }
-    let graph = load_workspace(root, &builtin_rules()).map_err(|e| e.to_string())?;
-    let (result, explanations) = anneal_query::affected_explained(root, &graph, &changed);
+    let crate::plan::ChangeImpact {
+        changes,
+        result,
+        explanations,
+        ..
+    } = crate::plan::change_impact(root, base, since, None, false)?;
+    let base_desc = &changes.description;
+    let changed = &changes.files;
 
     if format == Some("json") {
         let mut json = serde_json::json!({
@@ -138,6 +122,9 @@ pub fn affected(
             "workspace_wide": result.workspace_wide,
             "targets": result.targets.iter().map(|l| l.to_string()).collect::<Vec<_>>(),
         });
+        if let Some(reason) = &result.fallback_reason {
+            json["fallback_reason"] = serde_json::json!(reason);
+        }
         if explain {
             json["explanations"] = serde_json::json!(explanations
                 .iter()
@@ -152,15 +139,18 @@ pub fn affected(
         return Ok(0);
     }
 
-    if result.workspace_wide {
-        eprintln!(
-            "note: {} change(s) outside any package (e.g. {}) — treating the whole workspace as affected",
-            result.unowned.len(),
-            result.unowned[0].display(),
-        );
+    if changed.is_empty() && result.targets.is_empty() {
+        println!("no changes since {base_desc}");
+        return Ok(0);
     }
+    print_fallback(&result);
     if explain {
         for exp in &explanations {
+            let evidence = if exp.files.iter().any(|file| changed.contains(file)) {
+                "changed"
+            } else {
+                "declared input"
+            };
             let files_str = exp
                 .files
                 .iter()
@@ -173,13 +163,15 @@ pub fn affected(
             } else {
                 String::new()
             };
-            if result.workspace_wide {
+            if result.fallback_reason.is_some() {
+                println!("{}  (workspace-wide)", exp.target);
+            } else if result.workspace_wide {
                 println!(
                     "{}  (workspace-wide: unowned {files_str}{extra})",
                     exp.target
                 );
             } else if exp.path.len() <= 1 {
-                println!("{}  (changed: {files_str}{extra})", exp.target);
+                println!("{}  ({evidence}: {files_str}{extra})", exp.target);
             } else {
                 let chain = exp
                     .path
@@ -187,7 +179,10 @@ pub fn affected(
                     .map(|l| l.to_string())
                     .collect::<Vec<_>>()
                     .join(" → ");
-                println!("{}  (via {chain}; changed: {files_str}{extra})", exp.target);
+                println!(
+                    "{}  (via {chain}; {evidence}: {files_str}{extra})",
+                    exp.target
+                );
             }
         }
     } else {
@@ -209,80 +204,121 @@ pub fn incremental_cone(
     graph: &TargetGraph,
     pinned: &[String],
 ) -> Result<Option<HashSet<Label>>, String> {
-    let mut seeds: HashSet<Label> = HashSet::new();
-    for raw in pinned {
-        let label =
-            Label::parse(raw).map_err(|e| format!("invalid --incremental target {raw:?}: {e}"))?;
-        seeds.insert(label.base());
-    }
-
-    let git_dirty = anneal_query::changes::dirty(root).ok();
-    if git_dirty.is_none() && seeds.is_empty() {
+    let dirty = anneal_query::changes::dirty(root).ok();
+    if dirty.is_none() && pinned.is_empty() {
         return Ok(None);
     }
-
-    if let Some(dirty) = git_dirty {
-        let mut dirty_packages: BTreeSet<String> = BTreeSet::new();
-        for path in &dirty {
-            if let Some(pkg) = anneal_query::owner(root, path) {
-                dirty_packages.insert(pkg);
-            }
-        }
-        for target in graph.targets() {
-            if dirty_packages.contains(target.label.package()) {
-                seeds.insert(target.label.clone());
-            }
-        }
-    }
-
-    if seeds.is_empty() {
-        return Ok(Some(HashSet::new()));
-    }
-
-    // Build reverse dependency edges within `graph` and take the upward monotone closure
-    // so no Hermetic target ever depends on an Incremental target.
-    let mut rdeps: std::collections::HashMap<Label, Vec<Label>> = std::collections::HashMap::new();
-    for target in graph.targets() {
-        for dep in &target.deps {
-            rdeps
-                .entry(dep.base())
-                .or_default()
-                .push(target.label.clone());
-        }
-    }
-
-    let mut cone: HashSet<Label> = HashSet::new();
-    let mut queue: Vec<Label> = seeds.into_iter().collect();
-    while let Some(label) = queue.pop() {
-        if !cone.insert(label.clone()) {
-            continue;
-        }
-        if let Some(dependents) = rdeps.get(&label) {
-            for dep in dependents {
-                if !cone.contains(dep) {
-                    queue.push(dep.clone());
-                }
-            }
-        }
-    }
-    Ok(Some(cone))
+    incremental_cone_from_dirty(root, graph, pinned, dirty.as_deref().unwrap_or_default()).map(Some)
 }
 
-/// The change set for a ref-keyed query: merge-base (`--base`) or literal (`--since`)
-/// unioned with untracked-but-unignored files.
+pub(crate) fn incremental_cone_from_dirty(
+    root: &Path,
+    graph: &TargetGraph,
+    pinned: &[String],
+    dirty: &[PathBuf],
+) -> Result<HashSet<Label>, String> {
+    let pins = pinned
+        .iter()
+        .map(|raw| {
+            Label::parse(raw)
+                .map(|l| l.base())
+                .map_err(|e| format!("invalid --incremental target {raw:?}: {e}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(anneal_query::incremental_targets(root, graph, dirty, pins)
+        .into_iter()
+        .collect())
+}
+
+/// Keep the actual comparison revision alongside the user-facing description.
+/// In particular, never reconstruct the merge base from formatted output.
+pub struct ChangeSet {
+    pub description: String,
+    pub revision: String,
+    pub files: Vec<PathBuf>,
+}
+
+impl ChangeSet {
+    pub fn impact(
+        &self,
+        root: &Path,
+        graph: &TargetGraph,
+    ) -> (
+        anneal_query::Affected,
+        Vec<anneal_query::AffectedExplanation>,
+    ) {
+        self.impact_with_readers(
+            root,
+            graph,
+            anneal_query::opaque_source_readers(root, graph),
+        )
+    }
+
+    pub(crate) fn impact_with_readers(
+        &self,
+        root: &Path,
+        graph: &TargetGraph,
+        readers: Vec<anneal_query::AffectedExplanation>,
+    ) -> (
+        anneal_query::Affected,
+        Vec<anneal_query::AffectedExplanation>,
+    ) {
+        if anneal_loader::installed_virtual_packages(root).is_some() {
+            let definitions: Vec<_> = self
+                .files
+                .iter()
+                .filter(|p| {
+                    matches!(
+                        p.file_name().and_then(|s| s.to_str()),
+                        Some(
+                            "BUILD"
+                                | "BUILD.anneal"
+                                | "Cargo.toml"
+                                | "Cargo.lock"
+                                | "package.json"
+                                | "pnpm-workspace.yaml"
+                                | "pnpm-lock.yaml"
+                                | "package-lock.json"
+                                | "pyproject.toml"
+                                | "uv.lock"
+                        )
+                    ) || p.extension().is_some_and(|ext| ext == "bzl")
+                })
+                .cloned()
+                .collect();
+            if !definitions.is_empty() {
+                return anneal_query::workspace_wide_result(
+                    graph,
+                    definitions,
+                    Some("inferred package history unavailable".into()),
+                );
+            }
+        }
+        let (mut result, mut explanations) =
+            anneal_query::affected_with_history(root, graph, &self.files, &self.revision);
+        anneal_query::include_opaque_sources(readers, &mut result, &mut explanations);
+        (result, explanations)
+    }
+}
+
 pub fn change_set(
     base: Option<&str>,
     since: Option<&str>,
     root: &Path,
-) -> Result<(String, Vec<PathBuf>), String> {
+) -> Result<ChangeSet, String> {
     use anneal_query::changes;
-    let (base_desc, mut changed) = match (base, since) {
+    let (description, revision, mut changed) = match (base, since) {
         (Some(git_ref), _) => {
             let cb = changes::changed_base(root, git_ref).map_err(|e| e.to_string())?;
-            (format!("{git_ref} (merge-base {})", cb.base), cb.files)
+            (
+                format!("{git_ref} (merge-base {})", cb.base),
+                cb.base,
+                cb.files,
+            )
         }
         (None, Some(git_ref)) => (
             git_ref.to_string(),
+            git_ref.to_owned(),
             changes::changed_since(root, git_ref).map_err(|e| e.to_string())?,
         ),
         (None, None) => return Err("specify --base <git-ref> or --since <git-ref>".to_owned()),
@@ -290,7 +326,11 @@ pub fn change_set(
     changed.extend(changes::untracked(root).map_err(|e| e.to_string())?);
     changed.sort();
     changed.dedup();
-    Ok((base_desc, changed))
+    Ok(ChangeSet {
+        description,
+        revision,
+        files: changed,
+    })
 }
 
 /// Whether `spec` is a multi-target wildcard pattern (`//...`, `//pkg/...`, `//pkg:all`, `//pkg:*`).
@@ -305,11 +345,37 @@ pub fn resolve_target_pattern(
     root: &Path,
     pattern: &str,
 ) -> Result<(TargetGraph, Vec<Label>), String> {
+    resolve_pattern_with_cache(root, pattern, None)
+}
+
+/// A cache directory is supplied only by a caller holding the workspace lock.
+/// Read-only selection may consume existing entries but never populates the cache.
+pub(crate) fn load_selection(
+    root: &Path,
+    label: Option<&Label>,
+    cache: Option<&Path>,
+) -> Result<TargetGraph, String> {
+    let registry = builtin_rules();
+    match (label, cache) {
+        (Some(target), Some(dir)) => {
+            anneal_loader::load_closure_cached(root, target, &registry, dir)
+        }
+        (Some(target), None) => load_closure(root, target, &registry),
+        (None, Some(dir)) => anneal_loader::load_workspace_cached(root, &registry, dir),
+        (None, None) => load_workspace(root, &registry),
+    }
+    .map_err(|e| e.to_string())
+}
+
+pub(crate) fn resolve_pattern_with_cache(
+    root: &Path,
+    pattern: &str,
+    cache: Option<&Path>,
+) -> Result<(TargetGraph, Vec<Label>), String> {
     let Some(rest) = pattern.strip_prefix("//") else {
         return Err(format!("target pattern must start with `//`: {pattern:?}"));
     };
-    let registry = builtin_rules();
-    let graph = load_workspace(root, &registry).map_err(|e| e.to_string())?;
+    let graph = load_selection(root, None, cache)?;
 
     let mut matched: Vec<Label> = if rest == "..." {
         graph.targets().map(|t| t.label.clone()).collect()

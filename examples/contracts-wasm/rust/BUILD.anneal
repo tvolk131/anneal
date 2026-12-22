@@ -1,0 +1,85 @@
+# Native Rust verification via Anneal's first-class `cargo_workspace` rule.
+# `cargo_workspace` currently targets the host platform only (it does not
+# accept a cross-target such as `wasm32-unknown-unknown`), so it verifies the
+# crate's native Rust check and unit tests while the `wasm` genrule below
+# builds the `wasm32-unknown-unknown` cdylib offline using the same Cargo.lock.
+cargo_workspace(
+    name = "core",
+)
+
+# SHA-256-pinned crates.io tarballs matching `Cargo.lock` for offline
+# `wasm32-unknown-unknown` compilation inside the sealed `wasm` genrule.
+CRATES = [
+    ("bumpalo", "3.20.4", "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"),
+    ("cfg-if", "1.0.5", "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"),
+    ("once_cell", "1.21.4", "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"),
+    ("proc-macro2", "1.0.107", "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"),
+    ("quote", "1.0.47", "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"),
+    ("rustversion", "1.0.23", "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"),
+    ("syn", "2.0.119", "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297"),
+    ("unicode-ident", "1.0.27", "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"),
+    ("wasm-bindgen", "0.2.121", "49ace1d07c165b0864824eee619580c4689389afa9dc9ed3a4c75040d82e6790"),
+    ("wasm-bindgen-macro", "0.2.121", "8e68e6f4afd367a562002c05637acb8578ff2dea1943df76afb9e83d177c8578"),
+    ("wasm-bindgen-macro-support", "0.2.121", "d95a9ec35c64b2a7cb35d3fead40c4238d0940c86d107136999567a4703259f2"),
+    ("wasm-bindgen-shared", "0.2.121", "c4e0100b01e9f0d03189a92b96772a1fb998639d981193d7dbab487302513441"),
+]
+
+[
+    http_file(
+        name = "crate_" + name.replace("-", "_"),
+        url = "https://static.crates.io/crates/" + name + "/" + name + "-" + ver + ".crate",
+        sha256 = sha,
+        out = "crates/" + name + "-" + ver + ".crate",
+    )
+    for (name, ver, sha) in CRATES
+]
+
+genrule(
+    name = "vendor",
+    deps = ["//rust:crate_" + name.replace("-", "_") for (name, _, _) in CRATES],
+    out_dirs = ["vendor"],
+    deterministic = True,
+    cmd = "\n".join(
+        ["set -eu", "mkdir -p vendor"]
+        + [
+            'tar xzf "crates/{name}-{ver}.crate" -C vendor && printf \'{{"files":{{}},"package":"{sha}"}}\' > "vendor/{name}-{ver}/.cargo-checksum.json"'.format(
+                name = name,
+                ver = ver,
+                sha = sha,
+            )
+            for (name, ver, sha) in CRATES
+        ],
+    ),
+)
+
+genrule(
+    name = "wasm",
+    srcs = [
+        "Cargo.toml",
+        "Cargo.lock",
+        "src/lib.rs",
+    ],
+    deps = {
+        "//rust:vendor": "vendor",
+    },
+    outs = ["invoice_wasm.wasm"],
+    toolchains = ["rust", "wasm-tools"],
+    deterministic = True,
+    cmd = """
+set -eu
+export CARGO_HOME="$TMPDIR/cargo-home"
+export CARGO_TARGET_DIR="$TMPDIR/target"
+export CARGO_INCREMENTAL=0
+export RUSTFLAGS="--remap-path-prefix=$PWD=/src --remap-path-prefix=$TMPDIR=/tmp"
+mkdir -p "$CARGO_HOME"
+cat > "$CARGO_HOME/config.toml" <<EOF
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "$PWD/vendor"
+EOF
+cargo build --offline --frozen --release --target wasm32-unknown-unknown --manifest-path Cargo.toml
+cp "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/invoice_wasm.wasm" "$(OUTS)"
+""",
+)

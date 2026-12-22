@@ -1,0 +1,81 @@
+# Corpus #8 (NEW): remarkjs/remark (4-package TypeScript/ESM pnpm_workspace monorepo).
+# Exercises: fresh adoption, pnpm_workspace with 4 workspace packages
+# (remark-parse, remark-stringify, remark, remark-cli), tsc typecheck + node --test TAP,
+# cross-package semantic fault in packages/remark-stringify/lib/index.js
+# (tsc passes while downstream remark integration tests fail), recovery, and clean-vs-warm parity.
+
+version = 1
+name = "corpus-remark"
+description = "remarkjs/remark 4-package pnpm_workspace monorepo with tsc + node --test, cross-package stringify fault, recovery, and clean-vs-warm parity."
+initial_source = "main"
+
+[sources.main]
+workspace = "scripts/fixtures/corpus/sources"
+target = "//:remark_main"
+
+[setup]
+patches = ["scripts/fixtures/corpus/patches/remark-adopt.patch"]
+
+[[steps]]
+name = "full-baseline"
+kind = "verify"
+mode = "full"
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:remark"]
+total_cases = 15
+failed_cases_count = 0
+
+[[steps.expect.actions]]
+action = "pnpm_workspace build //:remark typecheck"
+code = "ok"
+
+[[steps]]
+name = "inject-stringify-cross-package-fault"
+kind = "edit"
+path = "packages/remark-stringify/lib/index.js"
+replace = "    return toMarkdown(tree, {"
+with = "    return 'FAULT:' + toMarkdown(tree, {"
+expected_matches = 1
+
+[[steps]]
+name = "affected-fault-verify"
+kind = "verify"
+mode = "affected"
+
+[steps.expect]
+ok = false
+complete = true
+targets = ["//:remark"]
+failed_cases_count = 4
+failed_actions = ["pnpm_workspace test //:remark test-tap"]
+failed_cases = [
+    "should accept settings",
+    "should process a file",
+    "should serialize",
+    "should support extensions",
+]
+
+[[steps.expect.actions]]
+action = "pnpm_workspace build //:remark typecheck"
+code = "ok"
+
+[[steps]]
+name = "revert-fault"
+kind = "revert"
+
+[[steps]]
+name = "clean-vs-warm-parity"
+kind = "compare_clean_vs_warm"
+mode = "full"
+require_warm_hits = true
+require_warm_no_more_executed = true
+
+[steps.expect]
+ok = true
+complete = true
+targets = ["//:remark"]
+total_cases = 15
+failed_cases_count = 0

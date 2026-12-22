@@ -1,0 +1,554 @@
+{
+  "schema": "anneal.controlled_execution.comparison.v1",
+  "host": {
+    "platform": "darwin",
+    "arch": "arm64",
+    "node_version": "v22.22.3",
+    "v8_version": "12.4.254.21-node.56",
+    "cc_version": "clang version 21.1.8",
+    "require_enforced": false
+  },
+  "raw_v8_f32_nan_bits_observed": "0x7fc00000",
+  "reproducible_wasm": {
+    "schema_codegen": {
+      "bytes": 1955,
+      "sha256": "98f5e4a460fcc2c3bdc267cd5ca1fc799b48435b433a56c9ec147e0b77e71a35",
+      "matches_builder": true
+    },
+    "api_contract_codegen": {
+      "bytes": 13171,
+      "sha256": "8b4c3f9948f987e70c2c19e8c4955bb3b0eb286538d195b6bc49e0f9dd37624c",
+      "instrumented_sha256": "c393ac397ee7038e9fefd3a92ff12824015b8d163006e30df1bc8899906feea9",
+      "instructions_validated": 4818,
+      "loops_instrumented": 64,
+      "straight_line_checkpoints": 35,
+      "matches_builder": true
+    }
+  },
+  "native_reference_compile": {
+    "source": "examples/wasm-generator/native/api_contract_codegen.c",
+    "flags": "-O2 -std=c99 -Wall -Wextra -Werror",
+    "compile_ms": 489.42
+  },
+  "workload_benchmarks": {
+    "small_checked_in": {
+      "file_count": 5,
+      "input_bytes": 2966,
+      "input_sha256": "12c3409eed3a72bbedcde5734135f329ea324eda9f2bc0dab97904b1a1492244",
+      "output_bytes": 13224,
+      "output_sha256": "9f320b19d766d5faf1acc44c1062d607d327278d539f25067aeab34b7888d58b",
+      "wasm_native_byte_identical": true,
+      "wasm_fuel_used": "59975",
+      "wasm_peak_call_depth": 5,
+      "wasm_cold": {
+        "iterations": 15,
+        "min_ms": 2.55,
+        "median_ms": 5.933,
+        "p95_ms": 8.338,
+        "max_ms": 8.338
+      },
+      "wasm_warm": {
+        "iterations": 15,
+        "min_ms": 0.809,
+        "median_ms": 1.735,
+        "p95_ms": 3.122,
+        "max_ms": 3.122
+      },
+      "native_direct": {
+        "iterations": 15,
+        "min_ms": 4.214,
+        "median_ms": 6.089,
+        "p95_ms": 38.873,
+        "max_ms": 38.873
+      },
+      "ratio_wasm_cold_vs_native_direct": 0.97,
+      "ratio_wasm_warm_vs_native_direct": 0.28
+    },
+    "medium_18svc_108rte": {
+      "file_count": 18,
+      "input_bytes": 14904,
+      "input_sha256": "14fa3bf72fbd558caef079dc718213a4f20c9534d8972f63f1a5f9a46856f4a8",
+      "output_bytes": 59993,
+      "output_sha256": "3c51e79c9bc47233624cbb28a027c007988571f6e0db84bdb79da75a4037cb85",
+      "wasm_native_byte_identical": true,
+      "wasm_fuel_used": "329322",
+      "wasm_peak_call_depth": 5,
+      "wasm_cold": {
+        "iterations": 15,
+        "min_ms": 1.844,
+        "median_ms": 3.287,
+        "p95_ms": 4.786,
+        "max_ms": 4.786
+      },
+      "wasm_warm": {
+        "iterations": 15,
+        "min_ms": 0.98,
+        "median_ms": 1.696,
+        "p95_ms": 4.93,
+        "max_ms": 4.93
+      },
+      "native_direct": {
+        "iterations": 15,
+        "min_ms": 4.137,
+        "median_ms": 6.584,
+        "p95_ms": 8.401,
+        "max_ms": 8.401
+      },
+      "ratio_wasm_cold_vs_native_direct": 0.5,
+      "ratio_wasm_warm_vs_native_direct": 0.26
+    },
+    "large_48svc_384rte": {
+      "file_count": 48,
+      "input_bytes": 45880,
+      "input_sha256": "ced4f5b3664b22ab2bde952eaefb75e40e122e0adf92312ffd5a7464d8166747",
+      "output_bytes": 186279,
+      "output_sha256": "e563cae85e520eb2baa0a68a5485f972665e1450b90bca84937b4df302af5dc9",
+      "wasm_native_byte_identical": true,
+      "wasm_fuel_used": "1111627",
+      "wasm_peak_call_depth": 5,
+      "wasm_cold": {
+        "iterations": 15,
+        "min_ms": 3.248,
+        "median_ms": 6.571,
+        "p95_ms": 11.33,
+        "max_ms": 11.33
+      },
+      "wasm_warm": {
+        "iterations": 15,
+        "min_ms": 2.031,
+        "median_ms": 3.075,
+        "p95_ms": 5.477,
+        "max_ms": 5.477
+      },
+      "native_direct": {
+        "iterations": 15,
+        "min_ms": 3.705,
+        "median_ms": 7.365,
+        "p95_ms": 11.165,
+        "max_ms": 11.165
+      },
+      "ratio_wasm_cold_vs_native_direct": 0.89,
+      "ratio_wasm_warm_vs_native_direct": 0.42
+    }
+  },
+  "anneal_replay": {
+    "standard": {
+      "//:generated_api_wasm": {
+        "verdict": "converged",
+        "replicates": 3,
+        "unique_hash_count": 1,
+        "output_sha256": "9f320b19d766d5faf1acc44c1062d607d327278d539f25067aeab34b7888d58b",
+        "output_bytes": 13224,
+        "min_ms": 163.57,
+        "median_ms": 166.52,
+        "max_ms": 173.23,
+        "runs": [
+          {
+            "replicate": 0,
+            "tag": "rep0-alpha",
+            "copy_order": "asc",
+            "mtime_offset_sec": 0,
+            "duration_ms": 173.23,
+            "output_bytes": 13224,
+            "output_sha256": "9f320b19d766d5faf1acc44c1062d607d327278d539f25067aeab34b7888d58b",
+            "executed": 1,
+            "cached": 0
+          },
+          {
+            "replicate": 1,
+            "tag": "rep1-bravo",
+            "copy_order": "desc",
+            "mtime_offset_sec": 137,
+            "duration_ms": 163.57,
+            "output_bytes": 13224,
+            "output_sha256": "9f320b19d766d5faf1acc44c1062d607d327278d539f25067aeab34b7888d58b",
+            "executed": 1,
+            "cached": 0
+          },
+          {
+            "replicate": 2,
+            "tag": "rep2-charlie",
+            "copy_order": "rotated",
+            "mtime_offset_sec": 509,
+            "duration_ms": 166.52,
+            "output_bytes": 13224,
+            "output_sha256": "9f320b19d766d5faf1acc44c1062d607d327278d539f25067aeab34b7888d58b",
+            "executed": 1,
+            "cached": 0
+          }
+        ]
+      },
+      "//:generated_api_wasm_receipt": {
+        "verdict": "converged",
+        "replicates": 3,
+        "unique_hash_count": 1,
+        "output_sha256": "996948b9f4bbc8f9def4212a9425232a3e63be4e945c638b500794863a656e93",
+        "output_bytes": 967,
+        "min_ms": 125.82,
+        "median_ms": 130.9,
+        "max_ms": 167.61,
+        "runs": [
+          {
+            "replicate": 0,
+            "tag": "rep0-alpha",
+            "copy_order": "asc",
+            "mtime_offset_sec": 0,
+            "duration_ms": 167.61,
+            "output_bytes": 967,
+            "output_sha256": "996948b9f4bbc8f9def4212a9425232a3e63be4e945c638b500794863a656e93",
+            "executed": 1,
+            "cached": 0
+          },
+          {
+            "replicate": 1,
+            "tag": "rep1-bravo",
+            "copy_order": "desc",
+            "mtime_offset_sec": 137,
+            "duration_ms": 130.9,
+            "output_bytes": 967,
+            "output_sha256": "996948b9f4bbc8f9def4212a9425232a3e63be4e945c638b500794863a656e93",
+            "executed": 1,
+            "cached": 0
+          },
+          {
+            "replicate": 2,
+            "tag": "rep2-charlie",
+            "copy_order": "rotated",
+            "mtime_offset_sec": 509,
+            "duration_ms": 125.82,
+            "output_bytes": 967,
+            "output_sha256": "996948b9f4bbc8f9def4212a9425232a3e63be4e945c638b500794863a656e93",
+            "executed": 1,
+            "cached": 0
+          }
+        ]
+      },
+      "//:generated_api_native": {
+        "verdict": "converged",
+        "replicates": 3,
+        "unique_hash_count": 1,
+        "output_sha256": "9f320b19d766d5faf1acc44c1062d607d327278d539f25067aeab34b7888d58b",
+        "output_bytes": 13224,
+        "min_ms": 581.06,
+        "median_ms": 583.15,
+        "max_ms": 712.8,
+        "runs": [
+          {
+            "replicate": 0,
+            "tag": "rep0-alpha",
+            "copy_order": "asc",
+            "mtime_offset_sec": 0,
+            "duration_ms": 583.15,
+            "output_bytes": 13224,
+            "output_sha256": "9f320b19d766d5faf1acc44c1062d607d327278d539f25067aeab34b7888d58b",
+            "executed": 2,
+            "cached": 0
+          },
+          {
+            "replicate": 1,
+            "tag": "rep1-bravo",
+            "copy_order": "desc",
+            "mtime_offset_sec": 137,
+            "duration_ms": 712.8,
+            "output_bytes": 13224,
+            "output_sha256": "9f320b19d766d5faf1acc44c1062d607d327278d539f25067aeab34b7888d58b",
+            "executed": 2,
+            "cached": 0
+          },
+          {
+            "replicate": 2,
+            "tag": "rep2-charlie",
+            "copy_order": "rotated",
+            "mtime_offset_sec": 509,
+            "duration_ms": 581.06,
+            "output_bytes": 13224,
+            "output_sha256": "9f320b19d766d5faf1acc44c1062d607d327278d539f25067aeab34b7888d58b",
+            "executed": 2,
+            "cached": 0
+          }
+        ]
+      },
+      "//:verify_api_contract": {
+        "verdict": "converged",
+        "replicates": 3,
+        "unique_hash_count": 1,
+        "output_sha256": "1e68d8f1a34aadce13dd3c0c70a1e489abf10e76d3f0a320969782e36481ec8e",
+        "output_bytes": 518,
+        "min_ms": 690.18,
+        "median_ms": 695.19,
+        "max_ms": 728.01,
+        "runs": [
+          {
+            "replicate": 0,
+            "tag": "rep0-alpha",
+            "copy_order": "asc",
+            "mtime_offset_sec": 0,
+            "duration_ms": 695.19,
+            "output_bytes": 518,
+            "output_sha256": "1e68d8f1a34aadce13dd3c0c70a1e489abf10e76d3f0a320969782e36481ec8e",
+            "executed": 4,
+            "cached": 0
+          },
+          {
+            "replicate": 1,
+            "tag": "rep1-bravo",
+            "copy_order": "desc",
+            "mtime_offset_sec": 137,
+            "duration_ms": 690.18,
+            "output_bytes": 518,
+            "output_sha256": "1e68d8f1a34aadce13dd3c0c70a1e489abf10e76d3f0a320969782e36481ec8e",
+            "executed": 4,
+            "cached": 0
+          },
+          {
+            "replicate": 2,
+            "tag": "rep2-charlie",
+            "copy_order": "rotated",
+            "mtime_offset_sec": 509,
+            "duration_ms": 728.01,
+            "output_bytes": 518,
+            "output_sha256": "1e68d8f1a34aadce13dd3c0c70a1e489abf10e76d3f0a320969782e36481ec8e",
+            "executed": 4,
+            "cached": 0
+          }
+        ]
+      }
+    },
+    "normalized": {
+      "//:generated_api_wasm": {
+        "verdict": "converged",
+        "replicates": 3,
+        "unique_hash_count": 1,
+        "output_sha256": "9f320b19d766d5faf1acc44c1062d607d327278d539f25067aeab34b7888d58b",
+        "output_bytes": 13224,
+        "min_ms": 120.89,
+        "median_ms": 128.13,
+        "max_ms": 128.52,
+        "runs": [
+          {
+            "replicate": 0,
+            "tag": "rep0-alpha",
+            "copy_order": "asc",
+            "mtime_offset_sec": 0,
+            "duration_ms": 120.89,
+            "output_bytes": 13224,
+            "output_sha256": "9f320b19d766d5faf1acc44c1062d607d327278d539f25067aeab34b7888d58b",
+            "executed": 1,
+            "cached": 0
+          },
+          {
+            "replicate": 1,
+            "tag": "rep1-bravo",
+            "copy_order": "desc",
+            "mtime_offset_sec": 137,
+            "duration_ms": 128.52,
+            "output_bytes": 13224,
+            "output_sha256": "9f320b19d766d5faf1acc44c1062d607d327278d539f25067aeab34b7888d58b",
+            "executed": 1,
+            "cached": 0
+          },
+          {
+            "replicate": 2,
+            "tag": "rep2-charlie",
+            "copy_order": "rotated",
+            "mtime_offset_sec": 509,
+            "duration_ms": 128.13,
+            "output_bytes": 13224,
+            "output_sha256": "9f320b19d766d5faf1acc44c1062d607d327278d539f25067aeab34b7888d58b",
+            "executed": 1,
+            "cached": 0
+          }
+        ]
+      },
+      "//:generated_api_wasm_receipt": {
+        "verdict": "converged",
+        "replicates": 3,
+        "unique_hash_count": 1,
+        "output_sha256": "996948b9f4bbc8f9def4212a9425232a3e63be4e945c638b500794863a656e93",
+        "output_bytes": 967,
+        "min_ms": 123.89,
+        "median_ms": 136.36,
+        "max_ms": 141.41,
+        "runs": [
+          {
+            "replicate": 0,
+            "tag": "rep0-alpha",
+            "copy_order": "asc",
+            "mtime_offset_sec": 0,
+            "duration_ms": 141.41,
+            "output_bytes": 967,
+            "output_sha256": "996948b9f4bbc8f9def4212a9425232a3e63be4e945c638b500794863a656e93",
+            "executed": 1,
+            "cached": 0
+          },
+          {
+            "replicate": 1,
+            "tag": "rep1-bravo",
+            "copy_order": "desc",
+            "mtime_offset_sec": 137,
+            "duration_ms": 136.36,
+            "output_bytes": 967,
+            "output_sha256": "996948b9f4bbc8f9def4212a9425232a3e63be4e945c638b500794863a656e93",
+            "executed": 1,
+            "cached": 0
+          },
+          {
+            "replicate": 2,
+            "tag": "rep2-charlie",
+            "copy_order": "rotated",
+            "mtime_offset_sec": 509,
+            "duration_ms": 123.89,
+            "output_bytes": 967,
+            "output_sha256": "996948b9f4bbc8f9def4212a9425232a3e63be4e945c638b500794863a656e93",
+            "executed": 1,
+            "cached": 0
+          }
+        ]
+      },
+      "//:generated_api_native": {
+        "verdict": "converged",
+        "replicates": 3,
+        "unique_hash_count": 1,
+        "output_sha256": "9f320b19d766d5faf1acc44c1062d607d327278d539f25067aeab34b7888d58b",
+        "output_bytes": 13224,
+        "min_ms": 591.78,
+        "median_ms": 594.02,
+        "max_ms": 609.78,
+        "runs": [
+          {
+            "replicate": 0,
+            "tag": "rep0-alpha",
+            "copy_order": "asc",
+            "mtime_offset_sec": 0,
+            "duration_ms": 594.02,
+            "output_bytes": 13224,
+            "output_sha256": "9f320b19d766d5faf1acc44c1062d607d327278d539f25067aeab34b7888d58b",
+            "executed": 2,
+            "cached": 0
+          },
+          {
+            "replicate": 1,
+            "tag": "rep1-bravo",
+            "copy_order": "desc",
+            "mtime_offset_sec": 137,
+            "duration_ms": 591.78,
+            "output_bytes": 13224,
+            "output_sha256": "9f320b19d766d5faf1acc44c1062d607d327278d539f25067aeab34b7888d58b",
+            "executed": 2,
+            "cached": 0
+          },
+          {
+            "replicate": 2,
+            "tag": "rep2-charlie",
+            "copy_order": "rotated",
+            "mtime_offset_sec": 509,
+            "duration_ms": 609.78,
+            "output_bytes": 13224,
+            "output_sha256": "9f320b19d766d5faf1acc44c1062d607d327278d539f25067aeab34b7888d58b",
+            "executed": 2,
+            "cached": 0
+          }
+        ]
+      },
+      "//:verify_api_contract": {
+        "verdict": "converged",
+        "replicates": 3,
+        "unique_hash_count": 1,
+        "output_sha256": "1e68d8f1a34aadce13dd3c0c70a1e489abf10e76d3f0a320969782e36481ec8e",
+        "output_bytes": 518,
+        "min_ms": 660.92,
+        "median_ms": 674.1,
+        "max_ms": 713.29,
+        "runs": [
+          {
+            "replicate": 0,
+            "tag": "rep0-alpha",
+            "copy_order": "asc",
+            "mtime_offset_sec": 0,
+            "duration_ms": 713.29,
+            "output_bytes": 518,
+            "output_sha256": "1e68d8f1a34aadce13dd3c0c70a1e489abf10e76d3f0a320969782e36481ec8e",
+            "executed": 4,
+            "cached": 0
+          },
+          {
+            "replicate": 1,
+            "tag": "rep1-bravo",
+            "copy_order": "desc",
+            "mtime_offset_sec": 137,
+            "duration_ms": 674.1,
+            "output_bytes": 518,
+            "output_sha256": "1e68d8f1a34aadce13dd3c0c70a1e489abf10e76d3f0a320969782e36481ec8e",
+            "executed": 4,
+            "cached": 0
+          },
+          {
+            "replicate": 2,
+            "tag": "rep2-charlie",
+            "copy_order": "rotated",
+            "mtime_offset_sec": 509,
+            "duration_ms": 660.92,
+            "output_bytes": 518,
+            "output_sha256": "1e68d8f1a34aadce13dd3c0c70a1e489abf10e76d3f0a320969782e36481ec8e",
+            "executed": 4,
+            "cached": 0
+          }
+        ]
+      }
+    }
+  },
+  "cross_implementation_and_policy_match": {
+    "matched": true,
+    "output_sha256": "9f320b19d766d5faf1acc44c1062d607d327278d539f25067aeab34b7888d58b"
+  },
+  "cache_assurance_observation": {
+    "target": "//:verify_api_contract",
+    "any_action_claimed_controlled": false,
+    "actions": [
+      {
+        "name": "genrule //:generated_api_wasm",
+        "policy": "non_cacheable",
+        "assurance": "unclassified",
+        "execution_policy": "standard",
+        "isolation": "sealed",
+        "sandbox_grade": "loud-best-effort"
+      },
+      {
+        "name": "genrule //:api_codegen_native_bin",
+        "policy": "non_cacheable",
+        "assurance": "unclassified",
+        "execution_policy": "standard",
+        "isolation": "sealed",
+        "sandbox_grade": "loud-best-effort"
+      },
+      {
+        "name": "genrule //:generated_api_native",
+        "policy": "non_cacheable",
+        "assurance": "unclassified",
+        "execution_policy": "standard",
+        "isolation": "sealed",
+        "sandbox_grade": "loud-best-effort"
+      },
+      {
+        "name": "genrule //:verify_api_contract",
+        "policy": "non_cacheable",
+        "assurance": "unclassified",
+        "execution_policy": "standard",
+        "isolation": "sealed",
+        "sandbox_grade": "loud-best-effort"
+      }
+    ]
+  },
+  "hermit_native": {
+    "status": "unsupported",
+    "supported_platform_required": "linux/x86_64",
+    "host": "darwin/arm64",
+    "hermit_env_configured": false,
+    "reason": "Strict Hermit requires native Linux x86_64 with pinned ANNEAL_HERMIT_BIN and ANNEAL_HERMIT_SHA256 (current host: darwin/arm64); no emulation or silent fallback.",
+    "fail_closed_probe": {
+      "exited_nonzero": true,
+      "exit_code": 2,
+      "stderr_excerpt": "error: hermit execution backend requires Linux x86_64, but this host is macos/aarch64 (refusing to emulate or fall back; see docs/hermit.md)"
+    }
+  }
+}

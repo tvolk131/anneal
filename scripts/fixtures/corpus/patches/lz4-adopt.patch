@@ -1,0 +1,134 @@
+diff --git a/.gitignore b/.gitignore
+index cacde29..26fbdd0 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -50,3 +50,5 @@ tmp*
+ # generated Windows resource files
+ lib/*.rc
+ programs/*.rc
++
++.anneal/
+diff --git a/BUILD.anneal b/BUILD.anneal
+new file mode 100644
+index 0000000..4d813e4
+--- /dev/null
++++ b/BUILD.anneal
+@@ -0,0 +1,111 @@
++LZ4_LIB_SRCS = [
++    "lib/lz4.c",
++    "lib/lz4.h",
++    "lib/lz4hc.c",
++    "lib/lz4hc.h",
++    "lib/lz4frame.c",
++    "lib/lz4frame.h",
++    "lib/lz4frame_static.h",
++    "lib/lz4file.c",
++    "lib/lz4file.h",
++    "lib/xxhash.c",
++    "lib/xxhash.h",
++]
++
++LZ4_PROG_SRCS = [
++    "programs/bench.c",
++    "programs/bench.h",
++    "programs/lorem.c",
++    "programs/lorem.h",
++    "programs/lz4cli.c",
++    "programs/lz4conf.h",
++    "programs/lz4io.c",
++    "programs/lz4io.h",
++    "programs/platform.h",
++    "programs/threadpool.c",
++    "programs/threadpool.h",
++    "programs/timefn.c",
++    "programs/timefn.h",
++    "programs/util.c",
++    "programs/util.h",
++]
++
++genrule(
++    name = "lz4_cli",
++    srcs = LZ4_LIB_SRCS + LZ4_PROG_SRCS,
++    outs = ["lz4"],
++    toolchains = ["rust", "posix-runtime"],
++    cmd = "cc -O2 -Ilib -Iprograms -DLZ4_DISABLE_DEPRECATE_WARNINGS lib/lz4.c lib/lz4hc.c lib/lz4frame.c lib/lz4file.c lib/xxhash.c programs/bench.c programs/lorem.c programs/lz4cli.c programs/lz4io.c programs/threadpool.c programs/timefn.c programs/util.c -o lz4",
++    deterministic = True,
++)
++
++genrule(
++    name = "readme_compressed",
++    srcs = ["README.md"],
++    deps = {"//:lz4_cli": "bin/lz4"},
++    outs = ["README.md.lz4"],
++    toolchains = ["posix-runtime"],
++    cmd = "cp bin/lz4 \"$TMPDIR/lz4\" && chmod 755 \"$TMPDIR/lz4\" && \"$TMPDIR/lz4\" -q -c README.md > README.md.lz4",
++    deterministic = True,
++)
++
++command_test(
++    name = "upstream_c_tests",
++    srcs = LZ4_LIB_SRCS + [
++        "tests/decompress-partial.c",
++        "tests/decompress-partial-usingDict.c",
++        "tests/roundTripTest.c",
++    ],
++    toolchains = ["rust", "posix-runtime"],
++    cmd = """set -u
++mkdir -p "$TMPDIR/bin"
++cc -O2 -Ilib lib/lz4.c tests/decompress-partial.c -o "$TMPDIR/bin/decompress_partial" || exit 2
++cc -O2 -Ilib lib/lz4.c tests/decompress-partial-usingDict.c -o "$TMPDIR/bin/decompress_partial_dict" || exit 2
++cc -O2 -Ilib lib/lz4.c lib/lz4hc.c lib/xxhash.c tests/roundTripTest.c -o "$TMPDIR/bin/roundTripTest" || exit 2
++echo "TAP version 13"
++echo "1..3"
++FAIL=0
++if "$TMPDIR/bin/decompress_partial" >/dev/null 2>&1; then echo "ok 1 - decompress_partial"; else echo "not ok 1 - decompress_partial"; FAIL=1; fi
++if "$TMPDIR/bin/decompress_partial_dict" >/dev/null 2>&1; then echo "ok 2 - decompress_partial_dict"; else echo "not ok 2 - decompress_partial_dict"; FAIL=1; fi
++if "$TMPDIR/bin/roundTripTest" lib/lz4.c >/dev/null 2>&1; then echo "ok 3 - roundTripTest"; else echo "not ok 3 - roundTripTest"; FAIL=1; fi
++exit "$FAIL"
++""",
++)
++
++command_test(
++    name = "cli_roundtrip_test",
++    srcs = ["README.md", "NEWS"],
++    deps = {
++        "//:lz4_cli": "bin/lz4",
++        "//:readme_compressed": "README.md.lz4",
++    },
++    toolchains = ["posix-runtime", "python"],
++    cmd = """set -u
++cp bin/lz4 "$TMPDIR/lz4" && chmod 755 "$TMPDIR/lz4"
++python3 - << "PYEOF"
++import os, subprocess, sys
++from pathlib import Path
++td = Path(os.environ["TMPDIR"])
++lz4 = str(td / "lz4")
++print("TAP version 13")
++print("1..4")
++failed = 0
++def check(idx, name, ok):
++    global failed
++    print(f"{'ok' if ok else 'not ok'} {idx} - {name}")
++    if not ok:
++        failed += 1
++v = subprocess.run([lz4, "--version"], capture_output=True, text=True)
++check(1, "cli_version", v.returncode == 0 and "1.10.0" in (v.stdout + v.stderr))
++r1 = subprocess.run([lz4, "-d", "-q", "-c", "README.md.lz4"], capture_output=True)
++check(2, "cli_readme_roundtrip", r1.returncode == 0 and r1.stdout == Path("README.md").read_bytes())
++c1 = subprocess.run([lz4, "-1", "-q", "-c", "NEWS"], capture_output=True)
++d1 = subprocess.run([lz4, "-d", "-q", "-c"], input=c1.stdout, capture_output=True)
++check(3, "cli_news_level1", c1.returncode == 0 and d1.returncode == 0 and d1.stdout == Path("NEWS").read_bytes())
++c9 = subprocess.run([lz4, "-9", "-q", "-c", "NEWS"], capture_output=True)
++d9 = subprocess.run([lz4, "-d", "-q", "-c"], input=c9.stdout, capture_output=True)
++check(4, "cli_news_level9", c9.returncode == 0 and d9.returncode == 0 and d9.stdout == Path("NEWS").read_bytes())
++sys.exit(1 if failed else 0)
++PYEOF
++""",
++)
+diff --git a/anneal.toml b/anneal.toml
+new file mode 100644
+index 0000000..f2534bd
+--- /dev/null
++++ b/anneal.toml
+@@ -0,0 +1 @@
++# Anneal workspace configuration for lz4/lz4 v1.10.0.

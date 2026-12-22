@@ -1,0 +1,768 @@
+{
+  "schema": "anneal-architecture-audit/v1",
+  "audited": "2026-12-17",
+  "scope": "Reliance on native tool internals (Cargo, rustc, pnpm, npm, uv/Python, toolchain probing, advisory helpers). Report: docs/benchmarks/architecture-audit.md. Metrics script: scripts/architecture-audit/measure.py.",
+  "baseline": {
+    "root": "target/architecture/baseline-src",
+    "note": "Frozen pre-change source copy. Anchors are file + literal needle; line numbers are resolved per tree by the script and are never stored as references."
+  },
+  "probes": {
+    "toolchain": "cargo 1.99.0 (5f94df478 2026-08-27), rustc 1.99.0 (b940084d7 2026-09-28), macOS host",
+    "P1_cargo_pwd": "RUSTC_WRAPPER (Python, so no shell rewrites PWD) logging os.getcwd() and $PWD. Non-member path dependency: cwd=<dep dir>, PWD=<workspace dir>. Workspace member: cwd == PWD.",
+    "P2_workspace_wrapper_argv": "RUSTC_WRAPPER + RUSTC_WORKSPACE_WRAPPER both set. Workspace members: RUSTC_WRAPPER argv = [<workspace wrapper>, rustc, ...]. Non-members: [rustc, --crate-name, ...].",
+    "P3_cargo_json_test_flag": "cargo test --lib --bins --no-run --message-format=json on lib+bin package. The non-test lib artifact (profile.test=false, executable=null) also contains the text \"test\":true because target.test=true."
+  },
+  "markers": {
+    "cargo_target_layout": "\\.fingerprint|invoked\\.timestamp|dep-lib-|run-build-script|build-script-build|target/debug|\\.rustc_info\\.json",
+    "rustc_cli_conventions": "extra-filename|--emit|dep-info|env-dep|--extern|--crate-type|--out-dir|\\.rmeta|\\.rlib|remap-path-prefix",
+    "cargo_json_as_text": "compiler-artifact|executable\\\\?\":|message-format",
+    "js_pm_internals": "\\.modules\\.yaml|workspace-state-v\\d|index\\.db|checkedAt|Date\\.now|cmd-shim|storeDir|\\.pnpm-store/v\\d+",
+    "lockfile_text_rewrites": "resolution:|tarball:|lockfileVersion|rewrite_uv_lock|parse_pnpm_lock_packages|replace-with|\\.cargo-checksum\\.json",
+    "python_env_internals": "RELOC_[A-Z_]*HEADER|uv_cache\\.json|direct_url\\.json|RECORD|dist-info|site-packages|__pycache__"
+  },
+  "concerns": [
+    {
+      "id": "cargo-compiler-cache",
+      "tool": "rustc via RUSTC_WRAPPER",
+      "activation": "default-on: sealed actions with a `rust` toolchain and CARGO_INCREMENTAL=0 whenever the anneal-rustc-wrapper binary is found (ANNEAL_RUSTC_CACHE=0 disables); selected incremental tests add workspace-test/vendor-test namespaces",
+      "files": [
+        "crates/anneal-rustc-wrapper/src/*.rs",
+        "crates/anneal-exec/src/rustc_cache.rs",
+        "crates/anneal-exec/src/test_artifacts.rs"
+      ]
+    },
+    {
+      "id": "cargo-target-state",
+      "tool": "Cargo target/ layout, fingerprints, rustc incremental",
+      "activation": "incremental tests default-on for local non-CI hosts with >=10 GiB free and >=8 GiB RAM when the wrapper exists (tuning.rs advise); fingerprint reuse opt-in (reuse_test_dependencies); macOS vendor reuse auto under the same advice",
+      "files": [
+        "crates/anneal-exec/src/test_compile.rs",
+        "crates/anneal-exec/src/test_dependencies.rs",
+        "crates/anneal-exec/src/test_vendor.rs",
+        "crates/anneal-exec/src/test_launch.rs",
+        "crates/anneal-exec/src/test_sources.rs",
+        "crates/anneal-exec/src/warm.rs",
+        "crates/anneal-store/src/warm.rs",
+        "crates/anneal-store/src/cargo_writers.rs"
+      ]
+    },
+    {
+      "id": "cargo-rule",
+      "tool": "Cargo CLI, Cargo.lock, .cargo/config, cargo metadata",
+      "activation": "always for cargo_workspace",
+      "files": [
+        "crates/anneal-rules/src/cargo_workspace/**/*.rs",
+        "crates/anneal-exec/src/cargo_artifacts.rs",
+        "crates/anneal-exec/src/sandbox_files.rs"
+      ]
+    },
+    {
+      "id": "pnpm",
+      "tool": "pnpm 11 store/index, pnpm-lock v9, node_modules metadata, cmd-shim",
+      "activation": "always for pnpm_workspace; seed path when the lock has registry tarballs; sanitizer when any script is deterministic",
+      "files": [
+        "crates/anneal-rules/src/pnpm_workspace.rs"
+      ]
+    },
+    {
+      "id": "npm",
+      "tool": "npm ci, package-lock v2/v3",
+      "activation": "always for npm_workspace",
+      "files": [
+        "crates/anneal-rules/src/npm_workspace.rs",
+        "crates/anneal-rules/src/npm_workspace/*.rs"
+      ]
+    },
+    {
+      "id": "python-uv",
+      "tool": "uv sync/venv, uv.lock, PEP 425 tags, wheel RECORD",
+      "activation": "always for python_workspace",
+      "files": [
+        "crates/anneal-rules/src/python_workspace.rs",
+        "crates/anneal-rules/src/python_workspace.py",
+        "crates/anneal-rules/src/python_workspace/*.rs"
+      ]
+    },
+    {
+      "id": "toolchain-identity",
+      "tool": "Nix manifests, host PATH probing (--version)",
+      "activation": "always; host probing only with --host-toolchains / provider=host (capped at Local tier)",
+      "files": [
+        "crates/anneal-rules/src/toolchain/*.rs"
+      ]
+    },
+    {
+      "id": "advisory-native",
+      "tool": "Node/Python observation shims, native command discovery",
+      "activation": "explicit commands only (sense, discover/init advice, native checks); never grants inputs",
+      "files": [
+        "crates/anneal-cli/src/sense.rs",
+        "crates/anneal-cli/src/sense/*",
+        "crates/anneal-cli/src/native/*.rs",
+        "crates/anneal-cli/src/native_checks.rs",
+        "crates/anneal-cli/src/python_inputs.rs"
+      ]
+    },
+    {
+      "id": "hermit",
+      "tool": "hermit-run",
+      "activation": "opt-in, Linux x86_64 only, pinned SHA-256, fail closed",
+      "files": [
+        "crates/anneal-exec/src/hermit.rs"
+      ]
+    }
+  ],
+  "findings": [
+    {
+      "id": "F1",
+      "class": "confirmed",
+      "priority": "P0",
+      "tool": "rustc wrapper",
+      "activation": "default-on path; needs a configured workspace wrapper",
+      "title": "Compiler-cache keys ignore RUSTC_WORKSPACE_WRAPPER",
+      "evidence": "Probe P2: for workspace members, the program the wrapper runs is the workspace wrapper (never hashed into K1) and the real rustc path becomes an ordinary argument. is_ignored_env_var drops RUSTC_WORKSPACE_WRAPPER from K1, and K2 only covers dep-info files. validate_user_env accepts env = {RUSTC_WORKSPACE_WRAPPER = ...}, and the merged .cargo/config keeps [build] rustc-workspace-wrapper. Changing the wrapper script therefore keeps K1/K2. On Enforced Linux with Nix toolchains, these entries are Promotable.",
+      "same_class_inferred": "-C linker=<script in checkout> is keyed by normalized path, not content (handle_codegen_arg). Linked units (bin, proc-macro, dylib) are cached in the default namespace.",
+      "safeguards": "Clippy is excluded only by the action-name prefix in is_eligible. Launch::plan's .cargo/config allowlist protects selected tests only.",
+      "action": "In the wrapper, fail open when RUSTC_WORKSPACE_WRAPPER is set or when the program basename is not rustc. Also fail open when -C linker points inside the sandbox. Alternatively, hash those files into K1. Then remove the name-prefix clippy exclusion.",
+      "anchors": [
+        {
+          "file": "crates/anneal-rustc-wrapper/src/main.rs",
+          "needle": "fn is_ignored_env_var"
+        },
+        {
+          "file": "crates/anneal-rustc-wrapper/src/main.rs",
+          "needle": "| \"RUSTC_WORKSPACE_WRAPPER\""
+        },
+        {
+          "file": "crates/anneal-exec/src/rustc_cache.rs",
+          "needle": "!action.name().starts_with(\"cargo_workspace clippy \")"
+        },
+        {
+          "file": "crates/anneal-rules/src/rules.rs",
+          "needle": "pub(crate) fn validate_user_env("
+        }
+      ]
+    },
+    {
+      "id": "F2",
+      "class": "confirmed",
+      "priority": "P1",
+      "tool": "rustc wrapper",
+      "activation": "default-on path; non-member (vendored or git) units",
+      "title": "PWD alias can relativize a dep-info path against the wrong directory",
+      "evidence": "Probe P1: Cargo runs a non-member package with cwd at the package and a stale PWD at the workspace. CwdAliases::detect keeps that PWD as an alias. strip_prefix accepts paths under PWD, but compute_k2 joins every cwd: descriptor to the canonical cwd. A prerequisite under the sandbox root that lies outside the crate and OUT_DIR is therefore hashed at <crate>/<rel>. If that path is absent, the store is skipped (fail-safe). If a same-named file exists, the key binds the wrong content.",
+      "safeguards": "Hashing a missing file aborts the store. Most vendored dep-info stays inside the crate.",
+      "status_note": "The live tree changes CwdAliases::detect to keep PWD only when it canonicalizes to cwd (another workstream). Check the anchor below after landing.",
+      "action": "Land the PWD filter. Add a wrapper unit test with cwd != PWD and a prerequisite outside the crate.",
+      "anchors": [
+        {
+          "file": "crates/anneal-rustc-wrapper/src/main.rs",
+          "needle": "fn compute_k2("
+        },
+        {
+          "file": "crates/anneal-rustc-wrapper/src/main.rs",
+          "needle": ".filter(|p| p != &canon);"
+        },
+        {
+          "file": "crates/anneal-rustc-wrapper/src/main.rs",
+          "needle": "fs::canonicalize(p).ok().as_ref() == Some(&canon)"
+        }
+      ]
+    },
+    {
+      "id": "F3",
+      "class": "confirmed-weak-safeguard",
+      "priority": "P2",
+      "tool": "Cargo JSON messages",
+      "activation": "default for split lib/bin unit-test compilation",
+      "title": "Shell grep of Cargo JSON: the \"test\":true filter does not select profile.test",
+      "evidence": "Probe P3: the non-test artifact line also matches \"test\":true (target.test). Selection is correct today only because the \"executable\":\"/ filter drops non-test libs, and --lib/--bins --no-run builds no normal-mode bins. The filter also depends on compact key order and spacing in Cargo's JSON. If it drifts, test -n \"$bin\" fails loudly.",
+      "action": "Match \"profile\":{[^}]*\"test\":true}, or better, parse artifacts.json structurally (anneal-rustc-wrapper already ships serde_json and has --anneal-* modes).",
+      "anchors": [
+        {
+          "file": "crates/anneal-rules/src/cargo_workspace/mod.rs",
+          "needle": "fn workspace_unit_compile_body("
+        },
+        {
+          "file": "crates/anneal-rules/src/cargo_workspace/mod.rs",
+          "needle": "| grep -F '\\\"test\\\":true' \\"
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "class": "risk-and-deletion-candidate",
+      "priority": "P1",
+      "tool": "Cargo .fingerprint layout",
+      "activation": "opt-in (reuse_test_dependencies = True plus vendor_proc_macro_inputs)",
+      "title": "Fingerprint surgery depends on unstable Cargo internals and does not pay for itself",
+      "evidence": "classify_fp_dir needs exactly four files (lib-<name>, lib-<name>.json, dep-lib-<name>, invoked.timestamp) or the build-script quartet, 16-hex unit ids, hard-coded target/debug/{.fingerprint,build,deps}, and invoked.timestamp mtime ordering. docs/benchmarks/large-edits.md: wall time vs standard mode is 9.75 s vs 8.06 s (1 worker, leaf), 15.15 s vs 11.17 s (1 worker, fanout), 10.96 s vs 9.94 s (3 workers, leaf) and 9.58 s vs 9.73 s (3 workers, fanout). checkpoint_ms is +595 to +1,719 ms.",
+      "safeguards": "Unknown shapes become FpKind::Other and are stripped (rebuild). A restore error deletes target and falls back to a cold compile. The registry must be crates.io only. The NO_MACROS dep-info suffix is required. Every prerequisite must be an unchanged declared input. OUT_DIR digests are checked before and after the run (verify_watched_build_scripts). Launch::plan's config allowlist applies. Cargo still re-checks every fingerprint Anneal keeps, and Anneal restores mtimes only for inputs whose digests match.",
+      "failure_direction": "Layout drift (build-dir layout v2, checksum freshness) mostly degrades to cold or standard mode, which costs time, not correctness.",
+      "action": "Retire test_dependencies.rs and its RestoredTarget plumbing in test_compile.rs. Keep the wrapper's vendor-test namespace, which gives the registry reuse at lower cost. If kept, add a canary that fails when the pinned Cargo's fingerprint shape stops classifying.",
+      "anchors": [
+        {
+          "file": "crates/anneal-exec/src/test_dependencies.rs",
+          "needle": "fn classify_fp_dir("
+        },
+        {
+          "file": "crates/anneal-exec/src/test_dependencies.rs",
+          "needle": "fn filter_target_audited("
+        },
+        {
+          "file": "crates/anneal-exec/src/test_compile.rs",
+          "needle": "match crate::test_dependencies::restore(&slot, cwd, compile, old) {"
+        }
+      ]
+    },
+    {
+      "id": "R2",
+      "class": "risk",
+      "priority": "P1",
+      "tool": "pnpm 11 internals",
+      "activation": "default for pnpm_workspace with registry pins; sanitizer with deterministic scripts",
+      "title": "pnpm 11-only behavior with no runtime version gate",
+      "evidence": "seed_command patches Date.now in worker threads (checkedAt) and runs VACUUM INTO on <store>/v11/index.db. SANITIZE_SHARED_MODULES sets .modules.yaml storeDir to .pnpm-store/v11, deletes .pnpm-workspace-state-v1.json and rewrites cmd-shim NODE_PATH and # cmd-shim-target lines. The lockfile parser and rewriter are line-based YAML subsets (two- and four-space indents). The rule never checks the pnpm major version or lockfileVersion. Only `anneal doctor` warns, and it parses the Nix store name. docs/pnpm-sharing.md scopes the feature to pnpm 11 and v9 lockfiles.",
+      "failure_direction": "Mostly loud: frozen offline install errors and SRI mismatches. Silent cases: seed determinism lost on other pnpm versions (cache misses), and a storeDir mismatch in shared snapshots under pnpm != 11.",
+      "action": "At analysis, require lockfileVersion '9.0'. At install, require pnpm major 11, failing loudly with the supported range. Otherwise run plain `pnpm install --offline --frozen-lockfile` from the fetched tarballs without the determinism hacks. Replace the hand-written lock parser with a YAML parser.",
+      "anchors": [
+        {
+          "file": "crates/anneal-rules/src/pnpm_workspace.rs",
+          "needle": "fn seed_command("
+        },
+        {
+          "file": "crates/anneal-rules/src/pnpm_workspace.rs",
+          "needle": "const SANITIZE_SHARED_MODULES"
+        },
+        {
+          "file": "crates/anneal-rules/src/pnpm_workspace.rs",
+          "needle": "fn parse_pnpm_lock_packages("
+        }
+      ]
+    },
+    {
+      "id": "R3",
+      "class": "risk",
+      "priority": "P2",
+      "tool": "rustc/Cargo conventions",
+      "activation": "default-on wrapper path",
+      "title": "Wrapper replicates rustc output naming and edits Cargo's dep-info",
+      "evidence": "parse_invocation builds the expected files from crate name, -C extra-filename, emit kinds and crate types (lib*.rlib/.rmeta/.so/.dylib/.a, bin). record_macro_dependencies appends '# env-dep:ANNEAL_MACRO_CONTEXT=<digest>' or a NO_MACROS marker to rustc's .d. may_supply_macros reads that tail from upstream .d files. Warm target/ freshness after a macro-context change relies on Cargo turning `# env-dep:` lines into fingerprint env dependencies, which is Cargo-internal behavior.",
+      "safeguards": "These fail open (run rustc uncached): probes, stdin, -o, unknown --emit kinds or kind=path, unknown crate types, @argfiles (no --crate-name visible), -L non-dependency paths inside the sandbox, and macOS --test. Stores are skipped when expected files are missing, a .dSYM appears, or dep-info prerequisites lie outside cwd and OUT_DIR. Action keys still include the macro context.",
+      "action": "Add a pinned-toolchain canary that compiles a two-crate fixture through the wrapper. It should assert the dep-info tail round-trip and that Cargo rebuilds after ANNEAL_MACRO_CONTEXT changes.",
+      "anchors": [
+        {
+          "file": "crates/anneal-rustc-wrapper/src/main.rs",
+          "needle": "fn parse_invocation("
+        },
+        {
+          "file": "crates/anneal-rustc-wrapper/src/main.rs",
+          "needle": "fn record_macro_dependencies("
+        },
+        {
+          "file": "crates/anneal-rustc-wrapper/src/main.rs",
+          "needle": "fn may_supply_macros("
+        }
+      ]
+    },
+    {
+      "id": "R4",
+      "class": "risk",
+      "priority": "P2",
+      "tool": "Cargo mtime freshness + rustc incremental",
+      "activation": "default-on locally (advise: room && !CI && wrapper)",
+      "title": "Selected incremental tests rely on Cargo's content-blind mtime freshness",
+      "evidence": "stamp() binds every non-.rs input but leaves .rs edits to Cargo's mtime check and rustc's incremental query graph. warm.rs records that Cargo freshness is mtime-based and content-blind.",
+      "safeguards": "restore_linked resets mtimes only for inputs whose digest matches the checkpoint. Changed inputs get a distinct inode and a fresh mtime. ANNEAL_CARGO_BUILD_EPOCH retires old trees. Hosts that set CI get cold behavior. A warm/cold differential suite exists.",
+      "action": "Keep. Run the differential suite on the pinned Cargo for each toolchain bump. The state (cold, incremental, dependencies) is already reported in `anneal test -v --json` (actions[].cargo_test).",
+      "anchors": [
+        {
+          "file": "crates/anneal-exec/src/test_compile.rs",
+          "needle": "fn stamp(compile: &Action, revision: Digest, cwd: &Path) -> DigestHasher {"
+        },
+        {
+          "file": "crates/anneal-cli/src/tuning.rs",
+          "needle": "incremental: room && !self.ci && self.wrapper,"
+        }
+      ]
+    },
+    {
+      "id": "R5",
+      "class": "risk",
+      "priority": "P2",
+      "tool": "pnpm configuration",
+      "activation": "always for pnpm_workspace",
+      "title": "pnpm install ignores .npmrc, .pnpmfile.cjs and patch files, while npm_workspace rejects .npmrc",
+      "evidence": "Install inputs are package.json files, pnpm-workspace.yaml and pnpm-lock.yaml. npm_workspace errors when .npmrc exists, and its scripts reserve .npmrc.",
+      "failure_direction": "A pnpmfile checksum or missing patch file makes the frozen install fail loudly. Layout settings in .npmrc (node-linker, hoisting), where the pnpm version still honors them, are dropped silently.",
+      "action": "Match npm: reject .npmrc unless it holds only auth or registry keys. Pass .pnpmfile.cjs and patchedDependencies files as install inputs.",
+      "anchors": [
+        {
+          "file": "crates/anneal-rules/src/pnpm_workspace.rs",
+          "needle": "let mut install_manifests = vec![package_json];"
+        },
+        {
+          "file": "crates/anneal-rules/src/npm_workspace.rs",
+          "needle": "|| ctx.package_file_exists(Path::new(\".npmrc\"))"
+        }
+      ]
+    },
+    {
+      "id": "R6",
+      "class": "risk",
+      "priority": "P3",
+      "tool": "uv internals",
+      "activation": "always for python_workspace",
+      "title": "Relocatable venv post-processing depends on byte-exact uv output",
+      "evidence": "normalize_venv byte-matches uv's relocatable trampoline (RELOC_UV_HEADER), deletes dist-info/uv_cache.json, rewrites RECORD rows and direct_url.json, and removes .venv/.lock. setup_uv_boundary works around uv 0.11 ancestor discovery. rewrite_uv_lock rewrites wheel URLs with a bracket scanner. uv_lock.rs reimplements PEP 425 tag ranking. Nothing gates the uv version; only the Nix or host identity reflects it.",
+      "safeguards": "`uv sync --locked --dry-run --output-format json` is the authoritative package plan. Wheels are SHA-256 fixed-output fetches. The rewritten lock is re-parsed with tomllib. Offline `uv sync --locked` fails loudly when a wheel is missing. A header mismatch leaves a /bin/sh shebang, which fails loudly in sandboxes without a shell.",
+      "action": "Assert that the trampoline header was found and fail otherwise. Record the uv version in the env action's key, or gate on a supported range.",
+      "anchors": [
+        {
+          "file": "crates/anneal-rules/src/python_workspace.py",
+          "needle": "def normalize_venv("
+        },
+        {
+          "file": "crates/anneal-rules/src/python_workspace.py",
+          "needle": "def rewrite_uv_lock("
+        },
+        {
+          "file": "crates/anneal-rules/src/python_workspace/uv_lock.rs",
+          "needle": "fn select_best_wheel("
+        }
+      ]
+    },
+    {
+      "id": "R7",
+      "class": "low-risk",
+      "priority": "P3",
+      "tool": "Cargo vendoring",
+      "activation": "fetch mode (registry or git pins in Cargo.lock)",
+      "title": "Directory-source vendoring writes .cargo-checksum.json with empty files",
+      "evidence": "unpack_action writes {\"files\":{},\"package\":<sha>} (null for git). merge_vendor_config rewrites [source] replace-with. The registry URL is static.crates.io/crates/<n>/<n>-<v>.crate. Git selectors are decoded per lockfile version. test_dependencies::parse_lock accepts only the crates.io source string.",
+      "safeguards": "Fixed-output SHA-256 against the Cargo.lock checksum. A CAS-captured tree per package. Unused git pins are rejected.",
+      "action": "Keep. This is the conventional cargo vendor contract.",
+      "anchors": [
+        {
+          "file": "crates/anneal-rules/src/cargo_workspace/lockfile.rs",
+          "needle": "pub(super) fn unpack_action("
+        },
+        {
+          "file": "crates/anneal-rules/src/cargo_workspace/lockfile.rs",
+          "needle": "fn merge_vendor_config("
+        }
+      ]
+    },
+    {
+      "id": "R8",
+      "class": "low-risk",
+      "priority": "P3",
+      "tool": "host toolchains",
+      "activation": "opt-in host provider",
+      "title": "Host tool identity is the --version line, or file size for other tools",
+      "evidence": "tool_fingerprint runs --version for rustc, cargo, node, npm, pnpm, nickel, go, python3 and uv, and uses sz=<bytes> for everything else (clippy-driver, rustfmt, git, sh).",
+      "safeguards": "The host: identity prefix structurally caps actions at the Local tier and refuses them under --require-enforced.",
+      "action": "Use a content digest for small non-versioned tools, or accept the Local-only scope and document it.",
+      "anchors": [
+        {
+          "file": "crates/anneal-rules/src/toolchain/host.rs",
+          "needle": "fn tool_fingerprint("
+        }
+      ]
+    },
+    {
+      "id": "S1",
+      "class": "proven-safeguard",
+      "priority": "reuse",
+      "tool": "Cargo config",
+      "activation": "selected tests",
+      "title": "Launch::plan's .cargo/config allowlist is the right pattern to reuse",
+      "evidence": "Launch::plan bails on CARGO_HOME, CARGO_TARGET_DIR, CARGO_BUILD_BUILD_DIR and *_RUNNER env, on .cargo trees, on config keys other than source, registries, net and env, and on [env] keys starting with ANNEAL_, CARGO_ or RUSTC.",
+      "action": "Factor it into one shared predicate. Use it for rustc_cache::is_eligible, which covers F1, build-dir and rustc-wrapper config, and for test_vendor::enabled.",
+      "anchors": [
+        {
+          "file": "crates/anneal-exec/src/test_launch.rs",
+          "needle": "pub fn plan(cas: &Cas, test: &Action, wrapper: &Path) -> Option<Self> {"
+        }
+      ]
+    },
+    {
+      "id": "A1",
+      "class": "advisory",
+      "priority": "none",
+      "tool": "Node/Python observation shims, doctor",
+      "activation": "explicit commands only",
+      "title": "Advisory helpers patch runtime APIs but cannot widen inputs",
+      "evidence": "sense/node.cjs and sense/python.py emit ANNEAL_OBSERVE lines. The sense, native and python_inputs modules state that they never grant inputs. detect_active_pnpm_version_mismatch parses /nix/store/<hash>-pnpm-<ver>.",
+      "action": "No correctness work. A failure only produces wrong advice.",
+      "anchors": [
+        {
+          "file": "crates/anneal-cli/src/sense.rs",
+          "needle": "fn instrument(action: &Action)"
+        },
+        {
+          "file": "crates/anneal-cli/src/init/report.rs",
+          "needle": "pub(crate) fn detect_active_pnpm_version_mismatch("
+        }
+      ]
+    }
+  ],
+  "baseline_metrics": {
+    "concerns": {
+      "cargo-compiler-cache": {
+        "files": 4,
+        "prod_lines": 2514,
+        "test_lines": 623,
+        "unit_tests": 20,
+        "embedded_scripts": 0,
+        "anneal_env_gates": 18,
+        "tool_env_names": 18,
+        "markers": {
+          "cargo_target_layout": 6,
+          "rustc_cli_conventions": 61,
+          "cargo_json_as_text": 0,
+          "js_pm_internals": 0,
+          "lockfile_text_rewrites": 0,
+          "python_env_internals": 0
+        }
+      },
+      "cargo-target-state": {
+        "files": 8,
+        "prod_lines": 3134,
+        "test_lines": 1399,
+        "unit_tests": 33,
+        "embedded_scripts": 0,
+        "anneal_env_gates": 8,
+        "tool_env_names": 8,
+        "markers": {
+          "cargo_target_layout": 51,
+          "rustc_cli_conventions": 6,
+          "cargo_json_as_text": 0,
+          "js_pm_internals": 0,
+          "lockfile_text_rewrites": 0,
+          "python_env_internals": 0
+        }
+      },
+      "cargo-rule": {
+        "files": 4,
+        "prod_lines": 2342,
+        "test_lines": 562,
+        "unit_tests": 16,
+        "embedded_scripts": 0,
+        "anneal_env_gates": 14,
+        "tool_env_names": 5,
+        "markers": {
+          "cargo_target_layout": 0,
+          "rustc_cli_conventions": 5,
+          "cargo_json_as_text": 8,
+          "js_pm_internals": 0,
+          "lockfile_text_rewrites": 5,
+          "python_env_internals": 0
+        }
+      },
+      "pnpm": {
+        "files": 1,
+        "prod_lines": 1188,
+        "test_lines": 52,
+        "unit_tests": 2,
+        "embedded_scripts": 7,
+        "anneal_env_gates": 0,
+        "tool_env_names": 1,
+        "markers": {
+          "cargo_target_layout": 0,
+          "rustc_cli_conventions": 0,
+          "cargo_json_as_text": 0,
+          "js_pm_internals": 13,
+          "lockfile_text_rewrites": 17,
+          "python_env_internals": 0
+        }
+      },
+      "npm": {
+        "files": 2,
+        "prod_lines": 1568,
+        "test_lines": 635,
+        "unit_tests": 8,
+        "embedded_scripts": 0,
+        "anneal_env_gates": 0,
+        "tool_env_names": 2,
+        "markers": {
+          "cargo_target_layout": 0,
+          "rustc_cli_conventions": 0,
+          "cargo_json_as_text": 0,
+          "js_pm_internals": 0,
+          "lockfile_text_rewrites": 2,
+          "python_env_internals": 2
+        }
+      },
+      "python-uv": {
+        "files": 3,
+        "prod_lines": 2002,
+        "test_lines": 178,
+        "unit_tests": 3,
+        "embedded_scripts": 1,
+        "anneal_env_gates": 1,
+        "tool_env_names": 16,
+        "markers": {
+          "cargo_target_layout": 0,
+          "rustc_cli_conventions": 1,
+          "cargo_json_as_text": 0,
+          "js_pm_internals": 0,
+          "lockfile_text_rewrites": 2,
+          "python_env_internals": 12
+        }
+      },
+      "toolchain-identity": {
+        "files": 4,
+        "prod_lines": 1105,
+        "test_lines": 602,
+        "unit_tests": 11,
+        "embedded_scripts": 0,
+        "anneal_env_gates": 3,
+        "tool_env_names": 0,
+        "markers": {
+          "cargo_target_layout": 0,
+          "rustc_cli_conventions": 0,
+          "cargo_json_as_text": 0,
+          "js_pm_internals": 0,
+          "lockfile_text_rewrites": 0,
+          "python_env_internals": 0
+        }
+      },
+      "advisory-native": {
+        "files": 9,
+        "prod_lines": 2089,
+        "test_lines": 999,
+        "unit_tests": 12,
+        "embedded_scripts": 2,
+        "anneal_env_gates": 1,
+        "tool_env_names": 0,
+        "markers": {
+          "cargo_target_layout": 0,
+          "rustc_cli_conventions": 0,
+          "cargo_json_as_text": 0,
+          "js_pm_internals": 0,
+          "lockfile_text_rewrites": 0,
+          "python_env_internals": 3
+        }
+      },
+      "hermit": {
+        "files": 1,
+        "prod_lines": 611,
+        "test_lines": 529,
+        "unit_tests": 9,
+        "embedded_scripts": 0,
+        "anneal_env_gates": 3,
+        "tool_env_names": 0,
+        "markers": {
+          "cargo_target_layout": 0,
+          "rustc_cli_conventions": 0,
+          "cargo_json_as_text": 0,
+          "js_pm_internals": 0,
+          "lockfile_text_rewrites": 0,
+          "python_env_internals": 0
+        }
+      }
+    },
+    "totals": {
+      "files": 36,
+      "prod_lines": 16553,
+      "test_lines": 5579,
+      "unit_tests": 114,
+      "embedded_scripts": 10,
+      "markers": {
+        "cargo_target_layout": 57,
+        "rustc_cli_conventions": 73,
+        "cargo_json_as_text": 8,
+        "js_pm_internals": 13,
+        "lockfile_text_rewrites": 26,
+        "python_env_internals": 17
+      }
+    },
+    "anchors": {
+      "F1#0": {
+        "file": "crates/anneal-rustc-wrapper/src/main.rs",
+        "status": "present",
+        "line": 1212,
+        "occurrences": 1
+      },
+      "F1#1": {
+        "file": "crates/anneal-rustc-wrapper/src/main.rs",
+        "status": "present",
+        "line": 1237,
+        "occurrences": 1
+      },
+      "F1#2": {
+        "file": "crates/anneal-exec/src/rustc_cache.rs",
+        "status": "present",
+        "line": 241,
+        "occurrences": 1
+      },
+      "F1#3": {
+        "file": "crates/anneal-rules/src/rules.rs",
+        "status": "present",
+        "line": 367,
+        "occurrences": 1
+      },
+      "F2#0": {
+        "file": "crates/anneal-rustc-wrapper/src/main.rs",
+        "status": "present",
+        "line": 1044,
+        "occurrences": 1
+      },
+      "F2#1": {
+        "file": "crates/anneal-rustc-wrapper/src/main.rs",
+        "status": "present",
+        "line": 247,
+        "occurrences": 1
+      },
+      "F2#2": {
+        "file": "crates/anneal-rustc-wrapper/src/main.rs",
+        "status": "absent"
+      },
+      "F3#0": {
+        "file": "crates/anneal-rules/src/cargo_workspace/mod.rs",
+        "status": "present",
+        "line": 1095,
+        "occurrences": 1
+      },
+      "F3#1": {
+        "file": "crates/anneal-rules/src/cargo_workspace/mod.rs",
+        "status": "present",
+        "line": 1138,
+        "occurrences": 1
+      },
+      "R1#0": {
+        "file": "crates/anneal-exec/src/test_dependencies.rs",
+        "status": "present",
+        "line": 222,
+        "occurrences": 1
+      },
+      "R1#1": {
+        "file": "crates/anneal-exec/src/test_dependencies.rs",
+        "status": "present",
+        "line": 508,
+        "occurrences": 1
+      },
+      "R1#2": {
+        "file": "crates/anneal-exec/src/test_compile.rs",
+        "status": "present",
+        "line": 494,
+        "occurrences": 1
+      },
+      "R2#0": {
+        "file": "crates/anneal-rules/src/pnpm_workspace.rs",
+        "status": "present",
+        "line": 977,
+        "occurrences": 1
+      },
+      "R2#1": {
+        "file": "crates/anneal-rules/src/pnpm_workspace.rs",
+        "status": "present",
+        "line": 820,
+        "occurrences": 1
+      },
+      "R2#2": {
+        "file": "crates/anneal-rules/src/pnpm_workspace.rs",
+        "status": "present",
+        "line": 1085,
+        "occurrences": 1
+      },
+      "R3#0": {
+        "file": "crates/anneal-rustc-wrapper/src/main.rs",
+        "status": "present",
+        "line": 540,
+        "occurrences": 1
+      },
+      "R3#1": {
+        "file": "crates/anneal-rustc-wrapper/src/main.rs",
+        "status": "present",
+        "line": 195,
+        "occurrences": 1
+      },
+      "R3#2": {
+        "file": "crates/anneal-rustc-wrapper/src/main.rs",
+        "status": "present",
+        "line": 150,
+        "occurrences": 1
+      },
+      "R4#0": {
+        "file": "crates/anneal-exec/src/test_compile.rs",
+        "status": "present",
+        "line": 47,
+        "occurrences": 1
+      },
+      "R4#1": {
+        "file": "crates/anneal-cli/src/tuning.rs",
+        "status": "present",
+        "line": 61,
+        "occurrences": 1
+      },
+      "R5#0": {
+        "file": "crates/anneal-rules/src/pnpm_workspace.rs",
+        "status": "present",
+        "line": 86,
+        "occurrences": 1
+      },
+      "R5#1": {
+        "file": "crates/anneal-rules/src/npm_workspace.rs",
+        "status": "present",
+        "line": 147,
+        "occurrences": 1
+      },
+      "R6#0": {
+        "file": "crates/anneal-rules/src/python_workspace.py",
+        "status": "present",
+        "line": 184,
+        "occurrences": 1
+      },
+      "R6#1": {
+        "file": "crates/anneal-rules/src/python_workspace.py",
+        "status": "present",
+        "line": 96,
+        "occurrences": 1
+      },
+      "R6#2": {
+        "file": "crates/anneal-rules/src/python_workspace/uv_lock.rs",
+        "status": "present",
+        "line": 640,
+        "occurrences": 1
+      },
+      "R7#0": {
+        "file": "crates/anneal-rules/src/cargo_workspace/lockfile.rs",
+        "status": "present",
+        "line": 244,
+        "occurrences": 1
+      },
+      "R7#1": {
+        "file": "crates/anneal-rules/src/cargo_workspace/lockfile.rs",
+        "status": "present",
+        "line": 55,
+        "occurrences": 1
+      },
+      "R8#0": {
+        "file": "crates/anneal-rules/src/toolchain/host.rs",
+        "status": "present",
+        "line": 248,
+        "occurrences": 1
+      },
+      "S1#0": {
+        "file": "crates/anneal-exec/src/test_launch.rs",
+        "status": "present",
+        "line": 16,
+        "occurrences": 1
+      },
+      "A1#0": {
+        "file": "crates/anneal-cli/src/sense.rs",
+        "status": "present",
+        "line": 20,
+        "occurrences": 1
+      },
+      "A1#1": {
+        "file": "crates/anneal-cli/src/init/report.rs",
+        "status": "present",
+        "line": 2162,
+        "occurrences": 1
+      }
+    }
+  }
+}

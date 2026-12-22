@@ -1,0 +1,11 @@
+{
+  "name": "standard-contracts-postgres-tools",
+  "private": true,
+  "description": "Locked TypeScript compiler shared by the consumers in this example.",
+  "scripts": {
+    "check": "tsc --version"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}

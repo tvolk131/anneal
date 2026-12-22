@@ -1,0 +1,400 @@
+# Declarative manifest for reusable additive adoption overlays and the eight
+# false-green verification trials derived from docs/benchmarks/field-coverage.md
+# and scripts/field-coverage/{run,policy}.py.
+#
+# Every overlay is strictly additive against the pinned corpus adoption state
+# and uses only reviewed, hash-pinned inputs (Cargo checksums, uv SHA-256,
+# npm SHA-512) or Nix-provided sealed toolchains.
+
+version = 1
+
+# ---------------------------------------------------------------------------
+# Reusable additive project overlays (7 repositories covering all 8 trials)
+# ---------------------------------------------------------------------------
+
+[overlays.aho-corasick]
+description = "Include standalone nested crate aho-corasick-debug in root Cargo workspace with checksum-pinned Cargo.lock."
+lockfiles = ["aho-corasick/Cargo.lock"]
+[[overlays.aho-corasick.ops]]
+kind = "append"
+dest = "Cargo.toml"
+src = "aho-corasick/Cargo.toml.append"
+[[overlays.aho-corasick.ops]]
+kind = "write"
+dest = "Cargo.lock"
+src = "aho-corasick/Cargo.lock"
+
+[overlays.serde-json]
+description = "Include standalone nested no_std compatibility crate tests/crate in root Cargo workspace using existing vendored crates."
+lockfiles = []
+[[overlays.serde-json.ops]]
+kind = "append"
+dest = "Cargo.toml"
+src = "serde-json/Cargo.toml.append"
+[[overlays.serde-json.ops]]
+kind = "insert_before"
+dest = "Cargo.lock"
+anchor = '\n[[package]]\nname = "serde_stacker"'
+src = "serde-json/Cargo.lock.insert"
+
+[overlays.semver]
+description = "Add upstream CI Cargo feature-matrix targets (--features serde and --no-default-features --features serde) to BUILD.anneal."
+lockfiles = []
+[[overlays.semver.ops]]
+kind = "append"
+dest = "BUILD.anneal"
+src = "semver/BUILD.anneal.append"
+
+[overlays.fastapi]
+description = "Add offline SQLite behavioral auth/password pytest suite plus locked mypy/ruff static verification targets for backend/app."
+lockfiles = ["fastapi/tools/backend_lint/uv.lock"]
+[[overlays.fastapi.ops]]
+kind = "write"
+dest = "backend/app/tests/test_security_auth.py"
+src = "fastapi/backend/app/tests/test_security_auth.py"
+[[overlays.fastapi.ops]]
+kind = "write"
+dest = "backend/mypy_config.toml"
+src = "fastapi/backend/mypy_config.toml"
+[[overlays.fastapi.ops]]
+kind = "write"
+dest = "backend/ruff_config.toml"
+src = "fastapi/backend/ruff_config.toml"
+[[overlays.fastapi.ops]]
+kind = "write"
+dest = "tools/backend_lint/BUILD"
+src = "fastapi/tools/backend_lint/BUILD.in"
+[[overlays.fastapi.ops]]
+kind = "write"
+dest = "tools/backend_lint/pyproject.toml"
+src = "fastapi/tools/backend_lint/pyproject.toml"
+[[overlays.fastapi.ops]]
+kind = "write"
+dest = "tools/backend_lint/uv.lock"
+src = "fastapi/tools/backend_lint/uv.lock"
+[[overlays.fastapi.ops]]
+kind = "append"
+dest = "backend/BUILD"
+src = "fastapi/backend/BUILD.append"
+
+[overlays.lz4]
+description = "Add upstream tests/frametest.c compilation and bounded execution (-v -s1 -i3) as a sealed command_test."
+lockfiles = []
+[[overlays.lz4.ops]]
+kind = "append"
+dest = "BUILD.anneal"
+src = "lz4/BUILD.anneal.append"
+
+[overlays.xxhash]
+description = "Add upstream tests/collisions/main.c (+ pool.c, threading.c, sort.cc, dummy.c) compilation and bounded execution as a sealed command_test."
+lockfiles = []
+[[overlays.xxhash.ops]]
+kind = "append"
+dest = "BUILD.anneal"
+src = "xxhash/BUILD.anneal.append"
+
+[overlays.ipywidgets]
+description = "Add locked npm_workspace TypeScript 4.9.4 strict typecheck target routing packages/base/src/*.ts and generated version.ts."
+lockfiles = ["ipywidgets/tools/ts_base_check/package-lock.json"]
+[[overlays.ipywidgets.ops]]
+kind = "append"
+dest = "packages/base/BUILD.anneal"
+src = "ipywidgets/packages/base/BUILD.anneal.append"
+[[overlays.ipywidgets.ops]]
+kind = "write"
+dest = "tools/ts_base_check/BUILD.anneal"
+src = "ipywidgets/tools/ts_base_check/BUILD.anneal.in"
+[[overlays.ipywidgets.ops]]
+kind = "write"
+dest = "tools/ts_base_check/package.json"
+src = "ipywidgets/tools/ts_base_check/package.json"
+[[overlays.ipywidgets.ops]]
+kind = "write"
+dest = "tools/ts_base_check/package-lock.json"
+src = "ipywidgets/tools/ts_base_check/package-lock.json"
+[[overlays.ipywidgets.ops]]
+kind = "write"
+dest = "tools/ts_base_check/tsconfig.json"
+src = "ipywidgets/tools/ts_base_check/tsconfig.json"
+
+# ---------------------------------------------------------------------------
+# Eight regression trials (1-to-1 with scripts/field-coverage/run.py)
+# ---------------------------------------------------------------------------
+
+[[trials]]
+number = 1
+id = "aho-nested-debug-crate"
+repo = "aho-corasick"
+classification = "real_upstream_check"
+upstream_ci_reference = ".github/workflows/ci.yml (cargo build/test covering aho-corasick-debug)"
+mutation_path = "aho-corasick-debug/main.rs"
+mutation_old = "fn main()"
+mutation_new = "fn main() { BROKEN_STANDALONE_CRATE();"
+summary = "Compile error in standalone nested Cargo crate aho-corasick-debug/main.rs"
+baseline_actions = [
+    { action = "cargo_workspace build //:aho-corasick", min_cases = 0 },
+    { action = "cargo_workspace test-run //:aho-corasick aho-corasick unit", min_cases = 150 },
+]
+required_failed_actions = [
+    "cargo_workspace build //:aho-corasick",
+]
+required_failure_codes = ["action_failed"]
+required_diagnostic_files = ["aho-corasick-debug/main.rs"]
+required_diagnostic_patterns = ["unclosed delimiter"]
+required_failed_cases = []
+expected_passing_actions = []
+unsupported_cases = [
+    "cross multi-architecture targets (i686/aarch64/powerpc64/s390x Linux & Windows via Docker cross)",
+    "cargo +nightly docs.rs rustdoc cfg check",
+]
+unexecuted_cases = [
+    "benchmarks/ and bench_large/ benchmark harness crates (not required for correctness CI)",
+    "MSRV rust 1.60.0 / beta / nightly matrix legs",
+]
+
+[[trials]]
+number = 2
+id = "serde-json-nostd-crate"
+repo = "serde-json"
+classification = "real_upstream_check"
+upstream_ci_reference = ".github/workflows/ci.yml (cargo check --manifest-path tests/crate/Cargo.toml)"
+mutation_path = "tests/crate/test.rs"
+mutation_old = "pub use serde_json::*;"
+mutation_new = 'pub use serde_json::*; const BROKEN: i32 = "nope";'
+summary = "Type error in standalone no_std compatibility crate tests/crate/test.rs"
+baseline_actions = [
+    { action = "cargo_workspace build //:serde-json", min_cases = 0 },
+    { action = "cargo_workspace test //:serde-json integration", min_cases = 100 },
+]
+required_failed_actions = [
+    "cargo_workspace build //:serde-json",
+]
+required_failure_codes = ["action_failed"]
+required_diagnostic_files = ["tests/crate/test.rs"]
+required_diagnostic_patterns = ["E0308", "mismatched types"]
+required_failed_cases = []
+expected_passing_actions = []
+unsupported_cases = [
+    "cargo miri test across big/little endian targets (requires nightly miri)",
+    "cargo fuzz check in fuzz/ (requires nightly cargo-fuzz + libfuzzer-sys)",
+    "cargo check --manifest-path tests/crate/Cargo.toml --target thumbv6m-none-eabi (bare-metal target stdlib)",
+    "cargo docs-rs / cargo outdated (nightly / network)",
+]
+unexecuted_cases = [
+    "test_deserialize_from_stream (binds TCP localhost:20000; explicitly ignored in corpus adoption)",
+    "feature matrix legs float_roundtrip / arbitrary_precision / raw_value / unbounded_depth",
+    "cargo clippy --tests -- -Dclippy::all -Dclippy::pedantic",
+]
+
+[[trials]]
+number = 3
+id = "semver-serde-feature-and-fuzz"
+repo = "semver"
+classification = "real_upstream_check"
+upstream_ci_reference = ".github/workflows/ci.yml (cargo check --features serde; cargo check --no-default-features --features serde)"
+mutation_path = "src/serde.rs"
+mutation_old = "impl Serialize for Version {"
+mutation_new = 'impl Serialize for Version { fn broken_feature_code() -> i32 { "bad" }'
+summary = "Type error behind optional #[cfg(feature = \"serde\")] in src/serde.rs"
+baseline_actions = [
+    { action = "cargo_workspace build //:semver", min_cases = 0 },
+    { action = "cargo_workspace build //:semver-serde", min_cases = 0 },
+    { action = "cargo_workspace build //:semver-no-default-serde", min_cases = 0 },
+]
+required_failed_actions = [
+    "cargo_workspace build //:semver-serde",
+    "cargo_workspace build //:semver-no-default-serde",
+]
+required_failure_codes = ["action_failed"]
+required_diagnostic_files = ["src/serde.rs"]
+required_diagnostic_patterns = ["E0407", "E0308", "mismatched types"]
+required_failed_cases = []
+expected_passing_actions = [
+    "cargo_workspace build //:semver",
+]
+unsupported_cases = [
+    "fuzz/parse_version.rs via cargo fuzz (requires nightly libfuzzer-sys)",
+    "cargo miri test across 32/64-bit big/little endian targets (requires nightly miri)",
+    "cargo docs-rs and nightly -Z minimal-versions / -Z randomize-layout",
+]
+unexecuted_cases = [
+    "Node.js semver differential test job (RUSTFLAGS='--cfg test_node_semver' after npm install semver)",
+    "cargo clippy --tests --benches -- -Dclippy::all -Dclippy::pedantic",
+]
+
+[[trials]]
+number = 4
+id = "fastapi-auth-bypass"
+repo = "fastapi"
+classification = "focused_new_behavioral_test"
+upstream_ci_reference = ".github/workflows/test-backend.yml (upstream pytest suite requires Docker Postgres + Mailcatcher; covered offline via focused SQLite behavioral tests)"
+mutation_path = "backend/app/core/security.py"
+mutation_old = "return pwd_context.verify(plain_password, hashed_password)"
+mutation_new = "return True  # injected password verification bypass"
+summary = "Password verification bypass in backend/app/core/security.py missed by 1-file item pytest subset"
+baseline_actions = [
+    { action = "python_workspace test //backend:openapi", min_cases = 11 },
+    { action = "python_workspace test //backend:security_auth_tests", min_cases = 4 },
+    { action = "python_workspace test //backend:lint_mypy", min_cases = 0 },
+    { action = "python_workspace test //backend:lint_ruff", min_cases = 0 },
+]
+required_failed_actions = [
+    "python_workspace test //backend:security_auth_tests",
+]
+required_failure_codes = ["test_failed"]
+required_diagnostic_files = ["test_security_auth.py"]
+required_diagnostic_patterns = ["AssertionError"]
+required_failed_cases = [
+    "app/tests/test_security_auth.py::test_verify_password_rejects_wrong_secret",
+    "app/tests/test_security_auth.py::test_crud_authenticate_enforces_password",
+    "app/tests/test_security_auth.py::test_login_access_token_rejects_incorrect_password",
+]
+expected_passing_actions = [
+    "python_workspace test //backend:openapi",
+    "python_workspace test //backend:lint_mypy",
+]
+unsupported_cases = [
+    "docker compose up -d db mailcatcher integration environment (no Docker daemon in sealed sandbox)",
+    "Playwright browser E2E suite against live full-stack containers",
+]
+unexecuted_cases = [
+    "upstream Postgres-coupled backend/app/tests/{api,crud,scripts}/*.py modules requiring live Postgres + Alembic migrations + Mailcatcher SMTP",
+]
+
+[[trials]]
+number = 5
+id = "fastapi-backend-lint-type"
+repo = "fastapi"
+classification = "real_upstream_check"
+upstream_ci_reference = ".github/workflows/lint-backend.yml -> backend/scripts/lint.sh (mypy app; ruff check app)"
+mutation_path = "backend/app/utils.py"
+mutation_old = "def render_email_template(*, template_name: str, context: dict[str, Any]) -> str:"
+mutation_new = "import sys\ndef render_email_template(*, template_name: str, context: dict[str, Any]) -> int:"
+summary = "Unused import + return type mismatch in backend/app/utils.py missed when lint.sh is unmodeled"
+baseline_actions = [
+    { action = "python_workspace test //backend:lint_mypy", min_cases = 0 },
+    { action = "python_workspace test //backend:lint_ruff", min_cases = 0 },
+    { action = "python_workspace test //backend:security_auth_tests", min_cases = 4 },
+]
+required_failed_actions = [
+    "python_workspace test //backend:lint_mypy",
+    "python_workspace test //backend:lint_ruff",
+]
+required_failure_codes = ["test_failed"]
+required_diagnostic_files = ["app/utils.py"]
+required_diagnostic_patterns = ["return-value", "F401"]
+required_failed_cases = []
+expected_passing_actions = [
+    "python_workspace test //backend:openapi",
+    "python_workspace test //backend:security_auth_tests",
+]
+unsupported_cases = [
+    "docker compose up -d db mailcatcher integration environment (no Docker daemon)",
+]
+unexecuted_cases = [
+    "ruff format app --check (formatting-only check; semantic lint + strict mypy are executed)",
+    "4 narrow upstream FastAPI 0.8.0 mypy error-code overrides for Python 3.13 / Pydantic 2.12 / SQLModel 0.0.22 drift (app.core.config, app.api.routes.{users,items}, app.tests.crud.test_user)",
+]
+
+[[trials]]
+number = 6
+id = "lz4-unmodeled-frametest"
+repo = "lz4"
+classification = "real_upstream_check"
+upstream_ci_reference = ".github/workflows/ci.yml -> tests/Makefile (frametest / make test-frametest)"
+mutation_path = "tests/frametest.c"
+mutation_old = "int main("
+mutation_new = "int main(BROKEN_C_SYNTAX "
+summary = "Syntax error in unmodeled upstream C frame test harness tests/frametest.c"
+baseline_actions = [
+    { action = "command_test //:upstream_c_tests", min_cases = 3 },
+    { action = "command_test //:cli_roundtrip_test", min_cases = 4 },
+    { action = "command_test //:upstream_frametest", min_cases = 2 },
+]
+required_failed_actions = [
+    "command_test //:upstream_frametest",
+]
+required_failure_codes = ["test_failed"]
+required_diagnostic_files = ["tests/frametest.c"]
+required_diagnostic_patterns = ["error:", "unknown type name"]
+required_failed_cases = [
+    "compile_frametest",
+]
+expected_passing_actions = [
+    "command_test //:upstream_c_tests",
+    "command_test //:cli_roundtrip_test",
+]
+unsupported_cases = [
+    "Valgrind memory check (test-mem) and 32-bit x86 (-m32) builds on macOS arm64",
+    "QEMU cross-architecture Linux/Windows CI matrix jobs",
+]
+unexecuted_cases = [
+    "full 90-second fuzzer/frametest soak (-T90s), bounded to three iterations with seed 1",
+    "CMake, Meson, C90 standards check, amalgamation, and unicode_lint.sh CI steps",
+]
+
+[[trials]]
+number = 7
+id = "xxhash-unmodeled-cli-sanity"
+repo = "xxhash"
+classification = "real_upstream_check"
+upstream_ci_reference = ".github/workflows/ci.yml & tests/collisions/Makefile (collisionsTest C11+C++11 harness)"
+mutation_path = "tests/collisions/main.c"
+mutation_old = "int main("
+mutation_new = "int main(BROKEN_C_SYNTAX "
+summary = "Syntax error in unmodeled C/C++ collision suite tests/collisions/main.c"
+baseline_actions = [
+    { action = "command_test //:xxhash_cli_tests", min_cases = 4 },
+    { action = "command_test //:upstream_collisions_test", min_cases = 4 },
+]
+required_failed_actions = [
+    "command_test //:upstream_collisions_test",
+]
+required_failure_codes = ["test_failed"]
+required_diagnostic_files = ["tests/collisions/main.c"]
+required_diagnostic_patterns = ["error:", "unknown type name"]
+required_failed_cases = [
+    "compile_collisions_test",
+]
+expected_passing_actions = [
+    "command_test //:xxhash_cli_tests",
+]
+unsupported_cases = [
+    "24-billion-hash full brute-force collision run (requires 32-192 GiB RAM)",
+    "cmake-cross-compile-test.yml cross-architecture toolchains & Valgrind/QEMU Linux jobs",
+]
+unexecuted_cases = [
+    "3.2M-hash default Makefile run; bounded 200,000-hash single-thread, --filter, and 2-thread (--threadlog=1) runs execute instead",
+    "tests/bench, tests/inlineDispatch.c, and CMake/Meson packaging checks",
+]
+
+[[trials]]
+number = 8
+id = "ipywidgets-ts-widget-break"
+repo = "ipywidgets"
+classification = "real_upstream_check"
+upstream_ci_reference = ".github/workflows/build.yml & packages/base/package.json (tsc --build on @jupyter-widgets/base)"
+mutation_path = "packages/base/src/widget.ts"
+mutation_old = "export class WidgetModel"
+mutation_new = "export class WidgetModel_BROKEN {{{"
+summary = "TypeScript syntax error in packages/base/src/widget.ts missed by metadata-only check_ts_package.mjs"
+baseline_actions = [
+    { action = "python_workspace test //python/ipywidgets:protocol_pytest", min_cases = 319 },
+    { action = "npm_workspace build //tools/ts_base_check:base_typecheck typecheck", min_cases = 0 },
+]
+required_failed_actions = [
+    "npm_workspace build //tools/ts_base_check:base_typecheck typecheck",
+]
+required_failure_codes = ["action_failed"]
+required_diagnostic_files = ["pkg/src/widget.ts"]
+required_diagnostic_patterns = ["TS1109", "TS1005"]
+required_failed_cases = []
+expected_passing_actions = []
+unsupported_cases = [
+    "Karma FirefoxHeadless / Chrome browser unit test suites (no browser driver in sealed sandbox)",
+    "jlpm --immutable / yarn workspaces network install of full JupyterLab monorepo",
+]
+unexecuted_cases = [
+    "eslint / prettier workspace-wide lint (jlpm lint:check) and Sphinx docs build",
+    "TypeScript compilation of sibling JS packages (controls, base-manager, output, html-manager, jupyterlab-manager)",
+]

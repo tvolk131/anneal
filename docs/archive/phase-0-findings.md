@@ -3,12 +3,15 @@
 > **Archived:** Historical results from the initial Starlark and CAS spikes. Current behavior
 > is documented by the [README](../../README.md), architecture overview, and tests.
 
-Throwaway code under `spikes/`. Purpose: retire the two highest-risk §22 assumptions
-before committing real interfaces. Run with:
+The original probes tested the two highest-risk §22 assumptions before the
+production interfaces existed. To reproduce them from the repository root,
+extract the retired workspace into a temporary directory.
 
-```
-nix develop --command cargo run -p starlark-spike
-nix develop --command cargo run -p materializer-spike --release
+```sh
+work=$(mktemp -d)
+git archive 795d9d6f3232a4d2d96c08f1dc3e8b00bc2c8234 spikes | tar -x -C "$work"
+nix develop --command cargo run --manifest-path "$work/spikes/Cargo.toml" --locked -p starlark-spike
+nix develop --command cargo run --manifest-path "$work/spikes/Cargo.toml" --locked -p materializer-spike --release
 ```
 
 Toolchain at time of writing: rustc 1.95, starlark 0.14.0, sha2 0.11, macOS (APFS).

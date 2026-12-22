@@ -1,0 +1,26 @@
+service(
+    name = "web",
+    srcs = ["server.mjs"],
+    toolchains = ["node"],
+    cmd = "node server.mjs",
+    network = "loopback",
+    readiness = {
+        "kind": "http",
+        "port": 18080,
+        "path": "/healthz",
+        "status": 200,
+        "expect_body": "ok",
+    },
+    export_env = {
+        "APP_URL": "${ANNEAL_SERVICE_WEB_URL}",
+    },
+)
+
+browser_test(
+    name = "ui_e2e",
+    srcs = ["e2e.mjs"],
+    toolchains = ["node"],
+    services = ["//:web"],
+    cmd = "node e2e.mjs",
+    timeout_ms = 60000,
+)

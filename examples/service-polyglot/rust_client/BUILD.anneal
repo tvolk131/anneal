@@ -1,0 +1,4 @@
+cargo_workspace(
+    name = "client",
+    services = ["//server:kv"],
+)

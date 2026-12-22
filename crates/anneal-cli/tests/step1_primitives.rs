@@ -4,31 +4,20 @@
 //! - `http_archive` (`.tar.gz` FOD + `strip_prefix` + canonical `Tree` provider)
 //! - `anneal test` structured libtest failure output
 
+mod common;
+
+use common::anneal;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
-use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use anneal_core::Digest;
-
-fn anneal(root: &Path, args: &[&str]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_anneal"));
-    cmd.env("ANNEAL_STORE_DIR", "local");
-    if std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none() {
-        cmd.env("ANNEAL_HOST_TOOLCHAINS", "1");
-    }
-    cmd.arg("--workspace-root")
-        .arg(root)
-        .args(args)
-        .output()
-        .expect("run anneal")
-}
 
 struct FileServer {
     base_url: String,
@@ -396,6 +385,44 @@ fn make_test_zip(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
     buf.extend_from_slice(&cd_offset.to_le_bytes());
     buf.extend_from_slice(&0u16.to_le_bytes());
     buf
+}
+
+#[test]
+fn sibling_http_archives_can_feed_one_consumer() {
+    let compiler = make_test_zip(&[("version", b"compiler", 0o10_0644)]);
+    let runtime = make_test_zip(&[("version", b"runtime", 0o10_0644)]);
+    let compiler_pin = Digest::of(&compiler).to_hex();
+    let runtime_pin = Digest::of(&runtime).to_hex();
+    let server = FileServer::start(HashMap::from([
+        ("/compiler.zip".into(), compiler),
+        ("/runtime.zip".into(), runtime),
+    ]));
+    let ws = tempfile::tempdir().unwrap();
+    fs::write(
+        ws.path().join("BUILD"),
+        format!(
+            r#"
+http_archive(name="compiler", url="{base}/compiler.zip", sha256="{compiler_pin}")
+http_archive(name="runtime", url="{base}/runtime.zip", sha256="{runtime_pin}")
+command_test(
+    name="contract",
+    deps=["//:compiler", "//:runtime"],
+    cmd="grep -qx compiler compiler/version && grep -qx runtime runtime/version",
+)
+"#,
+            base = server.base_url
+        ),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let out = anneal(ws.path(), &["test", "//:contract"]);
+        assert!(
+            out.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
 
 #[test]

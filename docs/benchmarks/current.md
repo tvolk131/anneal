@@ -1,8 +1,18 @@
 # Current benchmark findings
 
-The December 15 studies cover [native verification on FastAPI and ipywidgets](native-checks.md),
+See the [five-tool comparison](comparison.md) for generated clients and Rust dependency changes, and [incremental loading](incremental-analysis.md) for a matched-profile comparison of two Anneal builds.
+
+The [upstream acceptance corpus](corpus.md) checks ten pinned projects across
+source edits, dependency changes and repairs. The [scenario guide](../scenarios.md)
+shows how to replay a single regression. These projects use reviewed setup
+patches. See [onboarding](../onboarding.md) for what Anneal can infer automatically.
+
+The December 15 studies cover [independent Rust and Python adoptions](fresh-adoption.md), [native verification on FastAPI and ipywidgets](native-checks.md),
 [Cargo and Anneal test edits](concurrent-edits.md),
 [warm selected-test optimizations](warm-edits.md),
+[workspace compiler reuse](workspace-cache.md),
+[Cargo fingerprint reuse and checkpoint timings](warm-next.md),
+[large Rust workspaces](large-edits.md),
 [concurrent polyglot releases](polyglot-agents.md) and
 [cancellation, retention and recovery](concurrent-recovery.md).
 
@@ -15,6 +25,36 @@ For compiler reuse across worktrees and the concurrent build check, see
 They cover `fd`, concurrent checkouts, dependency updates, disk usage and
 the polyglot release pipeline. The measurements below use macOS and different
 workloads. The APFS storage results depend on copy-on-write support.
+
+## Verification latency on December 15
+
+On an Apple M4 Pro with APFS, a release build verified Anneal’s own graph
+with 677 local action hits in 397 ms. This was one wall-clock observation.
+The [self-hosted graph](../self-hosting.md) reported 363 Rust cases and 77
+Python cases. The affected run selected the same actions and explained the
+requesting steps for all 677. The unfiltered host and container suites also
+exercise infrastructure that cannot run inside a sealed action.
+
+For a smaller sample, start with a separate Git checkout of
+[the polyglot example](../../examples/polyglot), a Nix toolchain manifest
+and `ANNEAL_STORE_DIR=local`. Run each command in order in a new process
+for 12 rounds, discarding the first round. Median wall times across the
+remaining 11 rounds included process startup and JSON capture.
+
+| Command | Median | Observed range |
+| --- | ---: | ---: |
+| `anneal audit --json` | 102.8 ms | 91.9–125.5 ms |
+| `anneal coverage --json` | 45.1 ms | 38.9–66.8 ms |
+| `anneal plan --json` | 66.2 ms | 51.4–83.9 ms |
+| `anneal verify --full --json` | 112.6 ms | 98.1–125.6 ms |
+
+The first verification executed 17 actions in 2.17 s. The first and last
+measured repeats each reused all 17 locally. The median exceeded the 100 ms
+goal. Other builds were active on this machine. These measurements include
+Git and filesystem access and do not isolate how much a persistent analysis
+cache could save.
+
+## Earlier build benchmarks
 
 > **Status:** Engineering measurements, refreshed December 11, 2026 on macOS arm64 (release build of `anneal-bench`, Nix toolchain manifest, `CARGO_INCREMENTAL=0`).
 > Results are indicative rather than release guarantees and should be refreshed when the

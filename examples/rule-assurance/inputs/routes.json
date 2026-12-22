@@ -1,0 +1,8 @@
+{
+  "routes": [
+    {"method": "GET", "path": "/healthz", "handler": "health"},
+    {"method": "GET", "path": "/v1/widgets", "handler": "list_widgets"},
+    {"method": "POST", "path": "/v1/widgets", "handler": "create_widget"}
+  ],
+  "schema_version": 1
+}

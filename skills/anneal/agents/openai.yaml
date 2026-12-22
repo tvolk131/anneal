@@ -1,0 +1,4 @@
+interface:
+  display_name: "Anneal"
+  short_description: "Build, test, verify, and adopt Anneal workspaces"
+  default_prompt: "Use $anneal to inspect, verify, or configure this repository with Anneal."

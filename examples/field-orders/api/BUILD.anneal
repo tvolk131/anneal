@@ -1,0 +1,7 @@
+python_workspace(
+    name = "contract",
+    srcs = ["contract.py"],
+    generate = ["contract.py"],
+    outs = ["orders.json"],
+    deterministic = True,
+)

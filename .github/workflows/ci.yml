@@ -26,6 +26,19 @@ jobs:
           key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-registry-${{ runner.os }}-
 
+      - name: Report production code size
+        run: nix develop .#size --command python3 scripts/production-size.py >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Validate archived benchmark reports
+        run: python3 scripts/check-evidence.py --export "$RUNNER_TEMP/benchmark-evidence"
+
+      - name: Publish raw benchmark reports for download
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-evidence
+          path: ${{ runner.temp }}/benchmark-evidence
+          if-no-files-found: error
+
       # Formatting and clippy lint anneal's own Rust — no sandbox or toolchain
       # manifest needed (these don't run anneal actions). `-D warnings` makes the
       # gate real; the workspace allows `result_large_err` (see root Cargo.toml).
@@ -33,7 +46,18 @@ jobs:
         run: |
           nix develop --command bash -ec '
             python3 scripts/sync-cow-core.py
-            python3 -B -m unittest discover -s scripts -p "test_*.py"
+            # A separate interpreter per suite keeps identically named modules isolated.
+            for suite in scripts scripts/*/ stdlib/compatibility/tests; do
+              compgen -G "$suite/test_*.py" >/dev/null || continue
+              python3 -B -m unittest discover -s "$suite" -p "test_*.py"
+            done
+            python3 -B scripts/corpus/run.py --cohort all --validate-only
+            python3 -B scripts/architecture-compat/compat.py validate
+            scripts/confidence-packages/run.sh --self-test
+            python3 -B scripts/differential/runner.py --validate-only
+            node --test scripts/wasm-research/test_wasm_research.mjs
+            python3 -B scripts/determinism/runner.py --validate-only
+            for script in scripts/hermit/*.sh; do bash -n "$script"; done
             for disk in nvme hdd; do
               python3 scripts/check-agents.py --agents 10 "docs/benchmarks/agents-$disk.jsonl"
             done
@@ -53,6 +77,10 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The historical compatibility test reads two immutable Git trees.
+          fetch-depth: 0
+          persist-credentials: false
 
       - uses: DeterminateSystems/determinate-nix-action@v3
 
@@ -75,10 +103,50 @@ jobs:
         run: |
           nix develop --command bash -ec '
             cargo build --locked -p anneal-cli -p anneal-rustc-wrapper
+            python3 -B scripts/outcomes/measure.py --anneal target/debug/anneal --out "$RUNNER_TEMP/anneal-results/workflow.json"
+            python3 -B scripts/outcomes/materialize.py --files 32 --anneal target/debug/anneal --out "$RUNNER_TEMP/anneal-results/materialize.json"
+            python3 -B scripts/virtualization-cargo/probe.py
+            python3 -B scripts/confidence-selection/run.py --anneal target/debug/anneal --random 5 --seed 6201 --scratch "$RUNNER_TEMP/selection" --jsonl "$RUNNER_TEMP/anneal-results/selection.jsonl"
             cargo test --locked --workspace
+            python3 -B scripts/differential/runner.py --mode ci --anneal target/debug/anneal --seeds 3 --steps 14 --ci-coverage --max-temp-mb 128
+            python3 -B scripts/corpus/corpus.py run --profile ci --anneal target/debug/anneal
+            python3 -B scripts/next-history/run.py --anneal target/debug/anneal
+            ANNEAL_BIN="$PWD/target/debug/anneal" python3 -B -m unittest discover -s scripts/next-stdlib -p "test_loader.py"
+            for example in openapi-npm rust-ts postgres; do
+              target/debug/anneal --workspace-root "examples/standard-contracts/$example" audit --strict --deny-unused
+            done
+            python3 -B scripts/next-stdlib/run.py --anneal target/debug/anneal --only openapi-npm --only rust-ts --out "$RUNNER_TEMP/stdlib.jsonl"
+            python3 -B scripts/next-compatibility/run.py --anneal target/debug/anneal --out "$RUNNER_TEMP/compatibility.jsonl"
+            python3 -B scripts/corpus/run.py --cohort wave --only rust-shlex,xxhash,bottle,trough --edit-seed 20261216
+            python3 -B scripts/field-generation/run.py --anneal target/debug/anneal --out "$RUNNER_TEMP/generation.jsonl"
             python3 scripts/bench-ci.py --anneal target/debug/anneal
+            python3 -B scripts/bench-remote/bench_remote.py --anneal target/debug/anneal --profile smoke
+            python3 -B scripts/soak/soak.py --anneal target/debug/anneal --mode smoke --seed 1
+            python3 -B scripts/determinism/runner.py --anneal target/debug/anneal --policy standard --policy normalized
+            python3 -B scripts/rule-assurance/validate.py --anneal target/debug/anneal --store-dir local
+            python3 -B scripts/rule-assurance/validate.py --anneal target/debug/anneal --store-dir local --policy normalized
             python3 scripts/stress-worktrees.py target/debug/anneal
           '
+
+      - name: Exercise private PostgreSQL and Redis twice
+        if: matrix.os == 'macos-15'
+        run: |
+          nix develop .#services --command bash -ec '
+            ./target/debug/anneal --workspace-root examples/service-databases verify --full
+            ./target/debug/anneal --workspace-root examples/service-databases verify --full
+          '
+
+      - name: Verify upstream revision upgrades and recovery
+        if: matrix.os == 'macos-15' && github.event_name == 'workflow_dispatch'
+        run: nix develop --command ./target/debug/anneal scenario scripts/fixtures/scenarios/aho-revisions.toml
+
+      - name: Verify pinned upstream Python, JavaScript and C projects
+        if: matrix.os == 'macos-15' && github.event_name == 'workflow_dispatch'
+        run: nix develop --command python3 -B scripts/corpus/run.py --only click,remark,lz4
+
+      - name: Replay pinned upstream C builds and packaging
+        if: matrix.os == 'macos-15' && github.event_name == 'workflow_dispatch'
+        run: nix develop --command python3 -B scripts/rule-assurance/validate.py --anneal target/debug/anneal --store-dir local --suite upstream --include-network
 
       - name: Check compiler reuse, APFS sharing and byte equality
         if: matrix.os == 'macos-15'
@@ -93,11 +161,13 @@ jobs:
         if: matrix.os == 'macos-15' && github.event_name == 'workflow_dispatch'
         run: nix develop --command ./target/debug/anneal --workspace-root "$PWD/examples/protobuf" test //app:greetings
 
-      - name: Dogfood Anneal self-build (macOS host)
+      - name: Dogfood Anneal self-verification (macOS host)
         if: matrix.os == 'macos-15'
         run: |
           nix develop --command bash -ec '
-            ./target/debug/anneal build //:anneal
+            python3 -B scripts/outcomes/graph.py --anneal target/debug/anneal
+            python3 -B scripts/outcome-libraries/run.py --anneal target/debug/anneal --out "$RUNNER_TEMP/anneal-results/libraries.jsonl"
+            ./target/debug/anneal --debug-info none verify --full
             ./target/debug/anneal cache stats
             ./target/debug/anneal cache gc --dry-run
           '
@@ -121,13 +191,72 @@ jobs:
         env:
           ANNEAL_TOOLCHAIN_MANIFEST: ${{ steps.tools.outputs.manifest }}
           ANNEAL_LINUX_TEST_PATH: ${{ steps.tools.outputs.path }}
+          ANNEAL_LINUX_RESULTS_DIR: ${{ runner.temp }}/anneal-results
           ANNEAL_LINUX_SANDBOX_COMMAND: |
             set -e
             cargo build --locked -p anneal-cli -p anneal-rustc-wrapper
+            ANNEAL=/target/debug/anneal CONFIDENCE_PACKAGES_WORK=/results/packages scripts/confidence-packages/run.sh
+            python3 -B scripts/outcomes/measure.py --anneal /target/debug/anneal --out /results/workflow.json
+            python3 -B scripts/outcomes/materialize.py --files 32 --anneal /target/debug/anneal --out /results/materialize.json
             cargo test --locked --workspace
+            python3 -B scripts/next-history/run.py --anneal /target/debug/anneal
             python3 scripts/bench-ci.py --anneal /target/debug/anneal
+            python3 -B scripts/bench-remote/bench_remote.py --anneal /target/debug/anneal --profile smoke --validation require
+            python3 -B scripts/soak/soak.py --anneal /target/debug/anneal --mode smoke --seed 1
+            python3 -B scripts/determinism/runner.py --anneal /target/debug/anneal --policy standard --policy normalized --require-enforced
             python3 scripts/stress-worktrees.py /target/debug/anneal
+            mkdir -p /tmp/anneal-self
+            tar --exclude=.git --exclude=.anneal --exclude=target -C /work -cf - . | tar -C /tmp/anneal-self -xf -
+            ANNEAL_BIN=/target/debug/anneal python3 -B -m unittest discover -s /tmp/anneal-self/scripts/next-stdlib -p "test_loader.py"
+            for example in openapi-npm rust-ts postgres; do
+              /target/debug/anneal --workspace-root "/tmp/anneal-self/examples/standard-contracts/$example" audit --strict --deny-unused
+            done
+            python3 -B /tmp/anneal-self/scripts/next-stdlib/run.py --anneal /target/debug/anneal --only openapi-npm --only rust-ts --out /tmp/stdlib.jsonl
+            python3 -B /tmp/anneal-self/scripts/next-compatibility/run.py --anneal /target/debug/anneal --out /tmp/compatibility.jsonl
+            python3 -B /tmp/anneal-self/scripts/corpus/corpus.py run --profile ci --anneal /target/debug/anneal
+            python3 -B /tmp/anneal-self/scripts/corpus/run.py --anneal /target/debug/anneal --cohort wave --only rust-shlex,xxhash,bottle,trough --edit-seed 20261216
+            python3 -B /tmp/anneal-self/scripts/field-generation/run.py --anneal /target/debug/anneal --out /tmp/generation.jsonl
+            python3 -B /tmp/anneal-self/scripts/rule-assurance/validate.py --anneal /target/debug/anneal --store-dir local --require-enforced
+            python3 -B /tmp/anneal-self/scripts/rule-assurance/validate.py --anneal /target/debug/anneal --store-dir local --require-enforced --policy normalized
+            python3 -B /tmp/anneal-self/scripts/outcomes/graph.py --anneal /target/debug/anneal
+            python3 -B /tmp/anneal-self/scripts/outcome-libraries/run.py --anneal /target/debug/anneal --out /results/libraries.jsonl
+            /target/debug/anneal --workspace-root /tmp/anneal-self --require-enforced --debug-info none verify --full
+            rm -rf /tmp/anneal-self
         run: ./scripts/test-linux-sandbox-docker.sh
+
+      - name: Check fresh PostgreSQL and Redis state under Linux isolation
+        if: matrix.os == 'ubuntu-24.04'
+        env:
+          ANNEAL_LINUX_SANDBOX_COMMAND: |
+            set -euo pipefail
+            cp -R /work/examples/service-databases /tmp/service-databases
+            for attempt in 1 2; do
+              /target/debug/anneal --workspace-root /tmp/service-databases --require-enforced verify --full
+            done
+        run: |
+          nix develop .#services --command bash -ec '
+            export ANNEAL_LINUX_TEST_PATH="$PATH"
+            ./scripts/test-linux-sandbox-docker.sh
+          '
+
+      - name: Save developer workflow measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: developer-workflow-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/anneal-results/*.json
+            ${{ runner.temp }}/anneal-results/libraries.jsonl
+            ${{ runner.temp }}/anneal-results/libraries.md
+
+      - name: Verify an isolated Chromium interaction and catch a deliberate regression
+        if: matrix.os == 'ubuntu-24.04' && github.event_name == 'workflow_dispatch'
+        run: |
+          nix develop .#browser --command bash -ec '
+            export ANNEAL_LINUX_TEST_PATH="$PATH"
+            export ANNEAL_LINUX_SANDBOX_COMMAND="python3 scripts/check-browser.py /target/debug/anneal"
+            ./scripts/test-linux-sandbox-docker.sh
+          '
 
   linux-sandbox-docker:
     name: linux sandbox docker
