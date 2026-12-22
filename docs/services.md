@@ -57,7 +57,7 @@ fall back to the host network or ambient host browsers:
 
 | Transport (`network = ...`) | Linux (`bwrap --unshare-net`) | macOS (`sandbox-exec`) | Host Network Access |
 |---|---|---|---|
-| `"unix"` (default) | Private mount + private network namespace; Unix sockets under private `/tmp/asvc` | Seatbelt allows `unix-socket` **only** under this action's private socket dir and private `TMPDIR`; all IP/TCP/UDP and all external Unix sockets stay denied | None |
+| `"unix"` (default) | Private mount + private network namespace; Unix sockets under private `/tmp/asvc` | Seatbelt allows `unix-socket` **only** under this action's private directories; all IP/TCP/UDP and all external Unix sockets stay denied | None |
 | `"loopback"` (and all `browser_test` targets) | Private network namespace (`bwrap --unshare-net`) with isolated `127.0.0.1` / `::1` and synthetic `/etc/hosts` (`localhost`) | **Fails closed** (`IsolatedLoopbackUnavailable`) because macOS Seatbelt has no network namespace isolation | None |
 
 Key guarantees:

@@ -584,6 +584,30 @@ pub(crate) fn attach_services(
     )
 }
 
+/// Whether `test_network = "loopback"` lets this target's tests use localhost.
+pub(crate) fn test_loopback(ctx: &RuleContext, rule_name: &str) -> Result<bool, RuleError> {
+    match ctx.attrs().get("test_network") {
+        None => Ok(false),
+        Some(AttrValue::String(s)) if s == "loopback" => Ok(true),
+        Some(_) => Err(RuleError::Message(format!(
+            "{rule_name}: `test_network` only supports \"loopback\""
+        ))),
+    }
+}
+
+/// Give a test localhost. Linux isolates it in the sandbox's own network
+/// namespace. macOS shares the host's, so the verdict can depend on services
+/// Anneal cannot see and must not be cached.
+pub(crate) fn allow_loopback(builder: ActionBuilder) -> ActionBuilder {
+    if cfg!(target_os = "macos") {
+        builder
+            .local_ipc(LocalIpc::HostLoopback)
+            .cache_policy(CachePolicy::NonCacheable)
+    } else {
+        builder.local_ipc(LocalIpc::PrivateLoopback)
+    }
+}
+
 /// Like [`attach_services`], while enforcing at least `min_ipc` (for example
 /// [`LocalIpc::PrivateLoopback`] on `browser_test`).
 #[allow(clippy::too_many_arguments)]
@@ -715,7 +739,7 @@ pub(crate) fn attach_services_with_ipc(
             LocalIpc::PrivateLoopback
         }
         (LocalIpc::UnixSockets, _) | (_, LocalIpc::UnixSockets) => LocalIpc::UnixSockets,
-        (LocalIpc::None, LocalIpc::None) => LocalIpc::None,
+        _ => LocalIpc::None,
     };
     builder = builder
         .source_input(MANIFEST_REL_PATH, MANIFEST_REL_PATH, manifest_digest)

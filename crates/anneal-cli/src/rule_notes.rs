@@ -37,6 +37,7 @@ cargo_workspace(
 "#,
             attrs: &[
                 ("services", "Runtime service labels for uncached tests. Build and install actions stay independent."),
+                ("test_network", "Set to loopback when tests open localhost ports. Linux keeps them isolated and cached. macOS runs them uncached, and they can reach other services on the machine."),
                 ("src", "Use a pinned repository, http_archive, or source tree transformation in place of the local package."),
                 ("subdir", "Select a directory relative to src, for example services/api."),
                 ("test_toolchains", "Additional toolchains available when running Cargo tests."),
@@ -137,6 +138,7 @@ command_test(
             attrs: &[
                 ("timeout_ms", "Time limit for the test command in milliseconds."),
                 ("services", "Service labels started and stopped inside this test. Service tests run uncached."),
+                ("test_network", "Set to loopback when tests open localhost ports. Linux keeps them isolated and cached. macOS runs them uncached, and they can reach other services on the machine."),
                 ("srcs", "Default []. Package-relative source files staged as inputs."),
                 ("deps", "Route generated files directly to consumers with deps = {\"//pkg:producer\": \"src/generated.py\"}. Omit generated copies from Git and srcs. Native tools can use anneal setup."),
                 ("toolchains", "Default []. Extra named toolchains added to PATH and env."),
@@ -393,6 +395,7 @@ npm_workspace(
             attrs: &[
                 ("env", "Environment shared by scripts. Each script can supply its own env map."),
                 ("services", "Runtime service labels for uncached tests. Build and install actions stay independent."),
+                ("test_network", "Set to loopback when tests open localhost ports. Linux keeps them isolated and cached. macOS runs them uncached, and they can reach other services on the machine."),
                 ("src", "Use a pinned repository, http_archive, or source tree transformation in place of the local package."),
                 ("subdir", "Select a directory relative to src, for example services/api."),
                 ("node_modules", "Reuse another npm_workspace installation tree, e.g. //tools:js[env]. Use the same dependency set."),
@@ -421,6 +424,7 @@ pnpm_workspace(
                 ("skip_dependency_builds", "Acknowledge approved packages that work without lifecycle builds. Installs always use --ignore-scripts. Use * to acknowledge all packages."),
                 ("env", "Environment shared by scripts. Each script can supply its own env map."),
                 ("services", "Runtime service labels for uncached tests. Build and install actions stay independent."),
+                ("test_network", "Set to loopback when tests open localhost ports. Linux keeps them isolated and cached. macOS runs them uncached, and they can reach other services on the machine."),
                 ("src", "Use a pinned repository, http_archive, or source tree transformation in place of the local package."),
                 ("subdir", "Select a directory relative to src, for example services/api."),
                 ("scripts", "Default {} (install only). Maps scripts to kind, outputs, output_dirs, deterministic and env. Test scripts may opt out with services = False. Check/typecheck may omit outputs."),
@@ -441,6 +445,7 @@ pnpm_workspace(
 "#,
             attrs: &[
                 ("services", "Service labels started in the test sandbox. Requires test."),
+                ("test_network", "Set to loopback when tests open localhost ports. Linux keeps them isolated and cached. macOS runs them uncached, and they can reach other services on the machine."),
                 ("src", "Use a pinned repository, http_archive, or source tree transformation in place of the local package."),
                 ("subdir", "Select a directory relative to src, for example services/api."),
                 ("srcs", "Package-relative source files (pyproject.toml and uv.lock are implicit)."),

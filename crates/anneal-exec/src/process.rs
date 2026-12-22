@@ -89,6 +89,7 @@ pub(crate) fn run_command(
         mut cmd,
         _accounts,
         _service_sock_dir,
+        _tmp,
     } = sandbox::build_command(action, spec).map_err(ExecError::Sandbox)?;
     isolate_process_group(&mut cmd);
     if action.execution_mode() == ExecutionMode::Native {

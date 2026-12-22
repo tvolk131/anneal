@@ -1969,6 +1969,7 @@ impl LocalExecutor {
             mut cmd,
             _accounts,
             _service_sock_dir,
+            _tmp,
         } = sandbox::build_command(action, &sandbox_spec).map_err(ExecError::Sandbox)?;
         isolate_process_group(&mut cmd);
         cmd.stdout(std::process::Stdio::piped())

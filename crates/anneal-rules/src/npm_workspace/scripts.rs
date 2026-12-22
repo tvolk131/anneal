@@ -200,6 +200,7 @@ pub(super) fn npm_script_actions(
     validate_npm_user_env(&target_env)?;
 
     let service_graph = crate::service::resolve_service_graph(ctx, "services", rule)?;
+    let loopback = crate::service::test_loopback(ctx, rule)?;
     let service_supervisor = if service_graph.is_some() {
         Some(crate::service::prepare_supervisor(ctx)?)
     } else {
@@ -456,7 +457,6 @@ pub(super) fn npm_script_actions(
                             &merged_env,
                             rule,
                         )?
-                        .try_build()?
                     } else {
                         let mut builder = attach_modules(
                             route_data_inputs(
@@ -475,9 +475,14 @@ pub(super) fn npm_script_actions(
                         if let Some(ms) = timeout_ms {
                             builder = builder.timeout_ms(ms);
                         }
-                        builder.cache_policy(policy).try_build()?
+                        builder.cache_policy(policy)
                     };
-                    actions.push(action);
+                    let action = if loopback {
+                        crate::service::allow_loopback(action)
+                    } else {
+                        action
+                    };
+                    actions.push(action.try_build()?);
                 }
                 "build" => {
                     if spec.contains_key("services") {

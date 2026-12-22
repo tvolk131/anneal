@@ -356,6 +356,11 @@ pub enum LocalIpc {
     /// Unix domain sockets inside a private network namespace (`bwrap --unshare-net`).
     /// Fails closed on platforms without private network namespace isolation (e.g. macOS).
     PrivateLoopback,
+    /// Loopback shared with the host, plus sandbox-private Unix domain sockets, for tests
+    /// on macOS, which has no network namespaces. External network stays denied, but the
+    /// test can reach other services on this machine, so only uncached tests may use it.
+    /// Linux gives such an action [`LocalIpc::PrivateLoopback`]'s stronger isolation.
+    HostLoopback,
 }
 
 impl LocalIpc {
@@ -364,6 +369,7 @@ impl LocalIpc {
             LocalIpc::None => "none",
             LocalIpc::UnixSockets => "unix_sockets",
             LocalIpc::PrivateLoopback => "private_loopback",
+            LocalIpc::HostLoopback => "host_loopback",
         }
     }
 }
@@ -775,6 +781,15 @@ impl Action {
                 "action {:?} mutates interleaved state under ExecMode::Hermetic — \
                  hermetic actions may not take mutate_state grants; \
                  emit the warm variant only under Incremental",
+                self.name
+            )));
+        }
+
+        if self.local_ipc == LocalIpc::HostLoopback
+            && (!self.is_test || self.cache_policy != CachePolicy::NonCacheable)
+        {
+            return Err(ActionError::new(format!(
+                "action {:?} shares the host loopback, so it must be an uncached test",
                 self.name
             )));
         }

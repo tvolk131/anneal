@@ -625,6 +625,22 @@ mod tests {
     }
 
     #[test]
+    fn host_loopback_is_only_for_uncached_tests() {
+        let base = || Action::builder("a", ["./t"]).local_ipc(LocalIpc::HostLoopback);
+        assert!(base().try_build().is_err());
+        assert!(base().test_action().try_build().is_err());
+        assert!(base()
+            .cache_policy(CachePolicy::NonCacheable)
+            .try_build()
+            .is_err());
+        assert!(base()
+            .test_action()
+            .cache_policy(CachePolicy::NonCacheable)
+            .try_build()
+            .is_ok());
+    }
+
+    #[test]
     fn mode_and_policy_change_the_key() {
         let base = Action::builder("a", ["./true"]).build();
         let permeable = Action::builder("a", ["/bin/true"])

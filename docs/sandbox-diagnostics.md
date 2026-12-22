@@ -66,7 +66,7 @@ missing host file, or the sandbox.
 | Host file | `ENOENT` (not mounted) | `EPERM` (`Operation not permitted`) |
 | Write to a declared input | `EROFS` (read-only bind) | `EACCES` (read-only file mode on the clone) |
 | Write outside the sandbox | `EROFS` or `ENOENT` | `EPERM` |
-| Network | `Temporary failure in name resolution`, `Network is unreachable` | `nodename nor servname provided`, bare `EPERM` on `connect` |
+| Network | `Temporary failure in name resolution`, `Network is unreachable` | `nodename nor servname provided`, bare `EPERM` on `bind`, `listen` or `connect` |
 | Host library | `cannot open shared object file` | `dyld ... (file system sandbox blocked open())` |
 
 Paths are mapped back to the workspace: `/work` on Linux, the prepared sandbox

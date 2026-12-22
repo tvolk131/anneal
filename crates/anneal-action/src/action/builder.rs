@@ -406,8 +406,7 @@ impl ActionBuilder {
         self
     }
 
-    /// Declare a scoped local IPC capability (`UnixSockets` or `PrivateLoopback`)
-    /// inside a sealed sandbox without enabling host network access.
+    /// Declare a scoped local IPC capability (see [`LocalIpc`]) inside a sealed sandbox without enabling host network access.
     pub fn local_ipc(mut self, ipc: LocalIpc) -> Self {
         self.action.local_ipc = ipc;
         self

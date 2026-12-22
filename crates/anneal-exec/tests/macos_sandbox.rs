@@ -3,9 +3,10 @@
 use std::fs;
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
 use std::path::Path;
 
-use anneal_action::{Action, Toolchain};
+use anneal_action::{Action, CachePolicy, LocalIpc, Toolchain};
 use anneal_core::Digest;
 use anneal_exec::{Executor, LocalExecutor};
 
@@ -239,4 +240,96 @@ fn fixed_output_action_with_network_capability_can_reach_host_loopback() {
     let result = exec.execute(&action).unwrap();
     assert!(result.success());
     assert_eq!(output_text(&exec, &result, "out"), "connected");
+}
+
+/// `nc` has no way to bind and then exit, so serve in the background and let
+/// a client connection end it.
+fn unix_round_trip(path: &str) -> String {
+    format!(
+        "nc -lU {path} </dev/null >/dev/null 2>&1 & server=$!\n\
+         ok=denied\n\
+         for _ in 1 2 3 4 5 6 7 8 9 10; do\n\
+           if nc -U {path} </dev/null >/dev/null 2>&1; then ok=connected; break; fi\n\
+           sleep 0.1\n\
+         done\n\
+         kill $server 2>/dev/null || true\n\
+         printf $ok"
+    )
+}
+
+#[test]
+fn unix_sockets_work_only_in_private_directories() {
+    let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+    let host = dir.path().join("host.sock");
+    let _listener = UnixListener::bind(&host).unwrap();
+    let exec = LocalExecutor::new(dir.path().join(".anneal")).unwrap();
+    let script = format!(
+        "({}) > private.txt\n\
+         ({}) > escaped.txt\n\
+         if nc -U {} </dev/null >/dev/null 2>&1; then printf leaked; else printf denied; fi > host.txt\n",
+        unix_round_trip("$PWD/s"),
+        unix_round_trip(&dir.path().join("new.sock").display().to_string()),
+        sh_quote(&host),
+    );
+    let action = support::shell_action("macos-unix", script)
+        .output("private", "private.txt")
+        .output("escaped", "escaped.txt")
+        .output("host", "host.txt")
+        .build();
+    let result = exec.execute(&action).unwrap();
+    assert!(result.success());
+    assert_eq!(output_text(&exec, &result, "private"), "connected");
+    assert_eq!(output_text(&exec, &result, "escaped"), "denied");
+    assert_eq!(output_text(&exec, &result, "host"), "denied");
+}
+
+#[test]
+fn tests_get_a_short_private_tmpdir_that_is_removed() {
+    // A store this deep leaves no room for a socket below its own TMPDIR.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("deep".repeat(25)).join(".anneal");
+    let exec = LocalExecutor::new(&root).unwrap();
+    let script = format!(
+        "({}) > sock.txt\n\
+         mkdir $TMPDIR/locked; touch $TMPDIR/locked/f; chmod 500 $TMPDIR/locked\n\
+         printf %s $TMPDIR > tmp.txt\n",
+        unix_round_trip("$TMPDIR/a-name-chosen-by-the-test.sock"),
+    );
+    let action = support::shell_action("macos-short-tmp", script)
+        .output("sock", "sock.txt")
+        .output("tmp", "tmp.txt")
+        .test_action()
+        .build();
+    let result = exec.execute(&action).unwrap();
+    assert!(result.success(), "{:?}", result.failure_output);
+    assert_eq!(output_text(&exec, &result, "sock"), "connected");
+    let tmp = output_text(&exec, &result, "tmp");
+    assert!(tmp.starts_with("/private/tmp/anneal-tmp-"), "{tmp}");
+    assert!(!Path::new(&tmp).exists(), "{tmp} was not removed");
+}
+
+#[test]
+fn host_loopback_allows_localhost_and_nothing_external() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let dir = tempfile::tempdir().unwrap();
+    let exec = LocalExecutor::new(dir.path().join(".anneal")).unwrap();
+    // 192.0.2.1 is reserved for documentation. Seatbelt refuses it at once;
+    // a reachable network would wait for the one second limit instead.
+    let script = format!(
+        "nc -z 127.0.0.1 {port} && nc -z localhost {port} && printf ok > local.txt\n\
+         nc -vz -G 1 192.0.2.1 80 2> external.txt || true\n"
+    );
+    let action = support::shell_action("macos-host-loopback", script)
+        .output("local", "local.txt")
+        .output("external", "external.txt")
+        .test_action()
+        .cache_policy(CachePolicy::NonCacheable)
+        .local_ipc(LocalIpc::HostLoopback)
+        .build();
+    let result = exec.execute(&action).unwrap();
+    assert!(result.success(), "{:?}", result.failure_output);
+    assert_eq!(output_text(&exec, &result, "local"), "ok");
+    let external = output_text(&exec, &result, "external");
+    assert!(external.contains("not permitted"), "{external:?}");
 }

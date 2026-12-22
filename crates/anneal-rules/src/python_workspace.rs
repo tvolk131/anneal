@@ -61,6 +61,7 @@ impl Rule for PythonWorkspace {
             AttrSchema::optional("test", AttrType::StringList),
             AttrSchema::optional("writable_test_srcs", AttrType::StringList),
             AttrSchema::optional("services", AttrType::LabelList),
+            AttrSchema::optional("test_network", AttrType::String),
             AttrSchema::optional("wheel", AttrType::String),
             AttrSchema::optional("generate", AttrType::StringList),
             AttrSchema::optional("outs", AttrType::StringList),
@@ -128,6 +129,12 @@ impl Rule for PythonWorkspace {
         if service_graph.is_some() && test.is_empty() {
             return Err(RuleError::Message(
                 "python_workspace: `services` requires `test`".into(),
+            ));
+        }
+        let loopback = crate::service::test_loopback(ctx, "python_workspace")?;
+        if loopback && test.is_empty() {
+            return Err(RuleError::Message(
+                "python_workspace: `test_network` requires `test`".into(),
             ));
         }
 
@@ -517,7 +524,6 @@ impl Rule for PythonWorkspace {
                     &user_env,
                     "python_workspace",
                 )?
-                .try_build()?
             } else {
                 let mut test_builder = private_fixtures(consumer_action("test", test))
                     .dependency_input(&stamp, &stamp, &check_id, "check")
@@ -526,9 +532,14 @@ impl Rule for PythonWorkspace {
                 for (k, v) in &user_env {
                     test_builder = test_builder.env(k, v);
                 }
-                test_builder.try_build()?
+                test_builder
             };
-            actions.push(test_action);
+            let test_action = if loopback {
+                crate::service::allow_loopback(test_action)
+            } else {
+                test_action
+            };
+            actions.push(test_action.try_build()?);
         }
 
         Ok(Analysis { actions, providers })

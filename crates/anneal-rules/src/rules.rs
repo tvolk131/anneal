@@ -18,6 +18,7 @@ const COMMAND_TEST_SCHEMA: &[AttrSchema] = &[
     AttrSchema::optional("srcs", AttrType::StringList),
     AttrSchema::optional("deps", AttrType::LabelOrMap),
     AttrSchema::optional("services", AttrType::LabelList),
+    AttrSchema::optional("test_network", AttrType::String),
     AttrSchema::optional("toolchains", AttrType::StringList),
     AttrSchema::optional("env", AttrType::Dict),
     AttrSchema::required("cmd", AttrType::String),
@@ -354,6 +355,11 @@ impl Rule for CommandTest {
             } else {
                 builder.cache_policy(anneal_action::CachePolicy::NonCacheable)
             };
+        let builder = if crate::service::test_loopback(ctx, "command_test")? {
+            crate::service::allow_loopback(builder)
+        } else {
+            builder
+        };
 
         Ok(Analysis {
             actions: vec![builder.try_build()?],

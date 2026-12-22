@@ -25,6 +25,7 @@ pub(crate) struct Artifacts {
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Copy)]
 pub(crate) enum Mount<'a> {
     Compile(&'a Path),
     Test(&'a Path),

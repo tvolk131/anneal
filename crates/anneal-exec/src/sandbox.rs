@@ -146,6 +146,30 @@ pub(crate) struct PreparedCommand {
     /// Synthetic account files and disk-backed overlay uppers (Linux).
     pub _accounts: Option<LaunchFiles>,
     pub _service_sock_dir: Option<tempfile::TempDir>,
+    /// Short `TMPDIR` for tests on macOS.
+    pub _tmp: Option<ShortTmp>,
+}
+
+/// A private directory with a short path. macOS limits Unix socket paths to
+/// 104 bytes, and a `TMPDIR` below the store leaves too few of them for a
+/// test's own names. Linux mounts its private directory at `/tmp` instead.
+pub(crate) struct ShortTmp(PathBuf);
+
+impl ShortTmp {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn create() -> io::Result<Self> {
+        let dir = tempfile::Builder::new()
+            .prefix(crate::process::diagnosis::MACOS_TMP_PREFIX)
+            .tempdir_in("/private/tmp")?;
+        Ok(ShortTmp(dir.keep()))
+    }
+}
+
+impl Drop for ShortTmp {
+    fn drop(&mut self) {
+        // Tests can leave directories that they made read-only.
+        let _ = anneal_store::remove_dir_all_resilient(&self.0);
+    }
 }
 
 /// Host-side mount sources that must outlive the child. Dropped after the
@@ -170,6 +194,18 @@ pub(crate) fn build_command(
             ),
         });
     }
+
+    let short_tmp =
+        (cfg!(target_os = "macos") && action.is_test() && spec.mode == ExecutionMode::Sealed)
+            .then(ShortTmp::create)
+            .transpose()
+            .map_err(|e| SandboxError::ServiceIpcSetupFailed {
+                message: e.to_string(),
+            })?;
+    let spec = &SandboxSpec {
+        tmp: short_tmp.as_ref().map_or(spec.tmp, |tmp| tmp.0.as_path()),
+        ..*spec
+    };
 
     #[cfg(target_os = "linux")]
     let (mut cmd, accounts, service_sock_dir, service_sock_env) = wrap(action, spec)?;
@@ -203,6 +239,7 @@ pub(crate) fn build_command(
         cmd,
         _accounts: accounts,
         _service_sock_dir: service_sock_dir,
+        _tmp: short_tmp,
     })
 }
 
@@ -298,7 +335,7 @@ fn wrap(
         ExecutionMode::Sealed => {
             match action.local_ipc() {
                 LocalIpc::None => {}
-                LocalIpc::UnixSockets => {
+                LocalIpc::UnixSockets | LocalIpc::HostLoopback => {
                     let dir = tempfile::Builder::new()
                         .prefix("asvc-")
                         .tempdir_in("/tmp")
@@ -442,11 +479,26 @@ fn macos_profile(
         );
     }
 
-    if action.local_ipc() == LocalIpc::UnixSockets {
-        // Scope Unix domain sockets strictly to this action's private socket
-        // directory and private TMPDIR. All IP/TCP/UDP and all Unix sockets
-        // outside these private subtrees remain denied.
+    if action.local_ipc() == LocalIpc::HostLoopback {
+        // Seatbelt's `localhost` covers every address of this machine, not
+        // only 127.0.0.1 and ::1. Name lookup of `localhost` reads the hosts
+        // file. Other names still need the denied resolver socket.
+        profile.push_str(
+            r#"(allow network-bind network-inbound (local ip "localhost:*"))
+(allow network-outbound (remote ip "localhost:*"))
+(allow file-read* (literal "/etc/hosts") (literal "/private/etc/hosts"))
+"#,
+        );
+    }
+
+    {
+        // Scope Unix domain sockets strictly to this action's private
+        // directories, matching Linux, where a sealed action's namespaces hide
+        // the host's sockets. All IP/TCP/UDP and all Unix sockets outside
+        // these private subtrees remain denied.
         let mut unix_subpaths = Vec::new();
+        push_path_and_canonical(&mut unix_subpaths, spec.root);
+        push_path_and_canonical(&mut unix_subpaths, spec.home);
         push_path_and_canonical(&mut unix_subpaths, spec.tmp);
         if let Some(sock_dir) = service_sock_dir {
             push_path_and_canonical(&mut unix_subpaths, sock_dir);
@@ -653,7 +705,10 @@ fn wrap(action: &Action, spec: &SandboxSpec) -> Result<LinuxCommand, SandboxErro
         ExecutionMode::Sealed => {
             let bwrap = bwrap_program()?;
             ensure_bwrap_works(&bwrap, action.allows_network())?;
-            let include_hosts = action.local_ipc() == LocalIpc::PrivateLoopback;
+            let include_hosts = matches!(
+                action.local_ipc(),
+                LocalIpc::PrivateLoopback | LocalIpc::HostLoopback
+            );
             let synthetic_etc = accounts
                 .insert(prepare_synthetic_etc(include_hosts)?)
                 .path();

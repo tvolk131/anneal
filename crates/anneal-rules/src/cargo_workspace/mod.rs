@@ -109,6 +109,7 @@ const SCHEMA: &[AttrSchema] = &[
     AttrSchema::optional("no_default_features", AttrType::Bool),
     AttrSchema::optional("env", AttrType::Dict),
     AttrSchema::optional("services", AttrType::LabelList),
+    AttrSchema::optional("test_network", AttrType::String),
 ];
 
 pub struct CargoWorkspace;
@@ -484,6 +485,7 @@ impl Rule for CargoWorkspace {
             && !vendor.is_empty();
         let reuse_dependencies = reuse_dependencies
             && (!vendor.is_empty() || sources.iter().any(|a| a.path.starts_with("vendor")));
+        let loopback = crate::service::test_loopback(ctx, "cargo_workspace")?;
         let test_action = |name, command: Vec<String>| -> Result<ActionBuilder, RuleError> {
             let outer_command = service_supervisor
                 .as_ref()
@@ -537,6 +539,9 @@ impl Rule for CargoWorkspace {
                     &user_env,
                     "cargo_workspace",
                 )?;
+            }
+            if loopback {
+                builder = crate::service::allow_loopback(builder);
             }
             Ok(builder)
         };
@@ -1132,6 +1137,9 @@ exec ./test-bin "$@""#
             user_env,
             "cargo_workspace",
         )?;
+    }
+    if crate::service::test_loopback(ctx, "cargo_workspace")? {
+        run = crate::service::allow_loopback(run);
     }
     Ok(run.try_build()?)
 }
@@ -2047,6 +2055,59 @@ mod tests {
         assert!(fmt.command()[2].contains("cargo fmt --all --check"));
         assert!(fmt.toolchains().contains_key("rustfmt"));
         assert!(!fmt.has_interleaved_mutation());
+    }
+
+    #[test]
+    fn test_network_reaches_every_test_run_and_no_compile() {
+        use anneal_action::{CachePolicy, LocalIpc};
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::create_dir_all(ws.join("tests")).unwrap();
+        crate::toolchain::seed_analysis_tools(&ws);
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("src/lib.rs"), "#[test]\nfn unit() {}\n").unwrap();
+        std::fs::write(ws.join("tests/it.rs"), "#[test]\nfn it() {}\n").unwrap();
+        let cas = Cas::open(tmp.path().join("cas")).unwrap();
+        let config = Configuration::new(Platform::new("host", "host"), AxisValues::default());
+        let analyze = |attrs: &Attrs| {
+            let tc = TestContext::new().host_toolchains(true);
+            let label = Label::parse("//:ws").unwrap();
+            let ctx = tc.context(label, attrs, &config, &ws, &cas, &[]);
+            CargoWorkspace.analyze(&ctx).map(|a| a.actions)
+        };
+        let plain = analyze(&Attrs::default()).unwrap();
+        assert!(plain.iter().all(|a| a.local_ipc() == LocalIpc::None));
+
+        let looped = Attrs::builder().string("test_network", "loopback").build();
+        let (tests, others): (Vec<_>, Vec<_>) = analyze(&looped)
+            .unwrap()
+            .into_iter()
+            .partition(|a| a.is_test());
+        assert!(tests.iter().any(|a| a.name().contains("test-run")));
+        assert!(tests.iter().any(|a| a.name().contains("integration")));
+        for action in &tests {
+            assert!(!action.allows_network());
+            if cfg!(target_os = "macos") {
+                assert_eq!(action.local_ipc(), LocalIpc::HostLoopback);
+                assert_eq!(action.cache_policy(), CachePolicy::NonCacheable);
+            } else {
+                assert_eq!(action.local_ipc(), LocalIpc::PrivateLoopback);
+                assert_eq!(action.cache_policy(), CachePolicy::Deterministic);
+            }
+        }
+        assert!(others.iter().any(|a| a.name().contains("test-compile")));
+        for action in &others {
+            assert_eq!(action.local_ipc(), LocalIpc::None, "{}", action.name());
+            assert_eq!(action.cache_policy(), CachePolicy::Deterministic);
+        }
+
+        let bad = Attrs::builder().string("test_network", "host").build();
+        assert!(analyze(&bad).unwrap_err().to_string().contains("loopback"));
     }
 
     #[test]

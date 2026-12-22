@@ -550,3 +550,40 @@ fn rendered_hint_keeps_the_sealed_prefix_and_is_not_reclassified() {
     assert_eq!(diagnose(&c, &report), findings);
     assert_eq!(render(&c, "enforced", &[]), None);
 }
+
+#[test]
+fn refused_test_sockets_suggest_loopback() {
+    // iroh through anyhow, then Node.
+    let outputs = [
+        "called `Result::unwrap()` on an `Err` value: Failed to bind sockets\n\nCaused by:\n    Operation not permitted (os error 1)\n",
+        "Error: listen EPERM: operation not permitted 127.0.0.1\n",
+    ];
+    let test = || {
+        Action::builder("command_test //app:check", ["./t"])
+            .test_action()
+            .cache_policy(anneal_action::CachePolicy::NonCacheable)
+    };
+    let (plain, looped) = (
+        test().build(),
+        test().local_ipc(LocalIpc::HostLoopback).build(),
+    );
+    let build = sealed();
+    for output in outputs {
+        let f = one(&ctx(&plain, Platform::MacOs), output);
+        assert_eq!(f.kind, FailureKind::NetworkDenied);
+        assert!(
+            f.suggestion.contains("test_network = \"loopback\""),
+            "{f:?}"
+        );
+        for other in [&looped, &build] {
+            let f = one(&ctx(other, Platform::MacOs), output);
+            assert!(!f.suggestion.contains("test_network"), "{f:?}");
+        }
+    }
+    let c = ctx(&plain, Platform::MacOs);
+    assert_eq!(
+        place_of(&c, "/private/tmp/anneal-tmp-Ab12/x"),
+        Place::Scratch
+    );
+    assert_ne!(place_of(&c, "/private/tmp/other/x"), Place::Scratch);
+}

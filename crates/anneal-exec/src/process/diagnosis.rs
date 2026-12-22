@@ -13,7 +13,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use anneal_action::{Action, ArtifactKind, ExecutionMode};
+use anneal_action::{Action, ArtifactKind, ExecutionMode, LocalIpc};
 
 const MAX_FINDINGS: usize = 8;
 const MAX_EVIDENCE_LINES: usize = 3;
@@ -571,6 +571,9 @@ const NETWORK_MARKERS: &[&str] = &[
     "dial tcp: lookup ",
 ];
 
+/// `TMPDIR` of a macOS test is a directory with this prefix in `/private/tmp`.
+pub(crate) const MACOS_TMP_PREFIX: &str = "anneal-tmp-";
+
 fn network(ctx: &Context<'_>, lines: &[&str], idx: usize, line: &str) -> Option<Finding> {
     // With network allowed (or no isolation at all) a lookup failure is the
     // network's problem, not the sandbox's.
@@ -579,16 +582,27 @@ fn network(ctx: &Context<'_>, lines: &[&str], idx: usize, line: &str) -> Option<
     }
     let lower = line.to_ascii_lowercase();
     let marker = NETWORK_MARKERS.iter().any(|m| lower.contains(m));
-    // Seatbelt refuses `connect` with a bare EPERM and no path.
+    // Seatbelt refuses `bind` and `connect` with a bare EPERM and no path.
+    let eperm = lower.trim_end_matches(" (os error 1)");
     let socket_eperm = !marker
         && ctx.platform == Platform::MacOs
-        && lower.ends_with("operation not permitted")
         && !line.contains(['/', '\'', '"'])
-        && lines[idx.saturating_sub(4)..idx].iter().any(|l| {
-            ["connect", "socket", "urlopen", "getaddrinfo"]
-                .iter()
-                .any(|w| l.contains(w))
-        });
+        && (["listen eperm", "bind eperm", "connect eperm"]
+            .iter()
+            .any(|m| lower.contains(m))
+            || eperm.ends_with("operation not permitted")
+                && lines[idx.saturating_sub(4)..idx].iter().any(|l| {
+                    [
+                        "bind",
+                        "connect",
+                        "getaddrinfo",
+                        "listen",
+                        "socket",
+                        "urlopen",
+                    ]
+                    .iter()
+                    .any(|w| l.contains(w))
+                }));
     if !marker && !socket_eperm {
         return None;
     }
@@ -596,6 +610,16 @@ fn network(ctx: &Context<'_>, lines: &[&str], idx: usize, line: &str) -> Option<
     let what = host
         .as_deref()
         .map_or_else(|| "a network call".into(), |h| format!("`{h}`"));
+    let loopback = matches!(
+        ctx.action.local_ipc(),
+        LocalIpc::PrivateLoopback | LocalIpc::HostLoopback
+    );
+    let localhost = if socket_eperm && ctx.action.is_test() && !loopback {
+        "If the test only needs localhost, set test_network = \"loopback\" on the target. On \
+         macOS its results are then not cached. Otherwise: "
+    } else {
+        ""
+    };
     Some(finding(
         FailureKind::NetworkDenied,
         if marker {
@@ -606,7 +630,7 @@ fn network(ctx: &Context<'_>, lines: &[&str], idx: usize, line: &str) -> Option<
         host.clone(),
         line,
         format!(
-            "{} reached for {what}, but sealed actions run without network. Fetch the \
+            "{} reached for {what}, but sealed actions run without network. {localhost}Fetch the \
              dependency ahead of time with a pinned fetch rule (sha256) and pass it as an \
              input, or vendor it in the workspace. Anneal does not enable network for a sealed \
              action.",
@@ -1062,6 +1086,17 @@ pub fn place_of(ctx: &Context<'_>, path: &str) -> Place {
         {
             return Place::Scratch;
         }
+    }
+    let mac_tmp = ["/private/tmp", "/tmp"].iter().any(|dir| {
+        p.strip_prefix(dir).is_ok_and(|rel| {
+            rel.components()
+                .next()
+                .and_then(|first| first.as_os_str().to_str())
+                .is_some_and(|name| name.starts_with(MACOS_TMP_PREFIX))
+        })
+    });
+    if ctx.platform == Platform::MacOs && mac_tmp {
+        return Place::Scratch;
     }
     if let Some(root) = ctx.sandbox_root {
         let canonical = root.canonicalize().ok();

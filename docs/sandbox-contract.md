@@ -86,9 +86,11 @@ macOS sealed actions use `/usr/bin/sandbox-exec`.
 Guaranteed (`EnforcementGrade::LoudBestEffort`):
 
 - environment is scrubbed and rebuilt from canonical values plus declared action env;
-- network is denied unless the action carries `network = true`;
-- `LocalIpc::UnixSockets` creates a private socket directory (`ANNEAL_SERVICE_SOCK_DIR`) and allows Unix domain sockets strictly under private `TMPDIR` and that directory (all IP/TCP/UDP and host Unix sockets remain denied);
+- IP networking is denied unless the action carries `network = true` or `LocalIpc::HostLoopback`;
+- Unix domain sockets work only under the action's own sandbox root, `HOME` and `TMPDIR`. Host Unix sockets remain denied. `LocalIpc::UnixSockets` adds a private socket directory (`ANNEAL_SERVICE_SOCK_DIR`);
+- tests get a private `TMPDIR` named `/private/tmp/anneal-tmp-*`, removed after the run, so socket paths fit macOS's 104-byte limit;
 - `LocalIpc::PrivateLoopback` **fails closed** (`IsolatedLoopbackUnavailable`) because macOS Seatbelt has no private network namespace;
+- `LocalIpc::HostLoopback`, requested by [`test_network = "loopback"`](#tests-that-use-localhost), allows this machine's own addresses and is accepted only on uncached tests;
 - parent stdin is disconnected and inherited file descriptors above stderr are marked close-on-exec before launching `sandbox-exec`;
 - undeclared host file content reads and writes are denied by a generated deny-by-default Seatbelt profile;
 - ancestor repository markers (`.git`, plus `Cargo.toml`, `.cargo/config`, `.cargo/config.toml` for Rust actions) above the sandbox root return `ENOENT` on metadata lookup;
@@ -104,6 +106,27 @@ Not guaranteed:
 - Cross-machine cache promotion: macOS sealed actions cap at `CacheTier::Local` (except `FixedOutput` and built-in `oci_image`/`zip_extract`) and fail closed under `--require-enforced`.
 
 Hard filesystem hermeticity requires running on Linux.
+
+## Tests that use localhost
+
+Set `test_network = "loopback"` on a `cargo_workspace`, `npm_workspace`,
+`pnpm_workspace`, `python_workspace` or `command_test` whose tests open TCP or
+UDP ports on localhost. It applies to every test of that target, never to its
+builds, and external hosts and DNS stay unreachable.
+
+| | Linux | macOS |
+|---|---|---|
+| Localhost | Private to the sandbox | Shared with the host |
+| Other services on this machine | Unreachable | Reachable, including through its LAN address |
+| Test results | Cached as usual | Never cached |
+
+macOS has no network namespaces, so a passing test may have used a database or
+server that Anneal cannot see. Reusing that result later could hide a failure.
+A test that listens on `0.0.0.0` may also be reachable from other machines, as
+it is when run natively.
+
+Tests that only use Unix sockets need no setting. Linux tests can already use
+`127.0.0.1` without it. The setting adds the `localhost` name there.
 
 ## Environment contract
 
@@ -204,6 +227,9 @@ Sealing establishes the action's declared input boundary at the platform's enfor
 | Declared toolchain roots are readable but not writable | `macos_sandbox::declared_toolchain_root_is_readable_but_not_writable` |
 | Private home and temp paths are writable | `macos_sandbox::sealed_action_gets_private_writable_home_and_tmp` |
 | Network is denied by default | `macos_sandbox::sealed_action_cannot_connect_to_host_loopback_by_default` |
+| Unix sockets work only in the action's private directories | `macos_sandbox::unix_sockets_work_only_in_private_directories` |
+| Tests get a short private `TMPDIR` that is removed | `macos_sandbox::tests_get_a_short_private_tmpdir_that_is_removed` |
+| `HostLoopback` reaches localhost and nothing external | `macos_sandbox::host_loopback_allows_localhost_and_nothing_external` |
 | Fixed-output/network-capable actions can reach host loopback | `macos_sandbox::fixed_output_action_with_network_capability_can_reach_host_loopback` |
 | Parent file descriptors are not inherited | `sandbox_fds::sealed_action_does_not_inherit_parent_file_descriptors` |
 | Parent stdin is not inherited | `sandbox_fds::sealed_action_gets_null_stdin_instead_of_parent_stdin` |

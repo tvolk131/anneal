@@ -25,6 +25,7 @@ const SCHEMA: &[AttrSchema] = &[
     AttrSchema::optional("data", AttrType::LabelOrMap),
     AttrSchema::optional("node_modules", AttrType::Label),
     AttrSchema::optional("services", AttrType::LabelList),
+    AttrSchema::optional("test_network", AttrType::String),
     AttrSchema::optional("env", AttrType::Dict),
 ];
 
