@@ -214,9 +214,10 @@ def benchmark(cli, tmp, env, args):
                 row.update(consumer_bytes=size, report_sha256=hashes["report"])
                 print(json.dumps(row), flush=True)
         # Keep the paths fixed for debug info, but never carry targets between modes.
-        for name in TREES:
-            shutil.rmtree(tmp / name / ".anneal")
-        shutil.rmtree(tmp / mode)
+        for old in [*(tmp / name / ".anneal" for name in TREES), tmp / mode]:
+            # Stored dependency templates are read-only.
+            subprocess.run(["chmod", "-R", "u+rwX", str(old)], check=True)
+            shutil.rmtree(old)
     if args.concurrent_jobs:
         concurrent_batch(cli, tmp, env, args.concurrent_jobs, reference)
 

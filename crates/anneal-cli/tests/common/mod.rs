@@ -265,7 +265,9 @@ pub fn has_tool(bin: &str) -> bool {
 
 pub fn run_with_wrapper(root: &Path, store: &Path, args: &[&str]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_anneal"));
-    cmd.env("ANNEAL_STORE_DIR", store)
+    // CI turns on clean macro verification, which bypasses the reuse under test.
+    cmd.env_remove("CI")
+        .env("ANNEAL_STORE_DIR", store)
         .env("ANNEAL_RUSTC_WRAPPER", require_rustc_wrapper());
     prefer_host_toolchains(&mut cmd)
         .arg("--workspace-root")

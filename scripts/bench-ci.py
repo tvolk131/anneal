@@ -260,6 +260,8 @@ def _count_server_objects(cache_dir: Path) -> tuple[int, int]:
         if not path.is_file() or path.name.startswith(".tmp."):
             continue
         parts = path.relative_to(cache_dir).parts
+        if "locks" in parts:
+            continue
         if "actions" in parts:
             actions += 1
         elif "blobs" in parts:

@@ -284,8 +284,10 @@ def main(argv=None):
     if not os.path.exists(args.anneal):
         raise SystemExit(f"run.py: {args.anneal} not found (build it, or pass --anneal)")
     os.makedirs(args.scratch, exist_ok=True)
-    scratch = tempfile.mkdtemp(prefix="contracts-", dir=os.path.abspath(args.scratch))
-    try:
+    # TemporaryDirectory also removes the store's read-only dependency templates.
+    with tempfile.TemporaryDirectory(
+        prefix="contracts-", dir=os.path.abspath(args.scratch), delete=not args.keep
+    ) as scratch:
         rows, failures = [], 0
         for spec in SCENARIOS:
             if args.only and spec["name"] not in args.only:
@@ -295,11 +297,8 @@ def main(argv=None):
                 rows.append({"example": spec["name"], "step": "skipped", "reason": f"no {spec['needs']} toolchain"})
                 continue
             failures += run_example(spec, os.path.abspath(args.anneal), scratch, rows)
-    finally:
         if args.keep:
             print(f"Kept scratch in {scratch}")
-        else:
-            shutil.rmtree(scratch)
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out, "w") as f:
         for row in rows:

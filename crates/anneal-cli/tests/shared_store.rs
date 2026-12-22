@@ -13,7 +13,9 @@ use std::thread;
 
 fn anneal_with_shared_store(root: &Path, shared_store: &Path, args: &[&str]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_anneal"));
-    cmd.env("ANNEAL_STORE_DIR", shared_store)
+    // CI turns on clean macro verification, which bypasses the reuse under test.
+    cmd.env_remove("CI")
+        .env("ANNEAL_STORE_DIR", shared_store)
         .env("ANNEAL_RUSTC_WRAPPER", require_rustc_wrapper());
     if std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none() {
         cmd.env("ANNEAL_HOST_TOOLCHAINS", "1");

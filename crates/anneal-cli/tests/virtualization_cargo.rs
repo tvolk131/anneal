@@ -27,7 +27,9 @@ use std::process::{Command, Output};
 
 fn anneal(root: &Path, store: &Path, args: &[&str]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_anneal"));
-    cmd.env("ANNEAL_STORE_DIR", store)
+    // CI turns on clean macro verification, which bypasses the reuse under test.
+    cmd.env_remove("CI")
+        .env("ANNEAL_STORE_DIR", store)
         .env("ANNEAL_RUSTC_WRAPPER", require_ancestor_wrapper());
     if std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none() {
         cmd.env("ANNEAL_HOST_TOOLCHAINS", "1");

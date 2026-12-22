@@ -33,7 +33,9 @@ fn run_anneal(root: &Path, store: &Path, args: &[&str]) -> Output {
     let bin = std::env::var_os("ANNEAL_ARCHITECTURE_BIN")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_anneal").into());
     let mut cmd = Command::new(bin);
-    cmd.env("ANNEAL_STORE_DIR", store)
+    // CI turns on clean macro verification, which bypasses the reuse under test.
+    cmd.env_remove("CI")
+        .env("ANNEAL_STORE_DIR", store)
         .env("ANNEAL_RUSTC_WRAPPER", wrapper_bin_path());
     if std::env::var_os("ANNEAL_TOOLCHAIN_MANIFEST").is_none() {
         cmd.env("ANNEAL_HOST_TOOLCHAINS", "1");
