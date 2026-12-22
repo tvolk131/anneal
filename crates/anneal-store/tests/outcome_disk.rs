@@ -24,11 +24,12 @@ const KIB: u64 = 1024;
 fn du(path: &Path) -> u64 {
     match fs::symlink_metadata(path) {
         Ok(m) if m.is_file() => m.len(),
-        Ok(m) if m.is_dir() => fs::read_dir(path)
-            .unwrap()
-            .flatten()
-            .map(|e| du(&e.path()))
-            .sum(),
+        // Another worktree's relief can delete a directory during the walk.
+        Ok(m) if m.is_dir() => match fs::read_dir(path) {
+            Ok(entries) => entries.flatten().map(|e| du(&e.path())).sum(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+            Err(e) => panic!("{}: {e}", path.display()),
+        },
         _ => 0,
     }
 }
