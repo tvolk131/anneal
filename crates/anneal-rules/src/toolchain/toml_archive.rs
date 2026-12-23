@@ -927,7 +927,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn rust_linker_identity_records_sdk_and_linker() {
-        let Some(dev) = host_developer_dir() else {
+        // A sandbox can expose this directory's metadata but not its contents,
+        // which leaves no SDK to identify. Builds resolve it outside one.
+        let Some(dev) = host_developer_dir().filter(|dev| fs::read_dir(dev).is_ok()) else {
             return;
         };
         let entry = TomlToolchainEntry {

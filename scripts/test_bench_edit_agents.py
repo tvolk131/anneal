@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -503,9 +504,15 @@ class RunBatchSyntheticTests(unittest.TestCase):
 
             delays = {"alpha": 0.03, "bravo": 0.06, "charlie": 0.12}
             toks_bravo = bench.conflict_tokens("c1-03-bravo")
+            # Each worker thread has its own clock, so a busy machine cannot
+            # reorder the agents. The real sleep lets the sampler run.
+            clock = threading.local()
+            fake_time = mock.Mock(wraps=time)
+            fake_time.monotonic.side_effect = lambda: getattr(clock, "now", 0.0)
 
             def fake_run_cmd(cwd, args, env, *, allow_failure=False):
                 time.sleep(delays[cwd.name])
+                clock.now = delays[cwd.name]
                 if cwd.name == "bravo":
                     assert allow_failure
                     msg = f'test changed ... FAILED\nleft: "{toks_bravo[0]}"\nright: "{toks_bravo[1]}"\n'
@@ -514,6 +521,7 @@ class RunBatchSyntheticTests(unittest.TestCase):
 
             fake_rows = [(os.getpid() + 1000, os.getpid(), 20480)]
             with (
+                mock.patch.object(bench, "time", fake_time),
                 mock.patch.object(bench, "run_cmd", side_effect=fake_run_cmd),
                 mock.patch.object(bench, "process_rows", return_value=fake_rows),
             ):
@@ -539,7 +547,7 @@ class RunBatchSyntheticTests(unittest.TestCase):
             self.assertAlmostEqual(metrics["cache_telemetry"]["rustc_hit_rate"], 132 / 135, places=4)
             self.assertEqual(metrics["fairness"]["fastest_agent"], "alpha")
             self.assertEqual(metrics["fairness"]["straggler_agent"], "charlie")
-            self.assertGreater(metrics["fairness"]["max_min_ratio"], 2.0)
+            self.assertEqual(metrics["fairness"]["max_min_ratio"], 4.0)
             ranks = {j["agent"]: j["finish_rank"] for j in metrics["jobs"]}
             self.assertEqual(ranks, {"alpha": 1, "bravo": 2, "charlie": 3})
             outcomes = {j["agent"]: j["observed_outcome"] for j in metrics["jobs"]}
