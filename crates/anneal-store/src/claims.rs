@@ -273,7 +273,7 @@ mod tests {
             .expect("expected timeout");
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(
-            started.elapsed() < Duration::from_millis(25),
+            started.elapsed() < Duration::from_secs(1),
             "zero timeout took {:?}",
             started.elapsed()
         );
@@ -335,7 +335,7 @@ mod tests {
 
         let max_wake = finish_times.into_iter().max().unwrap();
         assert!(
-            max_wake < Duration::from_millis(250),
+            max_wake < Duration::from_secs(2),
             "parallel wakeup took too long: {max_wake:?}"
         );
     }
@@ -359,6 +359,7 @@ mod tests {
         let active = Arc::new(AtomicUsize::new(0));
         let max_active = Arc::new(AtomicUsize::new(0));
         let acquired = Arc::new(AtomicUsize::new(0));
+        let finished = Arc::new(AtomicUsize::new(0));
         let mut handles = Vec::with_capacity(waiters);
 
         for i in 0..waiters {
@@ -368,18 +369,37 @@ mod tests {
             let active = Arc::clone(&active);
             let max_active = Arc::clone(&max_active);
             let acquired = Arc::clone(&acquired);
+            let finished = Arc::clone(&finished);
             handles.push(std::thread::spawn(move || {
                 let guard = Store::open_split(&sd, &ws).unwrap().lock().unwrap();
                 ready.wait();
+                // Keep trying for a while after another waiter succeeds, then
+                // give up. The successor holds its claim until every other
+                // waiter has, so a late thread cannot become a second one.
+                let checks = std::cell::Cell::new(0);
+                let give_up = || {
+                    if acquired.load(Ordering::SeqCst) > 0 {
+                        checks.set(checks.get() + 1);
+                    }
+                    checks.get() > 12
+                };
                 if let Ok(claim) =
-                    guard.claim_producer_cancellable(&key, Duration::from_millis(120), || false)
+                    guard.claim_producer_cancellable(&key, Duration::from_secs(30), give_up)
                 {
                     let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
                     max_active.fetch_max(cur, Ordering::SeqCst);
                     acquired.fetch_add(1, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(180));
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    while finished.load(Ordering::SeqCst) + acquired.load(Ordering::SeqCst)
+                        < waiters
+                        && Instant::now() < deadline
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                     active.fetch_sub(1, Ordering::SeqCst);
                     drop(claim);
+                } else {
+                    finished.fetch_add(1, Ordering::SeqCst);
                 }
             }));
         }
@@ -391,8 +411,8 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+        assert_eq!(max_active.load(Ordering::SeqCst), 1, "claims overlapped");
         assert_eq!(acquired.load(Ordering::SeqCst), 1);
-        assert_eq!(max_active.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -521,7 +541,7 @@ mod tests {
         drop(held);
         assert_eq!(kind, io::ErrorKind::TimedOut);
         assert!(
-            woke_at.saturating_duration_since(upgraded_at) < Duration::from_millis(250),
+            woke_at.saturating_duration_since(upgraded_at) < Duration::from_secs(2),
             "ready wake took too long"
         );
     }

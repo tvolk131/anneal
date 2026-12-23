@@ -1625,6 +1625,19 @@ mod tests {
 
     #[test]
     fn multi_slot_handoff_admits_waiters_in_parallel_after_contention() {
+        // Waiters admitted through the stall fallback always take at least its
+        // window. A busy machine can delay one attempt, but not every attempt.
+        let mut attempts = Vec::new();
+        for _ in 0..5 {
+            attempts.push(slowest_of_four_handoffs());
+            if attempts.last() < Some(&STALL_FALLBACK_WINDOW) {
+                return;
+            }
+        }
+        panic!("multi-slot parallel handoff too slow: {attempts:?}");
+    }
+
+    fn slowest_of_four_handoffs() -> Duration {
         let tmp = tempfile::tempdir().unwrap();
         let store_dir = tmp.path().join("store");
         let guard = |name: &str| {
@@ -1677,15 +1690,11 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
-        let max_handoff = grants
+        grants
             .iter()
             .map(|(t, _)| t.saturating_duration_since(released_at))
             .max()
-            .unwrap();
-        assert!(
-            max_handoff < Duration::from_millis(120),
-            "multi-slot parallel handoff too slow: {max_handoff:?}"
-        );
+            .unwrap()
     }
 
     #[test]

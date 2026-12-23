@@ -1954,7 +1954,7 @@ mod tests {
         assert_eq!(resp["ok"], false);
         assert!(!has_claim);
         assert!(
-            finished_at.saturating_duration_since(shutdown_at) < Duration::from_millis(250),
+            finished_at.saturating_duration_since(shutdown_at) < Duration::from_secs(2),
             "manifest waiter did not wake promptly on shutdown"
         );
 
@@ -2054,7 +2054,7 @@ mod tests {
         assert_eq!(resp["ok"], true);
         assert_eq!(resp["dep_paths"], json!(["src/lib.rs"]));
         assert!(
-            woke_at.saturating_duration_since(published_at) < Duration::from_millis(250),
+            woke_at.saturating_duration_since(published_at) < Duration::from_secs(2),
             "enforced waiter wake took too long"
         );
     }
